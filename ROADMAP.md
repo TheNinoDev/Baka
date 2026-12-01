@@ -33,6 +33,7 @@ a design can be promised.
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
 | Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers), default 309 cases, stress-verified at 5000 cases per family |
+| Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
@@ -40,13 +41,19 @@ a design can be promised.
 
 ## Next milestones
 
-### M2 - randomized and adversarial testing (NEXT)
+### M2 - randomized and adversarial testing (IN PROGRESS)
 
-- Extend the generator to mixed Lua/Luau syntax, metatables, varargs and
-  multiple returns.
-- Add mutation fuzzing for the parser and printer (parse -> print -> parse).
-- Add differential tests for known-tricky semantics: error order in argument
-  lists, numeric edge cases, string pattern captures, `__index` chains.
+- A grammar-directed adversarial generator emits programs whose observable
+  behaviour depends on substitution order, captured writes, short-circuit
+  evaluation, truncation and expansion, dead-binding side effects and
+  loop-carried state. Every case runs four ways (source, structural MIR,
+  structural reprint, full deobfuscation reprint) and the ordered print log must
+  match. Raising shapes require the same error kind and message.
+- The parser/printer grammar fuzzing is in place; extend the randomized
+  generator to mixed Lua/Luau syntax, metatables, varargs and capture-heavy
+  closures.
+- Still open: string pattern captures, `__index` chains and numeric edge cases
+  in the differential suite.
 - Track a per-capability score in `BENCHMARKS.md` so regressions are visible.
 
 ### M3 - VM research (IN PROGRESS)

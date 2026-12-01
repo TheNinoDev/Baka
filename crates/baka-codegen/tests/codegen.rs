@@ -273,3 +273,15 @@ fn integer_min_roundtrips_as_an_integer_literal() {
     let second = roundtrip(&out, CodegenConfig::default());
     assert_eq!(out, second);
 }
+
+#[test]
+fn nested_negation_of_a_negative_literal_is_parenthesised() {
+    let out = roundtrip("local y = -(-3) return y", CodegenConfig::default());
+    assert!(out.contains("-(-3)"), "{out}");
+}
+
+#[test]
+fn negation_of_a_negative_number_literal_is_parenthesised() {
+    let out = roundtrip("local y = -(-3.5) return y", CodegenConfig::default());
+    assert!(out.contains("-(-3.5)"), "{out}");
+}

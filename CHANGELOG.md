@@ -17,6 +17,15 @@ semantic versioning once the engine leaves 0.x.
   a generic-for expression list, so no value is discarded. The final spliced
   expression keeps its expanding adjustment even when it is another
   multi-return helper call.
+- **Adversarial differential suite**: a grammar-directed generator emits
+  programs whose observable behaviour depends on substitution order, captured
+  writes, short-circuit evaluation, truncation and expansion, dead-binding side
+  effects and loop-carried state. Every case is executed as the original source,
+  as the structurally transformed module, as the reprint of that module and as
+  the fully deobfuscated reprint; all four signatures must agree, including the
+  ordered print log. The suite asserts that inlining, constant propagation,
+  unrolling and dead-code elimination actually fire, and a set of raising
+  programs requires the same error kind and message after every rewrite.
 - **Nested transition dispatchers**: a flattened dispatcher whose next state is
   computed by a helper that is itself a second literal dispatcher is now traced.
   The helper may be a `while true` branch chain that returns a literal, a loop
