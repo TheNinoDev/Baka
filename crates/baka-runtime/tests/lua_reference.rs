@@ -755,8 +755,42 @@ fn format_edge_block(rng: &mut Rng) -> String {
 }
 
 
+fn numeric_edge_block(_rng: &mut Rng) -> String {
+    "print(math.maxinteger // -1, math.mininteger // -1)\n\
+     print(-7 // 2, 7 // -2, -7 % 2, 7 % -2)\n\
+     print(7 // 2.0, -7 // 2.0, 7 % 2.0, -7 % 2.0)\n\
+     print(3 // 0.0, -3 // 0.0, 0.0 // 0.0, 3 % 0.0)\n\
+     print((pcall(function() return 3 // 0 end)))\n\
+     print((pcall(function() return 3 % 0 end)))\n\
+     print(1 << -1, 1 >> -1, -1 >> 1, 1 << 63, 1 << 64)\n\
+     print(math.mininteger >> 1, math.mininteger >> 63, math.maxinteger << 1)\n\
+     print(math.tointeger(2^53), math.tointeger(2^63), math.tointeger(-2^63))\n\
+     print(2^53 + 1, 2^63, 2^64, 1e308 * 10)\n\
+     print(math.abs(math.mininteger), math.abs(-0.0), math.max(-0.0, 0.0))\n\
+     print(8 // 3, 8.0 // 3, 8 // 3.0, 8.0 // 3.0)\n\
+     print(0x7fffffffffffffff + 0, 0x8000000000000000 + 0)\n"
+        .to_string()
+}
+
+fn index_chain_block(rng: &mut Rng) -> String {
+    let x = rng.range(-99, 99);
+    let y = rng.range(-99, 99);
+    let z = rng.range(-99, 99);
+    format!(
+        "local base = {{x = {x}}}\n\
+         local mid = setmetatable({{y = {y}}}, {{__index = base}})\n\
+         local top = setmetatable({{}}, {{__index = mid}})\n\
+         print(top.x, top.y, rawget(top, \"x\"), rawget(mid, \"x\"))\n\
+         local proxy = setmetatable({{}}, {{__newindex = function(t, k, v) rawset(t, k, v * 2) end}})\n\
+         proxy.a = {z}\n\
+         print(proxy.a, rawget(proxy, \"a\"), proxy.missing)\n\
+         local fallback = setmetatable({{}}, {{__index = function(t, k) return k .. \"!\" end}})\n\
+         print(fallback.alpha, fallback[1], fallback[\"beta\"])\n"
+    )
+}
+
 fn random_program(rng: &mut Rng) -> String {
-    let families: [fn(&mut Rng) -> String; 14] = [
+    let families: [fn(&mut Rng) -> String; 16] = [
         numeric_block,
         integer_block,
         float_block,
@@ -771,8 +805,10 @@ fn random_program(rng: &mut Rng) -> String {
         utf8_block,
         pattern_edge_block,
         format_edge_block,
+        numeric_edge_block,
+        index_chain_block,
     ];
-    let mut order: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     for index in (1..order.len()).rev() {
         let swap = rng.below((index as u64) + 1) as usize;
         order.swap(index, swap);

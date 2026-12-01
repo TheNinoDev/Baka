@@ -26,14 +26,14 @@ a design can be promised.
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
 | Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
-| Reference-runtime differential fidelity | DONE | 19 curated programs and a grammar-directed randomized generator, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases, optional in CI |
+| Reference-runtime differential fidelity | DONE | 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases, optional in CI |
 | Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
 | Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
 | CLI | DONE | 6 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
 | Headless API | DONE | 17 HTTP integration tests, bounded request and job pools |
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
-| Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers), default 309 cases, stress-verified at 5000 cases per family |
+| Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers), default 309 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
@@ -53,8 +53,11 @@ a design can be promised.
 - The parser/printer grammar fuzzing is in place; extend the randomized
   generator to mixed Lua/Luau syntax, metatables, varargs and capture-heavy
   closures.
-- Still open: string pattern captures, `__index` chains and numeric edge cases
-  in the differential suite.
+- The differential generator covers string pattern captures, `__index` chains
+  and numeric edge cases (division and modulo by zero, shift counts at the
+  integer limit, `math.tointeger` boundaries, signed zero and infinity).
+- Still open: mixed Lua/Luau syntax and coroutine scheduling in the generated
+  programs.
 - Track a per-capability score in `BENCHMARKS.md` so regressions are visible.
 
 ### M3 - VM research (IN PROGRESS)

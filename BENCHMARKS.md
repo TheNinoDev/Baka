@@ -39,15 +39,15 @@ cargo build --release -p baka-cli
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 10.01 ms | 9.31 ms | 10.87 ms | 2,002 | 1.15 MB/s | verified |
-| functions | 30.49 ms | 26.49 ms | 31.88 ms | 602 | 0.43 MB/s | verified |
-| decoder | 21.79 ms | 21.53 ms | 26.92 ms | 124 | 0.09 MB/s | verified |
-| dispatcher | 3.83 ms | 3.29 ms | 4.79 ms | 149 | 0.77 MB/s | verified |
-| mixed | 7.69 ms | 6.84 ms | 8.57 ms | 1,002 | 0.79 MB/s | verified |
-| closed | 3.31 ms | 3.20 ms | 4.54 ms | 1 | 0.02 MB/s | verified |
-| prefix | 3.21 ms | 2.83 ms | 3.71 ms | 3 | 0.03 MB/s | verified |
+| arith | 9.43 ms | 8.65 ms | 10.14 ms | 2,002 | 1.22 MB/s | verified |
+| functions | 26.57 ms | 25.01 ms | 27.75 ms | 602 | 0.49 MB/s | verified |
+| decoder | 20.45 ms | 20.11 ms | 27.09 ms | 124 | 0.10 MB/s | verified |
+| dispatcher | 3.36 ms | 2.94 ms | 3.79 ms | 149 | 0.87 MB/s | verified |
+| mixed | 6.62 ms | 6.15 ms | 7.29 ms | 1,002 | 0.91 MB/s | verified |
+| closed | 2.99 ms | 2.87 ms | 3.16 ms | 1 | 0.03 MB/s | verified |
+| prefix | 2.67 ms | 2.60 ms | 2.84 ms | 3 | 0.04 MB/s | verified |
 
-Aggregate: 35,836 bytes in 80.35 ms, 0.45 MB/s per full pipeline pass including
+Aggregate: 35,836 bytes in 72.09 ms, 0.47 MB/s per full pipeline pass including
 verification. Every workload verified. The `closed` and `prefix` workloads are
 tiny but verification-bound: the sandbox runs the original loop and the literal
 output for every profile.
@@ -56,13 +56,13 @@ output for every profile.
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.01 | 0.87 | 4.55 | 0.02 | 3.25 | 10.53 |
-| functions | 1.20 | 1.39 | 14.61 | 2.39 | 14.58 | 35.05 |
-| decoder | 0.25 | 0.04 | 5.14 | 0.04 | 19.53 | 25.21 |
-| dispatcher | 0.19 | 0.06 | 0.54 | 0.02 | 2.52 | 3.49 |
-| mixed | 0.53 | 0.39 | 4.37 | 0.08 | 3.82 | 9.61 |
-| closed | 0.02 | 0.00 | 0.24 | 0.01 | 2.76 | 3.08 |
-| prefix | 0.06 | 0.01 | 0.53 | 0.02 | 2.92 | 3.58 |
+| arith | 1.26 | 0.94 | 2.67 | 0.02 | 2.55 | 8.00 |
+| functions | 0.87 | 1.17 | 12.47 | 2.34 | 9.70 | 27.15 |
+| decoder | 0.15 | 0.04 | 4.91 | 0.05 | 14.47 | 19.75 |
+| dispatcher | 0.16 | 0.06 | 0.50 | 0.02 | 2.31 | 3.16 |
+| mixed | 0.34 | 0.31 | 3.09 | 0.08 | 2.34 | 6.40 |
+| closed | 0.02 | 0.00 | 0.23 | 0.02 | 2.42 | 2.72 |
+| prefix | 0.02 | 0.00 | 0.40 | 0.01 | 2.05 | 2.52 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -72,6 +72,8 @@ checks). Transform dominates the helper workload because 120 calls are inlined.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-01 | Reference Lua differential corpus widened to 16 families | 3,000 randomized programs match Lua 5.4.6 byte for byte, including `string.pack`, `utf8`, pattern captures, `__index` chains and integer/float edge cases |
+| 2026-12-01 | Dialect detection reads the parsed tree and core reuses that chunk | the second full parse per run is gone; medians refreshed to 9.43 ms (arith) and 26.57 ms (functions), every workload still verified |
 | 2026-12-01 | Sandbox releases `_G` and inherited chunk environments on teardown | a 45,000-case sweep no longer retains every run: 5,000 cases per family peak at 57-829 MB (was 23 GB) |
 | 2026-12-01 | Immutable table-field loop induction (R7) | a `while`/`repeat` counter in a confined constructor table unrolls; `q2c_midloop_table` folds 263 bytes to 27 with 31 changes |
 | 2026-12-01 | Order-independent `pairs` reductions (R6) | a certified integer fold over a confined table folds in whole-program and prefix evaluation; `h1`/`h2`/`pr14` now collapse to literal returns |
@@ -105,9 +107,10 @@ The randomized suite generates semantics-preserving obfuscation from a seed and
 requires: verified status, decoder removed, dispatcher removed, and identical
 observable output. The default suite runs 309 cases in parallel inside
 `cargo test`; the current capability claim is additionally stress-verified with
-`BAKA_FUZZ_CASES=5000` for every family, one family per process, where the
-largest peak working set was 829 MB and every family passed. Current default
-result: 309/309 cases across nine families -
+`BAKA_FUZZ_CASES=10000` for every one of the nine families, one family per
+process, where the whole sweep passed on 2026-12-01 (the 5,000-case sweep peaked
+at 829 MB for the largest family). Current default result: 309/309 cases across
+nine families -
 dispatcher (default break, break branch, do-wrapped, snapshot table state, direct
 table state, string/boolean states, goto loops, guard dispatchers, nested guards,
 handler tables), bounded while bytecode interpreters (including extended pure

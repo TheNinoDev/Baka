@@ -34,10 +34,13 @@ upvalues, metamethods and aliasing explicit. Rewrites only run when their
 preconditions are proven on the MIR.
 
 The sandbox that decides every fold is itself checked against the reference Lua
-5.4 interpreter. A curated corpus and a grammar-directed randomized corpus must
-produce byte-identical `print` output, including integer and float spelling,
-patterns, metatables and formatting. When no reference interpreter is available
-those checks report a skip; they never fake a pass.
+5.4 interpreter. A curated corpus and a grammar-directed randomized corpus over
+16 families (numeric and integer edges, floats, strings, tables, control flow,
+metatables, patterns and pattern edges, parsing, conversions, binary packing,
+`utf8`, formatting and format edges, plus `__index` chains) must produce
+byte-identical `print` output, including integer and float spelling. When no
+reference interpreter is available those checks report a skip; they never fake a
+pass.
 
 ### Behavioral risk assessment - supported
 
