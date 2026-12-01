@@ -201,6 +201,139 @@ fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeM
     out
 }
 
+/// A pure next-state helper: a closure that maps one literal state to the next
+/// through literal comparisons on its only parameter and literal returns:
+///
+/// ~~~lua
+/// local function next_of(s)
+///   if s == 1 then return 2 end
+///   if s == 2 then return 3 end
+///   return 0
+/// end
+/// ~~~
+///
+/// The shape has no globals, no writes and no captures, so calling it with a
+/// concrete state is a fact rather than a guess. A dispatcher that routes its
+/// transition through such a helper traces like one with a literal assignment.
+struct TransitionFn {
+    /// `(input, output)` pairs in source order; the first match wins.
+    rules: Vec<(State, State)>,
+    /// The value returned when no comparison matches.
+    fallback: Option<State>,
+}
+
+impl TransitionFn {
+    fn apply(&self, state: &State) -> Option<State> {
+        self.rules
+            .iter()
+            .find(|(input, _)| input == state)
+            .map(|(_, output)| output.clone())
+            .or_else(|| self.fallback.clone())
+    }
+}
+
+type TransitionFns = BTreeMap<VarId, TransitionFn>;
+
+/// Collect every single-definition local that holds a pure transition helper.
+///
+/// The helper may be called anywhere; what matters is that its body is a
+/// literal match, so the trace can evaluate it for one state at a time.
+fn collect_transition_fns(module: &Module, captured: &BTreeSet<VarId>) -> TransitionFns {
+    let defs = crate::library::collect_definitions(module);
+    let mut out = BTreeMap::new();
+    for (var, writes) in defs {
+        if writes.len() != 1 || captured.contains(&var) {
+            continue;
+        }
+        let Some(Some(Expr::Closure(fid))) = writes.first() else {
+            continue;
+        };
+        let Some(function) = module.functions.get(*fid as usize) else {
+            continue;
+        };
+        if !function.upvalues.is_empty() || function.params.len() != 1 || function.vararg {
+            continue;
+        }
+        let param = function.params[0];
+        let Some((rules, fallback)) = transition_body(&function.body, param) else {
+            continue;
+        };
+        if rules.is_empty() {
+            continue;
+        }
+        out.insert(var, TransitionFn { rules, fallback });
+    }
+    out
+}
+
+/// Read a linear chain of literal comparisons and literal returns.
+///
+/// An `else` without a return falls through to the statements after the `if`;
+/// a returning `else` ends the chain. Any other statement, a computed return or
+/// a comparison against something that is not a literal refuses the helper.
+fn transition_body(body: &Block, param: VarId) -> Option<(Vec<(State, State)>, Option<State>)> {
+    let mut rules = Vec::new();
+    let fallback = transition_chain(body, param, &mut rules)?;
+    Some((rules, fallback))
+}
+
+fn transition_chain(
+    block: &Block,
+    param: VarId,
+    rules: &mut Vec<(State, State)>,
+) -> Option<Option<State>> {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::If { branches, else_block } => {
+                for (cond, then_block) in branches {
+                    let input = state_comparison(cond, param)?;
+                    let output = literal_return(then_block)?;
+                    rules.push((input, output));
+                }
+                if let Some(else_block) = else_block {
+                    if let Some(value) = transition_chain(else_block, param, rules)? {
+                        return Some(Some(value));
+                    }
+                }
+            }
+            StmtKind::Return { values } => return Some(Some(literal_return_values(values)?)),
+            _ => return None,
+        }
+    }
+    Some(None)
+}
+
+fn literal_return(block: &Block) -> Option<State> {
+    if block.stmts.len() != 1 {
+        return None;
+    }
+    let StmtKind::Return { values } = &block.stmts[0].kind else {
+        return None;
+    };
+    literal_return_values(values)
+}
+
+fn literal_return_values(values: &[Expr]) -> Option<State> {
+    if values.len() != 1 {
+        return None;
+    }
+    let Expr::Const(lit) = &values[0] else {
+        return None;
+    };
+    state_of_literal(lit.clone())
+}
+
+fn state_comparison(cond: &Expr, param: VarId) -> Option<State> {
+    let Expr::Binary { op: BinOp::Eq, lhs, rhs } = cond else {
+        return None;
+    };
+    match (lhs.as_ref(), rhs.as_ref()) {
+        (Expr::Var(v), other) if *v == param => state_key(other),
+        (other, Expr::Var(v)) if *v == param => state_key(other),
+        _ => None,
+    }
+}
+
 /// A handler body may be inlined only when it has no local control transfer
 /// and no nested closure: either would make the copied statements mean
 /// something different at the call site.
@@ -278,6 +411,7 @@ fn trace_handlers(
     pc: VarId,
     initial: &State,
     shape: &Shape,
+    transition_fns: &TransitionFns,
 ) -> Option<(Vec<Statement>, State)> {
     const MAX_STATES: usize = 512;
     let mut current = initial.clone();
@@ -301,7 +435,7 @@ fn trace_handlers(
         if !matches!(&targets[0], Place::Var(v) if *v == pc) {
             return None;
         }
-        let next = next_state(&values[0], pc, &current, None)?;
+        let next = next_state(&values[0], pc, &current, None, transition_fns)?;
         // The state assignment stays in the emitted body; the final value is
         // therefore correct when the variable is observed after the loop.
         let body = handler.body.clone();
@@ -326,6 +460,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
         captured.extend(f.upvalues.iter().copied());
     }
     let handler_tables = collect_handler_tables(module, &captured);
+    let transition_fns = collect_transition_fns(module, &captured);
     let mut captured_by: BTreeMap<VarId, BTreeSet<FuncId>> = BTreeMap::new();
     for f in &module.functions {
         for v in &f.upvalues {
@@ -349,6 +484,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
             &none,
             &BTreeMap::new(),
             &handler_tables,
+            &transition_fns,
             &mut stats,
         );
         module.functions[f].body = body;
@@ -364,6 +500,7 @@ fn unflatten_block(
     inherited: &BTreeMap<VarId, State>,
     inherited_cells: &BTreeMap<Cell, State>,
     handler_tables: &BTreeMap<VarId, HandlerTable>,
+    transition_fns: &TransitionFns,
     stats: &mut UnflattenStats,
 ) {
     let mut out: Vec<Statement> = Vec::with_capacity(b.stmts.len());
@@ -382,21 +519,21 @@ fn unflatten_block(
         // Recurse into nested blocks first.
         match &mut st.kind {
             StmtKind::Do(inner) => {
-                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, stats)
+                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, transition_fns, stats)
             }
             StmtKind::If { branches, else_block } => {
                 for (_, inner) in branches.iter_mut() {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, transition_fns, stats);
                 }
                 if let Some(inner) = else_block {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, transition_fns, stats);
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, handler_tables, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, handler_tables, transition_fns, stats)
             }
             StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, handler_tables, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, handler_tables, transition_fns, stats)
             }
             _ => {}
         }
@@ -441,11 +578,11 @@ fn unflatten_block(
                 // the tables that still hold known literal cells and try them
                 // when the direct trace fails.
                 if !captured.contains(&pc) {
-                    let mut traced = trace(body, pc, &initial, &shape, None, captured);
+                    let mut traced = trace(body, pc, &initial, &shape, None, captured, transition_fns);
                     if traced.is_none() {
                         for (table, cells) in transition_maps(&pending_cells, captured) {
                             if let Some(found) =
-                                trace(body, pc, &initial, &shape, Some((table, &cells)), captured)
+                                trace(body, pc, &initial, &shape, Some((table, &cells)), captured, transition_fns)
                             {
                                 traced = Some(found);
                                 break;
@@ -474,7 +611,7 @@ fn unflatten_block(
                         if !only_handlers {
                             continue;
                         }
-                        if let Some((seq, final_state)) = trace_handlers(table, pc, &initial, &shape) {
+                        if let Some((seq, final_state)) = trace_handlers(table, pc, &initial, &shape, transition_fns) {
                             stats.dispatchers += 1;
                             stats.blocks_recovered += seq.len() as u64;
                             let mut block = Block::new(seq);
@@ -806,6 +943,7 @@ fn trace(
     shape: &Shape,
     trans: Option<(VarId, &BTreeMap<State, State>)>,
     captured: &BTreeSet<VarId>,
+    transition_fns: &TransitionFns,
 ) -> Option<(Vec<Statement>, u64, State)> {
     let (branches, else_block) = match &body.stmts.first()?.kind {
         StmtKind::If { branches, else_block } => (branches, else_block.as_ref()),
@@ -941,6 +1079,7 @@ fn trace(
                     pc,
                     &key,
                     trans.as_ref().map(|(table, cells)| (*table, *cells)),
+                    transition_fns,
                 )?;
                 let mut update_reads: BTreeMap<VarId, u32> = BTreeMap::new();
                 count_reads_block(&Block::new(vec![last.clone()]), &mut update_reads);
@@ -971,6 +1110,7 @@ fn trace(
                     pc,
                     &key,
                     trans.as_ref().map(|(table, cells)| (*table, *cells)),
+                    transition_fns,
                 )
                 .map(Next::Jump);
             }
@@ -1461,6 +1601,7 @@ fn next_state(
     pc: VarId,
     current: &State,
     trans: Option<(VarId, &BTreeMap<State, State>)>,
+    transition_fns: &TransitionFns,
 ) -> Option<State> {
     if let Some((table, cells)) = trans {
         if let Expr::Index(obj, key) = e {
@@ -1470,6 +1611,17 @@ fn next_state(
                     other => state_key(other)?,
                 };
                 return Some(cells.get(&key).cloned().unwrap_or(State::Nil));
+            }
+        }
+    }
+    // A transition routed through a pure literal-match helper: the current state
+    // is known, so the helper's answer is a fact for this trace step.
+    if let Expr::Call { func, args } = e {
+        if let Expr::Var(callee) = func.as_ref() {
+            if let Some(helper) = transition_fns.get(callee) {
+                if args.len() == 1 && matches!(&args[0], Expr::Var(v) if *v == pc) {
+                    return helper.apply(current);
+                }
             }
         }
     }

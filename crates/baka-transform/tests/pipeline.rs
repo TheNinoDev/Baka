@@ -665,6 +665,116 @@ return out"#;
 }
 
 #[test]
+fn removes_an_opaque_branch_after_propagation() {
+    let src = r#"local a = 4
+local b = 2
+if a % b == 0 and a > b then
+  return "even"
+else
+  return "odd"
+end"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("else"), "opaque branch survived:\n{code}");
+    assert!(sig.contains("even"), "{sig}");
+}
+
+/// Run only the dispatcher pass and report what it decided.
+///
+/// A full pipeline can still remove the loop through unrolling, so a refusal
+/// has to be observed before those passes run.
+fn unflatten_only(src: &str) -> (String, u64) {
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    (code, stats.dispatchers)
+}
+
+#[test]
+fn unflattens_a_dispatcher_whose_next_state_is_computed_by_a_helper() {
+    let src = r#"local function next_of(s)
+  if s == 1 then return 2 end
+  if s == 2 then return 3 end
+  return 0
+end
+local s = 1
+local acc = 0
+while s ~= 0 do
+  if s == 1 then acc = acc + 10
+  elseif s == 2 then acc = acc + 20
+  elseif s == 3 then acc = acc + 30 end
+  s = next_of(s)
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(!code.contains("next_of("), "helper call survived:\n{code}");
+    assert!(sig.contains("60"), "{sig}");
+}
+
+#[test]
+fn refuses_a_transition_helper_with_extra_parameters() {
+    let src = r#"local function next_of(s, fallback)
+  if s == 1 then return 2 end
+  if s == 2 then return 3 end
+  return fallback
+end
+local s = 1
+local acc = 0
+while s ~= 0 do
+  if s == 1 then acc = acc + 10
+  elseif s == 2 then acc = acc + 20
+  elseif s == 3 then acc = acc + 30 end
+  s = next_of(s, 0)
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "an extra-parameter helper was accepted:\n{code}");
+    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+}
+
+#[test]
+fn refuses_a_transition_helper_that_returns_a_computed_state() {
+    let src = r#"local function next_of(s)
+  if s == 1 then return 2 end
+  if s == 2 then return 3 end
+  return s - 1
+end
+local s = 1
+local acc = 0
+while s ~= 0 do
+  if s == 1 then acc = acc + 10
+  elseif s == 2 then acc = acc + 20
+  elseif s == 3 then acc = acc + 30 end
+  s = next_of(s)
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a computed transition was accepted:\n{code}");
+    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+}
+
+#[test]
+fn refuses_a_transition_helper_that_compares_against_a_global() {
+    let src = r#"local function next_of(s)
+  if s == LIMIT then return 2 end
+  if s == 2 then return 3 end
+  return 0
+end
+local s = 1
+local acc = 0
+while s ~= 0 do
+  if s == 1 then acc = acc + 10
+  elseif s == 2 then acc = acc + 20
+  elseif s == 3 then acc = acc + 30 end
+  s = next_of(s)
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a global comparison was accepted:\n{code}");
+    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+}
+
+#[test]
 fn unflattens_nested_dispatchers() {
     let src = r#"local pc = 1
 local out = ""

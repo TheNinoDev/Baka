@@ -34,7 +34,7 @@ a public interface unless the network is trusted.
 ```json
 {
   "status": "ok",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "engine": "baka",
   "uptime_ms": 1234,
   "requests": 7

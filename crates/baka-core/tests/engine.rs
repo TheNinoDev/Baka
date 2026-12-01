@@ -30,6 +30,17 @@ fn evaluates_string_decoder() {
 }
 
 #[test]
+fn folds_a_chunk_that_defines_an_uncalled_helper() {
+    // A helper that is defined but never invoked must not block the whole
+    // program proof: nothing in the chunk can call it, so it has no effect.
+    let src = "local function helper(x)\n  return x + 1\nend\nlocal total = 0\nfor i = 1, 4 do\n  total = total + i\nend\nreturn total\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
+    assert!(report.code.contains("10"), "{}", report.code);
+    assert!(!report.code.contains("helper"), "unused helper survived: {}", report.code);
+}
+
+#[test]
 fn reports_parse_errors_without_output() {
     let report = deobfuscate("local x = )\nreturn x", &opts());
     assert_eq!(report.status, Status::Error);

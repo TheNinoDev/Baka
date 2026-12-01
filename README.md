@@ -90,7 +90,7 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.3.1-win64.zip` from
+Download `BAKA-v0.4.0-win64.zip` from
 [Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
 double-click `BAKA.exe` for the desktop workspace or run:
 
@@ -98,7 +98,7 @@ double-click `BAKA.exe` for the desktop workspace or run:
 .\BAKA.exe .\script.lua        # writes .\script.deobf.lua
 ```
 
-The same release also ships `BAKA-v0.3.1-dev-win64.zip`, whose `BAKA-dev.exe`
+The same release also ships `BAKA-v0.4.0-dev-win64.zip`, whose `BAKA-dev.exe`
 adds `verify`, `serve`, `capabilities` and `bench`.
 
 ### Build from source

@@ -13,7 +13,7 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 16.7 MB (BAKA-dev.exe, 17.1 MB) |
+| Binary | BAKA.exe, 16.0 MB (BAKA-dev.exe, 16.3 MB) |
 
 Reproduce with:
 
@@ -39,15 +39,15 @@ cargo build --release -p baka-cli
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 9.04 ms | 8.18 ms | 10.54 ms | 2,002 | 1.24 MB/s | verified |
-| functions | 29.92 ms | 27.86 ms | 31.39 ms | 602 | 0.43 MB/s | verified |
-| decoder | 23.54 ms | 22.94 ms | 26.23 ms | 124 | 0.09 MB/s | verified |
-| dispatcher | 3.91 ms | 3.44 ms | 4.19 ms | 149 | 0.73 MB/s | verified |
-| mixed | 7.38 ms | 7.35 ms | 8.31 ms | 1,002 | 0.80 MB/s | verified |
-| closed | 3.87 ms | 3.21 ms | 4.25 ms | 1 | 0.02 MB/s | verified |
-| prefix | 3.27 ms | 3.03 ms | 3.54 ms | 3 | 0.03 MB/s | verified |
+| arith | 10.01 ms | 9.31 ms | 10.87 ms | 2,002 | 1.15 MB/s | verified |
+| functions | 30.49 ms | 26.49 ms | 31.88 ms | 602 | 0.43 MB/s | verified |
+| decoder | 21.79 ms | 21.53 ms | 26.92 ms | 124 | 0.09 MB/s | verified |
+| dispatcher | 3.83 ms | 3.29 ms | 4.79 ms | 149 | 0.77 MB/s | verified |
+| mixed | 7.69 ms | 6.84 ms | 8.57 ms | 1,002 | 0.79 MB/s | verified |
+| closed | 3.31 ms | 3.20 ms | 4.54 ms | 1 | 0.02 MB/s | verified |
+| prefix | 3.21 ms | 2.83 ms | 3.71 ms | 3 | 0.03 MB/s | verified |
 
-Aggregate: 35,836 bytes in 80.93 ms, 0.44 MB/s per full pipeline pass including
+Aggregate: 35,836 bytes in 80.35 ms, 0.45 MB/s per full pipeline pass including
 verification. Every workload verified. The `closed` and `prefix` workloads are
 tiny but verification-bound: the sandbox runs the original loop and the literal
 output for every profile.
@@ -56,13 +56,13 @@ output for every profile.
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.09 | 0.74 | 2.38 | 0.02 | 3.06 | 7.91 |
-| functions | 1.05 | 1.20 | 13.03 | 2.58 | 9.65 | 28.37 |
-| decoder | 0.11 | 0.03 | 6.12 | 0.04 | 16.23 | 22.62 |
-| dispatcher | 0.21 | 0.05 | 0.52 | 0.01 | 2.49 | 3.39 |
-| mixed | 0.38 | 0.31 | 2.85 | 0.05 | 2.79 | 6.60 |
-| closed | 0.03 | 0.00 | 0.29 | 0.02 | 3.14 | 3.53 |
-| prefix | 0.02 | 0.00 | 0.47 | 0.02 | 2.38 | 2.93 |
+| arith | 1.01 | 0.87 | 4.55 | 0.02 | 3.25 | 10.53 |
+| functions | 1.20 | 1.39 | 14.61 | 2.39 | 14.58 | 35.05 |
+| decoder | 0.25 | 0.04 | 5.14 | 0.04 | 19.53 | 25.21 |
+| dispatcher | 0.19 | 0.06 | 0.54 | 0.02 | 2.52 | 3.49 |
+| mixed | 0.53 | 0.39 | 4.37 | 0.08 | 3.82 | 9.61 |
+| closed | 0.02 | 0.00 | 0.24 | 0.01 | 2.76 | 3.08 |
+| prefix | 0.06 | 0.01 | 0.53 | 0.02 | 2.92 | 3.58 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -72,6 +72,7 @@ checks). Transform dominates the helper workload because 120 calls are inlined.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-01 | Sandbox releases `_G` and inherited chunk environments on teardown | a 45,000-case sweep no longer retains every run: 5,000 cases per family peak at 57-829 MB (was 23 GB) |
 | 2026-12-01 | Immutable table-field loop induction (R7) | a `while`/`repeat` counter in a confined constructor table unrolls; `q2c_midloop_table` folds 263 bytes to 27 with 31 changes |
 | 2026-12-01 | Order-independent `pairs` reductions (R6) | a certified integer fold over a confined table folds in whole-program and prefix evaluation; `h1`/`h2`/`pr14` now collapse to literal returns |
 | 2026-12-01 | Closure-table dispatch and goto-aware prefixes (R2/R3) | direct `ops[k]()` calls and handler tables fold; a goto that stays inside the prefix no longer blocks it |
@@ -102,7 +103,11 @@ checks). Transform dominates the helper workload because 120 calls are inlined.
 
 The randomized suite generates semantics-preserving obfuscation from a seed and
 requires: verified status, decoder removed, dispatcher removed, and identical
-observable output. Current result: 309/309 cases across nine families —
+observable output. The default suite runs 309 cases in parallel inside
+`cargo test`; the current capability claim is additionally stress-verified with
+`BAKA_FUZZ_CASES=5000` for every family, one family per process, where the
+largest peak working set was 829 MB and every family passed. Current default
+result: 309/309 cases across nine families -
 dispatcher (default break, break branch, do-wrapped, snapshot table state, direct
 table state, string/boolean states, goto loops, guard dispatchers, nested guards,
 handler tables), bounded while bytecode interpreters (including extended pure

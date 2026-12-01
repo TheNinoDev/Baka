@@ -1,6 +1,6 @@
 # ENGINE_CAPABILITIES.md
 
-This is the authoritative capability matrix for BAKA 0.3.1. It is generated from
+This is the authoritative capability matrix for BAKA 0.4.0. It is generated from
 the same constants the engine exposes through `GET /api/v1/capabilities` and
 `BAKA capabilities --json`, so the product, the API and this document cannot
 drift apart without an obvious diff. The `baka-core` test
@@ -209,7 +209,11 @@ faithful reprint.
 
 `load` and `loadstring` compile UTF-8 source text into a lazy chunk that runs in
 the same sandbox. Loaded chunks can define and return closures, write globals,
-recurse and call closures created by the host chunk.
+recurse and call closures created by the host chunk. A chunk that inherits the
+caller's environment resolves the root global table when it is called, so a
+chunk kept alive by a script closure does not pin the interpreter's tables after
+the run; an explicit `load(..., env)` table is a real strong reference, exactly
+as Lua keeps its `_ENV`.
 
 Limit: a custom environment must be a table; binary chunks, `loadfile` and
 `dofile` are refused.
@@ -227,10 +231,12 @@ fresh local table read through a snapshot local, tested directly in the
 conditions, or used as the loop's exit test. A next state may be a literal, an
 arithmetic step, a copy of another proven-constant cell, a cell of a fresh
 literal transition map such as `state = next[state]` (a missing key yields
-`nil`, which ends a truthiness loop), or a shared update kept after the branch
-chain. A single dispatch branch with a terminating default is also recovered.
-A dispatch table of single-use closures is linearised in place, and redundant
-nested guards on a proven state are resolved into their enclosing branch.
+`nil`, which ends a truthiness loop), a shared update kept after the branch
+chain, or a call to a pure closure that matches its only parameter against
+literal states and returns a literal state. A single dispatch branch with a
+terminating default is also recovered. A dispatch table of single-use closures
+is linearised in place, and redundant nested guards on a proven state are
+resolved into their enclosing branch.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -239,8 +245,9 @@ writes that state back after the recovered block.
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
 refused, as are non-provable conditional updates, jumps and data-dependent
-dispatch. A handler closure that is also called outside the dispatcher refuses
-the rewrite.
+dispatch. A transition helper with upvalues, extra parameters, a non-literal
+comparison or a computed return is preserved, as is a handler closure that is
+also called outside the dispatcher.
 
 ### Pure standard-library call folding - partial
 
@@ -374,6 +381,13 @@ Limit: resource limits and unsupported host APIs are reported explicitly as
 budget, timeout or unsupported statuses. Error text raised by a library function
 is BAKA's own wording, not a byte-for-byte copy of Lua's, because Lua derives
 the reported function name from the call site.
+
+The interpreter releases its environment when a run ends. `_G` is the global
+table itself for the whole run, and the self-reference is dropped on teardown so
+independent runs do not accumulate the standard library. Reference cycles that a
+script creates (a local function capturing its own cell, a table containing
+itself) are not traced: the runtime has no collector, so such a cycle retains
+the objects of its run.
 
 ### Luau buffer library - supported
 

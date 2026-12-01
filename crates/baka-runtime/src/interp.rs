@@ -1221,6 +1221,11 @@ impl<'a> Interp<'a> {
                 // fresh cell for its control/local variables, so resolving
                 // them through `env` at call time would see the last
                 // iteration instead of the one this closure was created in.
+                //
+                // Every visible cell is kept, not only this function's own
+                // upvalues: an intermediate closure must ferry the cell that a
+                // deeper nested function captures, and the deeper function is
+                // created when the intermediate one runs.
                 let captures = self.capture_cells();
                 Ok(Value::Function(Rc::new(LuaFunction {
                     id: self.next_func_id(),
@@ -1493,7 +1498,10 @@ impl<'a> Interp<'a> {
                 self.module = module;
                 self.source = chunk.source.clone();
                 self.map = chunk.map.clone();
-                self.globals = chunk.env.clone();
+                self.globals = match &chunk.env {
+                    LoadedEnv::Root => self.root_globals.clone(),
+                    LoadedEnv::Table(table) => table.clone(),
+                };
                 self.luau = module.language == Language::Luau;
                 self.chunk = Some(chunk);
             }
@@ -2141,3 +2149,78 @@ fn arith_numbers(op: BinOp, a: Number, b: Number) -> Number {
     }
 }
 
+/// The sandbox installs `_G` as the global table itself, exactly like Lua.
+/// That value is a strong reference cycle, so every table reachable from the
+/// globals would survive the interpreter that created it. Break the cycle when
+/// the interpreter is dropped: `_G` behaves normally for the whole run, and a
+/// table inspected after the run simply no longer lists itself under `_G`.
+impl Drop for Interp<'_> {
+    fn drop(&mut self) {
+        for table in [&self.globals, &self.root_globals] {
+            let is_self = matches!(
+                table.borrow().get_str("_G"),
+                Value::Table(t) if Rc::ptr_eq(&t, table)
+            );
+            if is_self {
+                table.borrow_mut().set_str("_G", Value::Nil);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cycle_tests {
+    use super::*;
+
+    /// `_G` is the global table during the run, and the self-reference is gone
+    /// once the interpreter ends. A regression here is unbounded memory growth:
+    /// every sandboxed run would retain its whole environment.
+    #[test]
+    fn dropping_the_interpreter_breaks_the_globals_self_reference() {
+        let source = "_G.shared = 7\nreturn _G == _G, shared\n";
+        let chunk = baka_parser::parse(source).expect("parse");
+        let module = baka_ir::lower_chunk(&chunk).expect("lower");
+        let globals;
+        {
+            let mut interp = Interp::new(&module, source, RuntimeConfig::default());
+            globals = interp.globals();
+            assert!(
+                matches!(
+                    globals.borrow().get_str("_G"),
+                    Value::Table(t) if Rc::ptr_eq(&t, &globals)
+                ),
+                "_G must be the global table itself during the run"
+            );
+            let result = interp.run();
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert_eq!(result.returns.len(), 2);
+            assert_eq!(result.returns[0].as_bool(), Some(true));
+            assert!(result.returns[1].raw_eq(&Value::Int(7)));
+        }
+        assert!(globals.borrow().get_str("_G").is_nil());
+        assert_eq!(Rc::strong_count(&globals), 1, "the global table is still retained");
+    }
+
+    /// A loaded chunk inherits the root environment. A local closure can keep
+    /// the chunk alive after the run (frame cycle), but that must not keep the
+    /// whole standard library alive with it.
+    #[test]
+    fn dropping_the_interpreter_releases_the_root_globals_of_a_loaded_chunk() {
+        let source = "local f = load(\"return 1\")\nlocal function hold() return hold end\nreturn f()\n";
+        let chunk = baka_parser::parse(source).expect("parse");
+        let module = baka_ir::lower_chunk(&chunk).expect("lower");
+        let globals;
+        {
+            let mut interp = Interp::new(&module, source, RuntimeConfig::default());
+            globals = interp.globals();
+            let result = interp.run();
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert!(result.returns[0].raw_eq(&Value::Int(1)));
+        }
+        assert_eq!(
+            Rc::strong_count(&globals),
+            1,
+            "a loaded chunk still retains the global table"
+        );
+    }
+}

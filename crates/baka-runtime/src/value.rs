@@ -197,6 +197,20 @@ impl Value {
     }
 }
 
+/// The environment a loaded chunk resolves globals against.
+///
+/// A chunk that inherits the interpreter's root environment must not pin that
+/// table: a local closure can outlive the interpreter through a frame cycle,
+/// and the chunk would then keep every standard-library table alive. `Root` is
+/// resolved against the interpreter that calls the chunk instead. An explicit
+/// `load` environment, or one inherited from a chunk that already had one, is a
+/// real table and stays strongly referenced exactly as Lua keeps its `_ENV`.
+#[derive(Clone)]
+pub(crate) enum LoadedEnv {
+    Root,
+    Table(TableRef),
+}
+
 /// A text chunk compiled by load/loadstring.
 ///
 /// Function values created inside the chunk carry an Rc to this record, so the
@@ -213,7 +227,7 @@ pub struct LoadedChunk {
     /// The environment table this chunk resolves globals against. Loaded
     /// chunks inherit the caller's current environment unless `load` given an
     /// explicit table.
-    pub(crate) env: TableRef,
+    pub(crate) env: LoadedEnv,
 }
 
 impl LoadedChunk {

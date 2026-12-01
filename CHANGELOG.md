@@ -3,6 +3,38 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [0.4.0] - 2026-12-01
+
+Fourth release. Dispatcher recovery follows a pure transition helper, and the
+sandbox releases its environment when a run ends so long randomized sweeps stay
+bounded.
+
+### Added
+
+- **Transition helper recovery**: a flattened dispatcher that routes its next
+  state through a pure helper closure (`state = next_of(state)`) is now traced
+  like one with a literal assignment. The helper must have one parameter, no
+  captures and a body that only compares that parameter against literals and
+  returns literals; extra parameters, upvalues, computed returns, non-literal
+  comparisons and globals keep the loop untouched.
+
+### Fixed
+
+- **The sandbox no longer retains every run**: the global table stored itself
+  under `_G`, a strong reference cycle that kept the whole environment alive
+  after the interpreter ended. A debug run retained roughly 7 MB, so a 45,000
+  run randomized sweep reached 23 GB and was killed. The interpreter now
+  removes the self-reference when it is dropped. `_G` behaves exactly like
+  Lua's for the whole run; only a global table inspected after the run no
+  longer lists itself under `_G`.
+- **A loaded chunk no longer pins the standard library**: `load` and
+  `loadstring` stored the caller's global table in the chunk record. A local
+  closure can keep that chunk alive after the run through a frame cycle, so
+  every combined-payload case retained the whole environment (about 0.8 MB per
+  debug case; the 5000-case sweep was killed at 2.8 GB). A chunk that inherits
+  the interpreter's root environment now resolves it at call time, while an
+  explicit `load(..., env)` table is still held exactly as Lua holds `_ENV`.
+
 ## [0.3.1] - 2026-12-01
 
 Patch release. A run that ends in `error` can no longer replace an earlier
@@ -671,7 +703,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.4.0
 [0.3.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.3.1
 [0.3.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.3.0
 [0.2.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.2.0

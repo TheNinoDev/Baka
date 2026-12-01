@@ -676,6 +676,18 @@ fn note_load_failure(i: &mut Interp, result: &LuaResult<Vec<Value>>) {
     }
 }
 
+/// The environment a loaded chunk inherits: the interpreter's root table when
+/// the caller is itself in the root environment, otherwise the caller's live
+/// environment table. Resolving the root case at call time keeps a chunk from
+/// pinning the standard library after the interpreter has finished.
+fn inherited_env(i: &Interp) -> LoadedEnv {
+    if Rc::ptr_eq(&i.globals, &i.root_globals) {
+        LoadedEnv::Root
+    } else {
+        LoadedEnv::Table(i.globals.clone())
+    }
+}
+
 /// Create a callable value for a text chunk, mirroring Lua's load/loadstring.
 ///
 /// Validation happens here so a syntax error returns nil plus a message, as in
@@ -747,8 +759,8 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     // fidelity the runtime does not have.
     let env = if which == "load" {
         match args.get(3) {
-            None => i.globals.clone(),
-            Some(Value::Table(t)) => t.clone(),
+            None => inherited_env(i),
+            Some(Value::Table(t)) => LoadedEnv::Table(t.clone()),
             Some(other) => {
                 return Ok(vec![
                     Value::Nil,
@@ -761,7 +773,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
             }
         }
     } else {
-        i.globals.clone()
+        inherited_env(i)
     };
     let text = match std::str::from_utf8(&source) {
         Ok(t) => t,

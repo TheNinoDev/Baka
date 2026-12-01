@@ -7,6 +7,9 @@
 //!
 //! The test fails loudly with the seed, the source and the diagnostics, which
 //! makes every discovered weakness reproducible without storing fixtures.
+//!
+//! `BAKA_FUZZ_CASES=N` widens every family to N seeds. The committed defaults
+//! keep CI quick; a local sweep trades time for a larger counterexample search.
 
 use baka_core::{EngineOptions, Status};
 
@@ -548,6 +551,26 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             source.push_str("return table.concat(out)\n");
             expected = expected_text;
         }
+        13 => {
+            // A dispatcher whose state transition is routed through a pure
+            // literal helper closure instead of a direct assignment.
+            let count = 2 + rng.below(3) as usize;
+            let mut adds = Vec::new();
+            source.push_str("local function next_of(s)\n");
+            for i in 0..count {
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!("  if s == {} then return {next} end\n", i + 1));
+                adds.push(rng.range(1, 50));
+            }
+            source.push_str("  return 0\nend\nlocal state = 1\nlocal acc = 0\nwhile state ~= 0 do\n");
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == {} then\n", i + 1));
+                source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, adds[i])));
+            }
+            source.push_str("  end\n  state = next_of(state)\nend\nreturn tostring(acc)\n");
+            expected = adds.iter().sum::<i64>().to_string();
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -995,14 +1018,64 @@ fn run(source: &str) -> String {
     report.returns.first().cloned().unwrap_or_default()
 }
 
+/// Print the case and seed before a generated program runs.
+///
+/// `BAKA_FUZZ_TRACE=1` records them on standard error together with the test
+/// thread's name, so a run with `--nocapture` names both the family and the
+/// case that caused a fatal abort. A stack overflow aborts the process without
+/// a panic message, so the last traced line is the only way to name the input.
+fn trace(case: u64, seed: u64) {
+    if std::env::var_os("BAKA_FUZZ_TRACE").is_some() {
+        let family = std::thread::current()
+            .name()
+            .unwrap_or("unknown")
+            .to_string();
+        eprintln!("{family} case {case} seed {seed}");
+    }
+}
+
+/// Case count for one randomized family.
+///
+/// The committed defaults keep the suite fast. `BAKA_FUZZ_CASES=N` reuses the
+/// same generators over N seeds, so a local sweep can hunt for a counterexample
+/// without changing what CI runs.
+fn cases(default: u64) -> u64 {
+    std::env::var("BAKA_FUZZ_CASES")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|value: &u64| *value > 0)
+        .unwrap_or(default)
+}
+
+/// The printed spelling of a folded string value.
+///
+/// The printer escapes a backslash, a quote and the control characters, so a
+/// substring check against the raw value misses a result that needed an escape.
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[test]
 fn randomized_obfuscation_round_trips() {
     let options = EngineOptions::default();
-    for case in 0..40u64 {
+    for case in 0..cases(40) {
         let seed = 0x9E37_79B9_7F4A_7C15u64
             .wrapping_mul(case + 1)
             .rotate_left(17)
             ^ 0xBA5E_5EED;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let program = build(&mut rng, case as usize % 5);
 
@@ -1051,11 +1124,12 @@ fn randomized_obfuscation_round_trips() {
 #[test]
 fn randomized_combined_payloads_round_trip() {
     let options = EngineOptions::default();
-    for case in 0..18u64 {
+    for case in 0..cases(18) {
         let seed = 0xD1B5_4A32_D192_ED03u64
             .wrapping_mul(case + 1)
             .rotate_left(29)
             ^ 0x0BAD_F00D;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let program = build_combined(&mut rng, case as usize % 3);
 
@@ -1104,11 +1178,12 @@ fn randomized_combined_payloads_round_trip() {
 #[test]
 fn randomized_buffer_payloads_round_trip() {
     let options = EngineOptions::default();
-    for case in 0..12u64 {
+    for case in 0..cases(12) {
         let seed = 0x8C4B_2A17_5E9D_31F7u64
             .wrapping_mul(case + 1)
             .rotate_left(11)
             ^ 0xB0FF_EE00;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let program = build_buffer_payload(&mut rng, case as usize % 3);
 
@@ -1165,11 +1240,12 @@ fn randomized_state_families_round_trip() {
     // fold stays off and the dispatcher must be reconstructed explicitly.
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
-    for case in 0..24u64 {
+    for case in 0..cases(24) {
         let seed = 0x51F2_9D3C_7A48_B6E1u64
             .wrapping_mul(case + 1)
             .rotate_left(23)
             ^ 0x5EED_1234;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let program = build_state_family(&mut rng, case as usize % 4);
 
@@ -1226,13 +1302,14 @@ fn randomized_structural_families_round_trip() {
     // fold stays off and every shape has to be folded by its own pass.
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
-    for case in 0..60u64 {
+    for case in 0..cases(60) {
         let seed = 0xC2B2_AE35_3C6E_F372u64
             .wrapping_mul(case + 1)
             .rotate_left(19)
             ^ 0x7A11_0C0D;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 13;
+        let variant = case as usize % 14;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -1271,7 +1348,7 @@ fn randomized_structural_families_round_trip() {
             12 => {
                 assert!(!report.code.contains("ipairs"), "seed {seed}: ipairs survived\n{}", report.code);
             }
-            1 | 2 | 3 | 7 | 9 => {
+            1 | 2 | 3 | 7 | 9 | 13 => {
                 assert!(
                     !report.code.contains("while") && !report.code.contains("repeat"),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",
@@ -1317,11 +1394,12 @@ fn randomized_prefix_families_round_trip() {
     // stays off and the host read after the payload keeps the chunk open.
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
-    for case in 0..25u64 {
+    for case in 0..cases(25) {
         let seed = 0xA24B_AED4_963E_E407u64
             .wrapping_mul(case + 1)
             .rotate_left(31)
             ^ 0x0FF1_CE00;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let variant = case as usize % 5;
         let program = build_prefix_family(&mut rng, variant);
@@ -1375,8 +1453,15 @@ fn randomized_prefix_families_round_trip() {
                 report.code
             ),
         }
+        // The string shapes fold to a literal, so the check has to look for the
+        // printed spelling; the byte shape can legitimately contain a backslash.
+        let printed = if variant <= 2 {
+            quoted(&program.expected)
+        } else {
+            program.expected.clone()
+        };
         assert!(
-            report.code.contains(&program.expected),
+            report.code.contains(&printed),
             "seed {seed} variant {variant}: the prefix was not folded\n--- output ---\n{}",
             report.code
         );
@@ -1398,11 +1483,12 @@ fn randomized_goto_families_round_trip() {
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
     options.transform.closed_prefix = false;
-    for case in 0..48u64 {
+    for case in 0..cases(48) {
         let seed = 0x6D5A_3F41_B27C_E919u64
             .wrapping_mul(case + 1)
             .rotate_left(27)
             ^ 0x0BAD_CAFE;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let variant = case as usize % 8;
         let program = build_goto_family(&mut rng, variant);
@@ -1456,11 +1542,12 @@ fn randomized_iteration_families_round_trip() {
     // handles the closed shapes, the helper evaluator handles the two calls and
     // prefix evaluation handles the trailing host read.
     let options = EngineOptions::default();
-    for case in 0..42u64 {
+    for case in 0..cases(42) {
         let seed = 0xC41B_7E20_5D93_A6F1u64
             .wrapping_mul(case + 1)
             .rotate_left(19)
             ^ 0x1234_5678;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let variant = case as usize % 7;
         let program = build_iteration_family(&mut rng, variant);
@@ -1514,11 +1601,12 @@ fn randomized_table_field_loop_families_round_trip() {
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
     options.transform.closed_prefix = false;
-    for case in 0..40u64 {
+    for case in 0..cases(40) {
         let seed = 0x7A19_C5E3_2B84_D06Fu64
             .wrapping_mul(case + 1)
             .rotate_left(37)
             ^ 0x2468_ACE0;
+        trace(case, seed);
         let mut rng = Rng::new(seed);
         let variant = case as usize % 6;
         let program = build_table_loop_family(&mut rng, variant);

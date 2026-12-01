@@ -7,7 +7,7 @@ Legend: DONE = implemented and tested; PARTIAL = implemented with documented
 limits; NEXT = planned and actionable; RESEARCH = requires investigation before
 a design can be promised.
 
-## Current state (v0.3.1)
+## Current state (v0.4.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ a design can be promised.
 | Closed-prefix evaluation | DONE | longest deterministic prefix of an impure chunk folds to literal locals; `prefix` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
-| Flattened dispatcher recovery | PARTIAL | int/string/bool state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards |
+| Flattened dispatcher recovery | PARTIAL | int/string/bool state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers |
 | Single-return inlining | PARTIAL | strict single-use precondition |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 128 for pure local bodies, final counter preserved |
@@ -32,7 +32,7 @@ a design can be promised.
 | Headless API | DONE | 17 HTTP integration tests, bounded request and job pools |
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
-| Randomized obfuscation regression suite | DONE | 309 generated cases across nine families: dispatchers, state machines, loops, decoders, buffers and payloads |
+| Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed transitions), default 309 cases, stress-verified at 5000 cases per family |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
@@ -44,9 +44,7 @@ a design can be promised.
 
 - Nested dispatchers: recover a dispatcher whose state transition itself runs
   through a second literal dispatcher.
-- Opaque predicates whose operands become provably constant after propagation.
 - Multi-return helper inlining when every call site truncates to one value.
-- Whole-program proof for programs that define but never invoke closures.
 
 ### M2 - randomized and adversarial testing (NEXT)
 
@@ -250,6 +248,9 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-042 | A closure binding that was defined twice folded every call through the last definition, so a call before the reassignment ran the later body | fixed: `closure_of_var` only keeps bindings with exactly one definition; the call graph and call folding see no target for a reassigned variable |
 | F-043 | A closure stored in a local constructor table (`local f = t.f`) was not resolved, so the call stayed unfurled although the field is immutable | fixed: a table that is never captured, replaced or used as a value contributes its literal-key closure fields as bindings; a field write, escape or computed key refuses the analysis |
 | F-028 | A prefix ended at the first `pairs` loop, so a decoder that iterated a literal map kept its interpreter | partially fixed: unspecified order still refuses `pairs`, but `ipairs` (including an alias) over a literal array, `string.gmatch` over a provably string subject and local `table.insert`/`remove`/`move`/`sort` builders now fold |
+| F-047 | A dispatcher whose transition was routed through a pure helper closure (`s = next_of(s)`) stayed a loop, because only literal, arithmetic and table transitions were traced | fixed: a single-definition closure with one parameter, no captures and a body that only matches that parameter against literals and returns literals is a transition function; extra parameters, upvalues, global comparisons and computed returns refuse |
+| F-048 | The sandbox installed the global table as its own `_G` field, a strong reference cycle: every interpreter retained its whole standard library (about 7 MB per debug run), so a parallel 45,000-case fuzz run grew past 23 GB and aborted | fixed: the interpreter removes `_G` from its global table on drop; `_G` is the live global table for the whole run, and a run that leaves script-created cycles (a local function capturing its own cell) still retains those objects because the runtime has no collector |
+| F-049 | A `load`/`loadstring` chunk stored the caller's global table as its environment, so a local closure that kept the chunk alive after the run also kept the whole standard library alive (about 0.8 MB per combined-payload debug case; the 5000-case family was killed at 2.8 GB) | fixed: a chunk that inherits the root environment stores a marker and resolves the interpreter's root table at call time; an explicit `load` env table remains strongly referenced like Lua's `_ENV` |
 
 ## How to use this file
 
