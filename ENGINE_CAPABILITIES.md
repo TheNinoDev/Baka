@@ -233,7 +233,11 @@ arithmetic step, a copy of another proven-constant cell, a cell of a fresh
 literal transition map such as `state = next[state]` (a missing key yields
 `nil`, which ends a truthiness loop), a shared update kept after the branch
 chain, or a call to a pure closure that matches its only parameter against
-literal states and returns a literal state. A single dispatch branch with a
+literal states and returns a literal state. The helper itself may be a second
+literal dispatcher: a `while true` branch chain that returns a literal, a loop
+that rewrites its parameter through a literal branch chain until a literal exit
+test holds and then returns that parameter, or the same loop reading a fresh
+local literal transition map (`s = next_state[s]`). A single dispatch branch with a
 terminating default is also recovered. A dispatch table of single-use closures
 is linearised in place, and redundant nested guards on a proven state are
 resolved into their enclosing branch.
@@ -246,8 +250,9 @@ Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
 refused, as are non-provable conditional updates, jumps and data-dependent
 dispatch. A transition helper with upvalues, extra parameters, a non-literal
-comparison or a computed return is preserved, as is a handler closure that is
-also called outside the dispatcher.
+comparison or a computed return is preserved, as is a helper loop that contains
+a missing branch or map key, a cycle or a non-literal exit test, and a handler
+closure that is also called outside the dispatcher.
 
 ### Pure standard-library call folding - partial
 

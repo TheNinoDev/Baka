@@ -712,6 +712,184 @@ return acc"#;
 }
 
 #[test]
+fn unflattens_a_dispatcher_whose_transition_is_a_second_dispatcher() {
+    // The helper is not a flat match: it runs its own literal state machine
+    // until the exit state and returns that state.
+    let src = r#"local function advance(s)
+  while s ~= 0 do
+    if s == 1 then s = 2
+    elseif s == 2 then s = 3
+    elseif s == 3 then s = 0
+    else s = 0 end
+  end
+  return s
+end
+local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then acc = acc + 111
+  elseif state == 2 then acc = acc + 222
+  elseif state == 3 then acc = acc + 333 end
+  state = advance(state)
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "nested transition dispatcher survived:\n{code}");
+    assert!(!code.contains("advance("), "helper call survived:\n{code}");
+    assert!(sig.contains("111"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_whose_transition_is_a_returning_dispatcher() {
+    // The helper loops forever and returns from the matching branch. Its
+    // result is still one literal state per input.
+    let src = r#"local function advance(s)
+  while true do
+    if s == 1 then return 2 end
+    if s == 2 then return 3 end
+    if s == 3 then return 0 end
+  end
+end
+local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then acc = acc + 111
+  elseif state == 2 then acc = acc + 222
+  elseif state == 3 then acc = acc + 333 end
+  state = advance(state)
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "returning transition dispatcher survived:\n{code}");
+    assert!(!code.contains("advance("), "helper call survived:\n{code}");
+    assert!(sig.contains("666"), "expected every state to run:\n{sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_whose_transition_is_a_table_dispatcher() {
+    // The helper runs its own table-driven state machine to the exit state.
+    let src = r#"local function advance(s)
+  local next_state = { [1] = 2, [2] = 3, [3] = 0 }
+  while s ~= 0 do
+    s = next_state[s]
+  end
+  return s
+end
+local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then acc = acc + 111
+  elseif state == 2 then acc = acc + 222
+  elseif state == 3 then acc = acc + 333 end
+  state = advance(state)
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "table transition dispatcher survived:\n{code}");
+    assert!(!code.contains("advance("), "helper call survived:\n{code}");
+    assert!(sig.contains("111"), "{sig}");
+}
+
+#[test]
+fn refuses_a_table_transition_dispatcher_with_a_missing_key() {
+    // A missing key reads as nil, which the literal exit test never reaches;
+    // the helper cycles instead of producing a state.
+    let src = r#"local function advance(s)
+  local next_state = { [1] = 2, [2] = 3 }
+  while s ~= 0 do
+    s = next_state[s]
+  end
+  return s
+end
+local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then acc = acc + 111
+  elseif state == 2 then acc = acc + 222 end
+  state = advance(state)
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a missing map key was accepted:\n{code}");
+    assert!(code.contains("while"), "the loop was unflattened:\n{code}");
+}
+
+#[test]
+fn refuses_a_transition_dispatcher_that_cycles() {
+    // 1 -> 2 -> 1 never reaches the exit state. The helper call cannot be
+    // evaluated to a state, so the outer loop must stay intact.
+    let src = r#"local function advance(s)
+  while s ~= 9 do
+    if s == 1 then s = 2
+    elseif s == 2 then s = 1
+    else s = 9 end
+  end
+  return s
+end
+local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then acc = acc + 111
+  elseif state == 2 then acc = acc + 222 end
+  state = advance(state)
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a cycling helper was accepted:\n{code}");
+    assert!(code.contains("while"), "the loop was unflattened:\n{code}");
+}
+
+#[test]
+fn refuses_a_transition_dispatcher_with_a_computed_update() {
+    // The inner dispatcher writes a computed value, so its loop cannot be
+    // simulated from a single input state without executing arithmetic.
+    let src = r#"local function advance(s)
+  while s ~= 9 do
+    if s == 1 then s = s + 1
+    elseif s == 2 then s = 3
+    else s = 9 end
+  end
+  return s
+end
+local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then acc = acc + 111
+  elseif state == 2 then acc = acc + 222 end
+  state = advance(state)
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a computed inner update was accepted:\n{code}");
+    assert!(code.contains("while"), "the loop was unflattened:\n{code}");
+}
+
+#[test]
+fn refuses_a_transition_dispatcher_with_an_unproven_exit() {
+    // The inner test compares against a global, so the loop bound is not a
+    // literal fact and the helper is not a transition function.
+    let src = r#"local function advance(s)
+  while s ~= LIMIT do
+    if s == 1 then s = 2
+    elseif s == 2 then s = 3
+    else s = LIMIT end
+  end
+  return s
+end
+local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then acc = acc + 111
+  elseif state == 2 then acc = acc + 222 end
+  state = advance(state)
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a global exit test was accepted:\n{code}");
+    assert!(code.contains("while"), "the loop was unflattened:\n{code}");
+}
+
+#[test]
 fn refuses_a_transition_helper_with_extra_parameters() {
     let src = r#"local function next_of(s, fallback)
   if s == 1 then return 2 end

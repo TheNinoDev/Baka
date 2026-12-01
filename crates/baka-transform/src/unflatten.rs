@@ -201,34 +201,63 @@ fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeM
     out
 }
 
-/// A pure next-state helper: a closure that maps one literal state to the next
-/// through literal comparisons on its only parameter and literal returns:
+/// A pure next-state helper. Two shapes are recognised:
 ///
-/// ~~~lua
-/// local function next_of(s)
-///   if s == 1 then return 2 end
-///   if s == 2 then return 3 end
-///   return 0
-/// end
-/// ~~~
+/// * a linear literal match, optionally ending in a fallback return;
+/// * a dispatcher loop, either a `while true` chain that returns a literal
+///   from the matching branch, or a loop that repeatedly writes the parameter
+///   until a literal exit test holds and then returns that parameter.
 ///
-/// The shape has no globals, no writes and no captures, so calling it with a
-/// concrete state is a fact rather than a guess. A dispatcher that routes its
-/// transition through such a helper traces like one with a literal assignment.
-struct TransitionFn {
-    /// `(input, output)` pairs in source order; the first match wins.
-    rules: Vec<(State, State)>,
-    /// The value returned when no comparison matches.
-    fallback: Option<State>,
+/// The helper has no globals, no captures and no other writes, so calling it
+/// with a concrete state is a fact rather than a guess. A dispatcher that
+/// routes its transition through such a helper traces like one with a literal
+/// assignment.
+enum TransitionFn {
+    /// First matching input wins; `fallback` is returned when no comparison
+    /// matches.
+    Match {
+        rules: Vec<(State, State)>,
+        fallback: Option<State>,
+    },
+    /// A second literal dispatcher: apply `rules` until `exit` holds, then
+    /// return the state. A missing rule or a cycle refuses the evaluation.
+    Loop {
+        exit: ExitWhen,
+        rules: Vec<(State, State)>,
+        fallback: Option<State>,
+    },
 }
 
 impl TransitionFn {
     fn apply(&self, state: &State) -> Option<State> {
-        self.rules
+        match self {
+            TransitionFn::Match { rules, fallback } => Self::first(rules, fallback, state),
+            TransitionFn::Loop { exit, rules, fallback } => {
+                let mut current = state.clone();
+                let mut seen = BTreeSet::new();
+                for _ in 0..128 {
+                    if !exit.supports(&current) {
+                        return None;
+                    }
+                    if exit.exit(&current) {
+                        return Some(current);
+                    }
+                    if !seen.insert(current.clone()) {
+                        return None;
+                    }
+                    current = Self::first(rules, fallback, &current)?;
+                }
+                None
+            }
+        }
+    }
+
+    fn first(rules: &[(State, State)], fallback: &Option<State>, state: &State) -> Option<State> {
+        rules
             .iter()
             .find(|(input, _)| input == state)
             .map(|(_, output)| output.clone())
-            .or_else(|| self.fallback.clone())
+            .or_else(|| fallback.clone())
     }
 }
 
@@ -255,26 +284,169 @@ fn collect_transition_fns(module: &Module, captured: &BTreeSet<VarId>) -> Transi
             continue;
         }
         let param = function.params[0];
-        let Some((rules, fallback)) = transition_body(&function.body, param) else {
+        let Some(helper) = transition_body(&function.body, param) else {
             continue;
         };
-        if rules.is_empty() {
-            continue;
-        }
-        out.insert(var, TransitionFn { rules, fallback });
+        out.insert(var, helper);
     }
     out
 }
 
-/// Read a linear chain of literal comparisons and literal returns.
-///
-/// An `else` without a return falls through to the statements after the `if`;
-/// a returning `else` ends the chain. Any other statement, a computed return or
-/// a comparison against something that is not a literal refuses the helper.
-fn transition_body(body: &Block, param: VarId) -> Option<(Vec<(State, State)>, Option<State>)> {
+/// Read a transition helper body. A flat chain is tried first; the dispatcher
+/// shapes are tried when the body is a loop, so a helper that is itself a
+/// second state machine is evaluated one concrete state at a time.
+fn transition_body(body: &Block, param: VarId) -> Option<TransitionFn> {
     let mut rules = Vec::new();
-    let fallback = transition_chain(body, param, &mut rules)?;
-    Some((rules, fallback))
+    if let Some(fallback) = transition_chain(body, param, &mut rules) {
+        if !rules.is_empty() {
+            return Some(TransitionFn::Match { rules, fallback });
+        }
+    }
+    if let Some(helper) = transition_returning_loop(body, param) {
+        return Some(helper);
+    }
+    transition_loop(body, param)
+}
+
+/// A `while true` helper that returns a literal from the matching branch.
+/// With no match it loops forever, so no fallback is assumed unless an explicit
+/// returning tail exists.
+fn transition_returning_loop(body: &Block, param: VarId) -> Option<TransitionFn> {
+    if body.stmts.len() != 1 {
+        return None;
+    }
+    let StmtKind::While { cond, body: inner } = &body.stmts[0].kind else {
+        return None;
+    };
+    if !matches!(cond, Expr::Const(Literal::Bool(true))) {
+        return None;
+    }
+    let mut rules = Vec::new();
+    let fallback = transition_chain(inner, param, &mut rules)?;
+    if rules.is_empty() {
+        return None;
+    }
+    Some(TransitionFn::Match { rules, fallback })
+}
+
+/// A helper whose body is a second literal dispatcher over its parameter:
+///
+/// ~~~lua
+/// local function advance(s)
+///   while s ~= 0 do
+///     if s == 1 then s = 2
+///     elseif s == 2 then s = 3
+///     elseif s == 3 then s = 0 end
+///   end
+///   return s
+/// end
+/// ~~~
+///
+/// Applying the helper to a known state simulates its loop to the exit state.
+/// A missing branch, a cycle, a non-literal update or a non-literal return
+/// refuses the helper, so the outer dispatcher is preserved.
+fn transition_loop(body: &Block, param: VarId) -> Option<TransitionFn> {
+    // A table-driven helper keeps its literal transition map in a fresh local:
+    // `local next_state = { ... }` before the loop.
+    let (skip, map) = match body.stmts.first() {
+        Some(statement) => match init_cells(statement) {
+            Some((table, cells)) => (1, Some((table, cells))),
+            None => (0, None),
+        },
+        None => (0, None),
+    };
+    if body.stmts.len() != skip + 2 {
+        return None;
+    }
+    let StmtKind::While { cond, body: inner } = &body.stmts[skip].kind else {
+        return None;
+    };
+    let StmtKind::Return { values } = &body.stmts[skip + 1].kind else {
+        return None;
+    };
+    if values.len() != 1 || !matches!(&values[0], Expr::Var(v) if *v == param) {
+        return None;
+    }
+    let (tested, exit) = parse_exit(cond, true)?;
+    if tested != param {
+        return None;
+    }
+    if inner.stmts.len() != 1 {
+        return None;
+    }
+    // `while s ~= 0 do s = next_state[s] end` with a literal map.
+    if let Some((table, cells)) = map {
+        if let StmtKind::Assign { targets, values } = &inner.stmts[0].kind {
+            let table_read = targets.len() == 1
+                && matches!(&targets[0], Place::Var(v) if *v == param)
+                && values.len() == 1
+                && matches!(
+                    &values[0],
+                    Expr::Index(obj, key)
+                        if matches!(obj.as_ref(), Expr::Var(t) if *t == table)
+                            && matches!(key.as_ref(), Expr::Var(v) if *v == param)
+                );
+            if table_read {
+                let mut rules: BTreeMap<State, State> = BTreeMap::new();
+                for (key, value) in cells {
+                    let key = match key {
+                        CellKey::Int(n) => State::Int(n),
+                        CellKey::Str(s) => State::Str(s),
+                    };
+                    // Repeated constructor keys keep the last value, as Lua does.
+                    rules.insert(key, value);
+                }
+                return Some(TransitionFn::Loop {
+                    exit,
+                    rules: rules.into_iter().collect(),
+                    // A missing table key reads as nil.
+                    fallback: Some(State::Nil),
+                });
+            }
+        }
+    }
+    let StmtKind::If { branches, else_block } = &inner.stmts[0].kind else {
+        return None;
+    };
+    let mut rules = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (cond, then_block) in branches {
+        let input = state_comparison(cond, param)?;
+        if !seen.insert(input.clone()) {
+            return None;
+        }
+        rules.push((input, state_assignment(then_block, param)?));
+    }
+    let fallback = match else_block {
+        None => None,
+        Some(block) if block.stmts.is_empty() => None,
+        Some(block) => Some(state_assignment(block, param)?),
+    };
+    if rules.is_empty() {
+        return None;
+    }
+    Some(TransitionFn::Loop {
+        exit,
+        rules,
+        fallback,
+    })
+}
+
+/// The single literal assignment to the helper parameter in a branch body.
+fn state_assignment(block: &Block, param: VarId) -> Option<State> {
+    if block.stmts.len() != 1 {
+        return None;
+    }
+    let StmtKind::Assign { targets, values } = &block.stmts[0].kind else {
+        return None;
+    };
+    if targets.len() != 1 || values.len() != 1 {
+        return None;
+    }
+    if !matches!(&targets[0], Place::Var(v) if *v == param) {
+        return None;
+    }
+    state_key(&values[0])
 }
 
 fn transition_chain(

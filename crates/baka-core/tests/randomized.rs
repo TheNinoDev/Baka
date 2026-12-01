@@ -571,6 +571,67 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             source.push_str("  end\n  state = next_of(state)\nend\nreturn tostring(acc)\n");
             expected = adds.iter().sum::<i64>().to_string();
         }
+        14 => {
+            // A transition helper that is itself a `while true` dispatcher
+            // returning a literal state. Every outer state is visited in turn.
+            let count = 2 + rng.below(3) as usize;
+            let mut adds = Vec::new();
+            source.push_str("local function advance(s)\n  while true do\n");
+            for i in 0..count {
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!("    if s == {} then return {next} end\n", i + 1));
+                adds.push(rng.range(1, 50));
+            }
+            source.push_str("  end\nend\nlocal state = 1\nlocal acc = 0\nwhile state ~= 0 do\n");
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == {} then\n", i + 1));
+                source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, adds[i])));
+            }
+            source.push_str("  end\n  state = advance(state)\nend\nreturn tostring(acc)\n");
+            expected = adds.iter().sum::<i64>().to_string();
+        }
+        15 => {
+            // A transition helper that runs its own literal state machine to an
+            // exit state and returns the final state. The outer loop therefore
+            // takes one step per helper call and only its entry branch runs.
+            let count = 2 + rng.below(3) as usize;
+            let add = rng.range(1, 50);
+            source.push_str("local function advance(s)\n  while s ~= 0 do\n");
+            for i in 0..count {
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("    {keyword} s == {} then s = {next}\n", i + 1));
+            }
+            source.push_str("  end\n  end\n  return s\nend\nlocal state = 1\nlocal acc = 0\nwhile state ~= 0 do\n");
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == {} then\n", i + 1));
+                source.push_str(&format!("    acc = acc + {}\n", if i == 0 { add } else { rng.range(51, 90) }));
+            }
+            source.push_str("  end\n  state = advance(state)\nend\nreturn tostring(acc)\n");
+            expected = add.to_string();
+        }
+        16 => {
+            // A transition helper that runs a table-driven literal state
+            // machine to the exit state.
+            let count = 2 + rng.below(3) as usize;
+            let add = rng.range(1, 50);
+            source.push_str("local function advance(s)\n  local next_state = {");
+            for i in 0..count {
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!(" [{}] = {},", i + 1, next));
+            }
+            source.push_str(" }\n  while s ~= 0 do\n    s = next_state[s]\n  end\n  return s\nend\n");
+            source.push_str("local state = 1\nlocal acc = 0\nwhile state ~= 0 do\n");
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == {} then\n", i + 1));
+                source.push_str(&format!("    acc = acc + {}\n", if i == 0 { add } else { rng.range(51, 90) }));
+            }
+            source.push_str("  end\n  state = advance(state)\nend\nreturn tostring(acc)\n");
+            expected = add.to_string();
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -1309,7 +1370,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 14;
+        let variant = case as usize % 17;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -1348,7 +1409,7 @@ fn randomized_structural_families_round_trip() {
             12 => {
                 assert!(!report.code.contains("ipairs"), "seed {seed}: ipairs survived\n{}", report.code);
             }
-            1 | 2 | 3 | 7 | 9 | 13 => {
+            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 => {
                 assert!(
                     !report.code.contains("while") && !report.code.contains("repeat"),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",
