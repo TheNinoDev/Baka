@@ -4,14 +4,20 @@
 //!   * captures nothing,
 //!   * is never used as a value (every read is a direct call),
 //!   * has no nested closure,
-//!   * uses each parameter at most once in the returned value, and its body is
-//!     a single `return`.
+//!   * uses each parameter at most once across the returned expressions it may
+//!     substitute, and its body is a single `return`.
 //!
 //! A helper that returns one expression is inlined in any position that accepts
-//! a call. A helper that returns several expressions is inlined only where Lua
-//! adjusts the call to one value (a single assignment target, an operand, a
-//! parenthesised call), and only when every dropped return expression is a pure
-//! read that cannot raise. A call whose results are all used keeps the helper.
+//! a call. A helper that returns several expressions is inlined in two ways: at
+//! a place where Lua adjusts the call to one value (a single assignment target,
+//! an operand, a parenthesised call) only the first value is substituted, and
+//! only when every dropped return expression is a pure read that cannot raise;
+//! at the last position of an expanding list (a trailing assignment list, a
+//! return list, a call's final argument, a trailing table list field or a
+//! generic-for expression list) the whole return list is spliced, so every
+//! value is preserved. Splitting requires each parameter to occur at most once
+//! across the returned list, because the argument expression would otherwise be
+//! duplicated.
 //!
 //! Call arguments must be non-throwing values, so moving the body to the call
 //! site cannot change which error is raised first. These rules are stricter than
@@ -30,17 +36,28 @@ pub struct InlineStats {
 }
 
 struct Candidate {
-    /// Return expressions in source order. Only the first is substituted, and
-    /// only a single-expression helper may be substituted where all of a call's
-    /// results are consumed.
+    /// Return expressions in source order. A truncating site receives only the
+    /// first; an expanding tail receives every expression.
     values: Vec<Expr>,
     params: Vec<VarId>,
+    /// A truncating site may keep only the first value: every other returned
+    /// expression must be a pure read that cannot raise, and the first value
+    /// must not repeat a parameter (which would duplicate its argument).
+    single_safe: bool,
+    /// Every parameter occurs at most once across all returned expressions, so
+    /// splicing the whole list never duplicates an argument expression.
+    expandable: bool,
 }
 
 impl Candidate {
     /// The expression that replaces a call in a context with this arity.
     fn value(&self, single: bool) -> Option<&Expr> {
-        if single || self.values.len() == 1 {
+        if single {
+            if !self.single_safe {
+                return None;
+            }
+            self.values.first()
+        } else if self.values.len() == 1 {
             self.values.first()
         } else {
             None
@@ -73,14 +90,15 @@ pub fn run(module: &mut Module) -> InlineStats {
             StmtKind::Return { values } if !values.is_empty() => values.clone(),
             _ => continue,
         };
-        // Only the first returned value reaches a truncating call site. The
-        // original helper still evaluates the remaining return expressions
-        // before the caller discards them, so they must be pure reads that
-        // cannot raise before they can be dropped.
-        if body[1..].iter().any(|e| !droppable(e)) {
-            continue;
-        }
-        if !params_used_at_most_once(&body[0], &g.params) {
+        // A truncating site keeps only the first value. The original helper
+        // still evaluates the remaining return expressions before the caller
+        // discards them, so they must be pure reads that cannot raise before
+        // they can be dropped. An expanding site preserves every expression and
+        // only needs each parameter to occur once across the whole list.
+        let single_safe =
+            body[1..].iter().all(droppable) && params_used_at_most_once(&body[0], &g.params);
+        let expandable = params_used_at_most_once_across(&body, &g.params);
+        if !single_safe && !expandable {
             continue;
         }
         let vf = &facts.vars[*v as usize];
@@ -92,7 +110,12 @@ pub fn run(module: &mut Module) -> InlineStats {
         }
         candidates.insert(
             *v,
-            Candidate { values: body, params: g.params.clone() },
+            Candidate {
+                values: body,
+                params: g.params.clone(),
+                single_safe,
+                expandable,
+            },
         );
     }
     if candidates.is_empty() {
@@ -267,21 +290,34 @@ fn inline_block(b: &mut Block, cands: &BTreeMap<VarId, Candidate>, stats: &mut I
     }
 }
 
-/// Whether the expression at `index` of a value list is adjusted to one value.
-/// Only the last expression may expand, and only into more than one target
-/// slot; an expression before it always provides exactly one value.
-fn value_single(index: usize, count: usize, targets: usize) -> bool {
-    index + 1 < count || targets <= index + 1
+/// Every parameter occurs at most once across all returned expressions, so
+/// splicing the whole return list never duplicates an argument expression.
+fn params_used_at_most_once_across(values: &[Expr], params: &[VarId]) -> bool {
+    let mut counts: BTreeMap<VarId, u32> = BTreeMap::new();
+    let mut ok = true;
+    for value in values {
+        baka_analysis::walk::each_expr(value, &mut |x| {
+            if let Expr::Var(v) = x {
+                if params.contains(v) {
+                    *counts.entry(*v).or_default() += 1;
+                    if counts[v] > 1 {
+                        ok = false;
+                    }
+                }
+            }
+            if let Expr::Vararg = x {
+                ok = false;
+            }
+        });
+    }
+    ok
 }
 
 fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
     match &mut st.kind {
         StmtKind::Local { vars, values } => {
             let targets = vars.len();
-            let count = values.len();
-            for (index, e) in values.iter_mut().enumerate() {
-                inline_expr(e, cands, stats, value_single(index, count, targets));
-            }
+            inline_value_list(values, targets, cands, stats);
         }
         StmtKind::Assign { targets, values } => {
             // Target prefixes are evaluated before the values.
@@ -292,10 +328,7 @@ fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &m
                 }
             }
             let slots = targets.len();
-            let count = values.len();
-            for (index, e) in values.iter_mut().enumerate() {
-                inline_expr(e, cands, stats, value_single(index, count, slots));
-            }
+            inline_value_list(values, slots, cands, stats);
         }
         StmtKind::Expr(e) => inline_statement(e, cands, stats),
         StmtKind::Do(b) => inline_block(b, cands, stats),
@@ -325,20 +358,97 @@ fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &m
             inline_block(body, cands, stats);
         }
         StmtKind::GenericFor { exprs, body, .. } => {
-            let count = exprs.len();
-            for (index, e) in exprs.iter_mut().enumerate() {
-                // The last expression expands into the iterator triple.
-                inline_expr(e, cands, stats, index + 1 < count);
-            }
+            // The last expression expands into the iterator triple.
+            inline_expanding_list(exprs, cands, stats);
             inline_block(body, cands, stats);
         }
-        StmtKind::Return { values } => {
-            let count = values.len();
-            for (index, e) in values.iter_mut().enumerate() {
-                inline_expr(e, cands, stats, index + 1 < count);
-            }
-        }
+        StmtKind::Return { values } => inline_expanding_list(values, cands, stats),
         _ => {}
+    }
+}
+
+/// Inline a value list whose last expression is adjusted to at most one value
+/// per remaining target (`local ... =` and assignment value lists).
+fn inline_value_list(
+    values: &mut Vec<Expr>,
+    targets: usize,
+    cands: &BTreeMap<VarId, Candidate>,
+    stats: &mut InlineStats,
+) {
+    let count = values.len();
+    let Some((tail, head)) = values.split_last_mut() else {
+        return;
+    };
+    for e in head {
+        inline_expr(e, cands, stats, true);
+    }
+    // Only a last expression with more than one target slot left may expand.
+    let single = targets <= count;
+    if let Some(replacement) = inline_tail(tail, cands, stats, single) {
+        values.pop();
+        values.extend(replacement);
+    }
+}
+
+/// Inline a list whose last expression expands into several values (a return
+/// list, a generic-for expression list, a call argument list or a table field).
+fn inline_expanding_list(
+    values: &mut Vec<Expr>,
+    cands: &BTreeMap<VarId, Candidate>,
+    stats: &mut InlineStats,
+) {
+    let Some((tail, head)) = values.split_last_mut() else {
+        return;
+    };
+    for e in head {
+        inline_expr(e, cands, stats, true);
+    }
+    if let Some(replacement) = inline_tail(tail, cands, stats, false) {
+        values.pop();
+        values.extend(replacement);
+    }
+}
+
+/// Inline an expanding list tail. A multi-return helper is spliced into the list
+/// so every returned value is preserved; otherwise the tail is inlined in place
+/// with the adjustment implied by `single`.
+fn inline_tail(
+    e: &mut Expr,
+    cands: &BTreeMap<VarId, Candidate>,
+    stats: &mut InlineStats,
+    single: bool,
+) -> Option<Vec<Expr>> {
+    if let Expr::Call { args, .. } = e {
+        inline_args(args, cands, stats);
+    }
+    if !single {
+        if let Some(mut replacement) = expanded_call(e, cands) {
+            // Only the last spliced expression keeps the expanding adjustment;
+            // every earlier one is truncated to a single value.
+            let last = replacement.len().saturating_sub(1);
+            for (index, value) in replacement.iter_mut().enumerate() {
+                inline_expr(value, cands, stats, index < last);
+            }
+            stats.sites += 1;
+            return Some(replacement);
+        }
+    }
+    inline_expr(e, cands, stats, single);
+    None
+}
+
+/// Inline a call argument list. The last argument expands into all of a call's
+/// returns, so a multi-return helper is spliced there too.
+fn inline_args(args: &mut Vec<Expr>, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
+    let Some((tail, head)) = args.split_last_mut() else {
+        return;
+    };
+    for a in head {
+        inline_expr(a, cands, stats, true);
+    }
+    if let Some(replacement) = inline_tail(tail, cands, stats, false) {
+        args.pop();
+        args.extend(replacement);
     }
 }
 
@@ -348,10 +458,7 @@ fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &m
 fn inline_statement(e: &mut Expr, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
     match e {
         Expr::Call { func, args } => {
-            let count = args.len();
-            for (index, a) in args.iter_mut().enumerate() {
-                inline_expr(a, cands, stats, index + 1 < count);
-            }
+            inline_args(args, cands, stats);
             inline_expr(func, cands, stats, true);
             let Some(mut replaced) = candidate_call(func, args, cands, true) else {
                 return;
@@ -368,10 +475,7 @@ fn inline_statement(e: &mut Expr, cands: &BTreeMap<VarId, Candidate>, stats: &mu
         }
         Expr::MethodCall { obj, args, .. } => {
             inline_expr(obj, cands, stats, true);
-            let count = args.len();
-            for (index, a) in args.iter_mut().enumerate() {
-                inline_expr(a, cands, stats, index + 1 < count);
-            }
+            inline_args(args, cands, stats);
         }
         _ => inline_expr(e, cands, stats, true),
     }
@@ -385,11 +489,7 @@ fn inline_expr(
 ) {
     match e {
         Expr::Call { func, args } => {
-            let count = args.len();
-            for (index, a) in args.iter_mut().enumerate() {
-                // Only the last argument expands to all of a call's returns.
-                inline_expr(a, cands, stats, index + 1 < count);
-            }
+            inline_args(args, cands, stats);
             if let Some(replacement) = candidate_call(func, args, cands, single) {
                 *e = replacement;
                 stats.sites += 1;
@@ -401,10 +501,7 @@ fn inline_expr(
         }
         Expr::MethodCall { obj, args, .. } => {
             inline_expr(obj, cands, stats, true);
-            let count = args.len();
-            for (index, a) in args.iter_mut().enumerate() {
-                inline_expr(a, cands, stats, index + 1 < count);
-            }
+            inline_args(args, cands, stats);
         }
         Expr::Index(a, b) => {
             inline_expr(a, cands, stats, true);
@@ -419,18 +516,31 @@ fn inline_expr(
             inline_expr(inner, cands, stats, true);
         }
         Expr::Table(entries) => {
-            let last = entries.len();
-            for (index, entry) in entries.iter_mut().enumerate() {
+            let Some((tail, head)) = entries.split_last_mut() else {
+                return;
+            };
+            for entry in head {
                 match entry {
-                    // Only a trailing list field expands to all values.
-                    TableEntry::Value(v) => {
-                        inline_expr(v, cands, stats, index + 1 < last);
-                    }
+                    TableEntry::Value(v) => inline_expr(v, cands, stats, true),
                     TableEntry::Named { value, .. } => inline_expr(value, cands, stats, true),
                     TableEntry::Indexed { key, value } => {
                         inline_expr(key, cands, stats, true);
                         inline_expr(value, cands, stats, true);
                     }
+                }
+            }
+            match tail {
+                // Only a trailing list field expands to all values.
+                TableEntry::Value(v) => {
+                    if let Some(replacement) = inline_tail(v, cands, stats, false) {
+                        entries.pop();
+                        entries.extend(replacement.into_iter().map(TableEntry::Value));
+                    }
+                }
+                TableEntry::Named { value, .. } => inline_expr(value, cands, stats, true),
+                TableEntry::Indexed { key, value } => {
+                    inline_expr(key, cands, stats, true);
+                    inline_expr(value, cands, stats, true);
                 }
             }
         }
@@ -448,6 +558,36 @@ fn inline_expr(
         }
         _ => {}
     }
+}
+
+/// The substituted return list for a multi-return helper whose call is the
+/// final expression of an expanding list. Splicing preserves every returned
+/// value and every return expression's evaluation.
+fn expanded_call(e: &Expr, cands: &BTreeMap<VarId, Candidate>) -> Option<Vec<Expr>> {
+    let Expr::Call { func, args } = e else {
+        return None;
+    };
+    let Expr::Var(v) = func.as_ref() else {
+        return None;
+    };
+    let candidate = cands.get(v)?;
+    if candidate.values.len() < 2 || !candidate.expandable {
+        return None;
+    }
+    if args.len() > candidate.params.len() || !args.iter().all(is_safe_value) {
+        return None;
+    }
+    let mut map: BTreeMap<VarId, Expr> = BTreeMap::new();
+    for (index, param) in candidate.params.iter().enumerate() {
+        map.insert(*param, args.get(index).cloned().unwrap_or_else(Expr::nil));
+    }
+    Some(
+        candidate
+            .values
+            .iter()
+            .map(|value| substitute(value, &map))
+            .collect(),
+    )
 }
 
 /// The substituted body for a direct call to a candidate, when the argument

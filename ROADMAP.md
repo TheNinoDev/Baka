@@ -20,7 +20,7 @@ a design can be promised.
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
-| Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating call sites, droppable extra returns, statement-safe replacement |
+| Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 128 for pure local bodies, final counter preserved |
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
@@ -32,18 +32,13 @@ a design can be promised.
 | Headless API | DONE | 17 HTTP integration tests, bounded request and job pools |
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
-| Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated multi-return helpers), default 309 cases, stress-verified at 5000 cases per family |
+| Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers), default 309 cases, stress-verified at 5000 cases per family |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
 
 ## Next milestones
-
-### M1 - expand recovery coverage (NEXT)
-
-- Expand a multi-return helper into every target when all of its returned
-  values are used (`local a, b = pair()` and `return pair()`).
 
 ### M2 - randomized and adversarial testing (NEXT)
 
@@ -97,9 +92,13 @@ matrix says exactly which subset is covered.
 
 - A helper that returns several expressions is inlined where Lua adjusts the
   call to one value (a single assignment target, an operand, a parenthesised
-  call) when every dropped return is a pure read that cannot raise. A call whose
-  result expands into several targets or another call's argument list keeps the
-  helper. The randomized structural family gained a truncated two-value helper.
+  call) when every dropped return is a pure read that cannot raise. When every
+  parameter occurs at most once across the return list, the whole list is
+  spliced into a trailing assignment target list, a return list, a call's final
+  argument, a trailing table list field or a generic-for expression list. The
+  final spliced expression keeps the expanding adjustment, so a nested
+  multi-return helper does not lose its remaining results. The randomized
+  structural family gained truncated, expanded and nested helper shapes.
 - A helper call used as a statement is rewritten only when the substitution is
   still a call statement; the inliner never emits a bare value on a line.
 - A dispatcher whose next state is computed by a helper that is itself a second
@@ -269,6 +268,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-048 | The sandbox installed the global table as its own `_G` field, a strong reference cycle: every interpreter retained its whole standard library (about 7 MB per debug run), so a parallel 45,000-case fuzz run grew past 23 GB and aborted | fixed: the interpreter removes `_G` from its global table on drop; `_G` is the live global table for the whole run, and a run that leaves script-created cycles (a local function capturing its own cell) still retains those objects because the runtime has no collector |
 | F-049 | A `load`/`loadstring` chunk stored the caller's global table as its environment, so a local closure that kept the chunk alive after the run also kept the whole standard library alive (about 0.8 MB per combined-payload debug case; the 5000-case family was killed at 2.8 GB) | fixed: a chunk that inherits the root environment stores a marker and resolves the interpreter's root table at call time; an explicit `load` env table remains strongly referenced like Lua's `_ENV` |
 | F-050 | A dispatcher whose next state was computed by a helper that is itself a literal dispatcher stayed a loop: only a flat comparison chain was accepted as a transition helper | fixed: a `while true` returning branch chain, a parameter-rewriting loop with a literal exit test and the same loop over a fresh local literal map are simulated for each concrete state; missing branches or map keys, cycles, computed updates and non-literal exit tests refuse |
+| F-051 | Expanding a multi-return helper rewrote its final returned expression with the single-value rule when that expression was itself another multi-return call, so all but the first nested result disappeared | fixed: spliced values before the last are truncated to one, while the last keeps the expanding adjustment; covered by a pipeline case and a randomized structural variant |
 
 ## How to use this file
 

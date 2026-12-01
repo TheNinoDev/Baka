@@ -643,6 +643,27 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             ));
             expected = (base + add).to_string();
         }
+        18 => {
+            // A helper whose two values both reach the assignment. The call is
+            // not truncated, so the inliner has to splice both returns.
+            let base = rng.range(1, 60) as i64;
+            let add = rng.range(1, 40) as i64;
+            let tag = format!("t{}", rng.range(1, 999));
+            source.push_str(&format!(
+                "local function pair(value, label)\n  return value + {add}, label\nend\nlocal first, second = pair({base}, \"{tag}\")\nreturn tostring(first) .. \":\" .. second\n"
+            ));
+            expected = format!("{}:{tag}", base + add);
+        }
+        19 => {
+            // The outer helper receives the inner one as a parameter, so the
+            // outer closure captures nothing and can be inlined. Its last
+            // return expression is a call, which must keep expanding.
+            let base = rng.range(1, 60) as i64;
+            source.push_str(&format!(
+                "local function inner()\n  return 7, 9\nend\nlocal function outer(f)\n  return {base}, f()\nend\nlocal a, b, c = outer(inner)\nreturn tostring(a) .. \":\" .. tostring(b) .. \":\" .. tostring(c)\n"
+            ));
+            expected = format!("{base}:7:9");
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -1381,7 +1402,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 18;
+        let variant = case as usize % 20;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -1431,6 +1452,20 @@ fn randomized_structural_families_round_trip() {
                 assert!(
                     !report.code.contains("split("),
                     "seed {seed}: truncated helper call survived\n{}",
+                    report.code
+                );
+            }
+            18 => {
+                assert!(
+                    !report.code.contains("pair("),
+                    "seed {seed}: expanded helper call survived\n{}",
+                    report.code
+                );
+            }
+            19 => {
+                assert!(
+                    !report.code.contains("outer(inner)"),
+                    "seed {seed}: nested helper call survived\n{}",
                     report.code
                 );
             }

@@ -291,13 +291,18 @@ folded.
 
 Locally bound closures whose body is a single return expression, that are never
 reassigned and not captured, are inlined at their call sites when evaluation
-order allows it. A helper that returns several expressions is inlined where Lua
-adjusts the call to one value, such as a single assignment target, an operand or
-a parenthesised call, provided every dropped return is a pure read that cannot
-raise. A call whose result is expanded into several targets or into another
-call's argument list keeps the helper. A local initialised from a literal-key
-field of a local constructor table is resolved to the stored closure when the
-table is never written, captured or used as a value.
+order allows it. A helper that returns several expressions is inlined at a
+truncating site, such as a single assignment target, an operand or a
+parenthesised call, provided every dropped return is a pure read that cannot
+raise. When every parameter occurs at most once across the whole return list,
+the complete list is also spliced into an expanding position: a trailing
+assignment target list, a return list, a call's final argument, a trailing table
+list field or a generic-for expression list. Every returned expression is then
+preserved, including one that can raise. Only the final spliced expression
+keeps the expanding adjustment, so a nested multi-return helper call is not
+silently truncated. A local initialised from a literal-key field of a local
+constructor table is resolved to the stored closure when the table is never
+written, captured or used as a value.
 
 ### Bounded loop unrolling - partial
 

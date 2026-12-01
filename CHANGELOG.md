@@ -11,8 +11,12 @@ semantic versioning once the engine leaves 0.x.
   expressions is inlined where Lua adjusts its call to one value, such as a
   single assignment target, an operand or a parenthesised call. The dropped
   returns must be pure reads that cannot raise (literals, locals, closures or a
-  table of those). A call whose result expands into several targets or another
-  call's argument list keeps the helper.
+  table of those). When every parameter occurs at most once across the whole
+  return list, the complete list is spliced into a trailing assignment target
+  list, a return list, a call's final argument, a trailing table list field or
+  a generic-for expression list, so no value is discarded. The final spliced
+  expression keeps its expanding adjustment even when it is another
+  multi-return helper call.
 - **Nested transition dispatchers**: a flattened dispatcher whose next state is
   computed by a helper that is itself a second literal dispatcher is now traced.
   The helper may be a `while true` branch chain that returns a literal, a loop
@@ -25,14 +29,19 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Nested expansion keeps every value**: when a spliced multi-return helper
+  ended in another multi-return helper call, that final call was treated as a
+  truncated value during the rewrite and its remaining results disappeared.
+  Only the last spliced expression now keeps the expanding adjustment.
 - **Statement-position inlining no longer emits a bare value**: a helper call
   used as a statement is replaced only when the substitution is still a call
   statement. A value alone on a line is not valid Lua.
 
 ### Changed
 
-- The randomized structural family gained all three nested-transition shapes and
-  a truncated two-value helper, so the new recoveries are exercised on generated
+- The randomized structural family gained all three nested-transition shapes,
+  a truncated two-value helper, an expanded two-value helper and a nested
+  multi-return helper, so the new recoveries are exercised on generated
   programs.
 
 ## [0.4.0] - 2026-12-01

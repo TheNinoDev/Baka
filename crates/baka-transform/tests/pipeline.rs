@@ -174,15 +174,109 @@ return v"#;
 }
 
 #[test]
-fn keeps_a_multi_return_helper_where_every_value_is_used() {
-    // `local a, b = pair(5, 6)` expands the call. Replacing it by the first
-    // value would drop the second target.
+fn expands_a_multi_return_helper_into_every_assignment_target() {
+    // `local a, b = pair(5, 6)` expands the call, so both returned values must
+    // replace both targets.
     let src = "local function pair(x, y) return x, y end local a, b = pair(5, 6) return a + b";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("11"), "{sig}: {code}");
+    assert!(!code.contains("pair(5, 6)"), "the helper call survived:\n{code}");
+
     let mut module = lower(src);
     let stats = baka_transform::inline::run(&mut module);
-    assert_eq!(stats.sites, 0, "an expanded call was inlined");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
-    assert!(code.contains("pair(5, 6)"), "the helper call was removed:\n{code}");
+    assert_eq!(stats.sites, 1, "the expanded call was not inlined");
+    assert!(code.contains("local a, b = 5, 6"), "values were not spliced:\n{code}");
+}
+
+#[test]
+fn expands_a_multi_return_helper_in_a_return_list() {
+    let src = "local function pair(x, y) return x, y end return pair(5, 6)";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the expanded call was not inlined");
+    assert!(code.contains("return 5, 6"), "the return list was not spliced:\n{code}");
+    assert!(!code.contains("pair(5, 6)"), "the helper call survived:\n{code}");
+}
+
+#[test]
+fn expands_nested_multi_return_helpers_without_dropping_values() {
+    // The outer helper returns `3, f()`. Only the final returned expression may
+    // expand, so inlining the callback as a truncated value would lose its
+    // second result.
+    let src = "local function inner() return 1, 2 end local function outer(f) return 3, f() end local a, b, c = outer(inner) return a, b, c";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the outer call was not inlined");
+    assert!(!code.contains("outer(inner)"), "the outer call survived:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "a nested return was dropped:\n{code}"
+    );
+    assert!(signature(&transformed).contains("[3, 1, 2]"), "{:?}", signature(&transformed));
+}
+
+#[test]
+fn expands_a_multi_return_helper_into_call_arguments() {
+    let src = "local function pair(x, y) return x, y end print(pair(5, 6))";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the expanded call was not inlined");
+    assert!(code.contains("print(5, 6)"), "the arguments were not spliced:\n{code}");
+    assert!(!code.contains("pair(5, 6)"), "the helper call survived:\n{code}");
+}
+
+#[test]
+fn expands_a_multi_return_helper_whose_extra_value_can_raise() {
+    // In an expanding position no return is dropped, so the extra call is kept
+    // and its side effect still happens.
+    let src = r#"local function pair(x) return x + 1, print("side") end
+local a, b = pair(41)
+return a"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the expanded call was not inlined");
+    assert!(code.contains("41 + 1, print(\"side\")"), "the extra value was dropped:\n{code}");
+    assert!(!code.contains("pair(41)"), "the helper call survived:\n{code}");
+
+    let (_code, sig) = check(src);
+    assert!(sig.contains("42"), "the returned value changed: {sig}");
+    assert!(sig.contains("side"), "the side effect was lost: {sig}");
+}
+
+#[test]
+fn truncates_a_multi_return_helper_at_a_single_target() {
+    let src = r#"local function split(x) return x + 1, "decoy" end
+local a = split(41)
+return a"#;
+    let mut module = lower(src);
+    baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("local a = 41 + 1"), "the first value was not used:\n{code}");
+    assert!(!code.contains("= split("), "the helper call survived:\n{code}");
+    assert!(
+        !code.contains("local a = 41 + 1, "),
+        "a truncated return was spliced into the assignment:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_multi_return_helper_that_repeats_a_parameter() {
+    // Splicing `x` into both returned expressions would duplicate the
+    // argument's evaluation, so the helper is not expandable.
+    let src = "local function pair(x) return x, x + 1 end local a, b = pair(5) return a + b";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    assert_eq!(stats.sites, 0, "a parameter was duplicated");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("pair(5)"), "the helper call was removed:\n{code}");
 }
 
 #[test]
@@ -359,7 +453,9 @@ return a, b"#;
 }
 
 #[test]
-fn keeps_an_unfoldable_multi_return_call() {
+fn inlines_a_multi_return_helper_with_a_runtime_argument() {
+    // The argument is a local, so it cannot raise when it moves to the returned
+    // expressions. The unknown global is read before the inlined values.
     let src = r#"local function pair(n)
   return n, 1
 end
@@ -367,7 +463,7 @@ local n = UNKNOWN
 local a, b = pair(n)
 return a, b"#;
     let (code, sig) = check_passes(src);
-    assert!(code.contains("pair("), "unfoldable call was removed:\n{code}");
+    assert!(!code.contains("pair("), "the helper call was not inlined:\n{code}");
     assert!(sig.contains("nil"), "{sig}");
 }
 
