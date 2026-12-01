@@ -14,7 +14,7 @@ pub use capabilities::{Capability, Support};
 use baka_codegen::{CodegenConfig, Dialect, OutputMode};
 use baka_diagnostics::{Diagnostic, DiagnosticBag};
 use baka_ir::lower_chunk;
-use baka_parser::{detect_language, parse, Language};
+use baka_parser::{parse, Language};
 use baka_transform::{TransformConfig, TransformReport};
 use baka_verify::{VerifyConfig, VerifyStatus, VerificationReport};
 use serde::Serialize;
@@ -380,10 +380,9 @@ fn deobfuscate_impl(
         }
     };
     timings.parse_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let language = detect_language(&text);
     // The union parser accepts every dialect; when no dialect marker exists the
     // syntax is reported as plain Lua rather than as an unknown language.
-    report.language = match language {
+    report.language = match chunk.language {
         Language::Unknown => Language::Lua.as_str().to_string(),
         other => other.as_str().to_string(),
     };

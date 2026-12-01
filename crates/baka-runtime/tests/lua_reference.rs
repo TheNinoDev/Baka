@@ -652,8 +652,111 @@ fn parse_block(rng: &mut Rng) -> String {
     )
 }
 
+fn convert_block(rng: &mut Rng) -> String {
+    let a = rng.range(1, 9);
+    format!(
+        "print(\"{a}\" + 1, \"0x{a}\" + 0, \"{a}\" * \"2\", \"{a}\" ^ \"2\")\n\
+         print(10 .. \"\", 1.5 .. \"x\", \"a\" .. {a}, #tostring({a}))\n\
+         print(tonumber({a}), tonumber(-{a}), tonumber(1.5))\n\
+         print(math.tointeger(2^63), math.tointeger(-2^63), math.tointeger(2^63 - 1))\n\
+         print(tostring(1e14), tostring(1e15), tostring(1e-4), tostring(1e-5))\n\
+         print((2^53) + 1 == 2^53, 2^53 + 1, math.maxinteger)\n"
+    )
+}
+
+fn pack_block(rng: &mut Rng) -> String {
+    const NUMERIC: &[(&str, &str)] = &[
+        ("<i4I4i8", "-123456, 4000000000, 1234567890123"),
+        (">i2I2", "-1234, 65000"),
+        ("<f", "1.5"),
+        (">d", "-2.25"),
+        ("<n", "3.5"),
+        ("<j", "-1234567890123"),
+        ("<i4xI4", "7, 8"),
+        ("<!2i1Xhi1", "5, 9"),
+        (">I3", "70000"),
+        ("<i2", "-32768"),
+        (">i4", "2147483647"),
+        (">i8", "-9007199254740993"),
+    ];
+    const TEXT: &[(&str, &str)] = &[
+        ("c6", "\"abc\""),
+        ("z", "\"hello\""),
+        ("s1", "\"abc\""),
+        ("<s4", "\"hello\""),
+    ];
+    let (format, args, text) = if rng.chance(4) {
+        let (format, args) = NUMERIC[rng.below(NUMERIC.len() as u64) as usize];
+        (format, args, false)
+    } else {
+        let (format, args) = TEXT[rng.below(TEXT.len() as u64) as usize];
+        (format, args, true)
+    };
+    let read = if text {
+        format!(
+            "local value = string.unpack(\"{format}\", packed)\n\
+             print(#value, string.byte(value, 1, #value))\n"
+        )
+    } else {
+        format!("print(string.unpack(\"{format}\", packed))\n")
+    };
+    format!(
+        "local packed = string.pack(\"{format}\", {args})\n\
+         print(#packed, string.byte(packed, 1, #packed))\n\
+         {read}\
+         local short = pcall(string.unpack, \"{format}\", packed:sub(1, 1))\n\
+         print(short)\n"
+    )
+}
+
+fn utf8_block(rng: &mut Rng) -> String {
+    const POINTS: &[i64] = &[0x41, 0xE9, 0x20AC, 0x1F600, 0x10FFFF];
+    let point = POINTS[rng.below(POINTS.len() as u64) as usize];
+    let repeat = rng.range(1, 3);
+    format!(
+        "local s = utf8.char({point}) .. string.rep(\"a\", {repeat})\n\
+         print(#s, utf8.len(s), utf8.codepoint(s, 1, -1))\n\
+         print(utf8.offset(s, 2), utf8.offset(s, -1), utf8.offset(s, 0))\n\
+         for i, c in utf8.codes(s) do print(i, c) end\n\
+         print(utf8.len(\"\\xFF\"), utf8.len(\"\\xFF\", 1, -1, true))\n\
+         print((pcall(utf8.char, 0x7FFFFFFF)))\n\
+         print(utf8.len(\"héllo\"), utf8.len(\"日本語\"), utf8.len(\"a\\xB2b\"))\n"
+    )
+}
+
+fn pattern_edge_block(_rng: &mut Rng) -> String {
+    "print(string.match(\"2026-12-01\", \"(%d+)-(%d+)-(%d+)\"))\n\
+     print(string.match(\"abc\", \"()b()\"))\n\
+     print(string.match(\"a(b(c)d)e\", \"%b()\"))\n\
+     print(string.match(\"THE quick\", \"%f[%a]%a+\"))\n\
+     print(string.gsub(\"hello\", \"(l)(l)\", \"%2%1\"))\n\
+     print(string.match(\"abcabc\", \"(abc)%1\"))\n\
+     print(string.find(\"a.b.c\", \"%.\", 1), string.match(\"key = value\", \"(%w+)%s*=%s*(%w+)\"))\n\
+     print(string.gsub(\"abc\", \"%a\", {a = \"1\", b = \"2\", c = \"3\"}))\n\
+     print(string.gsub(\"abc\", \"(a)(b)\", function(x, y) return y .. x end))\n\
+     print(string.match(\"aaa\", \"a-\"), string.match(\"aaa\", \"a*\"), string.match(\"aaa\", \"a+\"))\n\
+     print(string.match(\"x\", \"x?\"), string.match(\"abc\", \"^.-\"), string.match(\"abc\", \"a.-c\"))\n"
+        .to_string()
+}
+
+fn format_edge_block(rng: &mut Rng) -> String {
+    let float = format!("{}.{}", rng.range(0, 9), rng.range(0, 99));
+    let integer = rng.range(0, 65535);
+    match rng.below(4) {
+        0 => format!(
+            "print(string.format(\"%#x|%#o|%#X|%i\", {integer}, {integer}, {integer}, {integer}))\n"
+        ),
+        1 => format!(
+            "print(string.format(\"%08.3f|%-8.2f|%+.1e|% .3f\", {float}, {float}, {float}, {float}))\n"
+        ),
+        2 => format!("print(string.format(\"%#g|%#.3g|%#.0f\", {float}, {float}, {float}))\n"),
+        _ => format!("print(string.format(\"%a|%A\", {float}, {float}))\n"),
+    }
+}
+
+
 fn random_program(rng: &mut Rng) -> String {
-    let families: [fn(&mut Rng) -> String; 9] = [
+    let families: [fn(&mut Rng) -> String; 14] = [
         numeric_block,
         integer_block,
         float_block,
@@ -663,14 +766,19 @@ fn random_program(rng: &mut Rng) -> String {
         metatable_block,
         pattern_block,
         parse_block,
+        convert_block,
+        pack_block,
+        utf8_block,
+        pattern_edge_block,
+        format_edge_block,
     ];
-    let mut order: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    let mut order: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
     for index in (1..order.len()).rev() {
         let swap = rng.below((index as u64) + 1) as usize;
         order.swap(index, swap);
     }
     let mut source = String::new();
-    for &family in &order[..4] {
+    for &family in &order[..5] {
         source.push_str("do\n");
         source.push_str(&families[family](rng));
         source.push_str("end\n");

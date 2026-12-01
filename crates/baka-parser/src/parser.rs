@@ -38,11 +38,11 @@ impl<'a> Parser<'a> {
         if let Some(err) = self.lex_error.take() {
             return Err(err);
         }
-        let language = crate::detect_language(self.src);
         let block = self.parse_block(Stop::None)?;
         if !matches!(self.peek().kind, TokenKind::Eof) {
             return Err(self.error_here("unexpected token after end of chunk"));
         }
+        let language = crate::detect_language_for(self.src, &block);
         let span = Span::new(0, self.src.len());
         Ok(Chunk { block, language, span })
     }

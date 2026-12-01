@@ -32,10 +32,11 @@ semantic versioning once the engine leaves 0.x.
   frontier and balanced patterns, table operations, metatable dispatch, varargs,
   recursion, goto, `pcall`, conversions, packed values, `load` and `math`. A
   grammar-directed generator then builds randomized programs from numeric,
-  integer, float, string, table, closure, metatable, pattern, formatting and
-  conversion families and requires byte-identical `print` output. The suite
-  reports a skip when no interpreter is on `PATH`; CI fetches a checksummed
-  Lua 5.4.6 build so it runs there too. Stress-verified at 3000 generated cases.
+  integer, float, string, table, closure, metatable, pattern, formatting,
+  conversion, binary-packing, `utf8`, pattern-edge and format-edge families and
+  requires byte-identical `print` output. The suite reports a skip when no
+  interpreter is on `PATH`; CI fetches a checksummed Lua 5.4.6 build so it runs
+  there too. Stress-verified at 3000 generated cases.
 - **Nested transition dispatchers**: a flattened dispatcher whose next state is
   computed by a helper that is itself a second literal dispatcher is now traced.
   The helper may be a `while true` branch chain that returns a literal, a loop
@@ -48,6 +49,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Dialect detection no longer reads inert text**: strings and comments were
+  scanned for Luau markers, so a plain Lua pattern such as
+  `"(%w+)%s*=%s*(%w+)"` contains `*=` and classified the whole chunk as Luau.
+  The sandbox then printed floats without their `.0` suffix, which diverged from
+  the reference interpreter and could corrupt differential verification. The
+  detector now reads unambiguous syntax from the parsed tree, blanks comments
+  and string bodies before scanning weak library and API hints, and no longer
+  treats a bare `continue` or `goto` identifier as a statement marker.
 - **Captured arguments no longer move across writes**: a helper call whose
   argument named a captured local could be inlined into the body, where a later
   call in that body reassigns the local; the substituted read then observed the

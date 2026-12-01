@@ -47,21 +47,225 @@ pub fn parse_expression(source: &str) -> Result<Expr, ParseError> {
     Parser::new(source).parse_expression_only()
 }
 
-/// Heuristic dialect detection. Detection never changes parse capability: the
-/// parser accepts the union of Lua 5.1-5.4 and Luau syntax. The result only
-/// selects the default output dialect and is surfaced as a hint, so it is
-/// biased towards the syntax that plain Lua cannot parse.
+/// Heuristic dialect detection.
+///
+/// The parser accepts the union of Lua 5.1-5.4 and Luau syntax, so detection
+/// decides only the default output dialect and the number formatting the
+/// sandbox uses. It must never be influenced by inert text: a pattern such as
+/// `"(%w+)%s*=%s*(%w+)"` contains `*=`, and a comment can contain any marker.
+/// The scored scan therefore runs on a copy with comments and string bodies
+/// blanked out, and unambiguous syntax (compound assignment, `continue`, type
+/// annotations, labels and `goto`) is read from the parsed tree instead.
 pub fn detect_language(source: &str) -> Language {
-    let lower = source.to_ascii_lowercase();
+    match parse(source) {
+        Ok(chunk) => chunk.language,
+        Err(_) => {
+            let (luau, lua) = detect_language_hints(source);
+            resolve_language(luau, lua)
+        }
+    }
+}
+
+/// Detect the dialect from a parsed block plus the weak library/API hints in
+/// the source text. Syntax that only one dialect can parse is definitive;
+/// library usage only matters when the syntax is silent.
+pub(crate) fn detect_language_for(source: &str, block: &Block) -> Language {
+    let (luau, lua) = detect_language_syntax(block);
+    if luau > 0 || lua > 0 {
+        return resolve_language(luau, lua);
+    }
+    let (luau, lua) = detect_language_hints(source);
+    resolve_language(luau, lua)
+}
+
+fn resolve_language(luau: i32, lua: i32) -> Language {
+    if luau == 0 && lua == 0 {
+        return Language::Unknown;
+    }
+    if luau > lua {
+        Language::Luau
+    } else {
+        Language::Lua
+    }
+}
+
+/// Unambiguous syntax. The union parser produces these nodes only when the
+/// corresponding syntax is present, and none of them can appear inside a
+/// string, a comment or an identifier.
+fn detect_language_syntax(block: &Block) -> (i32, i32) {
+    let mut luau = 0i32;
+    let mut lua = 0i32;
+    scan_block_syntax(block, &mut luau, &mut lua);
+    (luau, lua)
+}
+
+fn scan_block_syntax(block: &Block, luau: &mut i32, lua: &mut i32) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::CompoundAssign { target, value, .. } => {
+                *luau += 2;
+                scan_expr_syntax(target, luau, lua);
+                scan_expr_syntax(value, luau, lua);
+            }
+            StmtKind::Continue => *luau += 2,
+            StmtKind::TypeAlias { .. } => *luau += 2,
+            StmtKind::Goto(_) | StmtKind::Label(_) => *lua += 2,
+            StmtKind::Assign { targets, values } => {
+                for expr in targets.iter().chain(values) {
+                    scan_expr_syntax(expr, luau, lua);
+                }
+            }
+            StmtKind::Local { names, values } => {
+                for name in names {
+                    if name.ty.is_some() || name.attrib.is_some() {
+                        *luau += 1;
+                    }
+                }
+                for expr in values {
+                    scan_expr_syntax(expr, luau, lua);
+                }
+            }
+            StmtKind::Call(expr) => scan_expr_syntax(expr, luau, lua),
+            StmtKind::Do(body) => scan_block_syntax(body, luau, lua),
+            StmtKind::While { cond, body } => {
+                scan_expr_syntax(cond, luau, lua);
+                scan_block_syntax(body, luau, lua);
+            }
+            StmtKind::Repeat { body, cond } => {
+                scan_block_syntax(body, luau, lua);
+                scan_expr_syntax(cond, luau, lua);
+            }
+            StmtKind::If { branches, else_block } => {
+                for (cond, body) in branches {
+                    scan_expr_syntax(cond, luau, lua);
+                    scan_block_syntax(body, luau, lua);
+                }
+                if let Some(body) = else_block {
+                    scan_block_syntax(body, luau, lua);
+                }
+            }
+            StmtKind::NumericFor { name, start, limit, step, body } => {
+                if name.ty.is_some() {
+                    *luau += 1;
+                }
+                scan_expr_syntax(start, luau, lua);
+                scan_expr_syntax(limit, luau, lua);
+                if let Some(step) = step {
+                    scan_expr_syntax(step, luau, lua);
+                }
+                scan_block_syntax(body, luau, lua);
+            }
+            StmtKind::GenericFor { names, exprs, body } => {
+                for name in names {
+                    if name.ty.is_some() {
+                        *luau += 1;
+                    }
+                }
+                for expr in exprs {
+                    scan_expr_syntax(expr, luau, lua);
+                }
+                scan_block_syntax(body, luau, lua);
+            }
+            StmtKind::FunctionDecl { body, .. } | StmtKind::LocalFunction { body, .. } => {
+                scan_body_syntax(body, luau, lua);
+            }
+            StmtKind::Return { values } => {
+                for expr in values {
+                    scan_expr_syntax(expr, luau, lua);
+                }
+            }
+            StmtKind::Break => {}
+        }
+    }
+}
+
+fn scan_body_syntax(body: &FuncBody, luau: &mut i32, lua: &mut i32) {
+    if body.vararg_ty.is_some() || body.return_type.is_some() {
+        *luau += 1;
+    }
+    for param in &body.params {
+        if param.ty.is_some() {
+            *luau += 1;
+        }
+    }
+    scan_block_syntax(&body.body, luau, lua);
+}
+
+fn scan_expr_syntax(expr: &Expr, luau: &mut i32, lua: &mut i32) {
+    match &expr.kind {
+        ExprKind::Index { obj, key } => {
+            scan_expr_syntax(obj, luau, lua);
+            scan_expr_syntax(key, luau, lua);
+        }
+        ExprKind::Field { obj, .. } => scan_expr_syntax(obj, luau, lua),
+        ExprKind::Call { func, args, .. } => {
+            scan_expr_syntax(func, luau, lua);
+            for arg in args {
+                scan_expr_syntax(arg, luau, lua);
+            }
+        }
+        ExprKind::Closure(body) => scan_body_syntax(body, luau, lua),
+        ExprKind::Table { fields } => {
+            for field in fields {
+                match field {
+                    TableField::Value(value) => scan_expr_syntax(value, luau, lua),
+                    TableField::Named { value, .. } => scan_expr_syntax(value, luau, lua),
+                    TableField::Indexed { key, value } => {
+                        scan_expr_syntax(key, luau, lua);
+                        scan_expr_syntax(value, luau, lua);
+                    }
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            scan_expr_syntax(lhs, luau, lua);
+            scan_expr_syntax(rhs, luau, lua);
+        }
+        ExprKind::Unary { operand, .. } => scan_expr_syntax(operand, luau, lua),
+        ExprKind::Paren(inner) => scan_expr_syntax(inner, luau, lua),
+        ExprKind::IfExpr { cond, then_body, else_body } => {
+            *luau += 2;
+            scan_expr_syntax(cond, luau, lua);
+            scan_expr_syntax(then_body, luau, lua);
+            scan_expr_syntax(else_body, luau, lua);
+        }
+        ExprKind::TypeAssert { expr, .. } => {
+            *luau += 1;
+            scan_expr_syntax(expr, luau, lua);
+        }
+        ExprKind::Interp { parts } => {
+            *luau += 2;
+            for part in parts {
+                if let InterpPartAst::Expr(expr) = part {
+                    scan_expr_syntax(expr, luau, lua);
+                }
+            }
+        }
+        ExprKind::Nil
+        | ExprKind::Bool(_)
+        | ExprKind::Number { .. }
+        | ExprKind::Str(_)
+        | ExprKind::Vararg
+        | ExprKind::Name(_) => {}
+    }
+}
+
+/// Weak library and Roblox hints, read from a copy of the source with comment
+/// and string bodies blanked out.
+fn detect_language_hints(source: &str) -> (i32, i32) {
     let mut luau = 0i32;
     let mut lua = 0i32;
 
-    // Explicit dialect pragmas are the strongest available signal.
+    // Explicit dialect pragmas are comments, so they are read before masking.
+    let raw = source.to_ascii_lowercase();
     for pragma in ["--!strict", "--!nonstrict", "--!nocheck"] {
-        if lower.contains(pragma) {
+        if raw.contains(pragma) {
             luau += 6;
         }
     }
+
+    let masked = mask_inert_text(source);
+    let lower = masked.as_str();
 
     // Syntax that plain Lua cannot parse. Compound assignment is Luau-only in
     // every form, including the bitwise and shift operators.
@@ -71,9 +275,6 @@ pub fn detect_language(source: &str) -> Language {
         if lower.contains(op) {
             luau += 2;
         }
-    }
-    if has_word(&lower, "continue") {
-        luau += 2;
     }
     if lower.contains('\u{0060}') {
         // Interpolated string delimiters only exist in Luau.
@@ -89,10 +290,9 @@ pub fn detect_language(source: &str) -> Language {
         }
     }
 
-    // Lua-only syntax and library surface.
-    if has_word(&lower, "goto") {
-        lua += 2;
-    }
+    // Lua-only library surface. Statement syntax (`goto`, labels, `continue`,
+    // compound assignment) is read from the parsed tree instead, because a bare
+    // word can also be an ordinary identifier.
     for marker in [
         "bit32.", "setfenv(", "getfenv(", "string.gmatch(", "table.pack(",
         "math.type(", "table.unpack(", "coroutine.wrap(", "os.exit(",
@@ -114,34 +314,103 @@ pub fn detect_language(source: &str) -> Language {
         }
     }
 
-    if luau == 0 && lua == 0 {
-        return Language::Unknown;
-    }
-    if luau > lua {
-        Language::Luau
-    } else {
-        Language::Lua
-    }
+    (luau, lua)
 }
 
-fn has_word(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut start = 0usize;
-    while let Some(offset) = haystack[start..].find(needle) {
-        let at = start + offset;
-        let end = at + needle.len();
-        let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
-        let after_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
-        if before_ok && after_ok {
-            return true;
+/// Blank out comments, short strings, long strings and interpolated-string
+/// bodies while preserving code and the Luau backtick delimiter.
+fn mask_inert_text(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = vec![b' '; bytes.len()];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            if let Some((level, open)) = long_bracket_open(&bytes[i..]) {
+                i += open;
+                i = skip_long_bracket(bytes, i, level);
+            } else {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+        } else if b == b'"' || b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    c if c == b => {
+                        i += 1;
+                        break;
+                    }
+                    b'\n' => break,
+                    _ => i += 1,
+                }
+            }
+        } else if b == b'`' {
+            out[i] = b'`';
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'`' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+        } else if b == b'[' {
+            if let Some((level, open)) = long_bracket_open(&bytes[i..]) {
+                i += open;
+                i = skip_long_bracket(bytes, i, level);
+            } else {
+                out[i] = b.to_ascii_lowercase();
+                i += 1;
+            }
+        } else {
+            out[i] = b.to_ascii_lowercase();
+            i += 1;
         }
-        start = end;
     }
-    false
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// `[[`, `[=[`, `[==[` and so on. Returns the level and the opening length.
+fn long_bracket_open(bytes: &[u8]) -> Option<(usize, usize)> {
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut level = 0usize;
+    let mut i = 1usize;
+    while bytes.get(i) == Some(&b'=') {
+        level += 1;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'[') {
+        Some((level, i + 1))
+    } else {
+        None
+    }
+}
+
+fn skip_long_bracket(bytes: &[u8], mut i: usize, level: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i] == b']' {
+            let mut j = i + 1;
+            let mut seen = 0usize;
+            while seen < level && bytes.get(j) == Some(&b'=') {
+                j += 1;
+                seen += 1;
+            }
+            if seen == level && bytes.get(j) == Some(&b']') {
+                return j + 1;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 #[cfg(test)]
@@ -169,6 +438,27 @@ mod dialect_tests {
         assert_eq!(detect_language("local bits = 1 bits |= 2 bits &= 3"), Language::Luau);
         assert_eq!(detect_language("local x = 1 x <<= 2 x >>= 1"), Language::Luau);
         assert_eq!(detect_language("local s = \u{0060}x = {1}\u{0060}"), Language::Luau);
+    }
+
+    #[test]
+    fn inert_text_does_not_decide_the_dialect() {
+        // A Lua pattern contains `*=`, and comments and strings can contain any
+        // marker a syntax scan looks for. None of that changes the dialect.
+        assert_eq!(
+            detect_language("local p = \"(%w+)%s*=%s*(%w+)\"\nprint(1.0)"),
+            Language::Unknown
+        );
+        assert_eq!(detect_language("-- a *= b\nprint(1.0)"), Language::Unknown);
+        assert_eq!(detect_language("local s = \"`x += 1`\""), Language::Unknown);
+        assert_eq!(detect_language("local s = [[continue +=]]"), Language::Unknown);
+        assert_eq!(detect_language("--[[ continue\n += ]] print(1)"), Language::Unknown);
+    }
+
+    #[test]
+    fn a_continue_identifier_is_not_a_luau_statement() {
+        // `continue` is an ordinary identifier in Lua. It is only a statement
+        // when the parser produces a `Continue` node.
+        assert_ne!(detect_language("local continue = 1\nprint(continue)"), Language::Luau);
     }
 
     #[test]
