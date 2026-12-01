@@ -1,0 +1,3388 @@
+//! Standard library for the analysis runtime.
+//!
+//! Semantics follow Lua 5.4 with Luau extensions where the language is Luau.
+//! I/O, process control and dynamic code loading are intentionally absent:
+//! functions that would touch the host return a descriptive unsupported error
+//! and are recorded in the trace instead of being silently stubbed.
+
+use crate::error::*;
+use crate::pattern;
+use crate::trace::TraceKind;
+use crate::value::*;
+use crate::interp::Interp;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn arg(args: &[Value], i: usize) -> Value {
+    args.get(i).cloned().unwrap_or(Value::Nil)
+}
+
+fn arg_str(args: &[Value], i: usize, fname: &str) -> LuaResult<Rc<[u8]>> {
+    expect_string(&arg(args, i), fname, i + 1)
+}
+
+fn arg_num(args: &[Value], i: usize, fname: &str) -> LuaResult<f64> {
+    expect_number(&arg(args, i), fname, i + 1)
+}
+
+fn arg_int(args: &[Value], i: usize, fname: &str) -> LuaResult<i64> {
+    expect_int(&arg(args, i), fname, i + 1)
+}
+
+fn arg_table(args: &[Value], i: usize, fname: &str) -> LuaResult<TableRef> {
+    expect_table(&arg(args, i), fname, i + 1)
+}
+
+fn opt_int(args: &[Value], i: usize, fname: &str, default: i64) -> LuaResult<i64> {
+    match args.get(i) {
+        None | Some(Value::Nil) => Ok(default),
+        Some(v) => expect_int(v, fname, i + 1),
+    }
+}
+
+fn one(v: Value) -> LuaResult<Vec<Value>> {
+    Ok(vec![v])
+}
+
+pub fn install(interp: &mut Interp) {
+    interp.register("print", l_print);
+    interp.register("warn", l_warn);
+    interp.register("type", l_type);
+    interp.register("tostring", l_tostring);
+    interp.register("tonumber", l_tonumber);
+    interp.register("ipairs", l_ipairs);
+    interp.register("pairs", l_pairs);
+    interp.register("next", l_next);
+    interp.register("select", l_select);
+    interp.register("rawget", l_rawget);
+    interp.register("rawset", l_rawset);
+    interp.register("rawequal", l_rawequal);
+    interp.register("rawlen", l_rawlen);
+    interp.register("setmetatable", l_setmetatable);
+    interp.register("getmetatable", l_getmetatable);
+    interp.register("assert", l_assert);
+    interp.register("error", l_error);
+    interp.register("pcall", l_pcall);
+    interp.register("xpcall", l_xpcall);
+    interp.register("unpack", l_unpack);
+    interp.register("collectgarbage", l_collectgarbage);
+    interp.register("require", l_require);
+    interp.register("getfenv", l_getfenv);
+    interp.register("setfenv", l_setfenv);
+    interp.register("load", l_load);
+    interp.register("loadstring", l_loadstring);
+    interp.register("loadfile", l_loadfile);
+    interp.register("dofile", l_dofile);
+    interp.register("newproxy", l_newproxy);
+    interp.set_global("_VERSION", Value::from_str("Lua 5.4"));
+    interp.set_global("_G", Value::Table(interp.globals.clone()));
+
+    let string_lib = interp.string_library();
+    interp.register_in(&string_lib, "len", s_len);
+    interp.register_in(&string_lib, "sub", s_sub);
+    interp.register_in(&string_lib, "upper", s_upper);
+    interp.register_in(&string_lib, "lower", s_lower);
+    interp.register_in(&string_lib, "rep", s_rep);
+    interp.register_in(&string_lib, "reverse", s_reverse);
+    interp.register_in(&string_lib, "byte", s_byte);
+    interp.register_in(&string_lib, "char", s_char);
+    interp.register_in(&string_lib, "format", s_format);
+    interp.register_in(&string_lib, "find", s_find);
+    interp.register_in(&string_lib, "match", s_match);
+    interp.register_in(&string_lib, "gmatch", s_gmatch);
+    interp.register_in(&string_lib, "gsub", s_gsub);
+    interp.register_in(&string_lib, "split", s_split);
+    interp.register_in(&string_lib, "pack", crate::pack::s_pack);
+    interp.register_in(&string_lib, "unpack", crate::pack::s_unpack);
+    interp.register_in(&string_lib, "packsize", crate::pack::s_packsize);
+    interp.register_in(&string_lib, "dump", s_unsupported);
+    let buffer_lib = interp.table_ref(vec![]);
+    for (name, f) in [
+        ("create", crate::buffer::b_create as fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>),
+        ("fromstring", crate::buffer::b_fromstring),
+        ("tostring", crate::buffer::b_tostring),
+        ("len", crate::buffer::b_len),
+        ("copy", crate::buffer::b_copy),
+        ("fill", crate::buffer::b_fill),
+        ("readstring", crate::buffer::b_readstring),
+        ("writestring", crate::buffer::b_writestring),
+        ("readbits", crate::buffer::b_readbits),
+        ("writebits", crate::buffer::b_writebits),
+        ("readi8", crate::buffer::b_readi8),
+        ("readu8", crate::buffer::b_readu8),
+        ("readi16", crate::buffer::b_readi16),
+        ("readu16", crate::buffer::b_readu16),
+        ("readi32", crate::buffer::b_readi32),
+        ("readu32", crate::buffer::b_readu32),
+        ("readf32", crate::buffer::b_readf32),
+        ("readf64", crate::buffer::b_readf64),
+        ("writei8", crate::buffer::b_writei8),
+        ("writeu8", crate::buffer::b_writeu8),
+        ("writei16", crate::buffer::b_writei16),
+        ("writeu16", crate::buffer::b_writeu16),
+        ("writei32", crate::buffer::b_writei32),
+        ("writeu32", crate::buffer::b_writeu32),
+        ("writef32", crate::buffer::b_writef32),
+        ("writef64", crate::buffer::b_writef64),
+    ] {
+        interp.register_in(&buffer_lib, name, f);
+    }
+    interp.set_global("buffer", Value::Table(buffer_lib));
+
+    let str_value = Value::Table(string_lib.clone());
+    interp.set_global("string", str_value);
+
+    let table_lib = interp.table_ref(vec![]);
+    interp.register_in(&table_lib, "insert", t_insert);
+    interp.register_in(&table_lib, "remove", t_remove);
+    interp.register_in(&table_lib, "concat", t_concat);
+    interp.register_in(&table_lib, "sort", t_sort);
+    interp.register_in(&table_lib, "unpack", l_unpack);
+    interp.register_in(&table_lib, "pack", t_pack);
+    interp.register_in(&table_lib, "move", t_move);
+    interp.register_in(&table_lib, "create", t_create);
+    interp.register_in(&table_lib, "find", t_find);
+    interp.register_in(&table_lib, "clear", t_clear);
+    interp.register_in(&table_lib, "freeze", t_freeze);
+    interp.register_in(&table_lib, "isfrozen", t_isfrozen);
+    interp.register_in(&table_lib, "clone", t_clone);
+    interp.set_global("table", Value::Table(table_lib));
+
+    let math_lib = interp.table_ref(vec![]);
+    for (name, f) in [
+        ("abs", m_abs as fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>),
+        ("ceil", m_ceil),
+        ("floor", m_floor),
+        ("sqrt", m_sqrt),
+        ("sin", m_sin),
+        ("cos", m_cos),
+        ("tan", m_tan),
+        ("asin", m_asin),
+        ("acos", m_acos),
+        ("atan", m_atan),
+        ("atan2", m_atan2),
+        ("exp", m_exp),
+        ("log", m_log),
+        ("log10", m_log10),
+        ("pow", m_pow),
+        ("fmod", m_fmod),
+        ("modf", m_modf),
+        ("max", m_max),
+        ("min", m_min),
+        ("round", m_round),
+        ("sign", m_sign),
+        ("clamp", m_clamp),
+        ("map", m_map),
+        ("noise", m_noise),
+        ("rad", m_rad),
+        ("deg", m_deg),
+        ("tointeger", m_tointeger),
+        ("tofloat", m_tofloat),
+        ("type", m_type),
+        ("ult", m_ult),
+        ("frexp", m_frexp),
+        ("ldexp", m_ldexp),
+        ("random", m_random),
+        ("randomseed", m_randomseed),
+    ] {
+        interp.register_in(&math_lib, name, f);
+    }
+    math_lib.borrow_mut().set_str("pi", Value::Num(std::f64::consts::PI));
+    math_lib.borrow_mut().set_str("huge", Value::Num(f64::INFINITY));
+    math_lib.borrow_mut().set_str("maxinteger", Value::Int(i64::MAX));
+    math_lib.borrow_mut().set_str("mininteger", Value::Int(i64::MIN));
+    math_lib.borrow_mut().set_str("e", Value::Num(std::f64::consts::E));
+    math_lib.borrow_mut().set_str("tau", Value::Num(std::f64::consts::TAU));
+    interp.set_global("math", Value::Table(math_lib));
+
+    let os_lib = interp.table_ref(vec![]);
+    interp.register_in(&os_lib, "time", o_time);
+    interp.register_in(&os_lib, "clock", o_clock);
+    interp.register_in(&os_lib, "date", o_date);
+    interp.register_in(&os_lib, "difftime", o_difftime);
+    interp.register_in(&os_lib, "getenv", o_getenv);
+    interp.register_in(&os_lib, "exit", o_exit);
+    interp.register_in(&os_lib, "tmpname", o_unsupported);
+    interp.set_global("os", Value::Table(os_lib));
+
+    let coroutine_lib = interp.table_ref(vec![]);
+    interp.register_in(&coroutine_lib, "create", c_create);
+    interp.register_in(&coroutine_lib, "resume", c_resume);
+    interp.register_in(&coroutine_lib, "yield", c_yield);
+    interp.register_in(&coroutine_lib, "status", c_status);
+    interp.register_in(&coroutine_lib, "wrap", c_wrap);
+    interp.register_in(&coroutine_lib, "running", c_running);
+    interp.register_in(&coroutine_lib, "isyieldable", c_isyieldable);
+    interp.register_in(&coroutine_lib, "close", c_close);
+    interp.set_global("coroutine", Value::Table(coroutine_lib));
+
+    let utf8_lib = interp.table_ref(vec![]);
+    interp.register_in(&utf8_lib, "char", u_char);
+    interp.register_in(&utf8_lib, "codepoint", u_codepoint);
+    interp.register_in(&utf8_lib, "len", u_len);
+    interp.register_in(&utf8_lib, "offset", u_offset);
+    interp.register_in(&utf8_lib, "codes", u_codes);
+    interp.register_in(&utf8_lib, "graphemes", u_graphemes);
+    utf8_lib.borrow_mut().set_str("charpattern", Value::str(&b"[\x00-\x7F\xC2-\xFD][\x80-\xBF]*"[..]));
+    interp.set_global("utf8", Value::Table(utf8_lib));
+
+    let bit32_lib = interp.table_ref(vec![]);
+    for (name, f) in [
+        ("band", b_band as fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>),
+        ("bor", b_bor),
+        ("bxor", b_bxor),
+        ("bnot", b_bnot),
+        ("lshift", b_lshift),
+        ("rshift", b_rshift),
+        ("lrotate", b_lrotate),
+        ("rrotate", b_rrotate),
+        ("arshift", b_arshift),
+        ("extract", b_extract),
+        ("replace", b_replace),
+        ("btest", b_btest),
+        ("countlz", b_countlz),
+        ("countrz", b_countrz),
+        ("byteswap", b_byteswap),
+    ] {
+        interp.register_in(&bit32_lib, name, f);
+    }
+    interp.set_global("bit32", Value::Table(bit32_lib));
+
+    let debug_lib = interp.table_ref(vec![]);
+    interp.register_in(&debug_lib, "traceback", d_traceback);
+    interp.register_in(&debug_lib, "getinfo", d_getinfo);
+    interp.register_in(&debug_lib, "sethook", d_unsupported);
+    interp.register_in(&debug_lib, "gethook", d_unsupported);
+    interp.register_in(&debug_lib, "getlocal", d_unsupported);
+    interp.register_in(&debug_lib, "setlocal", d_unsupported);
+    interp.register_in(&debug_lib, "getupvalue", d_unsupported);
+    interp.register_in(&debug_lib, "setupvalue", d_unsupported);
+    interp.register_in(&debug_lib, "getregistry", d_getregistry);
+    interp.set_global("debug", Value::Table(debug_lib));
+
+    let io_lib = interp.table_ref(vec![]);
+    for name in ["open", "close", "read", "write", "lines", "input", "output", "flush", "popen", "tmpfile", "type"] {
+        interp.register_in(&io_lib, name, io_unsupported);
+    }
+    io_lib.borrow_mut().set_str("stdin", Value::Nil);
+    io_lib.borrow_mut().set_str("stdout", Value::Nil);
+    io_lib.borrow_mut().set_str("stderr", Value::Nil);
+    interp.set_global("io", Value::Table(io_lib));
+
+    interp.set_global("package", Value::table());
+}
+
+// ---------------------------------------------------------------------------
+// Base library
+// ---------------------------------------------------------------------------
+
+fn l_print(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut line = String::new();
+    for (n, v) in args.iter().enumerate() {
+        if n > 0 {
+            line.push('\t');
+        }
+        line.push_str(&i.tostring_value(v)?);
+    }
+    i.trace.push(TraceKind::Stdlib, 0, "print", None);
+    if i.config.capture_output && i.output.len() < i.config.print_limit {
+        i.output.push(line);
+    }
+    Ok(vec![])
+}
+
+fn l_warn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut line = String::new();
+    for (n, v) in args.iter().enumerate() {
+        if n > 0 {
+            line.push('\t');
+        }
+        line.push_str(&i.tostring_value(v)?);
+    }
+    if i.config.capture_output && i.output.len() < i.config.print_limit {
+        i.output.push(format!("[warn] {line}"));
+    }
+    Ok(vec![])
+}
+
+fn l_type(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = arg(&args, 0);
+    let name = match &v {
+        Value::UserData(_) => "userdata",
+        other => other.type_name(),
+    };
+    one(Value::from_str(name))
+}
+
+fn l_tostring(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        return Err(lua_err("tostring: value expected"));
+    }
+    let s = i.tostring_value(&args[0])?;
+    one(Value::string(s))
+}
+
+fn l_tonumber(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = arg(&args, 0);
+    let base = match args.get(1) {
+        None | Some(Value::Nil) => None,
+        Some(b) => Some(expect_int(b, "tonumber", 2)?),
+    };
+    match base {
+        None => match &v {
+            Value::Int(n) => one(Value::Int(*n)),
+            Value::Num(n) => one(Value::Num(*n)),
+            Value::Str(s) => match parse_number_bytes(s) {
+                Some(n) => one(n.to_value()),
+                None => one(Value::Nil),
+            },
+            _ => one(Value::Nil),
+        },
+        Some(base) => {
+            if !(2..=36).contains(&base) {
+                return Err(lua_err("bad argument #2 to 'tonumber' (base out of range)"));
+            }
+            // Lua checks the type, not merely convertibility; a number is
+            // not accepted as the first argument when a base is supplied.
+            let s = match &v {
+                Value::Str(s) => s.clone(),
+                other => {
+                    return Err(lua_err(format!(
+                        "bad argument #1 to 'tonumber' (string expected, got {})",
+                        other.type_name()
+                    )))
+                }
+            };
+            let text = String::from_utf8_lossy(&s);
+            let text = text.trim();
+            let (neg, digits) = match text.strip_prefix('-') {
+                Some(d) => (true, d),
+                None => match text.strip_prefix('+') {
+                    Some(d) => (false, d),
+                    None => (false, text),
+                },
+            };
+            if digits.is_empty() {
+                return one(Value::Nil);
+            }
+            // Lua's b_str2int accumulates into lua_Unsigned and wraps, and
+            // refuses any character that is not a digit in the base.
+            let mut value: u64 = 0;
+            for b in digits.bytes() {
+                let digit = match b {
+                    b'0'..=b'9' => (b - b'0') as u32,
+                    b'a'..=b'z' => (b - b'a') as u32 + 10,
+                    b'A'..=b'Z' => (b - b'A') as u32 + 10,
+                    _ => return one(Value::Nil),
+                };
+                if digit >= base as u32 {
+                    return one(Value::Nil);
+                }
+                value = value.wrapping_mul(base as u64).wrapping_add(digit as u64);
+            }
+            let value = if neg { 0u64.wrapping_sub(value) } else { value };
+            one(Value::Int(value as i64))
+        }
+    }
+}
+
+fn l_ipairs(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg(&args, 0);
+    if !matches!(t, Value::Table(_)) {
+        return Err(lua_err(format!("ipairs: table expected, got {}", t.type_name())));
+    }
+    let iter = builtin("ipairs_iter", vec![], ipairs_iter);
+    Ok(vec![iter, t, Value::Int(0)])
+}
+
+fn ipairs_iter(_i: &mut Interp, _state: &mut Vec<Value>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = expect_table(&arg(&args, 0), "ipairs iterator", 1)?;
+    let n = expect_int(&arg(&args, 1), "ipairs iterator", 2)? + 1;
+    let v = t.borrow().get(&LuaKey::Int(n));
+    if v.is_nil() {
+        Ok(vec![Value::Nil])
+    } else {
+        Ok(vec![Value::Int(n), v])
+    }
+}
+
+fn l_pairs(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg(&args, 0);
+    if let Value::Table(tab) = &t {
+        let mm = tab.borrow().get_metamethod("__pairs");
+        if let Some(mm) = mm {
+            let mut r = i.call_value(&mm, vec![t.clone()])?;
+            while r.len() < 3 {
+                r.push(Value::Nil);
+            }
+            r.truncate(3);
+            return Ok(r);
+        }
+    }
+    match t {
+        Value::Table(_) => {
+            let next = i.get_global("next")?;
+            Ok(vec![next, t, Value::Nil])
+        }
+        other => Err(lua_err(format!("pairs: table expected, got {}", other.type_name()))),
+    }
+}
+
+fn l_next(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "next")?;
+    let key = arg(&args, 1);
+    let next = t.borrow().next_key(&key)?;
+    match next {
+        Some((k, v)) => Ok(vec![k, v]),
+        None => Ok(vec![Value::Nil]),
+    }
+}
+
+fn l_select(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let first = arg(&args, 0);
+    if let Value::Str(s) = &first {
+        if s.as_ref() == b"#" {
+            return one(Value::Int((args.len() - 1) as i64));
+        }
+    }
+    let n = expect_int(&first, "select", 1)?;
+    let count = (args.len() - 1) as i64;
+    let start = if n < 0 { count + n + 1 } else { n };
+    if start < 1 {
+        return Err(lua_err("bad argument #1 to 'select' (index out of range)"));
+    }
+    if start > count {
+        return Ok(vec![]);
+    }
+    Ok(args[start as usize..].to_vec())
+}
+
+fn l_rawget(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "rawget")?;
+    let k = LuaKey::from_value(&arg(&args, 1));
+    match k {
+        Some(k) => one(t.borrow().get(&k)),
+        None => one(Value::Nil),
+    }
+}
+
+fn l_rawset(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "rawset")?;
+    let key = arg(&args, 1);
+    let value = arg(&args, 2);
+    let k = LuaKey::from_value(&key).ok_or_else(|| lua_err("table index is nil"))?;
+    if t.borrow().readonly {
+        return Err(lua_err("attempt to modify a readonly table"));
+    }
+    if t.borrow().len_hint() >= i.config.max_table_entries && value.is_nil() == false {
+        return Err(LuaError::fatal(ErrorKind::Budget, "table entry budget exceeded").into());
+    }
+    t.borrow_mut().set(k, value);
+    one(Value::Table(t))
+}
+
+fn l_rawequal(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Bool(arg(&args, 0).raw_eq(&arg(&args, 1))))
+}
+
+fn l_rawlen(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match arg(&args, 0) {
+        Value::Str(s) => one(Value::Int(s.len() as i64)),
+        Value::Table(t) => {
+            if t.borrow().has_holes() {
+                i.note_simulated("length of a table with holes");
+            }
+            one(Value::Int(t.borrow().length()))
+        }
+        other => Err(lua_err(format!("rawlen: table or string expected, got {}", other.type_name()))),
+    }
+}
+
+fn l_setmetatable(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "setmetatable")?;
+    let mt = arg(&args, 1);
+    if let Some(existing) = t.borrow().metatable.clone() {
+        if !existing.borrow().get_str("__metatable").is_nil() {
+            return Err(lua_err("cannot change a protected metatable"));
+        }
+    }
+    match mt {
+        Value::Nil => t.borrow_mut().metatable = None,
+        Value::Table(mt) => t.borrow_mut().metatable = Some(mt),
+        other => return Err(lua_err(format!("setmetatable: nil or table expected, got {}", other.type_name()))),
+    }
+    one(Value::Table(t))
+}
+
+fn l_getmetatable(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = arg(&args, 0);
+    let mt = match &v {
+        Value::Table(t) => t.borrow().metatable.clone(),
+        Value::UserData(u) => u.metatable.borrow().clone(),
+        Value::Str(_) => Some(i.string_metatable.clone()),
+        _ => None,
+    };
+    match mt {
+        Some(mt) => {
+            let protected = mt.borrow().get_str("__metatable");
+            if !protected.is_nil() {
+                one(protected)
+            } else {
+                one(Value::Table(mt))
+            }
+        }
+        None => one(Value::Nil),
+    }
+}
+
+fn l_assert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if arg(&args, 0).truthy() {
+        return Ok(args);
+    }
+    let msg = arg(&args, 1);
+    if msg.is_nil() {
+        Err(lua_err("assertion failed!"))
+    } else {
+        Err(error_value(i, msg))
+    }
+}
+
+pub fn error_value(i: &mut Interp, v: Value) -> Flow {
+    let mut e = LuaError::new(i.tostring_value(&v).unwrap_or_else(|_| "<error>".into()));
+    e.value = v;
+    Flow::Error(e)
+}
+
+fn l_error(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = arg(&args, 0);
+    Err(error_value(i, v))
+}
+
+fn l_pcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let f = arg(&args, 0);
+    let call_args = args.iter().skip(1).cloned().collect();
+    match i.call_value(&f, call_args) {
+        Ok(mut vals) => {
+            let mut out = vec![Value::Bool(true)];
+            out.append(&mut vals);
+            Ok(out)
+        }
+        Err(Flow::Error(e)) if !e.fatal => {
+            // The message is the host runtime's diagnostic text, which Lua
+            // and BAKA do not word identically.
+            i.note_simulated("captured error message");
+            Ok(vec![Value::Bool(false), e.value])
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn l_xpcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let f = arg(&args, 0);
+    let handler = arg(&args, 1);
+    let call_args = args.iter().skip(2).cloned().collect();
+    match i.call_value(&f, call_args) {
+        Ok(mut vals) => {
+            let mut out = vec![Value::Bool(true)];
+            out.append(&mut vals);
+            Ok(out)
+        }
+        Err(Flow::Error(e)) if !e.fatal => {
+            i.note_simulated("captured error message");
+            match i.call_value(&handler, vec![e.value]) {
+            Ok(mut vals) => {
+                let mut out = vec![Value::Bool(false)];
+                out.append(&mut vals);
+                Ok(out)
+            }
+            Err(Flow::Error(e2)) => Ok(vec![Value::Bool(false), e2.value]),
+            Err(other) => Err(other),
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn l_unpack(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "unpack")?;
+    let i0 = opt_int(&args, 1, "unpack", 1)?;
+    let i1 = match args.get(2) {
+        None | Some(Value::Nil) => {
+            if t.borrow().has_holes() {
+                i.note_simulated("length of a table with holes");
+            }
+            t.borrow().length()
+        }
+        Some(v) => expect_int(v, "unpack", 3)?,
+    };
+    // Lua rejects both absurdly large ranges and ranges whose element count
+    // does not fit an int; it reports a normal (catchable) error.
+    let span = i1 as i128 - i0 as i128;
+    if span >= 1_000_000 || span > i32::MAX as i128 {
+        return Err(lua_err("too many results to unpack"));
+    }
+    let mut out = Vec::new();
+    for n in i0..=i1 {
+        out.push(t.borrow().get(&LuaKey::Int(n)));
+    }
+    Ok(out)
+}
+
+fn l_collectgarbage(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let opt = arg(&args, 0);
+    match opt.as_string_lossy().as_deref() {
+        Some("count") => one(Value::Num(256.0)),
+        Some("isrunning") => one(Value::Bool(true)),
+        Some("step") => one(Value::Bool(true)),
+        _ => one(Value::Int(0)),
+    }
+}
+
+fn l_require(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let name = arg(&args, 0);
+    let label = name.as_string_lossy().unwrap_or_default();
+    i.note_unsupported(&format!("require({label})"));
+    one(Value::table())
+}
+
+fn l_getfenv(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Table(i.globals.clone()))
+}
+
+fn l_setfenv(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    Err(i.unsupported_api("setfenv"))
+}
+
+fn l_load(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let result = loaded_function(i, args, "load");
+    note_load_failure(i, &result);
+    result
+}
+
+fn l_loadstring(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let result = loaded_function(i, args, "loadstring");
+    note_load_failure(i, &result);
+    result
+}
+
+/// A failed `load` returns the parser's diagnostic text as a value. BAKA and
+/// Lua word the same syntax error differently, so a fold that captured that
+/// string would not be portable.
+fn note_load_failure(i: &mut Interp, result: &LuaResult<Vec<Value>>) {
+    if let Ok(values) = result {
+        if matches!(values.first(), Some(Value::Nil)) {
+            i.note_simulated("load returned an error message");
+        }
+    }
+}
+
+/// Create a callable value for a text chunk, mirroring Lua's load/loadstring.
+///
+/// Validation happens here so a syntax error returns nil plus a message, as in
+/// Lua, instead of raising. A fourth argument on `load` selects the chunk's
+/// environment table; without one the chunk inherits the caller's current
+/// environment.
+fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<Vec<Value>> {
+    let source = match args.first() {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Function(_)) | Some(Value::Native(_)) | Some(Value::Builtin(_)) => {
+            return Ok(vec![
+                Value::Nil,
+                Value::from_str("reader functions are not supported by the analysis runtime"),
+            ]);
+        }
+        Some(other) => {
+            return Ok(vec![
+                Value::Nil,
+                Value::string(format!(
+                    "bad argument #1 to '{}' (string expected, got {})",
+                    which,
+                    other.type_name()
+                )),
+            ]);
+        }
+        None => {
+            return Ok(vec![
+                Value::Nil,
+                Value::string(format!(
+                    "bad argument #1 to '{}' (string expected, got no value)",
+                    which
+                )),
+            ]);
+        }
+    };
+    // loadstring(chunk [, chunkname]) has no mode or environment slot; extra
+    // arguments are ignored, as in Lua 5.1. load(chunk [, chunkname [, mode
+    // [, env]]]) uses argument three as the mode and refuses a custom
+    // environment because the sandbox has exactly one global table.
+    if which == "load" {
+        let mode = match args.get(2) {
+            Some(Value::Str(m)) => String::from_utf8_lossy(m).into_owned(),
+            Some(Value::Nil) | None => "bt".to_string(),
+            Some(other) => {
+                return Ok(vec![
+                    Value::Nil,
+                    Value::string(format!(
+                        "bad argument #3 to '{}' (string expected, got {})",
+                        which,
+                        other.type_name()
+                    )),
+                ]);
+            }
+        };
+        if !mode.contains('t') {
+            // Lua's checkmode reports this exact syntax-error text; load
+            // returns it as the second result instead of raising.
+            return Ok(vec![
+                Value::Nil,
+                Value::string(format!(
+                    "attempt to load a text chunk (mode is '{mode}')"
+                )),
+            ]);
+        }
+    }
+    // load(chunk, name, mode, env) replaces the chunk's global environment.
+    // Only a table is accepted: cloning the interpreter's single global table
+    // for a non-table environment (or for an explicit nil) would claim a
+    // fidelity the runtime does not have.
+    let env = if which == "load" {
+        match args.get(3) {
+            None => i.globals.clone(),
+            Some(Value::Table(t)) => t.clone(),
+            Some(other) => {
+                return Ok(vec![
+                    Value::Nil,
+                    Value::string(format!(
+                        "bad argument #4 to '{}' (table expected, got {})",
+                        which,
+                        other.type_name()
+                    )),
+                ]);
+            }
+        }
+    } else {
+        i.globals.clone()
+    };
+    let text = match std::str::from_utf8(&source) {
+        Ok(t) => t,
+        Err(_) => {
+            return Ok(vec![
+                Value::Nil,
+                Value::from_str("chunk is not valid UTF-8"),
+            ]);
+        }
+    };
+    let parsed = match baka_parser::parse(text) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(vec![Value::Nil, Value::string(e.message)]);
+        }
+    };
+    let module = match baka_ir::lower_chunk(&parsed) {
+        Ok(m) => m,
+        Err(e) => {
+            return Ok(vec![Value::Nil, Value::string(e.message)]);
+        }
+    };
+    if i.loaded_chunks >= i.config().max_loaded_chunks {
+        return Ok(vec![
+            Value::Nil,
+            Value::from_str("loaded chunk limit reached in the analysis runtime"),
+        ]);
+    }
+    let map = baka_parser::SourceMap::new(text);
+    let loaded = Rc::new(LoadedChunk {
+        ops: RefCell::new(Default::default()),
+        module: Box::new(module),
+        source: Rc::new(text.to_string()),
+        map,
+        env,
+    });
+    i.loaded_chunks += 1;
+    // The main function is a real closure over the loaded module. Closures and
+    // global functions created inside it keep the module alive through Rc.
+    Ok(vec![Value::Function(Rc::new(LuaFunction {
+        id: i.next_func_id(),
+        func: loaded.module.main,
+        env: Frame::root(),
+        captures: Vec::new(),
+        name: Some("loaded chunk".to_string()),
+        chunk: Some(loaded),
+    }))])
+}
+
+fn l_loadfile(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    i.note_unsupported("loadfile");
+    Ok(vec![Value::Nil, Value::from_str("filesystem access is not available in the analysis runtime")])
+}
+
+fn l_dofile(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    Err(i.unsupported_api("dofile"))
+}
+
+fn l_newproxy(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(UserData::new(UserDataKind::Opaque { kind: "userdata".into(), fields: RefCell::new(Default::default()) }))
+}
+
+fn io_unsupported(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let _ = args;
+    Err(i.unsupported_api("io"))
+}
+
+// ---------------------------------------------------------------------------
+// String library
+// ---------------------------------------------------------------------------
+
+fn s_len(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "len")?;
+    one(Value::Int(s.len() as i64))
+}
+
+fn clamp_range(len: usize, i0: i64, i1: i64) -> (usize, usize) {
+    let n = len as i64;
+    let mut start = if i0 < 0 { n + i0 + 1 } else { i0 };
+    let mut end = if i1 < 0 { n + i1 + 1 } else { i1 };
+    if start < 1 {
+        start = 1;
+    }
+    if end > n {
+        end = n;
+    }
+    if start > end || start > n {
+        return (0, 0);
+    }
+    ((start - 1) as usize, end as usize)
+}
+
+fn s_sub(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "sub")?;
+    let i0 = arg_int(&args, 1, "sub")?;
+    let i1 = match args.get(2) {
+        None | Some(Value::Nil) => -1,
+        Some(v) => expect_int(v, "sub", 3)?,
+    };
+    let (a, b) = clamp_range(s.len(), i0, i1);
+    one(Value::str(&s[a..b]))
+}
+
+fn s_upper(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "upper")?;
+    one(Value::str(s.iter().map(|b| b.to_ascii_uppercase()).collect::<Vec<u8>>()))
+}
+
+fn s_lower(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "lower")?;
+    one(Value::str(s.iter().map(|b| b.to_ascii_lowercase()).collect::<Vec<u8>>()))
+}
+
+fn s_rep(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "rep")?;
+    let n = arg_int(&args, 1, "rep")?;
+    let sep = match args.get(2) {
+        None | Some(Value::Nil) => Rc::from(Vec::new().into_boxed_slice()),
+        Some(v) => expect_string(v, "rep", 3)?,
+    };
+    if n <= 0 {
+        return one(Value::str(Vec::new()));
+    }
+    let total = s.len() as i128 * n as i128 + sep.len() as i128 * (n as i128 - 1);
+    if total > 64 * 1024 * 1024 {
+        return Err(LuaError::fatal(ErrorKind::Budget, "string.rep result too large").into());
+    }
+    let mut out = Vec::with_capacity(total as usize);
+    for k in 0..n {
+        if k > 0 {
+            out.extend_from_slice(&sep);
+        }
+        out.extend_from_slice(&s);
+    }
+    one(Value::str(out))
+}
+
+fn s_reverse(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "reverse")?;
+    let mut v = s.to_vec();
+    v.reverse();
+    one(Value::str(v))
+}
+
+fn s_byte(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "byte")?;
+    let i0 = opt_int(&args, 1, "byte", 1)?;
+    let i1 = match args.get(2) {
+        None | Some(Value::Nil) => i0,
+        Some(v) => expect_int(v, "byte", 3)?,
+    };
+    let (a, b) = clamp_range(s.len(), i0, i1);
+    Ok(s[a..b].iter().map(|b| Value::Int(*b as i64)).collect())
+}
+
+fn s_char(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut out = Vec::with_capacity(args.len());
+    for (n, v) in args.iter().enumerate() {
+        let c = match v {
+            Value::Int(i) => *i,
+            Value::Num(f) => exact_integer(*f).ok_or_else(|| {
+                lua_err(format!(
+                    "bad argument #{} to 'string.char' (number has no integer representation)",
+                    n + 1
+                ))
+            })?,
+            Value::Str(s) => match parse_number_bytes(s) {
+                Some(Number::Int(i)) => i,
+                Some(Number::Num(f)) => exact_integer(f).ok_or_else(|| {
+                    lua_err(format!(
+                        "bad argument #{} to 'string.char' (number has no integer representation)",
+                        n + 1
+                    ))
+                })?,
+                None => {
+                    return Err(lua_err(format!(
+                        "bad argument #{} to 'string.char' (number expected, got string)",
+                        n + 1
+                    )))
+                }
+            },
+            other => {
+                return Err(lua_err(format!(
+                    "bad argument #{} to 'string.char' (number expected, got {})",
+                    n + 1,
+                    other.type_name()
+                )))
+            }
+        };
+        if !(0..=255).contains(&c) {
+            return Err(lua_err(format!(
+                "bad argument #{} to 'string.char' (value out of range)",
+                n + 1
+            )));
+        }
+        out.push(c as u8);
+    }
+    one(Value::str(out))
+}
+
+fn s_format(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let fmt = arg_str(&args, 0, "format")?;
+    let luau = i.luau;
+    let mut notes = Vec::new();
+    let out = {
+        let mut render = |v: &Value| i.tostring_value(v).map(String::into_bytes);
+        format_values(&fmt, &args, luau, &mut render, &mut notes)?
+    };
+    for note in notes {
+        i.note_simulated(&note);
+    }
+    one(Value::str(out))
+}
+
+/// Printf-style formatting shared by the sandbox builtin and compile-time
+/// constant folding, so a folded `string.format` can never disagree with the
+/// runtime that verifies it. `render` converts a non-string `%s` value;
+/// `notes` collects environmental texts (currently NaN) whose spelling is not
+/// portable across hosts.
+pub fn format_values(
+    fmt: &[u8],
+    args: &[Value],
+    luau: bool,
+    render: &mut dyn FnMut(&Value) -> LuaResult<Vec<u8>>,
+    notes: &mut Vec<String>,
+) -> LuaResult<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(fmt.len() + 16);
+    let mut argi = 1usize;
+    let mut k = 0usize;
+    while k < fmt.len() {
+        let c = fmt[k];
+        if c != b'%' {
+            out.push(c);
+            k += 1;
+            continue;
+        }
+        k += 1;
+        let spec_start = k - 1;
+        // Lua claims the value before it validates the conversion, so a
+        // missing argument is reported even for an incomplete conversion.
+        if k < fmt.len() && fmt[k] == b'%' {
+            out.push(b'%');
+            k += 1;
+            continue;
+        }
+        if argi >= args.len() {
+            return Err(lua_err(format!(
+                "bad argument #{} to 'string.format' (no value)",
+                argi + 1
+            )));
+        }
+        if k >= fmt.len() {
+            return Err(lua_err("invalid conversion '%' to 'format'"));
+        }
+        // Lua's getformat accepts any run of flags, digits and dots and then
+        // takes the next byte as the conversion, even when it is '.', a digit,
+        // '%' or the end of the string. The value has already been claimed
+        // above, so a missing argument wins over an invalid conversion.
+        let scan_start = k;
+        while k < fmt.len()
+            && matches!(fmt[k], b'-' | b'+' | b'#' | b'0' | b' ' | b'.' | b'1'..=b'9')
+        {
+            k += 1;
+        }
+        if k - scan_start + 1 >= MAX_FORMAT - 10 {
+            return Err(lua_err("invalid format (too long)"));
+        }
+        let spec = fmt.get(k).copied();
+        if spec.is_some() {
+            k += 1;
+        }
+        let form = &fmt[spec_start..k];
+        let spec = match spec {
+            Some(spec) => spec,
+            None => {
+                return Err(lua_err(format!(
+                    "invalid conversion '{}' to 'format'",
+                    String::from_utf8_lossy(form)
+                )));
+            }
+        };
+        // Re-read the (now complete) specification. Flags, width and precision
+        // are only used after the conversion-specific validator has accepted
+        // the shape, so an invalid form can never be applied to a value.
+        let mut parse = 1; // skip '%'
+        let flag_start = parse;
+        while parse < form.len() && matches!(form[parse], b'-' | b'+' | b'#' | b'0' | b' ') {
+            parse += 1;
+        }
+        let flags = &form[flag_start..parse];
+        let width_start = parse;
+        while parse < form.len() && form[parse].is_ascii_digit() {
+            parse += 1;
+        }
+        let width: usize = std::str::from_utf8(&form[width_start..parse])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut precision: Option<usize> = None;
+        if parse + 1 < form.len() && form[parse] == b'.' {
+            let pstart = parse + 1;
+            parse = pstart;
+            while parse < form.len() && form[parse].is_ascii_digit() {
+                parse += 1;
+            }
+            // A bare '.' is an explicit precision of zero: C's printf reads
+            // `%.d` that way, so zero integers print no digits.
+            precision = Some(
+                std::str::from_utf8(&form[pstart..parse])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0),
+            );
+        }
+        let left = flags.contains(&b'-');
+        let plus = flags.contains(&b'+');
+        let space = flags.contains(&b' ');
+        let alt = flags.contains(&b'#');
+        // For the integer conversions C ignores '0' padding whenever a
+        // precision is given; the precision itself supplies leading zeros.
+        let integer_conversion = matches!(spec, b'd' | b'i' | b'u' | b'o' | b'x' | b'X');
+        let zero = flags.contains(&b'0') && !left && !(integer_conversion && precision.is_some());
+        let v = arg(&args, argi);
+        argi += 1;
+        // Lua's stack index of this value (the format string is argument 1).
+        let argno = argi;
+        let mut text = match spec {
+            b'd' | b'i' => {
+                // Lua checks the argument before the specification for the
+                // integer conversions, so a wrong type wins over `%#d`.
+                let n = format_integer_arg(&v, argno)?;
+                check_format_spec(form, b"-+0 ", true)?;
+                // C prints no digits at all for a zero value with an explicit
+                // precision of zero; the sign and width still apply.
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    n.unsigned_abs().to_string()
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                if n < 0 {
+                    s.insert(0, '-');
+                } else if plus {
+                    s.insert(0, '+');
+                } else if space {
+                    s.insert(0, ' ');
+                }
+                s
+            }
+            b'u' => {
+                let n = format_integer_arg(&v, argno)? as u64;
+                check_format_spec(form, b"-0", true)?;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    n.to_string()
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                s
+            }
+            b'o' => {
+                let n = format_integer_arg(&v, argno)? as u64;
+                check_format_spec(form, b"-#0", true)?;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    format!("{n:o}")
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                // The alternate form guarantees a leading octal zero; add it
+                // only when the digits (including precision padding) do not
+                // already start with one, so `%#.3o` stays three digits.
+                if alt && !s.starts_with('0') {
+                    s.insert(0, '0');
+                }
+                s
+            }
+            b'x' => {
+                let n = format_integer_arg(&v, argno)? as u64;
+                check_format_spec(form, b"-#0", true)?;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    format!("{n:x}")
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                if alt && n != 0 {
+                    s.insert_str(0, "0x");
+                }
+                s
+            }
+            b'X' => {
+                let n = format_integer_arg(&v, argno)? as u64;
+                check_format_spec(form, b"-#0", true)?;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    format!("{n:X}")
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                if alt && n != 0 {
+                    s.insert_str(0, "0X");
+                }
+                s
+            }
+            b'c' => {
+                // c validates first: the only flag is '-'.
+                check_format_spec(form, b"-", false)?;
+                // C's %c converts the integer to an unsigned char and prints
+                // that byte; it does not range check, so 300 prints ','.
+                let n = format_integer_arg(&v, argno)?;
+                let mut bytes = vec![n as u8];
+                pad_bytes(&mut bytes, width, left, b' ');
+                out.extend_from_slice(&bytes);
+                continue;
+            }
+            b'f' => {
+                let n = format_number_arg(&v, argno)?;
+                check_format_spec(form, b"-+#0 ", true)?;
+                if n.is_nan() {
+                    notes.push("text of a NaN value".to_string());
+                }
+                let mut s = format_fixed(n, precision.unwrap_or(6));
+                if alt && precision == Some(0) && s.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                    s.push('.');
+                }
+                if !s.starts_with('-') {
+                    if plus {
+                        s.insert(0, '+');
+                    } else if space {
+                        s.insert(0, ' ');
+                    }
+                }
+                s
+            }
+            b'e' | b'E' => {
+                let n = format_number_arg(&v, argno)?;
+                check_format_spec(form, b"-+#0 ", true)?;
+                if n.is_nan() {
+                    notes.push("text of a NaN value".to_string());
+                }
+                let mut s = format_exp(n, precision.unwrap_or(6), spec == b'E');
+                // '#' keeps the radix point even when the precision removes
+                // every fractional digit: `%#.0e` prints `1.e+00`.
+                if alt && precision == Some(0) {
+                    if let Some(pos) = s.find(['e', 'E']) {
+                        s.insert(pos, '.');
+                    }
+                }
+                if !s.starts_with('-') {
+                    if plus {
+                        s.insert(0, '+');
+                    } else if space {
+                        s.insert(0, ' ');
+                    }
+                }
+                s
+            }
+            b'g' | b'G' => {
+                let n = format_number_arg(&v, argno)?;
+                check_format_spec(form, b"-+#0 ", true)?;
+                if n.is_nan() {
+                    notes.push("text of a NaN value".to_string());
+                }
+                let mut s = format_g(n, precision.unwrap_or(6), alt, spec == b'G');
+                if !s.starts_with('-') {
+                    if plus {
+                        s.insert(0, '+');
+                    } else if space {
+                        s.insert(0, ' ');
+                    }
+                }
+                s
+            }
+            b'a' | b'A' => {
+                // Lua validates the shape first, then delegates `%a` to its
+                // own formatter, which refuses any flag, width or precision:
+                // the C library cannot be trusted with the length modifier.
+                // Value-less `%a`/`%A` are the only forms Lua accepts.
+                check_format_spec(form, b"-+#0 ", true)?;
+                if form.len() > 2 {
+                    return Err(lua_err("modifiers for format '%a'/'%A' not implemented"));
+                }
+                let n = format_number_arg(&v, argno)?;
+                if n.is_nan() {
+                    notes.push("text of a NaN value".to_string());
+                    hex_float(n)
+                } else if spec == b'A' {
+                    // C's %A uppercases the whole conversion, including the
+                    // 0X prefix, the hex digits and the P exponent.
+                    hex_float(n).to_ascii_uppercase()
+                } else {
+                    hex_float(n)
+                }
+            }
+            b's' => {
+                // %s is byte oriented. Building a String here would replace
+                // invalid UTF-8 sequences and truncate inside a character.
+                let mut bytes = match &v {
+                    // Preserve raw bytes; tostring_value is lossy because the
+                    // captured output stream is UTF-8.
+                    Value::Str(s) => s.to_vec(),
+                    _ => render(&v)?,
+                };
+                if form.len() > 2 && bytes.contains(&0) {
+                    return Err(lua_err(format!(
+                        "bad argument #{} to 'string.format' (string contains zeros)",
+                        argno
+                    )));
+                }
+                // s validates after tostring, and only when it has modifiers:
+                // the flags are '-' and a precision is allowed.
+                if form.len() > 2 {
+                    check_format_spec(form, b"-", true)?;
+                }
+                if let Some(p) = precision {
+                    bytes.truncate(p);
+                }
+                pad_bytes(&mut bytes, width, left, b' ');
+                out.extend_from_slice(&bytes);
+                continue;
+            }
+            b'q' => {
+                if form.len() > 2 {
+                    return Err(lua_err("specifier '%q' cannot have modifiers"));
+                }
+                let mut quoted = Vec::new();
+                quote_lua(&v, &mut quoted, luau, argno)?;
+                out.extend_from_slice(&quoted);
+                continue;
+            }
+            b'p' => {
+                // p accepts only '-', and has no precision. The exact text of
+                // a pointer is defined by the C library, so the sandbox uses
+                // its own identity in the same 0x form as `tostring`. Values
+                // that Lua's topointer rejects print `(null)`.
+                check_format_spec(form, b"-", false)?;
+                notes.push("pointer text".to_string());
+                pointer_text(&v)
+            }
+            _ => {
+                // Lua reports the whole unconsumed specification, including
+                // any flags and width, not only the final character: `"% y"`
+                // and `"%y"` are different messages.
+                return Err(lua_err(format!(
+                    "invalid conversion '{}' to 'format'",
+                    String::from_utf8_lossy(form)
+                )));
+            }
+        };
+        if width > text.chars().count() {
+            let pad = width - text.chars().count();
+            if left {
+                text.push_str(&" ".repeat(pad));
+            } else if zero && spec != b's' {
+                // A leading space is a sign position for `% d`, so zero
+                // padding goes after it exactly like after '-' and '+'.
+                let sign_len =
+                    usize::from(text.starts_with('-') || text.starts_with('+') || text.starts_with(' '));
+                let (sign, rest) = text.split_at(sign_len);
+                let hex_prefix = matches!(spec, b'x' | b'X')
+                    && alt
+                    && (rest.starts_with("0x") || rest.starts_with("0X"));
+                if hex_prefix {
+                    let (prefix, digits) = rest.split_at(2);
+                    text = format!("{sign}{prefix}{}{digits}", "0".repeat(pad));
+                } else {
+                    text = format!("{sign}{}{rest}", "0".repeat(pad));
+                }
+            } else {
+                text = format!("{}{}", " ".repeat(pad), text);
+            }
+        }
+        out.extend_from_slice(text.as_bytes());
+    }
+    Ok(out)
+}
+
+/// Format arguments that are already primitive values, for compile-time
+/// constant folding. The text is deterministic for every accepted value; the
+/// caller refuses NaN arguments before this point.
+pub fn format_literals(fmt: &[u8], args: &[Value], luau: bool) -> LuaResult<Vec<u8>> {
+    let mut notes = Vec::new();
+    let mut render = |v: &Value| {
+        if matches!(
+            v,
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Num(_) | Value::Str(_)
+        ) {
+            Ok(crate::value::tostring(v, luau).into_bytes())
+        } else {
+            Err(lua_err("bad argument to 'format' (invalid value)"))
+        }
+    };
+    let out = format_values(fmt, args, luau, &mut render, &mut notes);
+    // A note means the text depends on the host (a pointer or a NaN spelling),
+    // so it must never become a literal in reconstructed source.
+    if !notes.is_empty() {
+        return Err(lua_err("format text is not portable"));
+    }
+    out
+}
+
+/// Right or left pad a byte string to `width` bytes.
+fn pad_bytes(bytes: &mut Vec<u8>, width: usize, left: bool, fill: u8) {
+    if width <= bytes.len() {
+        return;
+    }
+    let pad = width - bytes.len();
+    if left {
+        bytes.extend(std::iter::repeat(fill).take(pad));
+    } else {
+        let mut padded = vec![fill; pad];
+        padded.extend_from_slice(bytes);
+        *bytes = padded;
+    }
+}
+
+/// Lua's MAX_FORMAT: a specification that needs more bytes than this after
+/// `getformat`'s scan is refused before the conversion is even read.
+const MAX_FORMAT: usize = 32;
+
+/// Lua's checkformat: only the flags a conversion accepts may appear, a width
+/// may have at most two digits, the precision (when accepted) may have at
+/// most two digits, and the conversion character must follow.
+fn check_format_spec(form: &[u8], flags: &[u8], allow_precision: bool) -> LuaResult<()> {
+    let invalid = || {
+        lua_err(format!(
+            "invalid conversion specification: '{}'",
+            String::from_utf8_lossy(form)
+        ))
+    };
+    let mut i = 1; // skip '%'
+    while i < form.len() && flags.contains(&form[i]) {
+        i += 1;
+    }
+    if i < form.len() && form[i] != b'0' {
+        let mut digits = 0;
+        while i < form.len() && form[i].is_ascii_digit() && digits < 2 {
+            i += 1;
+            digits += 1;
+        }
+        if allow_precision && i < form.len() && form[i] == b'.' {
+            i += 1;
+            digits = 0;
+            while i < form.len() && form[i].is_ascii_digit() && digits < 2 {
+                i += 1;
+                digits += 1;
+            }
+        }
+    }
+    // The remaining byte must be the alphabetic conversion specifier.
+    if !form.get(i).is_some_and(u8::is_ascii_alphabetic) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Text for Lua's `%p`. The manual gives the exact spelling to the C library,
+/// so the sandbox prints its own identity in the same `0x` form as
+/// `tostring`. Values Lua's `lua_topointer` returns NULL for print `(null)`;
+/// a string is a reference value and gets its address.
+fn pointer_text(v: &Value) -> String {
+    match v {
+        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Num(_) => "(null)".into(),
+        other => format!("0x{:08x}", other.identity()),
+    }
+}
+
+/// Lua's `luaL_checkinteger` view of a format argument: numbers and numeric
+/// strings are accepted only when they have an exact integer representation.
+fn format_integer_arg(v: &Value, argno: usize) -> LuaResult<i64> {
+    let no_integer = || {
+        lua_err(format!(
+            "bad argument #{} to 'string.format' (number has no integer representation)",
+            argno
+        ))
+    };
+    match v {
+        Value::Int(n) => Ok(*n),
+        Value::Num(n) => exact_integer(*n).ok_or_else(no_integer),
+        Value::Str(s) => match parse_number_bytes(s) {
+            Some(Number::Int(n)) => Ok(n),
+            Some(Number::Num(n)) => exact_integer(n).ok_or_else(no_integer),
+            None => Err(format_arg_type_error(argno, "string")),
+        },
+        other => Err(format_arg_type_error(argno, other.type_name())),
+    }
+}
+
+fn format_arg_type_error(argno: usize, got: &str) -> crate::error::Flow {
+    lua_err(format!(
+        "bad argument #{} to 'string.format' (number expected, got {})",
+        argno, got
+    ))
+}
+
+/// `luaL_checknumber` for a format argument, accepting numeric strings.
+fn format_number_arg(v: &Value, argno: usize) -> LuaResult<f64> {
+    v.as_f64()
+        .ok_or_else(|| format_arg_type_error(argno, v.type_name()))
+}
+
+fn hex_float(n: f64) -> String {
+    if n.is_nan() {
+        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if n.is_infinite() {
+        return if n < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    if n == 0.0 {
+        return if n.is_sign_negative() { "-0x0p+0".into() } else { "0x0p+0".into() };
+    }
+    let bits = n.to_bits();
+    let sign = if bits >> 63 == 1 { "-" } else { "" };
+    let exp_field = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    // Lua's own hex formatter (used by both `%a` and `%q`) normalises the
+    // leading digit to 1 even for subnormals, so the smallest double prints
+    // as `0x1p-1074` instead of C's `0x0.0000000000001p-1022`.
+    let (mut rem, exp) = if exp_field != 0 {
+        (frac, exp_field - 1023)
+    } else {
+        let top = 63 - frac.leading_zeros() as i32; // highest set bit, 0..=51
+        let rem = (frac - (1u64 << top)) << (52 - top);
+        (rem, top - 1074)
+    };
+    let mut out = format!("{sign}0x1");
+    if rem != 0 {
+        out.push('.');
+        while rem != 0 {
+            let shifted = rem << 4;
+            let digit = (shifted >> 52) as u32;
+            rem = shifted & 0x000f_ffff_ffff_ffff;
+            out.push(char::from_digit(digit, 16).expect("hex digit"));
+        }
+    }
+    out.push_str(&format!("p{exp:+}"));
+    out
+}
+
+fn quote_lua(v: &Value, out: &mut Vec<u8>, _luau: bool, argno: usize) -> LuaResult<()> {
+    match v {
+        Value::Nil => out.extend_from_slice(b"nil"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Int(n) => {
+            if *n == i64::MIN {
+                out.extend_from_slice(format!("0x{:x}", *n as u64).as_bytes());
+            } else {
+                out.extend_from_slice(n.to_string().as_bytes());
+            }
+        }
+        Value::Num(n) => {
+            if n.is_nan() {
+                out.extend_from_slice(b"(0/0)");
+            } else if n.is_infinite() {
+                out.extend_from_slice(if *n > 0.0 { b"1e9999" } else { b"-1e9999" });
+            } else {
+                out.extend_from_slice(hex_float(*n).as_bytes());
+            }
+        }
+        Value::Str(s) => {
+            out.push(b'"');
+            let mut k = 0usize;
+            while k < s.len() {
+                let b = s[k];
+                match b {
+                    b'"' | b'\\' | b'\n' => {
+                        out.push(b'\\');
+                        out.push(b);
+                    }
+                    0..=31 | 127 => {
+                        let next_digit = s.get(k + 1).map(|c| c.is_ascii_digit()).unwrap_or(false);
+                        if next_digit {
+                            out.extend_from_slice(format!("\\{b:03}").as_bytes());
+                        } else {
+                            out.extend_from_slice(format!("\\{b}").as_bytes());
+                        }
+                    }
+                    _ => out.push(b),
+                }
+                k += 1;
+            }
+            out.push(b'"');
+        }
+        _ => {
+            return Err(lua_err(format!(
+                "bad argument #{} to 'string.format' (value has no literal form)",
+                argno
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn format_fixed(n: f64, precision: usize) -> String {
+    if n.is_nan() {
+        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if n.is_infinite() {
+        return if n < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    format!("{:.*}", precision, n)
+}
+
+fn format_exp(n: f64, precision: usize, upper: bool) -> String {
+    if n.is_nan() {
+        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if n.is_infinite() {
+        return if n < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    let neg = n.is_sign_negative();
+    let sci = format!("{:.*e}", precision, n.abs());
+    let (mantissa, exp_text) = sci.split_once('e').expect("scientific format");
+    let exp: i32 = exp_text.parse().expect("exponent");
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    out.push_str(mantissa);
+    out.push(if upper { 'E' } else { 'e' });
+    out.push(if exp < 0 { '-' } else { '+' });
+    if exp.abs() < 10 {
+        out.push('0');
+    }
+    out.push_str(&exp.abs().to_string());
+    out
+}
+
+fn s_find(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "find")?;
+    let pat = arg_str(&args, 1, "find")?;
+    let init = opt_int(&args, 2, "find", 1)?;
+    let plain = arg(&args, 3).truthy();
+    let start = if init < 0 {
+        (s.len() as i64 + init + 1).max(1) as usize
+    } else {
+        init.max(1) as usize
+    };
+    if start > s.len() + 1 {
+        return one(Value::Nil);
+    }
+    let begin = start - 1;
+    if plain {
+        let needle = &pat[..];
+        if needle.is_empty() {
+            return Ok(vec![Value::Int(start as i64), Value::Int(start as i64 - 1)]);
+        }
+        let hay = &s[begin..];
+        if hay.len() >= needle.len() {
+            for off in 0..=(hay.len() - needle.len()) {
+                if &hay[off..off + needle.len()] == needle {
+                    let a = begin + off + 1;
+                    return Ok(vec![Value::Int(a as i64), Value::Int((begin + off + needle.len()) as i64)]);
+                }
+            }
+        }
+        return one(Value::Nil);
+    }
+    match pattern::find(&s, &pat, begin)? {
+        Some(m) => {
+            let mut out = vec![Value::Int(m.start as i64 + 1), Value::Int(m.end as i64)];
+            if !m.captures.is_empty() {
+                out.extend(pattern::capture_values(&m)?);
+            }
+            Ok(out)
+        }
+        None => one(Value::Nil),
+    }
+}
+
+fn s_match(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "match")?;
+    let pat = arg_str(&args, 1, "match")?;
+    let init = opt_int(&args, 2, "match", 1)?;
+    let start = if init < 0 {
+        (s.len() as i64 + init + 1).max(1) as usize
+    } else {
+        init.max(1) as usize
+    };
+    if start > s.len() + 1 {
+        return one(Value::Nil);
+    }
+    match pattern::find(&s, &pat, start - 1)? {
+        Some(m) => {
+            if m.captures.is_empty() {
+                one(Value::str(m.whole(&s).to_vec()))
+            } else {
+                pattern::capture_values(&m)
+            }
+        }
+        None => one(Value::Nil),
+    }
+}
+
+fn s_gmatch(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "gmatch")?;
+    let pat = arg_str(&args, 1, "gmatch")?;
+    let iter = builtin(
+        "gmatch_iter",
+        vec![Value::Str(s), Value::Str(pat), Value::Int(0), Value::Nil],
+        gmatch_iter,
+    );
+    one(iter)
+}
+
+fn gmatch_iter(i: &mut Interp, state: &mut Vec<Value>, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = state.first().cloned().unwrap_or(Value::Nil).as_bytes().unwrap_or_else(|| Rc::from(Vec::new().into_boxed_slice()));
+    let pat = state.get(1).cloned().unwrap_or(Value::Nil).as_bytes().unwrap_or_else(|| Rc::from(Vec::new().into_boxed_slice()));
+    let mut pos = state.get(2).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+    let last_match = state.get(3).and_then(|v| v.as_i64());
+    if pos > s.len() {
+        return one(Value::Nil);
+    }
+    // Lua's gmatch also refuses an empty match whose end equals the previous
+    // match end, advancing one position instead of yielding it.
+    let found = loop {
+        match pattern::find_raw(&s, &pat, pos)? {
+            Some(m) if m.end == m.start && Some(m.end as i64) == last_match => {
+                if m.end >= s.len() {
+                    break None;
+                }
+                pos = m.end + 1;
+            }
+            other => break other,
+        }
+    };
+    match found {
+        Some(m) => {
+            state[2] = Value::Int(if m.end == m.start { m.end as i64 + 1 } else { m.end as i64 });
+            state[3] = Value::Int(m.end as i64);
+            if m.captures.is_empty() {
+                i.trace.counters.stdlib_calls += 1;
+                one(Value::str(m.whole(&s).to_vec()))
+            } else {
+                pattern::capture_values(&m)
+            }
+        }
+        None => {
+            state[2] = Value::Int(s.len() as i64 + 1);
+            one(Value::Nil)
+        }
+    }
+}
+
+fn s_gsub(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "gsub")?;
+    let pat = arg_str(&args, 1, "gsub")?;
+    let repl = arg(&args, 2);
+    let max = match args.get(3) {
+        None | Some(Value::Nil) => i64::MAX,
+        Some(v) => expect_int(v, "gsub", 4)?,
+    };
+    if max <= 0 {
+        return Ok(vec![Value::Str(s), Value::Int(0)]);
+    }
+    let anchor = pat.first() == Some(&b'^');
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut pos = 0usize;
+    let mut last_match: Option<usize> = None;
+    let mut count = 0i64;
+    while pos <= s.len() && count < max {
+        let m = match pattern::find(&s, &pat, pos)? {
+            Some(m) => m,
+            None => break,
+        };
+        // Lua refuses an empty match that ends where the previous match
+        // ended; the character is copied and scanning continues.
+        if m.end == m.start && Some(m.end) == last_match {
+            if pos < s.len() {
+                out.push(s[pos]);
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+        out.extend_from_slice(&s[pos..m.start]);
+        let whole = m.whole(&s).to_vec();
+        // Lua only pushes captures when the replacement actually asks for
+        // one, so `gsub("abc", "(", "x")` succeeds with an empty match even
+        // though the capture is never closed.
+        let needs_captures = match &repl {
+            Value::Str(t) => replacement_uses_captures(t),
+            Value::Int(_) | Value::Num(_) => false,
+            _ => true,
+        };
+        let caps = if needs_captures {
+            pattern::capture_values(&m)?
+        } else {
+            Vec::new()
+        };
+        let replacement: Vec<u8> = match &repl {
+            Value::Str(t) => substitute(t, &whole, &caps)?,
+            Value::Int(_) | Value::Num(_) => substitute(tostring(&repl, false).as_bytes(), &whole, &caps)?,
+            Value::Table(t) => {
+                let key = caps.first().cloned().unwrap_or_else(|| Value::str(whole.clone()));
+                let got = LuaKey::from_value(&key).map(|k| t.borrow().get(&k)).unwrap_or(Value::Nil);
+                if got.is_nil() || matches!(got, Value::Bool(false)) {
+                    whole.clone()
+                } else {
+                    gsub_replacement_value(i, &got)?
+                }
+            }
+            Value::Function(_) | Value::Native(_) | Value::Builtin(_) => {
+                let call_args = if caps.is_empty() { vec![Value::str(whole.clone())] } else { caps.clone() };
+                let r = i.call_value(&repl, call_args)?;
+                let first = r.into_iter().next().unwrap_or(Value::Nil);
+                if first.is_nil() || matches!(first, Value::Bool(false)) {
+                    whole.clone()
+                } else {
+                    gsub_replacement_value(i, &first)?
+                }
+            }
+            _ => return Err(lua_err("bad argument #3 to 'gsub' (string/function/table expected)")),
+        };
+        out.extend_from_slice(&replacement);
+        if m.end == m.start {
+            if m.start < s.len() {
+                out.push(s[m.start]);
+            }
+            pos = m.start + 1;
+        } else {
+            pos = m.end;
+        }
+        last_match = Some(m.end);
+        count += 1;
+        if anchor {
+            break;
+        }
+    }
+    if pos < s.len() {
+        out.extend_from_slice(&s[pos..]);
+    }
+    Ok(vec![Value::str(out), Value::Int(count)])
+}
+
+/// A gsub replacement may be a string or a number; Lua does not consult
+/// `__tostring` and rejects any other result type.
+fn gsub_replacement_value(i: &mut Interp, value: &Value) -> LuaResult<Vec<u8>> {
+    match value {
+        Value::Str(s) => Ok(s.to_vec()),
+        Value::Int(_) | Value::Num(_) => Ok(tostring(value, i.luau).into_bytes()),
+        other => Err(lua_err(format!("invalid replacement value (a {})", other.type_name()))),
+    }
+}
+
+/// Whether a gsub replacement string refers to a capture (`%1`..`%9`).
+fn replacement_uses_captures(t: &[u8]) -> bool {
+    let mut k = 0;
+    while k < t.len() {
+        if t[k] == b'%' {
+            if k + 1 < t.len() && (b'1'..=b'9').contains(&t[k + 1]) {
+                return true;
+            }
+            k += 2;
+        } else {
+            k += 1;
+        }
+    }
+    false
+}
+
+fn substitute(t: &[u8], whole: &[u8], caps: &[Value]) -> LuaResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(t.len());
+    let mut k = 0;
+    while k < t.len() {
+        if t[k] == b'%' {
+            if k + 1 >= t.len() {
+                return Err(lua_err("invalid use of '%' in replacement string"));
+            }
+            let c = t[k + 1];
+            if c == b'%' {
+                out.push(b'%');
+                k += 2;
+                continue;
+            }
+            if c == b'0' {
+                out.extend_from_slice(whole);
+                k += 2;
+                continue;
+            }
+            if c.is_ascii_digit() {
+                let idx = (c - b'1') as usize;
+                if let Some(Value::Str(s)) = caps.get(idx) {
+                    out.extend_from_slice(s);
+                } else if let Some(v) = caps.get(idx) {
+                    out.extend_from_slice(tostring(v, false).as_bytes());
+                } else {
+                    return Err(lua_err(format!("invalid capture index %{}", c as char)));
+                }
+                k += 2;
+                continue;
+            }
+            return Err(lua_err("invalid use of '%' in replacement string"));
+        }
+        out.push(t[k]);
+        k += 1;
+    }
+    Ok(out)
+}
+
+fn s_split(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "split")?;
+    let sep = arg_str(&args, 1, "split")?;
+    // Luau accepts an optional cap on the number of returned parts; the last
+    // part then holds the unsplit remainder. -1 means no cap.
+    let max_parts = opt_int(&args, 2, "split", -1)?;
+    let mut parts: Vec<Value> = Vec::new();
+    if sep.is_empty() {
+        for b in s.iter() {
+            parts.push(Value::str(vec![*b]));
+        }
+    } else {
+        let mut start = 0usize;
+        let mut k = 0usize;
+        while k + sep.len() <= s.len() {
+            if max_parts >= 0 && parts.len() as i64 + 1 >= max_parts {
+                break;
+            }
+            if &s[k..k + sep.len()] == &sep[..] {
+                parts.push(Value::str(&s[start..k]));
+                k += sep.len();
+                start = k;
+            } else {
+                k += 1;
+            }
+        }
+        parts.push(Value::str(&s[start..]));
+    }
+    // Luau returns one table, not one value per part.
+    let mut table = Table::new();
+    table.array = parts;
+    one(Value::Table(Rc::new(RefCell::new(table))))
+}
+
+fn s_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    Err(i.unsupported_api("string.dump"))
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Table library
+// ---------------------------------------------------------------------------
+
+fn t_insert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "insert")?;
+    if t.borrow().readonly {
+        return Err(lua_err("attempt to modify a readonly table"));
+    }
+    if t.borrow().has_holes() {
+        i.note_simulated("length of a table with holes");
+    }
+    let n = t.borrow().length();
+    if args.len() == 2 {
+        let v = arg(&args, 1);
+        t.borrow_mut().set(LuaKey::Int(n + 1), v);
+        return Ok(vec![]);
+    }
+    if args.len() != 3 {
+        // Lua accepts exactly table+value or table+position+value.
+        return Err(lua_err("wrong number of arguments to 'insert'"));
+    }
+    let pos = expect_int(&args[1], "insert", 2)?;
+    let v = arg(&args, 2);
+    if pos < 1 || pos > n + 1 {
+        return Err(lua_err(
+            "bad argument #2 to 'table.insert' (position out of bounds)",
+        ));
+    }
+    for k in (pos..=n).rev() {
+        let prev = t.borrow().get(&LuaKey::Int(k));
+        t.borrow_mut().set(LuaKey::Int(k + 1), prev);
+    }
+    t.borrow_mut().set(LuaKey::Int(pos), v);
+    Ok(vec![])
+}
+
+fn t_remove(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "remove")?;
+    if t.borrow().readonly {
+        return Err(lua_err("attempt to modify a readonly table"));
+    }
+    if t.borrow().has_holes() {
+        i.note_simulated("length of a table with holes");
+    }
+    let n = t.borrow().length();
+    let pos = match args.get(1) {
+        None | Some(Value::Nil) => n,
+        Some(v) => expect_int(v, "remove", 2)?,
+    };
+    if n == 0 && matches!(args.get(1), None | Some(Value::Nil)) {
+        return one(Value::Nil);
+    }
+    if pos < 1 || pos > n + 1 {
+        return Err(lua_err("bad argument #2 to 'table.remove' (position out of bounds)"));
+    }
+    if pos == n + 1 {
+        return one(Value::Nil);
+    }
+    let removed = t.borrow().get(&LuaKey::Int(pos));
+    for k in pos..n {
+        let next = t.borrow().get(&LuaKey::Int(k + 1));
+        t.borrow_mut().set(LuaKey::Int(k), next);
+    }
+    t.borrow_mut().set(LuaKey::Int(n), Value::Nil);
+    one(removed)
+}
+
+fn t_concat(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "concat")?;
+    // Lua strings are byte sequences, not UTF-8. Building the result as bytes
+    // is required: a lossy conversion would replace every byte in 0x80..=0xFF
+    // with U+FFFD, so a decoder that concatenates binary chunks would produce
+    // a different string than the interpreter it was extracted from.
+    let sep: Vec<u8> = match args.get(1) {
+        None | Some(Value::Nil) => Vec::new(),
+        Some(v) => expect_string(v, "concat", 2)
+            .map(|bytes| bytes.to_vec())
+            .map_err(|_| {
+                lua_err(format!(
+                    "bad argument #2 to 'table.concat' (string expected, got {})",
+                    v.type_name()
+                ))
+            })?,
+    };
+    let i0 = opt_int(&args, 2, "concat", 1)?;
+    let i1 = match args.get(3) {
+        None | Some(Value::Nil) => {
+            if t.borrow().has_holes() {
+                i.note_simulated("length of a table with holes");
+            }
+            t.borrow().length()
+        }
+        Some(v) => expect_int(v, "concat", 4)?,
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for k in i0..=i1 {
+        if k > i0 {
+            out.extend_from_slice(&sep);
+        }
+        let v = t.borrow().get(&LuaKey::Int(k));
+        match &v {
+            Value::Str(s) => out.extend_from_slice(s),
+            Value::Int(_) | Value::Num(_) => {
+                if matches!(&v, Value::Num(n) if n.is_nan()) {
+                    i.note_simulated("text of a NaN value");
+                }
+                out.extend_from_slice(tostring(&v, i.luau).as_bytes())
+            }
+            other => {
+                return Err(lua_err(format!(
+                    "invalid value ({}) at index {} in table for 'concat'",
+                    other.type_name(),
+                    k
+                )))
+            }
+        }
+    }
+    one(Value::str(out))
+}
+
+fn t_sort(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "sort")?;
+    if t.borrow().readonly {
+        return Err(lua_err("attempt to modify a readonly table"));
+    }
+    let comp = args.get(1).cloned().filter(|v| !v.is_nil());
+    if let Some(c) = &comp {
+        if !matches!(c, Value::Function(_) | Value::Native(_) | Value::Builtin(_)) {
+            return Err(lua_err(format!(
+                "bad argument #2 to 'table.sort' (function expected, got {})",
+                c.type_name()
+            )));
+        }
+    }
+    if t.borrow().has_holes() {
+        i.note_simulated("length of a table with holes");
+    }
+    let n = t.borrow().length();
+    let mut items: Vec<Value> = (1..=n).map(|k| t.borrow().get(&LuaKey::Int(k))).collect();
+    if n > 1_000_000 {
+        return Err(LuaError::fatal(ErrorKind::Budget, "table too large to sort").into());
+    }
+    if n > 1 {
+        sort_aux(i, &mut items, 1, n as usize, comp.as_ref())?;
+    }
+    for (idx, v) in items.into_iter().enumerate() {
+        t.borrow_mut().set(LuaKey::Int(idx as i64 + 1), v);
+    }
+    Ok(vec![])
+}
+
+fn sort_comp_value(i: &mut Interp, a: &Value, b: &Value, comp: Option<&Value>) -> LuaResult<bool> {
+    match comp {
+        Some(c) => {
+            let r = i.call_value(c, vec![a.clone(), b.clone()])?;
+            Ok(r.first().map(|v| v.truthy()).unwrap_or(false))
+        }
+        None => less_than_values(a, b),
+    }
+}
+
+/// Lua 5.4's quicksort (ltablib.c). The exact pivot/partition sequence is kept
+/// because it determines when an inconsistent comparator is reported:
+/// "invalid order function for sorting".
+fn sort_aux(
+    i: &mut Interp,
+    items: &mut [Value],
+    lo: usize,
+    up: usize,
+    comp: Option<&Value>,
+) -> LuaResult<()> {
+    let mut lo = lo;
+    let mut up = up;
+    while lo < up {
+        if sort_comp_value(i, &items[up - 1], &items[lo - 1], comp)? {
+            items.swap(lo - 1, up - 1);
+        }
+        if up - lo == 1 {
+            return Ok(());
+        }
+        let mut p = (lo + up) / 2;
+        if sort_comp_value(i, &items[p - 1], &items[lo - 1], comp)? {
+            items.swap(p - 1, lo - 1);
+        } else if sort_comp_value(i, &items[up - 1], &items[p - 1], comp)? {
+            items.swap(p - 1, up - 1);
+        }
+        if up - lo == 2 {
+            return Ok(());
+        }
+        items.swap(p - 1, up - 2);
+        p = sort_partition(i, items, lo, up, comp)?;
+        if p - lo < up - p {
+            sort_aux(i, items, lo, p - 1, comp)?;
+            lo = p + 1;
+        } else {
+            sort_aux(i, items, p + 1, up, comp)?;
+            up = p - 1;
+        }
+    }
+    Ok(())
+}
+
+fn sort_partition(
+    i: &mut Interp,
+    items: &mut [Value],
+    lo: usize,
+    up: usize,
+    comp: Option<&Value>,
+) -> LuaResult<usize> {
+    // a[up - 1] (1-based) is the pivot, i.e. index up - 2 in the vector.
+    let pivot = items[up - 2].clone();
+    let mut a = lo;
+    let mut b = up - 1;
+    loop {
+        loop {
+            a += 1;
+            if !sort_comp_value(i, &items[a - 1], &pivot, comp)? {
+                break;
+            }
+            if a == up - 1 {
+                return Err(lua_err("invalid order function for sorting"));
+            }
+        }
+        loop {
+            b -= 1;
+            if !sort_comp_value(i, &pivot, &items[b - 1], comp)? {
+                break;
+            }
+            if b < a {
+                return Err(lua_err("invalid order function for sorting"));
+            }
+        }
+        if b < a {
+            items.swap(up - 2, a - 1);
+            return Ok(a);
+        }
+        items.swap(a - 1, b - 1);
+    }
+}
+
+fn less_than_values(a: &Value, b: &Value) -> LuaResult<bool> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Ok(x < y),
+        (Value::Int(_) | Value::Num(_), Value::Int(_) | Value::Num(_)) => {
+            Ok(a.as_f64().unwrap() < b.as_f64().unwrap())
+        }
+        (Value::Str(x), Value::Str(y)) => Ok(x.as_ref() < y.as_ref()),
+        _ => Err(lua_err(format!("attempt to compare {} with {}", a.type_name(), b.type_name()))),
+    }
+}
+
+fn t_pack(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    // Like lua_createtable(L, n, 1): the array part is sized to n even when
+    // an argument is nil, so '#' is n when the last slot is non-nil.
+    let mut t = Table::new();
+    t.array.resize(args.len(), Value::Nil);
+    for (k, v) in args.iter().enumerate() {
+        if !v.is_nil() {
+            t.array[k] = v.clone();
+        }
+    }
+    t.set_str("n", Value::Int(args.len() as i64));
+    one(Value::Table(Rc::new(RefCell::new(t))))
+}
+
+fn t_move(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let a1 = arg_table(&args, 0, "move")?;
+    let f = arg_int(&args, 1, "move")?;
+    let e = arg_int(&args, 2, "move")?;
+    let t = arg_int(&args, 3, "move")?;
+    let a2 = match args.get(4) {
+        None | Some(Value::Nil) => a1.clone(),
+        Some(v) => expect_table(v, "move", 5)?,
+    };
+    if e >= f {
+        // Lua's own overflow guards, evaluated without overflowing the host:
+        // f > 0 || e < LUA_MAXINTEGER + f, then the destination-range check.
+        if f <= 0 && e as i128 >= i64::MAX as i128 + f as i128 {
+            return Err(lua_err("bad argument #3 to 'table.move' (too many elements to move)"));
+        }
+        let count = e as i128 - f as i128 + 1;
+        if t as i128 > i64::MAX as i128 - count + 1 {
+            return Err(lua_err("bad argument #4 to 'table.move' (destination wrap around)"));
+        }
+        // The sandbox keeps a tighter bound than Lua's address space; this is
+        // a resource limit, so it stays fatal rather than being catchable.
+        if count > 1_000_000 {
+            return Err(LuaError::fatal(ErrorKind::Budget, "too many elements to move").into());
+        }
+        if a2.borrow().readonly {
+            return Err(lua_err("attempt to modify a readonly table"));
+        }
+        let count = count as i64;
+        if Rc::ptr_eq(&a1, &a2) && t > f && t <= e {
+            for k in (0..count).rev() {
+                let v = a1.borrow().get(&LuaKey::Int(f + k));
+                a2.borrow_mut().set(LuaKey::Int(t + k), v);
+            }
+        } else {
+            for k in 0..count {
+                let v = a1.borrow().get(&LuaKey::Int(f + k));
+                a2.borrow_mut().set(LuaKey::Int(t + k), v);
+            }
+        }
+    }
+    one(Value::Table(a2))
+}
+
+fn t_create(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let n = opt_int(&args, 0, "create", 0)?;
+    if n < 0 || n > 16_000_000 {
+        return Err(lua_err("table.create: size out of range"));
+    }
+    let fill = arg(&args, 1);
+    let mut t = Table::new();
+    if !fill.is_nil() {
+        for k in 1..=n {
+            t.set_int(k, fill.clone());
+        }
+    }
+    one(Value::Table(Rc::new(RefCell::new(t))))
+}
+
+fn t_find(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "find")?;
+    let needle = arg(&args, 1);
+    let init = opt_int(&args, 2, "find", 1)?;
+    let n = t.borrow().length();
+    let start = if init < 0 { n + init + 1 } else { init }.max(1);
+    for k in start..=n {
+        if t.borrow().get(&LuaKey::Int(k)).raw_eq(&needle) {
+            return one(Value::Int(k));
+        }
+    }
+    one(Value::Nil)
+}
+
+fn t_clear(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "clear")?;
+    if t.borrow().readonly {
+        return Err(lua_err("attempt to modify a readonly table"));
+    }
+    t.borrow_mut().array.clear();
+    t.borrow_mut().hash.clear();
+    Ok(vec![])
+}
+
+fn t_freeze(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "freeze")?;
+    t.borrow_mut().readonly = true;
+    one(Value::Table(t))
+}
+
+fn t_isfrozen(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "isfrozen")?;
+    let frozen = t.borrow().readonly;
+    one(Value::Bool(frozen))
+}
+
+fn t_clone(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let t = arg_table(&args, 0, "clone")?;
+    let snap = t.borrow().clone();
+    one(Value::Table(Rc::new(RefCell::new(snap))))
+}
+
+// ---------------------------------------------------------------------------
+// Math library
+// ---------------------------------------------------------------------------
+
+fn num_value(i: &Interp, n: f64) -> Value {
+    if !i.luau && n.fract() == 0.0 && n.abs() <= 9.007_199_254_740_992e15 {
+        Value::Int(n as i64)
+    } else {
+        Value::Num(n)
+    }
+}
+
+fn m_abs(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match arg(&args, 0) {
+        Value::Int(n) => one(Value::Int(n.wrapping_abs())),
+        v => {
+            let n = expect_number(&v, "abs", 1)?;
+            one(Value::Num(n.abs()))
+        }
+    }
+}
+
+fn m_ceil(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match arg(&args, 0) {
+        Value::Int(n) => one(Value::Int(n)),
+        v => {
+            let n = expect_number(&v, "ceil", 1)?;
+            one(num_value(i, n.ceil()))
+        }
+    }
+}
+
+fn m_floor(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match arg(&args, 0) {
+        Value::Int(n) => one(Value::Int(n)),
+        v => {
+            let n = expect_number(&v, "floor", 1)?;
+            one(num_value(i, n.floor()))
+        }
+    }
+}
+
+macro_rules! math1 {
+    ($name:ident, $label:literal, $f:expr) => {
+        fn $name(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+            let n = arg_num(&args, 0, $label)?;
+            let f: fn(f64) -> f64 = $f;
+            one(Value::Num(f(n)))
+        }
+    };
+}
+
+math1!(m_sqrt, "sqrt", |n| n.sqrt());
+math1!(m_sin, "sin", |n| n.sin());
+math1!(m_cos, "cos", |n| n.cos());
+math1!(m_tan, "tan", |n| n.tan());
+math1!(m_asin, "asin", |n| n.asin());
+math1!(m_acos, "acos", |n| n.acos());
+
+math1!(m_exp, "exp", |n| n.exp());
+
+fn m_atan(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let y = arg_num(&args, 0, "atan")?;
+    match args.get(1) {
+        None | Some(Value::Nil) => one(Value::Num(y.atan())),
+        Some(x) => one(Value::Num(y.atan2(expect_number(x, "atan", 2)?))),
+    }
+}
+
+fn m_atan2(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let y = arg_num(&args, 0, "atan2")?;
+    let x = arg_num(&args, 1, "atan2")?;
+    one(Value::Num(y.atan2(x)))
+}
+
+fn m_log(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = arg_num(&args, 0, "log")?;
+    match args.get(1) {
+        None | Some(Value::Nil) => one(Value::Num(x.ln())),
+        Some(b) => {
+            let base = expect_number(b, "log", 2)?;
+            if base == 2.0 {
+                one(Value::Num(x.log2()))
+            } else if base == 10.0 {
+                one(Value::Num(x.log10()))
+            } else {
+                one(Value::Num(x.ln() / base.ln()))
+            }
+        }
+    }
+}
+
+fn m_log10(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Num(arg_num(&args, 0, "log10")?.log10()))
+}
+
+fn m_pow(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let a = arg_num(&args, 0, "pow")?;
+    let b = arg_num(&args, 1, "pow")?;
+    one(Value::Num(a.powf(b)))
+}
+
+fn m_fmod(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) {
+        if *b == 0 {
+            return Err(lua_err("bad argument #2 to 'math.fmod' (zero)"));
+        }
+        if *b == -1 {
+            return one(Value::Int(0));
+        }
+        return one(Value::Int(a % b));
+    }
+    let a = arg_num(&args, 0, "fmod")?;
+    let b = arg_num(&args, 1, "fmod")?;
+    one(Value::Num(a % b))
+}
+
+fn m_modf(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if let Some(n) = arg(&args, 0).as_i64() {
+        return Ok(vec![Value::Int(n), Value::Num(0.0)]);
+    }
+    let n = arg_num(&args, 0, "modf")?;
+    let ip = if n < 0.0 { n.ceil() } else { n.floor() };
+    let frac = if n == ip { 0.0 } else { n - ip };
+    Ok(vec![num_value(i, ip), Value::Num(frac)])
+}
+
+fn m_max(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        return Err(lua_err("bad argument #1 to 'max' (value expected)"));
+    }
+    let mut best = args[0].clone();
+    for v in &args[1..] {
+        if compare_gt(i, v, &best)? {
+            best = v.clone();
+        }
+    }
+    one(best)
+}
+
+fn m_min(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        return Err(lua_err("bad argument #1 to 'min' (value expected)"));
+    }
+    let mut best = args[0].clone();
+    for v in &args[1..] {
+        if compare_lt(i, v, &best)? {
+            best = v.clone();
+        }
+    }
+    one(best)
+}
+
+fn compare_lt(_i: &mut Interp, a: &Value, b: &Value) -> LuaResult<bool> {
+    match (a.number(), b.number()) {
+        (Some(x), Some(y)) => Ok(x.lt(y)),
+        _ => Err(lua_err(format!("attempt to compare {} with {}", a.type_name(), b.type_name()))),
+    }
+}
+
+fn compare_gt(_i: &mut Interp, a: &Value, b: &Value) -> LuaResult<bool> {
+    match (a.number(), b.number()) {
+        (Some(x), Some(y)) => Ok(y.lt(x)),
+        _ => Err(lua_err(format!("attempt to compare {} with {}", a.type_name(), b.type_name()))),
+    }
+}
+
+fn m_round(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let n = arg_num(&args, 0, "round")?;
+    one(num_value(i, (n + 0.5 * n.signum()).trunc()))
+}
+
+fn m_sign(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let n = arg_num(&args, 0, "sign")?;
+    one(Value::Num(if n > 0.0 { 1.0 } else if n < 0.0 { -1.0 } else { 0.0 }))
+}
+
+fn m_clamp(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let n = arg_num(&args, 0, "clamp")?;
+    let lo = arg_num(&args, 1, "clamp")?;
+    let hi = arg_num(&args, 2, "clamp")?;
+    one(num_value(i, n.max(lo).min(hi)))
+}
+
+fn m_map(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let n = arg_num(&args, 0, "map")?;
+    let in0 = arg_num(&args, 1, "map")?;
+    let in1 = arg_num(&args, 2, "map")?;
+    let out0 = arg_num(&args, 3, "map")?;
+    let out1 = arg_num(&args, 4, "map")?;
+    if in0 == in1 {
+        return one(Value::Num(out0));
+    }
+    one(Value::Num(out0 + (n - in0) * (out1 - out0) / (in1 - in0)))
+}
+
+fn m_noise(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    // Deterministic value noise: stable across runs, not Roblox's Perlin stream.
+    let x = arg_num(&args, 0, "noise")?;
+    let y = arg_num(&args, 1, "noise")?;
+    let z = arg_num(&args, 2, "noise")?;
+    let mut h = i.rng_next() ^ (x.to_bits() as u64).rotate_left(13) ^ (y.to_bits() as u64).rotate_left(29) ^ (z.to_bits() as u64).rotate_left(47);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    one(Value::Num((h & 0xffffff) as f64 / 0xffffff as f64))
+}
+
+fn m_rad(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Num(arg_num(&args, 0, "rad")?.to_radians()))
+}
+
+fn m_deg(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Num(arg_num(&args, 0, "deg")?.to_degrees()))
+}
+
+fn m_tointeger(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = arg(&args, 0);
+    let converted = match &v {
+        Value::Int(n) => Some(*n),
+        Value::Num(n) => exact_integer(*n),
+        Value::Str(s) => match parse_number_bytes(s) {
+            Some(Number::Int(n)) => Some(n),
+            Some(Number::Num(n)) => exact_integer(n),
+            None => None,
+        },
+        _ => None,
+    };
+    match converted {
+        Some(n) => one(Value::Int(n)),
+        None => one(Value::Nil),
+    }
+}
+
+fn exact_integer(n: f64) -> Option<i64> {
+    if n.is_finite() && n.fract() == 0.0 && n >= -9_223_372_036_854_775_808.0 && n < 9_223_372_036_854_775_808.0 {
+        Some(n as i64)
+    } else {
+        None
+    }
+}
+
+fn m_tofloat(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match arg(&args, 0).as_f64() {
+        Some(n) => one(Value::Num(n)),
+        None => one(Value::Nil),
+    }
+}
+
+fn m_type(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match arg(&args, 0) {
+        Value::Int(_) => one(Value::from_str("integer")),
+        Value::Num(_) => one(Value::from_str("float")),
+        _ => one(Value::Nil),
+    }
+}
+
+fn m_ult(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let a = arg_int(&args, 0, "ult")? as u64;
+    let b = arg_int(&args, 1, "ult")? as u64;
+    one(Value::Bool(a < b))
+}
+
+fn m_frexp(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let n = arg_num(&args, 0, "frexp")?;
+    if n == 0.0 || !n.is_finite() {
+        return Ok(vec![Value::Num(n), Value::Int(0)]);
+    }
+    let mut e = 0i32;
+    let m = n.abs().log2().floor() as i32 + 1;
+    e += m;
+    Ok(vec![Value::Num(n / 2f64.powi(e)), Value::Int(e as i64)])
+}
+
+fn m_ldexp(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let m = arg_num(&args, 0, "ldexp")?;
+    let e = arg_int(&args, 1, "ldexp")?;
+    one(Value::Num(m * 2f64.powi(e as i32)))
+}
+
+fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match args.len() {
+        0 => {
+            let r = i.rng_float();
+            one(Value::Num(r))
+        }
+        1 => {
+            let n = arg_int(&args, 0, "random")?;
+            if n < 1 {
+                return Err(lua_err("bad argument #1 to 'random' (interval is empty)"));
+            }
+            let r = (i.rng_next() % n as u64) as i64 + 1;
+            one(Value::Int(r))
+        }
+        _ => {
+            let lo = arg_int(&args, 0, "random")?;
+            let hi = arg_int(&args, 1, "random")?;
+            if lo > hi {
+                return Err(lua_err("bad argument #1 to 'random' (interval is empty)"));
+            }
+            let span = (hi as i128 - lo as i128 + 1) as u128;
+            let r = (i.rng_next() as u128 % span) as i64 + lo;
+            one(Value::Int(r))
+        }
+    }
+}
+
+fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let seed = match arg(&args, 0) {
+        Value::Int(n) => n as u64,
+        Value::Num(n) => n.to_bits(),
+        _ => 0,
+    };
+    i.rng = seed ^ 0x9E3779B97F4A7C15;
+    // Prime the generator so small seeds diverge quickly.
+    for _ in 0..4 {
+        i.rng_next();
+    }
+    Ok(vec![])
+}
+
+// ---------------------------------------------------------------------------
+// OS library (virtual, deterministic)
+// ---------------------------------------------------------------------------
+
+const EPOCH_BASE: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z, deterministic run base.
+
+fn o_time(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if let Value::Table(t) = arg(&args, 0) {
+        let get = |name: &str, default: i64| -> i64 {
+            match t.borrow().get_str(name) {
+                Value::Int(n) => n,
+                Value::Num(n) => n as i64,
+                _ => default,
+            }
+        };
+        let year = get("year", 1970);
+        let month = get("month", 1).clamp(1, 12);
+        let day = get("day", 1).clamp(1, 31);
+        let hour = get("hour", 12).clamp(0, 23);
+        let min = get("min", 0).clamp(0, 59);
+        let sec = get("sec", 0).clamp(0, 60);
+        let days = days_from_civil(year, month as u32, day as u32);
+        let stamp = days * 86400 + hour * 3600 + min * 60 + sec;
+        return one(Value::Int(stamp));
+    }
+    let stamp = EPOCH_BASE + i.world.clock as i64;
+    one(Value::Int(stamp))
+}
+
+fn o_clock(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Num(i.steps as f64 / 10_000_000.0 + i.world.clock))
+}
+
+fn o_date(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let fmt = match args.first() {
+        None | Some(Value::Nil) => "%c".to_string(),
+        Some(v) => String::from_utf8_lossy(&expect_string(v, "date", 1)?).into_owned(),
+    };
+    let stamp = match args.get(1) {
+        None | Some(Value::Nil) => EPOCH_BASE + i.world.clock as i64,
+        Some(v) => expect_int(v, "date", 2)?,
+    };
+    let (format, utc) = match fmt.strip_prefix('!') {
+        Some(f) => (f.to_string(), true),
+        None => (fmt, false),
+    };
+    // The sandbox has no timezone database; local time equals UTC.
+    let _ = utc;
+    let (year, month, day, hour, minute, second, weekday, yday) = civil_from_unix(stamp);
+    if format == "*t" || format == "!*t" {
+        let mut t = Table::new();
+        t.set_str("year", Value::Int(year));
+        t.set_str("month", Value::Int(month as i64));
+        t.set_str("day", Value::Int(day as i64));
+        t.set_str("hour", Value::Int(hour as i64));
+        t.set_str("min", Value::Int(minute as i64));
+        t.set_str("sec", Value::Int(second as i64));
+        t.set_str("wday", Value::Int(weekday as i64 + 1));
+        t.set_str("yday", Value::Int(yday as i64 + 1));
+        t.set_str("isdst", Value::Bool(false));
+        return one(Value::Table(Rc::new(RefCell::new(t))));
+    }
+    let month_names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let day_names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let mut out = String::new();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&format!("{year:04}")),
+            Some('y') => out.push_str(&format!("{:02}", year % 100)),
+            Some('m') => out.push_str(&format!("{month:02}")),
+            Some('d') => out.push_str(&format!("{day:02}")),
+            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('M') => out.push_str(&format!("{minute:02}")),
+            Some('S') => out.push_str(&format!("{second:02}")),
+            Some('j') => out.push_str(&format!("{:03}", yday + 1)),
+            Some('A') => out.push_str(day_names[weekday as usize]),
+            Some('a') => out.push_str(&day_names[weekday as usize][..3]),
+            Some('B') => out.push_str(month_names[(month - 1) as usize]),
+            Some('b') => out.push_str(&month_names[(month - 1) as usize][..3]),
+            Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            Some('c') => out.push_str(&format!(
+                "{} {} {:2} {:02}:{:02}:{:02} {year}",
+                &day_names[weekday as usize][..3],
+                &month_names[(month - 1) as usize][..3],
+                day,
+                hour,
+                minute,
+                second
+            )),
+            Some('x') => out.push_str(&format!("{:02}/{:02}/{:02}", month, day, year % 100)),
+            Some('X') => out.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
+            Some('Z') => out.push_str("UTC"),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    one(Value::string(out))
+}
+
+fn o_difftime(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let a = arg_num(&args, 0, "difftime")?;
+    let b = arg_num(&args, 1, "difftime")?;
+    one(Value::Num(a - b))
+}
+
+fn o_getenv(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Nil)
+}
+
+fn o_exit(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    Err(i.unsupported_api("os.exit"))
+}
+
+fn o_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    Err(i.unsupported_api("os"))
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m as i64 + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_unix(stamp: i64) -> (i64, u32, u32, u32, u32, u32, u32, u32) {
+    let days = stamp.div_euclid(86400);
+    let secs = stamp.rem_euclid(86400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let weekday = (days + 4).rem_euclid(7) as u32;
+    let yday = (days - days_from_civil(year, 1, 1)) as u32;
+    (year, m as u32, d as u32, (secs / 3600) as u32, ((secs % 3600) / 60) as u32, (secs % 60) as u32, weekday, yday)
+}
+
+// ---------------------------------------------------------------------------
+// Coroutines (eager execution; yields are scheduling hints)
+// ---------------------------------------------------------------------------
+
+fn c_create(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let f = arg(&args, 0);
+    if f.as_function().is_none() {
+        return Err(lua_err("coroutine.create: function expected"));
+    }
+    let id = i.thread_seq;
+    i.thread_seq += 1;
+    one(Value::Thread(Rc::new(RefCell::new(Thread::new(id, f)))))
+}
+
+fn c_resume(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let co = match arg(&args, 0) {
+        Value::Thread(t) => t,
+        other => return Err(lua_err(format!("coroutine.resume: thread expected, got {}", other.type_name()))),
+    };
+    {
+        let t = co.borrow();
+        if t.dead || t.status == ThreadStatus::Dead {
+            return Ok(vec![Value::Bool(false), Value::from_str("cannot resume dead coroutine")]);
+        }
+        if t.status == ThreadStatus::Running {
+            return Ok(vec![Value::Bool(false), Value::from_str("cannot resume non-suspended coroutine")]);
+        }
+    }
+    let func = co.borrow().func.clone();
+    co.borrow_mut().status = ThreadStatus::Running;
+    co.borrow_mut().started = true;
+    let call_args = args.iter().skip(1).cloned().collect();
+    let result = i.call_value(&func, call_args);
+    co.borrow_mut().status = ThreadStatus::Dead;
+    co.borrow_mut().dead = true;
+    match result {
+        Ok(mut vals) => {
+            let mut out = vec![Value::Bool(true)];
+            out.append(&mut vals);
+            Ok(out)
+        }
+        Err(Flow::Error(e)) if !e.fatal => Ok(vec![Value::Bool(false), e.value]),
+        Err(other) => Err(other),
+    }
+}
+
+fn c_yield(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    i.trace.push(TraceKind::Yield, 0, "yield", None);
+    i.note_simulated("coroutine.yield does not suspend (eager coroutine simulation)");
+    // Eager simulation: resume the caller immediately with the yielded values.
+    Ok(args)
+}
+
+fn c_status(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let co = match arg(&args, 0) {
+        Value::Thread(t) => t,
+        other => return Err(lua_err(format!("coroutine.status: thread expected, got {}", other.type_name()))),
+    };
+    let status = match co.borrow().status {
+        ThreadStatus::Suspended if co.borrow().dead => "dead",
+        ThreadStatus::Suspended => "suspended",
+        ThreadStatus::Running => "running",
+        ThreadStatus::Normal => "normal",
+        ThreadStatus::Dead => "dead",
+    };
+    one(Value::from_str(status))
+}
+
+fn c_wrap(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let create = c_create(i, args)?;
+    let co = create.into_iter().next().unwrap_or(Value::Nil);
+    one(builtin("coroutine.wrap", vec![co], wrap_body))
+}
+
+fn wrap_body(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let co = state.first().cloned().unwrap_or(Value::Nil);
+    let mut call = vec![co];
+    call.extend(args);
+    let mut r = c_resume(i, call)?;
+    let ok = r.first().map(|v| v.truthy()).unwrap_or(false);
+    if !ok {
+        let err = r.get(1).cloned().unwrap_or(Value::Nil);
+        return Err(error_value(i, err));
+    }
+    r.remove(0);
+    Ok(r)
+}
+
+fn c_running(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    Ok(vec![Value::Nil, Value::Bool(true)])
+}
+
+fn c_isyieldable(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Bool(true))
+}
+
+fn c_close(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if let Value::Thread(t) = arg(&args, 0) {
+        t.borrow_mut().dead = true;
+        t.borrow_mut().status = ThreadStatus::Dead;
+    }
+    one(Value::Bool(true))
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 library
+// ---------------------------------------------------------------------------
+
+const MAXUTF: u32 = 0x7FFF_FFFF;
+
+fn is_cont(b: u8) -> bool {
+    b & 0xC0 == 0x80
+}
+
+/// Lua's strings carry an implicit NUL at `len`, which is never a
+/// continuation byte; reading that position must not go out of bounds.
+fn is_cont_at(s: &[u8], i: i64) -> bool {
+    i >= 0 && (i as usize) < s.len() && is_cont(s[i as usize])
+}
+
+/// Lua 5.4's utf8_decode: sequences of 1 to 6 bytes, encoded value at most
+/// 0x7FFFFFFF, overlong forms rejected. `strict` additionally rejects values
+/// above 0x10FFFF and UTF-16 surrogates (the default for utf8.len/codepoint).
+fn decode_utf8(bytes: &[u8], pos: usize, strict: bool) -> Option<(u32, usize)> {
+    let b0 = *bytes.get(pos)?;
+    if b0 < 0x80 {
+        return Some((b0 as u32, pos + 1));
+    }
+    let (len, mut cp, min) = if b0 & 0xE0 == 0xC0 {
+        (2, (b0 & 0x1F) as u32, 0x80)
+    } else if b0 & 0xF0 == 0xE0 {
+        (3, (b0 & 0x0F) as u32, 0x800)
+    } else if b0 & 0xF8 == 0xF0 {
+        (4, (b0 & 0x07) as u32, 0x10000)
+    } else if b0 & 0xFC == 0xF8 {
+        (5, (b0 & 0x03) as u32, 0x20_0000)
+    } else if b0 & 0xFE == 0xFC {
+        (6, (b0 & 0x01) as u32, 0x400_0000)
+    } else {
+        return None;
+    };
+    if pos + len > bytes.len() {
+        return None;
+    }
+    for k in 1..len {
+        let b = bytes[pos + k];
+        if !is_cont(b) {
+            return None;
+        }
+        cp = (cp << 6) | (b & 0x3F) as u32;
+    }
+    if cp < min || cp > MAXUTF {
+        return None;
+    }
+    if strict && (cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp)) {
+        return None;
+    }
+    Some((cp, pos + len))
+}
+
+/// Lua's luaO_utf8esc: encode up to 0x7FFFFFFF as 1 to 6 bytes. Surrogates and
+/// values above 0x10FFFF are legal here; only utf8.len/codepoint are strict.
+fn encode_utf8(cp: u32, out: &mut Vec<u8>) -> bool {
+    if cp > MAXUTF {
+        return false;
+    }
+    if cp < 0x80 {
+        out.push(cp as u8);
+        return true;
+    }
+    let mut bytes = [0u8; 6];
+    let mut n = 0usize;
+    let mut mfb: u32 = 0x3F;
+    let mut x = cp;
+    loop {
+        bytes[n] = 0x80 | (x & 0x3F) as u8;
+        n += 1;
+        x >>= 6;
+        mfb >>= 1;
+        if x <= mfb {
+            break;
+        }
+    }
+    bytes[n] = (((!mfb) << 1) | x) as u8;
+    n += 1;
+    for k in (0..n).rev() {
+        out.push(bytes[k]);
+    }
+    true
+}
+
+/// Lua's u_posrelat: a negative index counts back from the end.
+fn utf8_posrelat(pos: i64, len: usize) -> i64 {
+    if pos >= 0 {
+        pos
+    } else if (0u64).wrapping_sub(pos as u64) > len as u64 {
+        0
+    } else {
+        len as i64 + pos + 1
+    }
+}
+
+fn utf8_lax(args: &[Value], i: usize) -> bool {
+    args.get(i).map(|v| v.truthy()).unwrap_or(false)
+}
+
+fn u_char(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut out = Vec::with_capacity(args.len());
+    for (n, v) in args.iter().enumerate() {
+        let cp = expect_int(v, "char", n + 1)?;
+        if cp < 0 || cp > MAXUTF as i64 || !encode_utf8(cp as u32, &mut out) {
+            return Err(lua_err(format!(
+                "bad argument #{} to 'utf8.char' (value out of range)",
+                n + 1
+            )));
+        }
+    }
+    one(Value::str(out))
+}
+
+fn u_codepoint(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "codepoint")?;
+    let len = s.len() as i64;
+    let i0 = opt_int(&args, 1, "codepoint", 1)?;
+    let posi = utf8_posrelat(i0, s.len());
+    let i1 = match args.get(2) {
+        None | Some(Value::Nil) => posi,
+        Some(v) => utf8_posrelat(expect_int(v, "codepoint", 3)?, s.len()),
+    };
+    if posi < 1 {
+        return Err(lua_err("bad argument #2 to 'utf8.codepoint' (out of bounds)"));
+    }
+    if i1 > len {
+        return Err(lua_err("bad argument #3 to 'utf8.codepoint' (out of bounds)"));
+    }
+    if posi > i1 {
+        return Ok(Vec::new());
+    }
+    let lax = utf8_lax(&args, 3);
+    let mut out = Vec::new();
+    let mut pos = (posi - 1) as usize;
+    let end = i1 as usize;
+    while pos < end {
+        match decode_utf8(&s, pos, !lax) {
+            Some((cp, next)) => {
+                out.push(Value::Int(cp as i64));
+                pos = next;
+            }
+            None => return Err(lua_err("invalid UTF-8 code")),
+        }
+    }
+    Ok(out)
+}
+
+fn u_len(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "len")?;
+    let len = s.len() as i64;
+    let i0 = opt_int(&args, 1, "len", 1)?;
+    let posi = utf8_posrelat(i0, s.len());
+    let i1 = match args.get(2) {
+        None | Some(Value::Nil) => utf8_posrelat(-1, s.len()),
+        Some(v) => utf8_posrelat(expect_int(v, "len", 3)?, s.len()),
+    };
+    if posi < 1 || posi - 1 > len {
+        return Err(lua_err("bad argument #2 to 'utf8.len' (initial position out of bounds)"));
+    }
+    if i1 - 1 >= len {
+        return Err(lua_err("bad argument #3 to 'utf8.len' (final position out of bounds)"));
+    }
+    let lax = utf8_lax(&args, 3);
+    let mut pos = posi - 1;
+    let end = i1 - 1;
+    let mut count = 0i64;
+    while pos <= end {
+        match decode_utf8(&s, pos as usize, !lax) {
+            Some((_, next)) => {
+                pos = next as i64;
+                count += 1;
+            }
+            None => return Ok(vec![Value::Nil, Value::Int(pos + 1)]),
+        }
+    }
+    one(Value::Int(count))
+}
+
+fn u_offset(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "offset")?;
+    let len = s.len() as i64;
+    let n = arg_int(&args, 1, "offset")?;
+    let default_init: i64 = if n >= 0 { 1 } else { len + 1 };
+    let init = opt_int(&args, 2, "offset", default_init)?;
+    let mut posi = utf8_posrelat(init, s.len());
+    if posi < 1 || posi - 1 > len {
+        return Err(lua_err("bad argument #3 to 'utf8.offset' (position out of bounds)"));
+    }
+    posi -= 1; // zero-based, like the C implementation
+    let mut n = n;
+    if n == 0 {
+        while posi > 0 && is_cont_at(&s, posi) {
+            posi -= 1;
+        }
+    } else {
+        if is_cont_at(&s, posi) {
+            return Err(lua_err("initial position is a continuation byte"));
+        }
+        if n < 0 {
+            while n < 0 && posi > 0 {
+                loop {
+                    posi -= 1;
+                    if posi == 0 || !is_cont_at(&s, posi) {
+                        break;
+                    }
+                }
+                n += 1;
+            }
+        } else {
+            n -= 1;
+            while n > 0 && posi < len {
+                loop {
+                    posi += 1;
+                    if posi >= len || !is_cont_at(&s, posi) {
+                        break;
+                    }
+                }
+                n -= 1;
+            }
+        }
+    }
+    if n == 0 {
+        one(Value::Int(posi + 1))
+    } else {
+        one(Value::Nil)
+    }
+}
+
+fn u_codes(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "codes")?;
+    if s.first().map(|b| is_cont(*b)).unwrap_or(false) {
+        return Err(lua_err("invalid UTF-8 code"));
+    }
+    let lax = utf8_lax(&args, 1);
+    let iter = builtin(
+        "utf8.codes",
+        vec![Value::Str(s), Value::Int(0), Value::Bool(lax)],
+        codes_iter,
+    );
+    Ok(vec![iter, Value::Nil, Value::Nil])
+}
+
+fn codes_iter(_i: &mut Interp, state: &mut Vec<Value>, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = state.first().cloned().unwrap_or(Value::Nil).as_bytes().unwrap_or_else(|| Rc::from(Vec::new().into_boxed_slice()));
+    let pos = state.get(1).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+    let lax = state.get(2).map(|v| v.truthy()).unwrap_or(false);
+    if pos >= s.len() {
+        return one(Value::Nil);
+    }
+    match decode_utf8(&s, pos, !lax) {
+        Some((cp, next)) if next >= s.len() || !is_cont(s[next]) => {
+            state[1] = Value::Int(next as i64);
+            Ok(vec![Value::Int(pos as i64 + 1), Value::Int(cp as i64)])
+        }
+        _ => Err(lua_err("invalid UTF-8 code")),
+    }
+}
+
+fn u_graphemes(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "graphemes")?;
+    let iter = builtin("utf8.graphemes", vec![Value::Str(s), Value::Int(0)], graphemes_iter);
+    Ok(vec![iter, Value::Nil, Value::Nil])
+}
+
+fn graphemes_iter(_i: &mut Interp, state: &mut Vec<Value>, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = state.first().cloned().unwrap_or(Value::Nil).as_bytes().unwrap_or_else(|| Rc::from(Vec::new().into_boxed_slice()));
+    let pos = state.get(1).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+    if pos >= s.len() {
+        return one(Value::Nil);
+    }
+    let start = pos;
+    let mut p = pos;
+    let mut count = 0;
+    while p < s.len() {
+        match decode_utf8(&s, p, true) {
+            Some((_cp, next)) => {
+                p = next;
+                count += 1;
+                // Approximate grapheme clusters: stop after one codepoint unless
+                // the next is a combining mark.
+                if count >= 1 && (p >= s.len() || decode_utf8(&s, p, true).map(|(c, _)| !is_combining(c)).unwrap_or(true)) {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    state[1] = Value::Int(p as i64);
+    Ok(vec![Value::Int(start as i64 + 1), Value::Int(p as i64)])
+}
+
+fn is_combining(cp: u32) -> bool {
+    (0x0300..=0x036F).contains(&cp) || (0x1AB0..=0x1AFF).contains(&cp) || (0x20D0..=0x20FF).contains(&cp)
+}
+
+// ---------------------------------------------------------------------------
+// bit32
+// ---------------------------------------------------------------------------
+
+fn bit_u32(v: &Value, fname: &str, n: usize) -> LuaResult<u32> {
+    let num = match v {
+        Value::Int(i) => return Ok(*i as u32),
+        Value::Num(x) => *x,
+        Value::Str(s) => match parse_number_bytes(s) {
+            Some(x) => x.as_f64(),
+            None => return Err(lua_err(format!("bad argument #{n} to '{fname}' (number expected)"))),
+        },
+        _ => return Err(lua_err(format!("bad argument #{n} to '{fname}' (number expected)"))),
+    };
+    if !num.is_finite() {
+        return Err(lua_err(format!("bad argument #{n} to '{fname}' (number expected)")));
+    }
+    // Luau converts through a C cast to a 64-bit integer and then truncates.
+    Ok((num as i64) as u32)
+}
+
+fn bits(args: &[Value], n: usize, fname: &str) -> LuaResult<u32> {
+    bit_u32(&arg(args, n), fname, n + 1)
+}
+
+fn b_band(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut v: u32 = 0xFFFF_FFFF;
+    for (n, a) in args.iter().enumerate() {
+        v &= bit_u32(a, "band", n + 1)?;
+    }
+    one(Value::Int(v as i64))
+}
+
+fn b_bor(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut v: u32 = 0;
+    for (n, a) in args.iter().enumerate() {
+        v |= bit_u32(a, "bor", n + 1)?;
+    }
+    one(Value::Int(v as i64))
+}
+
+fn b_bxor(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut v: u32 = 0;
+    for (n, a) in args.iter().enumerate() {
+        v ^= bit_u32(a, "bxor", n + 1)?;
+    }
+    one(Value::Int(v as i64))
+}
+
+fn b_bnot(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Int(!bits(&args, 0, "bnot")? as i64 & 0xFFFF_FFFF))
+}
+
+fn b_lshift(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "lshift")?;
+    let d = arg_int(&args, 1, "lshift")?;
+    let r = if d >= 32 || d <= -32 { 0 } else if d >= 0 { x << d } else { x >> (-d) };
+    one(Value::Int(r as i64))
+}
+
+fn b_rshift(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "rshift")?;
+    let d = arg_int(&args, 1, "rshift")?;
+    let r = if d >= 32 || d <= -32 { 0 } else if d >= 0 { x >> d } else { x << (-d) };
+    one(Value::Int(r as i64))
+}
+
+fn b_arshift(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "arshift")? as i32;
+    let d = arg_int(&args, 1, "arshift")?;
+    let r = if d <= -32 {
+        0
+    } else if d < 0 {
+        ((x as u32) << (-d) as u32) as i32
+    } else if d >= 32 {
+        if x < 0 { -1 } else { 0 }
+    } else {
+        x >> d
+    };
+    one(Value::Int(r as u32 as i64))
+}
+
+fn b_lrotate(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "lrotate")?;
+    let d = arg_int(&args, 1, "lrotate")?;
+    one(Value::Int(x.rotate_left(d.rem_euclid(32) as u32) as i64))
+}
+
+fn b_rrotate(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "rrotate")?;
+    let d = arg_int(&args, 1, "rrotate")?;
+    one(Value::Int(x.rotate_right(d.rem_euclid(32) as u32) as i64))
+}
+
+fn b_extract(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "extract")?;
+    let field = arg_int(&args, 1, "extract")?;
+    let width = opt_int(&args, 2, "extract", 1)?;
+    if field < 0 || width <= 0 || field + width > 32 {
+        return Err(lua_err("trying to access non-existent bits"));
+    }
+    let mask = if width >= 32 { 0xFFFF_FFFF } else { (1u32 << width) - 1 };
+    one(Value::Int(((x >> field) & mask) as i64))
+}
+
+fn b_replace(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "replace")?;
+    let v = bits(&args, 1, "replace")?;
+    let field = arg_int(&args, 2, "replace")?;
+    let width = opt_int(&args, 3, "replace", 1)?;
+    if field < 0 || width <= 0 || field + width > 32 {
+        return Err(lua_err("trying to access non-existent bits"));
+    }
+    let mask = if width >= 32 { 0xFFFF_FFFF } else { ((1u32 << width) - 1) << field };
+    one(Value::Int(((x & !mask) | ((v << field) & mask)) as i64))
+}
+
+fn b_btest(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut v: u32 = 0xFFFF_FFFF;
+    for (n, a) in args.iter().enumerate() {
+        v &= bit_u32(a, "btest", n + 1)?;
+    }
+    one(Value::Bool(v != 0))
+}
+
+fn b_countlz(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "countlz")?;
+    one(Value::Int(if x == 0 { 32 } else { x.leading_zeros() as i64 }))
+}
+
+fn b_countrz(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = bits(&args, 0, "countrz")?;
+    one(Value::Int(if x == 0 { 32 } else { x.trailing_zeros() as i64 }))
+}
+
+fn b_byteswap(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::Int(bits(&args, 0, "byteswap")?.swap_bytes() as i64))
+}
+
+// ---------------------------------------------------------------------------
+// debug
+// ---------------------------------------------------------------------------
+
+fn d_traceback(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let message = match args.first() {
+        Some(v) if !v.is_nil() => i.tostring_value(v)?,
+        _ => String::new(),
+    };
+    let frames = i.traceback();
+    let mut out = message;
+    if !frames.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("stack traceback:");
+        for f in frames {
+            out.push_str("\n\t");
+            out.push_str(&f);
+        }
+    }
+    one(Value::string(out))
+}
+
+fn d_getinfo(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let first = arg(&args, 0);
+    let mut t = Table::new();
+    match &first {
+        Value::Function(f) => {
+            let func = i.module.function(f.func);
+            let line = i.line_of(func.span.start);
+            t.set_str("what", Value::from_str("Lua"));
+            t.set_str("source", Value::string(format!("@script:{}", f.id)));
+            t.set_str("short_src", Value::string(format!("script:{}", f.id)));
+            t.set_str("linedefined", Value::Int(line as i64));
+            t.set_str("lastlinedefined", Value::Int(line as i64));
+            t.set_str("currentline", Value::Int(-1));
+            t.set_str("nparams", Value::Int(func.params.len() as i64));
+            t.set_str("isvararg", Value::Bool(func.vararg));
+            t.set_str("nups", Value::Int(func.upvalues.len() as i64));
+            t.set_str("name", func.name.clone().map(Value::string).unwrap_or(Value::Nil));
+            t.set_str("func", first.clone());
+        }
+        Value::Native(n) => {
+            t.set_str("what", Value::from_str("C"));
+            t.set_str("source", Value::from_str("=[C]"));
+            t.set_str("short_src", Value::from_str("[C]"));
+            t.set_str("currentline", Value::Int(-1));
+            t.set_str("linedefined", Value::Int(-1));
+            t.set_str("name", Value::string(n.name.to_string()));
+            t.set_str("func", first.clone());
+        }
+        Value::Builtin(b) => {
+            t.set_str("what", Value::from_str("C"));
+            t.set_str("source", Value::from_str("=[C]"));
+            t.set_str("short_src", Value::from_str("[C]"));
+            t.set_str("currentline", Value::Int(-1));
+            t.set_str("linedefined", Value::Int(-1));
+            t.set_str("name", Value::string(b.name.to_string()));
+            t.set_str("func", first.clone());
+        }
+        Value::Int(_) | Value::Num(_) => {
+            t.set_str("what", Value::from_str("Lua"));
+            t.set_str("source", Value::from_str("@script"));
+            t.set_str("short_src", Value::from_str("script"));
+            t.set_str("currentline", Value::Int(0));
+        }
+        _ => return one(Value::Nil),
+    }
+    one(Value::Table(Rc::new(RefCell::new(t))))
+}
+
+fn d_getregistry(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    one(Value::table())
+}
+
+fn d_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    i.note_unsupported("debug hook/upvalue manipulation");
+    one(Value::Nil)
+}
+

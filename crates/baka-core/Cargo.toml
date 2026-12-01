@@ -1,0 +1,20 @@
+[package]
+name = "baka-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Portable semantic deobfuscation engine for Lua and Luau"
+
+[dependencies]
+baka-parser = { path = "../baka-parser" }
+baka-ir = { path = "../baka-ir" }
+baka-analysis = { path = "../baka-analysis" }
+baka-transform = { path = "../baka-transform" }
+baka-codegen = { path = "../baka-codegen" }
+baka-runtime = { path = "../baka-runtime" }
+baka-verify = { path = "../baka-verify" }
+baka-diagnostics = { path = "../baka-diagnostics" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

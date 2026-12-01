@@ -1,0 +1,10 @@
+[package]
+name = "baka-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Universal structured intermediate representation for BAKA"
+
+[dependencies]
+baka-parser = { path = "../baka-parser" }
+serde = { workspace = true }

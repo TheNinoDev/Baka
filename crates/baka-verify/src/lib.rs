@@ -1,0 +1,672 @@
+//! Independent verification of generated source.
+//!
+//! Verification answers one narrow, honest question: *does the emitted source
+//! behave the same as the input on the paths we can execute?* It never claims a
+//! formal proof. Three independent checks are combined:
+//!
+//! 1. the emitted source must parse and lower again,
+//! 2. printing the re-lowered module must be a fixed point, and
+//! 3. the input and the re-parsed output must produce the same observable
+//!    results (returns, output, error class) under deterministic sandboxed
+//!    execution, across several vararg profiles when the chunk accepts them.
+//!
+//! The original is executed twice on every profile so nondeterminism in the
+//! program itself is detected instead of being blamed on the transformation.
+
+use baka_ir::{lower_chunk_as, Block, Expr, Module};
+use baka_parser::parse;
+use baka_runtime::{execute_module_with_inputs, RunInputs, RunStatus, Value};
+use serde::Serialize;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct VerifyConfig {
+    /// Run the input and output in sandboxes and compare observations.
+    pub differential: bool,
+    /// Step limit for a single sandbox run.
+    pub max_steps: u64,
+    /// Wall-clock limit for a single sandbox run.
+    pub max_case_ms: u64,
+    /// Maximum number of vararg input profiles to try.
+    pub max_profiles: usize,
+    /// Execute the original twice to detect nondeterminism.
+    pub check_determinism: bool,
+    /// Code generation settings used for the printer fixed-point check.
+    pub codegen: baka_codegen::CodegenConfig,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            differential: true,
+            max_steps: 5_000_000,
+            max_case_ms: 4_000,
+            max_profiles: 5,
+            check_determinism: true,
+            codegen: baka_codegen::CodegenConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyStatus {
+    /// Reparse, printer fixed point and every conclusive differential case
+    /// matched.
+    Verified,
+    /// The output could not be independently executed, or the printer does not
+    /// reproduce itself, so only partial evidence exists.
+    Unverified,
+    /// At least one conclusive case behaved differently.
+    Mismatch,
+    /// The emitted source could not be parsed or lowered.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseVerdict {
+    Match,
+    Mismatch,
+    Inconclusive,
+    Nondeterministic,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CaseOutcome {
+    pub status: String,
+    pub returns: Vec<String>,
+    pub output: Vec<String>,
+    pub error: Option<String>,
+    pub steps: u64,
+    /// Sandbox features the run needed to approximate (e.g. eager coroutines).
+    /// Two runs that rely on different simulations are not comparable evidence.
+    pub simulated: Vec<String>,
+    /// Library calls the sandbox does not implement, in sorted order.
+    pub unsupported: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DifferentialCase {
+    pub profile: String,
+    pub varargs: Vec<String>,
+    pub original: CaseOutcome,
+    pub transformed: CaseOutcome,
+    pub verdict: CaseVerdict,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VerifyFinding {
+    pub kind: String,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VerificationReport {
+    pub status: VerifyStatus,
+    pub method: String,
+    pub scope: String,
+    pub reparsed: bool,
+    pub relowered: bool,
+    pub printer_fixed_point: bool,
+    pub reparse_error: Option<String>,
+    pub relower_error: Option<String>,
+    pub roundtrip_note: Option<String>,
+    pub cases: Vec<DifferentialCase>,
+    pub matched_cases: usize,
+    pub mismatched_cases: usize,
+    pub inconclusive_cases: usize,
+    pub findings: Vec<VerifyFinding>,
+    pub elapsed_ms: f64,
+}
+
+pub fn verify(
+    original: &Module,
+    original_source: &str,
+    generated: &str,
+    config: &VerifyConfig,
+) -> VerificationReport {
+    let started = Instant::now();
+    let mut findings = Vec::new();
+    let mut report = VerificationReport {
+        status: VerifyStatus::Unverified,
+        method: "structural_reparse + sandboxed_differential_execution".into(),
+        scope: "Path-based evidence on deterministic inputs, not a formal proof.".into(),
+        reparsed: false,
+        relowered: false,
+        printer_fixed_point: false,
+        reparse_error: None,
+        relower_error: None,
+        roundtrip_note: None,
+        cases: Vec::new(),
+        matched_cases: 0,
+        mismatched_cases: 0,
+        inconclusive_cases: 0,
+        findings: Vec::new(),
+        elapsed_ms: 0.0,
+    };
+
+    let chunk = match parse(generated) {
+        Ok(c) => {
+            report.reparsed = true;
+            c
+        }
+        Err(e) => {
+            let message = format!("{} at line {} column {}", e.message, e.line, e.column);
+            report.reparse_error = Some(message.clone());
+            findings.push(VerifyFinding {
+                kind: "reparse".into(),
+                severity: "error".into(),
+                message,
+            });
+            report.status = VerifyStatus::Failed;
+            report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            report.findings = findings;
+            return report;
+        }
+    };
+
+    let second = match lower_chunk_as(&chunk, output_language(original, config)) {
+        Ok(m) => {
+            report.relowered = true;
+            m
+        }
+        Err(e) => {
+            let message = e.message.clone();
+            report.relower_error = Some(message.clone());
+            findings.push(VerifyFinding {
+                kind: "relower".into(),
+                severity: "error".into(),
+                message,
+            });
+            report.status = VerifyStatus::Failed;
+            report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            report.findings = findings;
+            return report;
+        }
+    };
+
+    let roundtrip = baka_codegen::generate(&second, &config.codegen).code;
+    report.printer_fixed_point = normalize(&roundtrip) == normalize(generated);
+    if !report.printer_fixed_point {
+        let diff = first_difference(&roundtrip, generated);
+        report.roundtrip_note = Some(diff.clone());
+        findings.push(VerifyFinding {
+            kind: "printer_fixed_point".into(),
+            severity: "warning".into(),
+            message: format!("Generated source is not reproduced by a parse/lower/print round trip: {diff}"),
+        });
+    }
+
+    if config.differential {
+        let profiles = profiles(original);
+        for (index, varargs) in profiles.into_iter().enumerate() {
+            if index >= config.max_profiles.max(1) {
+                break;
+            }
+            let case = run_case(
+                original,
+                original_source,
+                &second,
+                generated,
+                index,
+                varargs,
+                config,
+            );
+            match case.verdict {
+                CaseVerdict::Match => report.matched_cases += 1,
+                CaseVerdict::Mismatch => report.mismatched_cases += 1,
+                CaseVerdict::Inconclusive | CaseVerdict::Nondeterministic => {
+                    report.inconclusive_cases += 1
+                }
+            }
+            report.cases.push(case);
+        }
+    }
+
+    if report.mismatched_cases > 0 {
+        report.status = VerifyStatus::Mismatch;
+        findings.push(VerifyFinding {
+            kind: "differential_mismatch".into(),
+            severity: "error".into(),
+            message: "The generated program observably differs from the input on at least one executed path.".into(),
+        });
+    } else if report.matched_cases > 0 && report.printer_fixed_point {
+        report.status = VerifyStatus::Verified;
+    } else {
+        report.status = VerifyStatus::Unverified;
+        if report.matched_cases == 0 {
+            findings.push(VerifyFinding {
+                kind: "no_conclusive_path".into(),
+                severity: "warning".into(),
+                message: "No input profile produced a conclusive observable comparison.".into(),
+            });
+        }
+    }
+    report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    report.findings = findings;
+    report
+}
+
+/// The dialect the emitted text was produced in, derived the same way
+/// `baka_codegen::generate` derives it from `CodegenConfig::dialect`.
+///
+/// Verification must lower the reprinted text under this intended dialect
+/// instead of re-detecting it from the text. Detection works from pragmas and
+/// Luau-only syntax, but the printer drops `--!strict` and type annotations and
+/// if-expressions are not a detection marker, so generated Luau would be
+/// lowered as plain Lua. That silently changes number and typing semantics and
+/// turns correct output into a false mismatch.
+fn output_language(original: &Module, config: &VerifyConfig) -> baka_parser::Language {
+    match config.codegen.dialect {
+        baka_codegen::Dialect::MatchInput => {
+            if original.language == baka_parser::Language::Luau {
+                baka_parser::Language::Luau
+            } else {
+                baka_parser::Language::Lua
+            }
+        }
+        baka_codegen::Dialect::Lua => baka_parser::Language::Lua,
+        baka_codegen::Dialect::Luau => baka_parser::Language::Luau,
+    }
+}
+
+fn run_case(
+    original: &Module,
+    original_source: &str,
+    transformed: &Module,
+    generated: &str,
+    index: usize,
+    varargs: Vec<Value>,
+    config: &VerifyConfig,
+) -> DifferentialCase {
+    let inputs = RunInputs { varargs: varargs.clone(), globals: Vec::new() };
+    let first = run_sandbox(original, original_source, &inputs, config);
+    let mut original_outcome = summarize(&first);
+    let mut verdict = CaseVerdict::Match;
+    let mut detail = None;
+
+    if config.check_determinism {
+        let again = run_sandbox(original, original_source, &inputs, config);
+        if outcome_key(&original_outcome) != outcome_key(&summarize(&again)) {
+            verdict = CaseVerdict::Nondeterministic;
+            detail = Some("The input program does not behave deterministically on this profile.".into());
+        }
+    }
+
+    let transformed_run = run_sandbox(transformed, generated, &inputs, config);
+    let transformed_outcome = summarize(&transformed_run);
+
+    if verdict == CaseVerdict::Match {
+        let a = outcome_key(&original_outcome);
+        let b = outcome_key(&transformed_outcome);
+        if inconclusive(&original_outcome) || inconclusive(&transformed_outcome) {
+            verdict = CaseVerdict::Inconclusive;
+            detail = Some(format!(
+                "Execution did not reach a comparable result (original: {}, transformed: {}).",
+                original_outcome.status, transformed_outcome.status
+            ));
+        } else if a != b {
+            verdict = CaseVerdict::Mismatch;
+            detail = Some(first_outcome_difference(&original_outcome, &transformed_outcome));
+        } else if let Some(simulation) = simulation_difference(&original_outcome, &transformed_outcome) {
+            // The observable values agree, but one side needed a different
+            // approximation of the runtime. That is not proof of equivalence,
+            // so the case stays inconclusive instead of becoming a match.
+            verdict = CaseVerdict::Inconclusive;
+            detail = Some(simulation);
+        }
+    }
+
+    // Keep the summary readable for large payloads.
+    cap_outcome(&mut original_outcome);
+    DifferentialCase {
+        profile: if index == 0 { "default".into() } else { format!("varargs-{index}") },
+        varargs: varargs.iter().map(value_text).collect(),
+        original: original_outcome,
+        transformed: transformed_outcome,
+        verdict,
+        detail,
+    }
+}
+
+fn run_sandbox(module: &Module, source: &str, inputs: &RunInputs, config: &VerifyConfig) -> baka_runtime::ExecResult {
+    let deadline = Instant::now() + Duration::from_millis(config.max_case_ms.max(1));
+    let runtime = baka_runtime::RuntimeConfig {
+        max_steps: config.max_steps,
+        deadline: Some(deadline),
+        ..Default::default()
+    };
+    execute_module_with_inputs(module, source, &runtime, inputs)
+}
+
+fn summarize(r: &baka_runtime::ExecResult) -> CaseOutcome {
+    CaseOutcome {
+        status: match r.status {
+            RunStatus::Completed => "completed",
+            RunStatus::Error => "error",
+            RunStatus::Unsupported => "unsupported",
+            RunStatus::BudgetExceeded => "budget",
+            RunStatus::Timeout => "timeout",
+            RunStatus::Cancelled => "cancelled",
+        }
+        .into(),
+        returns: r.returns.iter().map(value_text).collect(),
+        output: r.output.clone(),
+        error: r.error.as_ref().map(|e| format!("{:?}: {}", e.kind, normalize_error(&e.message))),
+        steps: r.steps,
+        simulated: r.simulated.iter().cloned().collect(),
+        unsupported: r.unsupported.iter().cloned().collect(),
+    }
+}
+
+fn inconclusive(o: &CaseOutcome) -> bool {
+    matches!(o.status.as_str(), "unsupported" | "budget" | "timeout" | "cancelled")
+}
+
+fn outcome_key(o: &CaseOutcome) -> String {
+    format!("{}|{:?}|{:?}|{:?}", o.status, o.returns, o.output, o.error)
+}
+
+fn simulation_difference(a: &CaseOutcome, b: &CaseOutcome) -> Option<String> {
+    if a.simulated == b.simulated && a.unsupported == b.unsupported {
+        return None;
+    }
+    Some(format!(
+        "The runs relied on different sandbox approximations (original: {} simulated, {} unsupported; output: {} simulated, {} unsupported).",
+        a.simulated.len(),
+        a.unsupported.len(),
+        b.simulated.len(),
+        b.unsupported.len()
+    ))
+}
+
+fn first_outcome_difference(a: &CaseOutcome, b: &CaseOutcome) -> String {
+    if a.status != b.status {
+        return format!("status differs: {} vs {}", a.status, b.status);
+    }
+    if a.returns != b.returns {
+        return format!("returns differ: {:?} vs {:?}", a.returns, b.returns);
+    }
+    if a.output != b.output {
+        return "printed output differs".into();
+    }
+    if a.error != b.error {
+        return "error differs".into();
+    }
+    "unclassified difference".into()
+}
+
+fn cap_outcome(o: &mut CaseOutcome) {
+    for s in o.returns.iter_mut().chain(o.output.iter_mut()) {
+        if s.len() > 4096 {
+            let tail = format!("... ({} bytes)", s.len());
+            s.truncate(4096);
+            s.push_str(&tail);
+        }
+    }
+}
+
+fn value_text(v: &Value) -> String {
+    render_value(v, 0, &mut Vec::new())
+}
+
+/// Render a value so two runs can be compared by content, not identity.
+///
+/// Tables used to print as the bare word `table`, which hid every content
+/// change: a prefix that replayed `{1,2,3}` with a missing element still
+/// "matched". The renderer walks the array and hash parts, includes the length
+/// border, and refuses to compare a table whose keys carry identity (a table,
+/// function or userdata key cannot be equal across two runs).
+fn render_value(v: &Value, depth: u32, seen: &mut Vec<usize>) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Bool(b) => format!("bool:{b}"),
+        Value::Int(i) => format!("int:{i}"),
+        Value::Num(n) => format!("num:{:016x}", n.to_bits()),
+        Value::Str(s) => format!("str:{}", string_text(s)),
+        Value::Table(t) => render_table(t, depth, seen),
+        Value::Function(_) | Value::Native(_) | Value::Builtin(_) => "function".into(),
+        Value::UserData(u) => format!("userdata:{}", u.type_name()),
+        Value::Buffer(_) => "buffer".into(),
+        Value::Thread(_) => "thread".into(),
+    }
+}
+
+fn string_text(bytes: &[u8]) -> String {
+    let shown = String::from_utf8_lossy(bytes);
+    if shown.len() == bytes.len() && !shown.contains(char::REPLACEMENT_CHARACTER) {
+        if shown.len() <= 2048 {
+            return format!("{shown:?}");
+        }
+        return format!("{}... ({} bytes)", &shown[..2048], shown.len());
+    }
+    let head: Vec<String> = bytes.iter().take(256).map(|b| format!("{b:02x}")).collect();
+    if bytes.len() > 256 {
+        format!("x{}({} bytes)", head.join(""), bytes.len())
+    } else {
+        format!("x{}", head.join(""))
+    }
+}
+
+fn render_table(table: &baka_runtime::TableRef, depth: u32, seen: &mut Vec<usize>) -> String {
+    let pointer = std::rc::Rc::as_ptr(table) as usize;
+    if seen.contains(&pointer) {
+        return "table:<cycle>".into();
+    }
+    if depth >= 4 {
+        return "table:<deep>".into();
+    }
+    let table = table.borrow();
+    // Identity keys cannot be compared across runs; keep the old coarse form
+    // instead of reporting a guaranteed false mismatch.
+    if table.hash.keys().any(|k| matches!(k, baka_runtime::LuaKey::Ref(_, _))) {
+        return "table".into();
+    }
+    seen.push(pointer);
+    let length = table.length();
+    let mut parts: Vec<String> = Vec::new();
+    for (index, item) in table.array.iter().enumerate().take(64) {
+        parts.push(format!("{}:{}", index + 1, render_value(item, depth + 1, seen)));
+    }
+    for (key, value) in table.hash.iter().take(64) {
+        if value.is_nil() {
+            continue;
+        }
+        parts.push(format!(
+            "{}:{}",
+            render_value(&key.to_value(), depth + 1, seen),
+            render_value(value, depth + 1, seen)
+        ));
+    }
+    if table.array.len() > 64 || table.hash.len() > 64 {
+        parts.push("...".into());
+    }
+    seen.pop();
+    format!(
+        "table#{length}{}{}{{{}}}",
+        if table.metatable.is_some() { "mt" } else { "" },
+        if table.readonly { "ro" } else { "" },
+        parts.join(",")
+    )
+}
+
+fn normalize_error(message: &str) -> String {
+    // Source positions legitimately change; never compare them.
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(pos) = rest.find(" at line ") {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let tail = &rest[" at line ".len()..];
+        let end = tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for line in s.lines() {
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+fn first_difference(a: &str, b: &str) -> String {
+    let al: Vec<&str> = a.lines().collect();
+    let bl: Vec<&str> = b.lines().collect();
+    for i in 0..al.len().max(bl.len()) {
+        let x = al.get(i).copied().unwrap_or("");
+        let y = bl.get(i).copied().unwrap_or("");
+        if x != y {
+            return format!("line {}: reprint {:?} vs emitted {:?}", i + 1, x, y);
+        }
+    }
+    "unknown difference".into()
+}
+
+/// Deterministic input profiles. The default run is always first. Additional
+/// profiles are only meaningful when the chunk accepts varargs.
+fn profiles(module: &Module) -> Vec<Vec<Value>> {
+    let mut out = vec![Vec::new()];
+    let main = &module.functions[module.main as usize];
+    if main.vararg {
+        out.push(vec![Value::from_str("ba")]);
+        out.push(vec![Value::Int(1)]);
+        out.push(vec![Value::from_str("payload"), Value::Int(2)]);
+        out.push(vec![Value::Bool(true), Value::Nil]);
+        out.push(vec![Value::Num(1.5), Value::from_str("x")]);
+    }
+    out
+}
+
+/// Compact count of statements and expressions, used by callers that want a
+/// quick structural summary without running the program.
+pub fn structural_counts(module: &Module) -> (u64, u64) {
+    fn count_expr(e: &Expr, out: &mut (u64, u64)) {
+        out.1 += 1;
+        match e {
+            Expr::Call { func, args } => {
+                count_expr(func, out);
+                for a in args {
+                    count_expr(a, out);
+                }
+            }
+            Expr::MethodCall { obj, args, .. } => {
+                count_expr(obj, out);
+                for a in args {
+                    count_expr(a, out);
+                }
+            }
+            Expr::Index(a, b) => {
+                count_expr(a, out);
+                count_expr(b, out);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                count_expr(lhs, out);
+                count_expr(rhs, out);
+            }
+            Expr::Unary { operand, .. } => count_expr(operand, out),
+            Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => count_expr(inner, out),
+            Expr::Table(entries) => {
+                for entry in entries {
+                    match entry {
+                        baka_ir::TableEntry::Value(x) => count_expr(x, out),
+                        baka_ir::TableEntry::Named { value, .. } => count_expr(value, out),
+                        baka_ir::TableEntry::Indexed { key, value } => {
+                            count_expr(key, out);
+                            count_expr(value, out);
+                        }
+                    }
+                }
+            }
+            Expr::IfExpr { cond, then_body, else_body } => {
+                count_expr(cond, out);
+                count_expr(then_body, out);
+                count_expr(else_body, out);
+            }
+            Expr::Interp(parts) => {
+                for part in parts {
+                    if let baka_ir::InterpPartIr::Expr(x) = part {
+                        count_expr(x, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn count_block(b: &Block, out: &mut (u64, u64)) {
+        for st in &b.stmts {
+            out.0 += 1;
+            match &st.kind {
+                baka_ir::StmtKind::Local { values, .. } => {
+                    for e in values {
+                        count_expr(e, out);
+                    }
+                }
+                baka_ir::StmtKind::Assign { targets, values } => {
+                    for e in values {
+                        count_expr(e, out);
+                    }
+                    for t in targets {
+                        if let baka_ir::Place::Index { obj, key } = t {
+                            count_expr(obj, out);
+                            count_expr(key, out);
+                        }
+                    }
+                }
+                baka_ir::StmtKind::Expr(e) => count_expr(e, out),
+                baka_ir::StmtKind::Do(b) => count_block(b, out),
+                baka_ir::StmtKind::If { branches, else_block } => {
+                    for (c, b) in branches {
+                        count_expr(c, out);
+                        count_block(b, out);
+                    }
+                    if let Some(b) = else_block {
+                        count_block(b, out);
+                    }
+                }
+                baka_ir::StmtKind::While { cond, body } => {
+                    count_expr(cond, out);
+                    count_block(body, out);
+                }
+                baka_ir::StmtKind::Repeat { body, cond } => {
+                    count_block(body, out);
+                    count_expr(cond, out);
+                }
+                baka_ir::StmtKind::NumericFor { start, limit, step, body, .. } => {
+                    count_expr(start, out);
+                    count_expr(limit, out);
+                    if let Some(s) = step {
+                        count_expr(s, out);
+                    }
+                    count_block(body, out);
+                }
+                baka_ir::StmtKind::GenericFor { exprs, body, .. } => {
+                    for e in exprs {
+                        count_expr(e, out);
+                    }
+                    count_block(body, out);
+                }
+                baka_ir::StmtKind::Return { values } => {
+                    for e in values {
+                        count_expr(e, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = (0, 0);
+    for f in &module.functions {
+        count_block(&f.body, &mut out);
+    }
+    out
+}

@@ -1,0 +1,788 @@
+//! Structural simplification: constant branches, empty blocks, redundant
+//! truncation and provably safe algebraic identities.
+//!
+//! Every rewrite preserves evaluation order. Identities such as x + 0 are
+//! only applied when x is already a numeric literal, because in Lua they also
+//! perform a type conversion that removing them would drop.
+//!
+//! Two structural rewrites need an explicit proof:
+//!
+//! * a `repeat` whose `until` test is always true is only turned into a plain
+//!   block when its body cannot break, continue, jump or return, so a
+//!   `break` never ends up outside a loop;
+//! * an empty `if cond then end` without an else is only removed when `cond`
+//!   cannot run code: a literal or a plain variable read (through transparent
+//!   truncation/type-assert nodes). Indexing may invoke `__index`, and calls,
+//!   method calls, arithmetic on variables and table construction are kept.
+//!
+//! These checks are intentionally syntactic and conservative. A condition
+//! they reject stays in the output even when a deeper analysis could have
+//! proven it pure.
+
+use crate::const_eval;
+use crate::library::LibraryKnowledge;
+use baka_ir::*;
+use baka_parser::{BinOp, Span, UnOp};
+
+#[derive(Default)]
+pub struct SimplifyStats {
+    pub branches: u64,
+    pub statements: u64,
+    pub expressions: u64,
+    /// Number of block visits. Each block is visited exactly once per pass
+    /// after the duplicate-recursion fix; a value far above the statement and
+    /// block count means the traversal is repeating work.
+    pub visits: u64,
+    /// Library facts for this module. The default is deliberately
+    /// conservative: no library call is folded without an explicit analysis.
+    pub libs: LibraryKnowledge,
+}
+
+pub fn run(module: &mut Module) -> SimplifyStats {
+    let mut stats = SimplifyStats::default();
+    stats.libs = LibraryKnowledge::analyze(module);
+    for f in 0..module.functions.len() {
+        let mut body = module.functions[f].body.clone();
+        simplify_block(&mut body, &mut stats);
+        recover_goto_loops(&mut body, &mut stats);
+        strip_gotos(&mut body, &mut stats);
+        module.functions[f].body = body;
+    }
+    stats
+}
+
+/// Recover a loop written as a label plus backward gotos:
+///
+/// ~~~lua
+/// ::again::
+/// if state == 1 then ... state = 2 goto again
+/// elseif state == 2 then ... state = 0 end
+/// if state ~= 0 then goto again end
+/// ~~~
+///
+/// The block after the label becomes a `while true` loop, a tail
+/// `if cond then goto again end` becomes `if not cond then break end`,
+/// and a trailing `goto again` at the end of a dispatch branch falls into the
+/// next iteration (the loop end), which is the same control transfer. The
+/// rewrite only fires when every reference to the label is one of those three
+/// shapes and no break would change which loop it targets.
+fn recover_goto_loops(block: &mut Block, stats: &mut SimplifyStats) {
+    for st in &mut block.stmts {
+        recurse_into_blocks(st, &mut |b| recover_goto_loops(b, stats));
+    }
+    let mut i = 0;
+    while i < block.stmts.len() {
+        let is_label = matches!(block.stmts[i].kind, StmtKind::Label(_));
+        if is_label {
+            if let Some((stmt, consumed)) = try_goto_loop(&block.stmts, i) {
+                block.stmts.splice(i..i + consumed, std::iter::once(stmt));
+                stats.branches += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn try_goto_loop(stmts: &[Statement], label_index: usize) -> Option<(Statement, usize)> {
+    let StmtKind::Label(name) = &stmts[label_index].kind else {
+        return None;
+    };
+    let span = stmts[label_index].span;
+    // A jump from before the label would target the loop entry. Wrapping the
+    // region would leave that jump dangling, so such a shape is left alone.
+    if stmts[..label_index]
+        .iter()
+        .any(|s| stmt_contains_goto(s, name))
+    {
+        return None;
+    }
+    // A loop written with gotos has one tail control statement at block level:
+    // either `goto name` or `if cond then goto name end`. Later candidates are
+    // post-loop code and cannot target the label; the last candidate is the
+    // real back edge, so an earlier conditional restart remains inside the
+    // body and is checked below.
+    let mut tail: Option<(usize, Option<Expr>)> = None;
+    for (index, st) in stmts.iter().enumerate().skip(label_index + 1) {
+        match &st.kind {
+            StmtKind::Goto(target) if target == name => {
+                tail = Some((index, None));
+            }
+            StmtKind::If { branches, else_block } if else_block.is_none() && branches.len() == 1 => {
+                let (cond, branch) = &branches[0];
+                if branch.stmts.len() == 1 {
+                    if matches!(&branch.stmts[0].kind, StmtKind::Goto(target) if target == name) {
+                        tail = Some((index, Some(cond.clone())));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (tail_index, tail_cond) = tail?;
+    if tail_index == label_index + 1 {
+        return None;
+    }
+    // Nothing after the loop may jump back to the label: the label is removed
+    // by this rewrite.
+    if stmts[tail_index + 1..]
+        .iter()
+        .any(|s| stmt_contains_goto(s, name))
+    {
+        return None;
+    }
+    let mut body: Vec<Statement> = stmts[label_index + 1..tail_index].to_vec();
+    // A trailing goto inside the final dispatch if restarts the loop; ending
+    // the loop body does exactly that only when the tail test has already been
+    // folded into a guard, which the rewrite below guarantees.
+    if let Some(StmtKind::If { branches, else_block }) = body.last_mut().map(|s| &mut s.kind) {
+        for (_, branch) in branches.iter_mut() {
+            if matches!(branch.stmts.last().map(|s| &s.kind), Some(StmtKind::Goto(target)) if target == name)
+            {
+                branch.stmts.pop();
+            }
+        }
+        if let Some(block) = else_block {
+            if matches!(block.stmts.last().map(|s| &s.kind), Some(StmtKind::Goto(target)) if target == name)
+            {
+                block.stmts.pop();
+            }
+        }
+    }
+    // Any other reference would need the label to survive.
+    let body_block = Block::new(body.clone());
+    if stmt_contains_goto(&Statement::new(StmtKind::Do(body_block.clone()), span), name) {
+        return None;
+    }
+    // A break or continue in the region would bind to the new loop instead of
+    // the surrounding one.
+    if body_block_has_loop_control(&body_block) {
+        return None;
+    }
+    if let Some(cond) = tail_cond {
+        body.push(Statement::new(
+            StmtKind::If {
+                branches: vec![
+                    (
+                        negate_condition(cond),
+                        Block::new(vec![Statement::new(StmtKind::Break, span)]),
+                    ),
+                ],
+                else_block: None,
+            },
+            span,
+        ));
+    }
+    let stmt = Statement::new(
+        StmtKind::While {
+            cond: Expr::Const(Literal::Bool(true)),
+            body: Block::new(body),
+        },
+        span,
+    );
+    Some((stmt, tail_index - label_index + 1))
+}
+fn negate_condition(cond: Expr) -> Expr {
+    if let Expr::Binary { op, lhs, rhs } = cond {
+        let inverted = match op {
+            BinOp::Eq => Some(BinOp::Ne),
+            BinOp::Ne => Some(BinOp::Eq),
+            BinOp::Lt => Some(BinOp::Ge),
+            BinOp::Le => Some(BinOp::Gt),
+            BinOp::Gt => Some(BinOp::Le),
+            BinOp::Ge => Some(BinOp::Lt),
+            _ => None,
+        };
+        if let Some(op) = inverted {
+            return Expr::Binary { op, lhs, rhs };
+        }
+        return Expr::Unary {
+            op: UnOp::Not,
+            operand: Box::new(Expr::Binary { op, lhs, rhs }),
+        };
+    }
+    Expr::Unary {
+        op: UnOp::Not,
+        operand: Box::new(cond),
+    }
+}
+
+fn body_block_has_loop_control(block: &Block) -> bool {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Break | StmtKind::Continue => return true,
+            StmtKind::Do(b) => {
+                if body_block_has_loop_control(b) {
+                    return true;
+                }
+            }
+            StmtKind::If { branches, else_block } => {
+                for (_, b) in branches {
+                    if body_block_has_loop_control(b) {
+                        return true;
+                    }
+                }
+                if let Some(b) = else_block {
+                    if body_block_has_loop_control(b) {
+                        return true;
+                    }
+                }
+            }
+            // A break inside a nested loop belongs to that loop.
+            StmtKind::While { .. }
+            | StmtKind::Repeat { .. }
+            | StmtKind::NumericFor { .. }
+            | StmtKind::GenericFor { .. } => {}
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmt_contains_goto(st: &Statement, name: &str) -> bool {
+    if let StmtKind::Goto(target) = &st.kind {
+        if target == name {
+            return true;
+        }
+    }
+    let mut found = false;
+    recurse_into_blocks_ref(st, &mut |b| {
+        if b.stmts.iter().any(|s| stmt_contains_goto(s, name)) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Remove jumps whose destination is the next statement and labels that no
+/// remaining goto can reach.
+///
+/// A `goto L` immediately followed (up to other labels) by `::L::` transfers
+/// control to exactly where execution would continue anyway. Dropping it is a
+/// pure no-op. Labels are no-ops too, so a label whose name no goto mentions is
+/// unreachable by construction and can go as well.
+///
+/// The pass only reasons about names within one function body: a goto in a
+/// nested closure cannot target a label outside it, and closures are separate
+/// functions in the MIR.
+fn strip_gotos(body: &mut Block, stats: &mut SimplifyStats) {
+    loop {
+        let mut changed = false;
+        strip_jump_pass(body, &mut changed);
+        if !changed {
+            break;
+        }
+    }
+    let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    collect_goto_names(body, &mut used);
+    strip_label_pass(body, &used, stats);
+}
+
+/// One recursive sweep that drops every goto which lands on the following
+/// statement.
+fn strip_jump_pass(block: &mut Block, changed: &mut bool) {
+    let mut stmts: Vec<Statement> = block.stmts.drain(..).collect();
+    let mut i = 0;
+    while i < stmts.len() {
+        let target = match &stmts[i].kind {
+            StmtKind::Goto(name) => Some(name.clone()),
+            _ => None,
+        };
+        let mut redundant = false;
+        if let Some(name) = target {
+            for next in &stmts[i + 1..] {
+                match &next.kind {
+                    StmtKind::Label(label) => {
+                        if *label == name {
+                            redundant = true;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if redundant {
+            stmts.remove(i);
+            *changed = true;
+            continue;
+        }
+        i += 1;
+    }
+    for st in &mut stmts {
+        recurse_into_blocks(st, &mut |b| strip_jump_pass(b, changed));
+    }
+    block.stmts = stmts;
+}
+
+fn collect_goto_names(block: &Block, used: &mut std::collections::BTreeSet<String>) {
+    for st in &block.stmts {
+        if let StmtKind::Goto(name) = &st.kind {
+            used.insert(name.clone());
+        }
+        recurse_into_blocks_ref(st, &mut |b| collect_goto_names(b, used));
+    }
+}
+
+fn strip_label_pass(
+    block: &mut Block,
+    used: &std::collections::BTreeSet<String>,
+    stats: &mut SimplifyStats,
+) {
+    let mut out: Vec<Statement> = Vec::with_capacity(block.stmts.len());
+    for mut st in block.stmts.drain(..) {
+        if let StmtKind::Label(name) = &st.kind {
+            if !used.contains(name) {
+                stats.statements += 1;
+                continue;
+            }
+        }
+        recurse_into_blocks(&mut st, &mut |b| strip_label_pass(b, used, stats));
+        out.push(st);
+    }
+    block.stmts = out;
+}
+
+fn recurse_into_blocks(st: &mut Statement, f: &mut dyn FnMut(&mut Block)) -> bool {
+    match &mut st.kind {
+        StmtKind::Do(b) => f(b),
+        StmtKind::If { branches, else_block } => {
+            for (_, b) in branches.iter_mut() {
+                f(b);
+            }
+            if let Some(b) = else_block {
+                f(b);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => f(body),
+        StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => f(body),
+        _ => return false,
+    }
+    true
+}
+
+fn recurse_into_blocks_ref(st: &Statement, f: &mut dyn FnMut(&Block)) {
+    match &st.kind {
+        StmtKind::Do(b) => f(b),
+        StmtKind::If { branches, else_block } => {
+            for (_, b) in branches {
+                f(b);
+            }
+            if let Some(b) = else_block {
+                f(b);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => f(body),
+        StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => f(body),
+        _ => {}
+    }
+}
+
+/// True when no execution can reach the end of the block: its last statement
+/// always transfers control (return, break, continue, goto, or a construct all
+/// of whose paths transfer it). Used to drop a `do` wrapper that came from a
+/// folded branch, because no local declared in it can be observed afterwards.
+fn block_exits(block: &Block) -> bool {
+    block.stmts.last().map(stmt_exits).unwrap_or(false)
+}
+
+/// True when a label or goto appears anywhere in the block.
+///
+/// Lua labels are visible in their own block and nested blocks, and an inner
+/// label may shadow an outer one with the same name. Moving statements out of a
+/// `do` block would make its labels visible to a goto that previously resolved
+/// to a different label, so a block carrying either is never spliced.
+fn block_has_jump_name(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_jump_name)
+}
+
+fn stmt_has_jump_name(st: &Statement) -> bool {
+    match &st.kind {
+        StmtKind::Goto(_) | StmtKind::Label(_) => true,
+        StmtKind::Do(inner) => block_has_jump_name(inner),
+        StmtKind::If { branches, else_block } => {
+            branches.iter().any(|(_, b)| block_has_jump_name(b))
+                || else_block.as_ref().map(block_has_jump_name).unwrap_or(false)
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::Repeat { body, .. }
+        | StmtKind::NumericFor { body, .. }
+        | StmtKind::GenericFor { body, .. } => block_has_jump_name(body),
+        _ => false,
+    }
+}
+
+fn stmt_exits(st: &Statement) -> bool {
+    match &st.kind {
+        StmtKind::Return { .. }
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto(_) => true,
+        StmtKind::Do(inner) => block_exits(inner),
+        StmtKind::If { branches, else_block } => {
+            !branches.is_empty()
+                && branches.iter().all(|(_, b)| block_exits(b))
+                && else_block.as_ref().map(block_exits).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+pub fn simplify_block(b: &mut Block, stats: &mut SimplifyStats) {
+    stats.visits += 1;
+    let mut out: Vec<Statement> = Vec::with_capacity(b.stmts.len());
+    for mut st in b.stmts.drain(..) {
+        simplify_stmt(&mut st, stats);
+        // A fully folded if is lowered to the block that always runs.
+        let mut folded_if: Option<Block> = None;
+        if let StmtKind::If { branches, else_block } = &mut st.kind {
+            if branches.is_empty() {
+                folded_if = Some(else_block.take().unwrap_or_default());
+            }
+        }
+        if let Some(inner) = folded_if {
+            st.kind = StmtKind::Do(inner);
+        }
+        // simplify_stmt has already simplified the body of a Do statement and
+        // of an if that folded into one. Simplifying it again here would double
+        // the work at every nesting level, which is exponential in the depth of
+        // a chain of `do` or `if true then` statements.
+        if let StmtKind::Do(inner) = st.kind {
+            if inner.stmts.is_empty() {
+                stats.statements += 1;
+                continue;
+            }
+            // A block that never falls through cannot leak a local binding to
+            // the enclosing scope, so its wrapper is removable. This is what
+            // turns a folded `if true then ... end` into its body instead of
+            // an ever deeper tower of `do` blocks.
+            if block_exits(&inner) && !block_has_jump_name(&inner) {
+                stats.statements += 1;
+                out.extend(inner.stmts);
+                continue;
+            }
+            st.kind = StmtKind::Do(inner);
+            out.push(st);
+        } else {
+            out.push(st);
+        }
+    }
+    b.stmts = out;
+}
+
+fn simplify_stmt(st: &mut Statement, stats: &mut SimplifyStats) {
+    match &mut st.kind {
+        StmtKind::Local { values, .. } => {
+            for e in values.iter_mut() {
+                simplify_expr(e, stats);
+            }
+        }
+        StmtKind::Assign { targets, values } => {
+            for e in values.iter_mut() {
+                simplify_expr(e, stats);
+            }
+            for t in targets.iter_mut() {
+                if let Place::Index { obj, key } = t {
+                    simplify_expr(obj, stats);
+                    simplify_expr(key, stats);
+                }
+            }
+        }
+        StmtKind::Expr(e) => simplify_expr(e, stats),
+        StmtKind::Do(inner) => simplify_block(inner, stats),
+        StmtKind::If { branches, else_block } => simplify_if(branches, else_block, st.span, stats),
+        StmtKind::While { cond, body } => {
+            simplify_expr(cond, stats);
+            simplify_block(body, stats);
+            if let Some(lit) = cond.as_literal() {
+                if !lit.truthy() {
+                    stats.branches += 1;
+                    st.kind = StmtKind::Do(Block::default());
+                    return;
+                }
+            }
+        }
+        StmtKind::Repeat { body, cond } => {
+            simplify_block(body, stats);
+            simplify_expr(cond, stats);
+            if let Some(lit) = cond.as_literal() {
+                if lit.truthy() {
+                    // The body runs exactly once, but only when it cannot
+                    // transfer control out of the loop: a `break` would become
+                    // a `break` outside any loop, which is invalid Lua.
+                    if block_has_escaping_control(body) {
+                        return;
+                    }
+                    stats.branches += 1;
+                    st.kind = StmtKind::Do(std::mem::take(body));
+                    return;
+                }
+            }
+        }
+        StmtKind::NumericFor { start, limit, step, body, .. } => {
+            simplify_expr(start, stats);
+            simplify_expr(limit, stats);
+            if let Some(s) = step {
+                simplify_expr(s, stats);
+            }
+            simplify_block(body, stats);
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            for e in exprs.iter_mut() {
+                simplify_expr(e, stats);
+            }
+            simplify_block(body, stats);
+        }
+        StmtKind::Return { values } => {
+            for e in values.iter_mut() {
+                simplify_expr(e, stats);
+            }
+        }
+        StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => {}
+    }
+}
+
+/// Whether evaluating this condition can run user code or raise an error.
+///
+/// Only literals and plain variable reads qualify. Globals are excluded
+/// because `_ENV` may carry an `__index` metamethod, indexing may invoke
+/// `__index`, and every call or method call is observable. Truncation and
+/// type assertions are transparent.
+fn condition_is_side_effect_free(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Var(_) | Expr::Closure(_) => true,
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            condition_is_side_effect_free(inner)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the body of a repeat loop contains a transfer that would stop
+/// binding to that loop once the body becomes a plain block.
+///
+/// A `break` or `continue` inside a nested loop binds to that nested loop and
+/// is therefore harmless; a `goto` or `return` anywhere in the body still
+/// leaves the enclosing function, so it is treated as escaping. The check is
+/// deliberately conservative about gotos: a jump that stays inside the body
+/// would also be safe, but proving its target is not needed here.
+fn block_has_escaping_control(block: &Block) -> bool {
+    block_has_escaping_control_inner(block, false)
+}
+
+fn block_has_escaping_control_inner(block: &Block, inside_loop: bool) -> bool {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Return { .. } | StmtKind::Goto(_) => return true,
+            StmtKind::Break | StmtKind::Continue => {
+                if !inside_loop {
+                    return true;
+                }
+            }
+            StmtKind::Do(inner) => {
+                if block_has_escaping_control_inner(inner, inside_loop) {
+                    return true;
+                }
+            }
+            StmtKind::If { branches, else_block } => {
+                for (_, inner) in branches {
+                    if block_has_escaping_control_inner(inner, inside_loop) {
+                        return true;
+                    }
+                }
+                if let Some(inner) = else_block {
+                    if block_has_escaping_control_inner(inner, inside_loop) {
+                        return true;
+                    }
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::NumericFor { body, .. }
+            | StmtKind::GenericFor { body, .. } => {
+                if block_has_escaping_control_inner(body, true) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn simplify_if(
+    branches: &mut Vec<(Expr, Block)>,
+    else_block: &mut Option<Block>,
+    span: Span,
+    stats: &mut SimplifyStats,
+) {
+    // Fold conditions, keeping the first provably true branch.
+    let mut kept: Vec<(Expr, Block)> = Vec::new();
+    let mut taken: Option<Block> = None;
+    for (mut cond, mut block) in branches.drain(..) {
+        simplify_expr(&mut cond, stats);
+        simplify_block(&mut block, stats);
+        match cond.as_literal() {
+            Some(lit) if !lit.truthy() => {
+                stats.branches += 1;
+            }
+            Some(_) => {
+                stats.branches += 1;
+                taken = Some(block);
+                break;
+            }
+            None => kept.push((cond, block)),
+        }
+    }
+    if taken.is_none() {
+        if let Some(mut b) = else_block.take() {
+            simplify_block(&mut b, stats);
+            *else_block = Some(b);
+        }
+    }
+    if let Some(block) = taken {
+        *branches = Vec::new();
+        *else_block = Some(block);
+        return;
+    }
+    *branches = kept;
+    if branches.is_empty() {
+        return;
+    }
+    // An empty then-branch becomes a negated condition around the else block.
+    if branches.len() == 1 && branches[0].1.stmts.is_empty() {
+        if let Some(b) = else_block.take() {
+            let (cond, _) = branches.pop().unwrap();
+            *branches = vec![(
+                Expr::Unary { op: UnOp::Not, operand: Box::new(cond) },
+                b,
+            )];
+            stats.branches += 1;
+        } else if condition_is_side_effect_free(&branches[0].0) {
+            *branches = Vec::new();
+            stats.branches += 1;
+        }
+    }
+    let _ = span;
+}
+
+pub fn simplify_expr(e: &mut Expr, stats: &mut SimplifyStats) {
+    match e {
+        Expr::Index(obj, key) => {
+            simplify_expr(obj, stats);
+            simplify_expr(key, stats);
+        }
+        Expr::Call { func, args } => {
+            simplify_expr(func, stats);
+            for a in args.iter_mut() {
+                simplify_expr(a, stats);
+            }
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            simplify_expr(obj, stats);
+            for a in args.iter_mut() {
+                simplify_expr(a, stats);
+            }
+        }
+        Expr::Table(entries) => {
+            for entry in entries.iter_mut() {
+                match entry {
+                    TableEntry::Value(v) => simplify_expr(v, stats),
+                    TableEntry::Named { value, .. } => simplify_expr(value, stats),
+                    TableEntry::Indexed { key, value } => {
+                        simplify_expr(key, stats);
+                        simplify_expr(value, stats);
+                    }
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            simplify_expr(lhs, stats);
+            simplify_expr(rhs, stats);
+        }
+        Expr::Unary { operand, .. } => simplify_expr(operand, stats),
+        Expr::Truncate(inner) => {
+            simplify_expr(inner, stats);
+            match inner.as_ref() {
+                Expr::Truncate(inner2) => {
+                    *e = Expr::Truncate(inner2.clone());
+                    stats.expressions += 1;
+                }
+                Expr::Const(lit) => {
+                    *e = Expr::Const(lit.clone());
+                    stats.expressions += 1;
+                }
+                _ => {}
+            }
+        }
+        Expr::TypeAssert(inner, _) => {
+            simplify_expr(inner, stats);
+            let inner = inner.clone();
+            *e = *inner;
+            stats.expressions += 1;
+        }
+        Expr::IfExpr { cond, then_body, else_body } => {
+            simplify_expr(cond, stats);
+            simplify_expr(then_body, stats);
+            simplify_expr(else_body, stats);
+        }
+        Expr::Interp(parts) => {
+            for p in parts.iter_mut() {
+                if let InterpPartIr::Expr(x) = p {
+                    simplify_expr(x, stats);
+                }
+            }
+        }
+        Expr::Const(_) | Expr::Var(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => return,
+    }
+    if let Some(lit) = const_eval::eval_with(e, &stats.libs) {
+        let same = e.as_literal().map(|l| l.key_bits() == lit.key_bits()).unwrap_or(false);
+        if !same {
+            *e = Expr::Const(lit);
+            stats.expressions += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested_ifs(depth: usize) -> Block {
+        let span = Span::new(0, 0);
+        let mut block = Block::new(vec![Statement {
+            kind: StmtKind::Return { values: Vec::new() },
+            span,
+        }]);
+        for _ in 0..depth {
+            block = Block::new(vec![Statement {
+                kind: StmtKind::If {
+                    branches: vec![(Expr::Const(Literal::Bool(true)), block)],
+                    else_block: None,
+                },
+                span,
+            }]);
+        }
+        block
+    }
+
+    #[test]
+    fn folded_nested_if_blocks_are_visited_once() {
+        // The pass used to simplify the body of a folded if again after
+        // simplify_stmt had already done it. That doubles the work at every
+        // level, so 24 nested \`if true then\` statements took seconds and a
+        // slightly longer chain effectively hung.
+        let depth = 64u64;
+        let mut block = nested_ifs(depth as usize);
+        let mut stats = SimplifyStats::default();
+        stats.libs = LibraryKnowledge::pristine_only();
+        simplify_block(&mut block, &mut stats);
+        assert_eq!(stats.branches, depth, "every branch should fold exactly once");
+        assert!(
+            stats.visits <= depth + 2,
+            "{} block visits for {depth} nested ifs",
+            stats.visits
+        );
+    }
+}

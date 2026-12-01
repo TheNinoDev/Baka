@@ -1,0 +1,23 @@
+[package]
+name = "baka-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless HTTP API for the BAKA engine"
+
+[dependencies]
+baka-core = { path = "../baka-core" }
+baka-codegen = { path = "../baka-codegen" }
+baka-verify = { path = "../baka-verify" }
+baka-diagnostics = { path = "../baka-diagnostics" }
+baka-fetch = { path = "../baka-fetch" }
+baka-ui = { path = "../baka-ui" }
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+futures-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }

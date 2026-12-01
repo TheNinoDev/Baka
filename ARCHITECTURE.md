@@ -1,0 +1,263 @@
+# ARCHITECTURE.md
+
+BAKA is a semantic recovery engine for Lua and Luau. This document describes how
+the pieces fit together and where the proof obligations live.
+
+## Design in one paragraph
+
+Parse the union of Lua 5.1-5.4 and Luau into an AST, lower it to a structured
+MIR with globally unique variables and functions, compute conservative facts,
+apply semantics-preserving rewrites to a fixpoint, print readable code and
+verify the printed code against the original by sandboxed differential
+execution. Nothing in the pipeline pattern-matches an obfuscator. Recovery comes
+from literal values, data flow and control-flow shape.
+
+## Crate graph
+
+```text
+baka-parser ──> baka-ir ──> baka-analysis ──> baka-transform ──> baka-codegen
+                    │                                │                  │
+                    ├──────────────> baka-runtime <─┴──> baka-verify <──┘
+                    │                                   │
+baka-diagnostics <──┴───────────────────────────────────┴──> baka-core
+                                                                 │
+                                                        baka-api ─┴─ baka-cli
+                                                            │
+                                                        baka-ui (assets)
+```
+
+## Parser
+
+- Hand-written lexer. Tokens carry byte spans. Long brackets, Lua 5.1 short
+  escapes, Luau interpolated strings and numeric forms (hex, floats, binary integer literals)
+  are handled at this layer.
+- Recursive-descent parser for the union grammar: type annotations, generics,
+  compound assignment, `continue`, if-expressions, type assertions (`::`),
+  goto/labels, varargs, method declarations, table constructors.
+- `::` is ambiguous between a Luau type assertion and a Lua label. The parser
+  looks ahead for the label shape `::name::` at statement boundaries before
+  treating it as an assertion.
+- Nesting depth is bounded; excessively deep input is rejected with a located
+  error instead of overflowing the stack.
+- Dialect detection is heuristic and only affects the default output dialect.
+  Strong evidence (pragmas, Luau-only syntax) outweighs weak evidence (Roblox
+  API usage); plain Lua with `local function` is not mistaken for Luau.
+
+## MIR
+
+The MIR is structured, not SSA-flattened. It preserves loops, branches and block
+structure while making names, evaluation order and returns explicit.
+
+- Every local, parameter and upvalue has a unique `VarId`; every function has a
+  unique `FuncId`. Shadowing is resolved away.
+- Globals stay `Expr::Global` so their dynamic lookup semantics are preserved.
+- `Place` distinguishes variable assignment from index assignment.
+- Expression lists model Lua's multiple-return adjustment explicitly.
+- Closures are `Expr::Closure(FuncId)`; the function table owns the bodies.
+- Source spans are kept on statements and expressions for diagnostics.
+
+## Analysis
+
+`baka-analysis` computes:
+
+- per-variable definition and read counts, captured/captured-write flags;
+- the closure bound to each variable (`closure_of_var`);
+- per-function call sites and a call graph;
+- program metrics (statements, expressions, branches, loops, cyclomatic
+  complexity, literal inventory, an obfuscation score);
+- findings: suspicious literal entropy, decoder-shaped functions, dispatcher
+  shapes, dynamic loading and similar behavioural signals;
+- a behavioral capability inventory: resolved API paths for process, network,
+  filesystem, dynamic code, environment, Roblox and anti-analysis capabilities,
+  literal URLs and webhook endpoints, and a deterministic 0-100 breadth score
+  (capability breadth, never a verdict of intent).
+
+Facts are conservative; every transform re-checks the exact property it needs
+instead of trusting a global summary.
+
+## Transform passes
+
+All passes live in `baka-transform` and are applied in a fixpoint loop. Each
+returns a change count; the loop stops when a full round changes nothing, or at
+the configured round budget.
+
+| Pass | Precondition | Effect |
+| --- | --- | --- |
+| `constprop` | single definition, no capture, no intervening write, branch refinement | substitutes known literals |
+| `simplify` | operands are literals / algebraic identity | folds arithmetic, comparison, concat, bitwise, boolean short-circuit |
+| `tableflow` | table has one literal constructor, no escape, only literal-key writes with foldable keys/values, branch states agree | substitutes literal-key reads, `#t` and `table.concat` |
+| `evalcalls` | captures are literals or pristine library aliases, no nested closures, no global writes, no banned calls, literal/table arguments, no reachable library mutation; a pure standard-library call has literal, fully literal-table or pure-callback arguments | executes the named closure or IIFE through `baka_runtime::call_module_function`, or a whitelisted library member through `call_library_function`/`call_library_function_with_callbacks`, and inlines the primitive values (the first value when truncated, every value in a trailing list position) |
+| `inline` | single-return closure, never used as a value, each parameter used at most once, no closure inside | substitutes the call |
+| `closed_prefix` | the main chunk is not fully closed and its longest leading statement sequence passes the prefix purity check: no global or library write, only known deterministic globals and foldable library calls, literal `load` sources, no `setmetatable`/`getmetatable`/`rawset`, no uncertified direct table iteration (`pairs`, `next` or Luau generalized iteration may fold only under the order-independence proof; `ipairs` and `string.gmatch` are order-defined), array mutators only on a fresh local table, no type alias, no vararg, goto/labels only when the jump stays inside the prefix, and every closure body validates recursively | executes that prefix alone with a synthetic return of the locals the suffix can read, then replaces it by literal `print` calls for captured output and one `local` declaration holding the serialised values (primitives, literal tables with unique identity, or library paths); refuses if the rewrite would not change anything |
+| `unflatten` | literal dispatcher over an int/string/boolean/nil or table cell, or a backward-goto loop, or a handler table of single-use closures; all reads are dispatch conditions, finite transition set, no escaping control flow | traces the state order and emits straight-line code, promoting a trailing exit test to a guard and resolving redundant nested state guards |
+| `unroll` | numeric `for` with integer literal bounds, `for ... in ipairs` over a frozen literal array, `while` with a literal-initialised counter and literal comparison bound, `repeat/until` with a post-body counter test, or a uniquely labelled backward-goto loop whose trailing back edge tests the same kind of counter; one increment anywhere in the body (or a leading exit guard in a `while true` body); trip count <= 16 (<= 128 when the body writes no global and only calls proven pure library members), no other counter write, no escaping break/continue/goto, no captured loop or body local | emits one copy per iteration with the loop variable substituted (an ipairs copy binds its value literal in a fresh scope); a while, repeat or goto copy also carries the increment so the final counter value is preserved |
+| `dce` | unreachable after return/goto/break, unused pure binding, pure expression statement, dead literal table, unreachable closure body | removes the statement, table and stores, or closure body and capture list |
+| `whole_program` | main chunk is closed: no unknown globals, main-chunk varargs, unknown loads, uncertified direct table iteration, library or global writes or impure calls; a certified reduction may use `pairs`, `next` or generalized iteration; every literal loaded source parses and is recursively pure | executes the chunk once with the stable-string certificate and replaces the body with its returned literal values, including literal tables, and one literal `print` per captured output line |
+
+The unflatten pass accepts a dedicated `break` branch, a default `else
+break` branch, a single dispatch branch with a terminating default, and a
+dispatcher nested in `do ... end`. The state is an integer, string, boolean or nil
+local, or a fresh local literal table with one fixed cell. A table cell is read
+through a per-iteration snapshot local, tested directly in the conditions, or
+used as the loop's exit test (`while t[1] ~= 0` / `until t[1] == 0`). Reads
+are counted against the snapshot (when present), the condition tests and the
+recognised updates, so any other observation of the table rejects the trace.
+
+A next state may be a literal, an arithmetic step on the same state, a copy of
+another cell whose value is still its proven literal initialiser, a lookup in a
+fresh literal transition map (`state = next[state]`), or a shared update kept
+after the branch chain instead of repeated in every branch. A dispatch table of
+closures is linearised when every handler is a fresh closure stored only in that
+table and called only by the dispatcher, so no closure identity escapes.
+A closure supplied as an argument to a pure library call (for example a
+`string.gsub` replacement function) can be materialised as a runtime callback
+when it passes the decoder purity proof; its literal captures are installed in a
+fresh root frame. A
+backward goto whose only edges leave the body or return to its label becomes a
+`while true` loop with a `break`, and a while-true dispatcher whose exit test
+trails the branch chain is treated as a guarded loop. A transition map is
+refused when it is captured, mutated, or read anywhere except the consumed
+updates; a missing key is `nil`, which ends a truthiness loop. The pass inherits provably-initialised state into do/if blocks but not
+into loop bodies, where the initialisation may be stale on the next iteration.
+
+A dispatcher rewrite removes the handler table but leaves the handler closures
+in the module as dead entries. Dead-code elimination prunes their bodies and
+capture lists after each structural round; constant propagation ignores captures
+of functions that no reachable `Expr::Closure` can create. This matters because
+the linearised copy of a handler body would otherwise stay pinned by a capture
+list that no longer corresponds to a creation site.
+
+Whole-program evaluation runs once after the structural fixpoint. It re-proves
+purity on the final MIR, executes the closed main chunk in the sandbox and
+replaces the body with the literal returned values, including reconstructed
+tables, and one literal `print` per captured output line. Output that looks like
+an address or a runtime diagnostics marker, replay that would be larger than the
+program's own expression count, results containing functions or threads, errors,
+budget exhaustion and any simulated or unsupported call are refused, and the
+structural output is kept. Because Lua and Luau leave table iteration order
+unspecified, an uncertified direct iteration refuses the fold; a loop that
+reduces a confined literal table into one integer accumulator is sanctioned
+under the `Int` certificate, for `pairs`, `next` and Luau generalized iteration
+alike. `tostring` and `string.format` are admitted only with the stable-string
+certificate: any object rendering aborts the run, so address text cannot enter a
+replayed value even indirectly.
+
+## Code generation
+
+- A precedence table drives parenthesisation; the printer never relies on
+  accidental association.
+- Output modes: `faithful` (minimal normalisation), `clean` (readable default),
+  `aggressive` (compact) and `analysis` (annotated for review).
+- Dialects: Lua or Luau. Choosing plain Lua rejects Luau-only constructs instead
+  of printing invalid code. `MatchInput` resolves to the detected dialect.
+- Local names are sanitised against reserved words and collisions.
+- `continue` is emitted as a goto to a label at the end of the loop body.
+- Luau if-expressions are emitted as immediately invoked closures in Lua mode.
+
+## Verification
+
+`baka-verify` proves what can be proven cheaply and reports the rest honestly:
+
+1. Reparse the generated source. A parse failure is a hard failure.
+2. Lower it again and print it to a fixed point. A difference means the printer
+   is not stable for this program, which is reported.
+3. Execute original and output in fresh sandboxes under a fixed set of
+   deterministic vararg profiles.
+4. Compare status, returns, captured output and normalized error messages.
+5. Execute the original twice to detect nondeterminism.
+
+Verdicts: `Verified`, `Unverified` (no decisive evidence either way),
+`Mismatch` (a concrete behavioural difference) and `Failed` (output is broken).
+The report labels the method and scope explicitly: path-based evidence, not a
+formal equivalence proof.
+
+If verification returns `Mismatch` or `Failed` and `fallback_on_mismatch` is on,
+`baka-core` returns a faithful reprint of the input, sets `fallback_used` and
+`ok = false`. A broken rewrite is never presented as success.
+
+## Testing
+
+`cargo test --workspace` runs the per-crate unit and integration suites,
+including the 268-case transform pipeline, the randomized obfuscation families
+and the engine-level differential suite. The runtime also carries an optional
+Lua oracle: `crates/baka-runtime/tests/lua_oracle.rs` runs every snippet in
+`tests/data/lua_conformance.lua.txt` under a real Lua 5.4 executable and under
+the sandbox and requires identical stdout. It is skipped and passes when no Lua
+binary is available; `BAKA_LUA` points it at a specific interpreter. Library
+error wording is not part of the contract, so the corpus compares outcomes and
+values rather than message text.
+
+## Runtime
+
+- Executes MIR directly: each function is compiled to a pc-indexed operation list
+  with a reference-counted local cell per slot.
+- Closures capture the defining frame, so upvalues are shared as in Lua.
+- Limits: steps, wall-clock budget, output lines, table/string sizes and a task
+  queue budget. Exceeding one yields `BudgetExceeded` or `Timeout`.
+- Standard library covers base, string (including patterns and pack/unpack),
+  table, math, os (deterministic subset), io (no host access), coroutine
+  (eager), utf8, bit32, the Luau buffer library and a limited debug library.
+- Buffers are a first-class `Value::Buffer(Rc<RefCell<Vec<u8>>>)` with
+  Luau-compatible zero-based offsets, bounds errors, truncating integer writes,
+  IEEE-754 floats and native byte order. Allocation is capped by the sandbox
+  string budget, and a buffer has reference identity rather than value identity.
+- Roblox: deterministic `Instance` world with stable identity, properties,
+  signals, tasks, vectors, CFrames, JSON, and honest empty results for
+  raycasts/terrain/geometry. Unknown members return nil with a simulation note.
+- Compile-time evaluation uses `call_module_function`, which invokes a lowered
+  function directly instead of printing and reparsing a call. A captured
+  pristine library alias is bound to the sandbox's own library table through
+  `Interp::global_path`; a reassigned alias, a non-library alias or a banned
+  member path such as `math.random` refuses the fold.
+- `load` and `loadstring` parse and lower UTF-8 text into a `LoadedChunk`. The
+  chunk owns its module and compiled operations, and every function value that
+  can reach the chunk keeps both alive, so no memory is leaked and a returned
+  function stays self-contained. The compiled operations borrow the module,
+  which the same record owns. A closure created inside a loaded chunk carries
+  an `Rc` to that chunk, so it remains executable after the call that created
+  it returns.
+- One interpreter owns the sandbox. Before calling a function from another
+  module, it switches module, source map, dialect, global environment and chunk
+  context, then restores them. A loaded chunk created with a table environment
+  resolves its globals against that table; a chunk created without one inherits
+  the caller's current environment, so nested loads do not silently escape it.
+  Callbacks passed between the root chunk and loaded code run against the
+  module that defined them, while the string library, RNG, identity counters
+  and the remaining step budget stay shared.
+- Luau generalized iteration uses raw next-key traversal for plain tables and
+  the `__iter` metamethod when present. Iteration order is never treated as
+  specified, so it cannot justify a compile-time fold.
+
+## Fetching
+
+`baka-fetch` is blocking and is always called from a worker thread. It validates
+the URL, resolves and rejects private, loopback, link-local, multicast, CGNAT,
+benchmark and reserved addresses, follows redirects manually with revalidation
+per hop, caps the body, requires UTF-8 (with a reported Latin-1 fallback) and
+rejects binary content.
+
+## API and workspace
+
+- `baka-api` exposes `/api/v1` endpoints and serves the embedded workspace from
+  the same binary. Heavy work runs on `spawn_blocking`.
+- Long jobs are plain worker threads in `jobs.rs`; progress events are retained,
+  so late subscribers and pollers see the same history.
+- `GET /api/v1/jobs/{id}/events` streams `progress` events and one terminal
+  `result` or `failed` event.
+- The UI is static HTML/CSS/JS compiled with `include_str!`. It never talks to a
+  third party; the only requests are to the local engine.
+
+## CLI
+
+Commands: `deobfuscate`, `analyze`, `verify`, `run`, `fetch`, `serve`, `ui`,
+`capabilities` and `bench`. Exit codes: 0 success (verified or explicitly
+unverified), 1 failure, 2 unverified from `verify`, 3 usage/input error.
+
+## Packaging
+
+`cargo build --release` produces a single `BAKA.exe` with the assets and the
+engine inside. The default release profile uses thin LTO, one codegen unit and
+stripped symbols. No runtime DLL, Node, Python or WebView installation is
+required. The binary is currently built and benchmarked on Windows; the source
+is platform-neutral and Linux/macOS builds are a packaging task, not an
+architectural one.

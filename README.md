@@ -1,0 +1,365 @@
+<div align="center">
+
+# BAKA
+
+**Universal semantic recovery for obfuscated Lua and Luau.**
+
+Parses. Proves. Rewrites. Prints. Verifies. — locally, deterministically, without AI.
+
+<p>
+  <a href="https://github.com/TheNinoDev/Baka/releases"><img src="https://img.shields.io/github/v/release/TheNinoDev/Baka?style=for-the-badge&label=release&color=2ea44f" alt="Latest release"></a>
+  <a href="https://github.com/TheNinoDev/Baka/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TheNinoDev/Baka/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/TheNinoDev/Baka?style=for-the-badge&label=license&color=blue" alt="MIT license"></a>
+  <a href="https://github.com/TheNinoDev/Baka"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.85+"></a>
+  <a href="https://github.com/TheNinoDev/Baka/releases"><img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
+  <a href="ENGINE_CAPABILITIES.md"><img src="https://img.shields.io/badge/AI-none-critical?style=for-the-badge" alt="No AI"></a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#capabilities">Capabilities</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="ENGINE_CAPABILITIES.md">Capability matrix</a> ·
+  <a href="ROADMAP.md">Roadmap</a>
+</p>
+
+</div>
+
+---
+
+BAKA reconstructs obfuscated Lua and Luau programs by proving facts about their
+data flow and control flow on a structured intermediate representation. It is
+not a signature scanner, not an unpacker for one obfuscator family, and not a
+wrapper around a language model. Every rewrite carries an explicit precondition,
+and every result is checked by running the original and the generated program
+side by side in a resource-limited sandbox.
+
+If BAKA cannot prove a rewrite, it keeps the input. If verification fails, it
+returns a faithful reprint and reports `ok = false`. There are no guessed
+outputs.
+
+## Why BAKA
+
+| Principle | What it means in practice |
+| --- | --- |
+| **No AI, no cloud** | Recovery is deterministic analysis. Nothing is uploaded, and no model decides what a script means. |
+| **No obfuscator signatures** | There are no string fingerprints, name heuristics or per-family rules. Recovery comes from syntax, data flow and literal values. |
+| **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
+| **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |
+| **Honest reporting** | `verified`, `unverified`, `rejected` and `error` are separate states. Only `verified` is success. |
+| **Single executable** | The CLI, HTTP API and workspace are embedded in one `BAKA.exe`; no Node, Python, JIT or WebView runtime. |
+
+## Demo
+
+<table>
+<tr><th>Input</th><th>Output</th></tr>
+<tr><td>
+
+```lua
+local payload = "\100\102\110\113"
+local function decode(s)
+  local out = {}
+  for i = 1, #s do
+    out[i] = string.char(s:byte(i) - 3)
+  end
+  return table.concat(out)
+end
+print(decode(payload))
+```
+
+</td><td>
+
+```lua
+print("ackn")
+```
+
+</td></tr>
+</table>
+
+```text
+verified lua | 197 -> 14 bytes | 4 changes | 47 ms
+```
+
+The decoder, the loop, the encoded payload and the call are all gone. The
+result was verified by executing both programs, not by pattern-matching the
+decoder or its strings.
+
+## Quick start
+
+### Prebuilt binary
+
+Download `BAKA-v0.2.0-win64.zip` from
+[Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and run:
+
+```powershell
+.\BAKA.exe deobfuscate .\script.lua
+```
+
+### Build from source
+
+Requires Rust 1.85 or newer.
+
+```powershell
+cargo build --release -p baka-cli
+.\target\release\BAKA.exe --version
+```
+
+The build produces one self-contained executable. No runtime dependencies are
+installed.
+
+## Front ends
+
+### CLI
+
+```text
+BAKA.exe [OPTIONS] [FILE] [COMMAND]
+
+Commands:
+  deobfuscate   Reconstruct a script
+  analyze       Report structure, findings and metrics without rewriting
+  verify        Compare an original script with generated output
+  run           Execute a script inside the sandbox
+  fetch         Download source text with size and SSRF protections
+  serve         Run the headless HTTP API
+  ui            Start the API and open the desktop workspace in a browser
+  capabilities  Print the capability matrix
+  bench         Run the built-in benchmark suite
+```
+
+Common examples:
+
+```powershell
+# Reconstruct to stdout
+BAKA.exe deobfuscate .\sample.lua
+
+# Full JSON report, including pass counts and verification evidence
+BAKA.exe deobfuscate .\sample.lua --json
+
+# Structure, metrics and behavioral risk findings
+BAKA.exe analyze .\sample.lua
+
+# Execute untrusted code inside the sandbox
+BAKA.exe run .\sample.lua --json
+
+# Fetch a remote source with SSRF protection, then reconstruct
+BAKA.exe deobfuscate --url https://example.com/script.lua
+```
+
+Exit codes and the report schema are documented in [API.md](API.md) and the
+CLI's `--help`.
+
+### Headless API
+
+```powershell
+BAKA.exe serve --no-open --bind 127.0.0.1:8787
+```
+
+```powershell
+curl -X POST http://127.0.0.1:8787/api/v1/deobfuscate `
+  -H "Content-Type: application/json" `
+  -d '{"source":"local a = 2 * 3 + 4; print(a)","filename":"sample.lua"}'
+```
+
+The server exposes `/health`, `/api/v1/capabilities`, `/deobfuscate`,
+`/analyze`, `/verify`, `/run`, `/fetch`, background jobs and server-sent
+progress events. Requests are bounded by fixed worker pools. See
+[API.md](API.md) for the full schema.
+
+### Desktop workspace
+
+```powershell
+BAKA.exe ui
+```
+
+`ui` starts the local API and opens the bundled monochrome workspace: live
+progress, diagnostics with jump-to-line, analysis tables, a verification view,
+the capability matrix, URL loading and local persistence. The workspace is
+embedded in the binary and served from `127.0.0.1`.
+
+## How it works
+
+```text
+                     ┌──────────────┐
+  source ──► parse ──►│ structured   │──► analyze ──► transform (fixpoint)
+                     │ MIR          │                     │
+                     └──────────────┘                     │
+                                                          ▼
+        verified output ◄── verify ◄── print (Lua/Luau) ◄──┘
+              │
+              └── on any doubt: faithful reprint, ok = false
+```
+
+1. **Parse** the union of Lua 5.1-5.4 and Luau into an AST.
+2. **Lower** to a structured MIR with globally unique variables and functions,
+   explicit evaluation order and resolved captures.
+3. **Analyze** definitions, reads, captures, the call graph, metrics and
+   behavioral findings.
+4. **Transform** to a fixpoint: constant propagation and folding, table
+   folding, decoder evaluation, inlining, loop unrolling, dispatcher recovery,
+   closed-prefix evaluation, whole-program evaluation and DCE.
+5. **Print** precedence-aware source in Lua or Luau.
+6. **Verify** by reparsing, re-lowering, checking the printer fixed point and
+   executing original and output under deterministic profiles.
+7. **Report** status, timings, diagnostics, pass counts and evidence.
+
+| Crate | Responsibility |
+| --- | --- |
+| `baka-parser` | Lua 5.1-5.4 + Luau lexer, parser, AST, dialect detection |
+| `baka-ir` | structured MIR and AST-to-MIR lowering |
+| `baka-analysis` | facts, call graph, metrics, findings, behavioral risk |
+| `baka-transform` | proof-gated rewrite passes |
+| `baka-codegen` | precedence-aware Lua/Luau printer |
+| `baka-verify` | reparse, fixed point, sandboxed differential execution |
+| `baka-runtime` | bounded MIR interpreter, standard library, Roblox simulation |
+| `baka-fetch` | hardened HTTP(S) fetching with SSRF and size limits |
+| `baka-diagnostics` | stable diagnostic codes and caret rendering |
+| `baka-core` | engine orchestration and report schema |
+| `baka-api` | axum router, job store, SSE, embedded workspace |
+| `baka-cli` | argument parsing, terminal output, benchmark suite |
+| `baka-ui` | workspace assets compiled into the binary |
+
+The dependency direction is acyclic:
+parser → ir → analysis → transform → codegen → verify → core → api/cli.
+
+## Verification
+
+A rewrite is not considered done when the code prints; it is done when the
+sandbox reproduces the original's observable behavior.
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | Structural checks passed and every differential profile matches. |
+| `unverified` | Output was produced, but verification was disabled or inconclusive. Not a success claim. |
+| `rejected` | Verification found a difference; the faithful reprint is returned instead. |
+| `error` | The input could not be processed. |
+
+Verification executes both programs with bounded steps, memory and output, no
+filesystem, no process and no network access. The original is run twice per
+profile to detect nondeterminism. A tabled result is accepted only when its
+contents, geometry and identity are exact; shared, cyclic, holed and
+metatable-bearing tables are refused.
+
+## Capabilities
+
+The authoritative matrix lives in
+[ENGINE_CAPABILITIES.md](ENGINE_CAPABILITIES.md) and is printed by
+`BAKA.exe capabilities`. It tracks 21 capabilities with explicit limits
+(7 supported, 13 partial, 1 unsupported) across parsing, MIR, analysis,
+transforms, runtime fidelity, verification, fetching and the front ends.
+
+Recovery highlights:
+
+- **Constants and branches** — flow-sensitive propagation, arithmetic,
+  comparison, concat, bitwise and boolean folding, branch refinement, DCE.
+- **Tables** — single-definition literal tables tracked through literal-key
+  stores, `t[#t + 1]` appends, `#t`, `table.concat` and table-valued results
+  rebuilt as constructors.
+- **Decoders** — pure closures and callbacks executed in the sandbox against
+  literal arguments, including `gsub` replacement maps and function callbacks.
+- **Whole-program evaluation** — closed, pure chunks folded to their returned
+  values and replayed output; order-independent table reductions certified by
+  the runtime integer type.
+- **Closed-prefix evaluation** — the longest deterministic prefix of an impure
+  chunk folds into literal locals and replayed output.
+- **Control flow** — literal dispatchers and state machines linearised,
+  numeric/while/repeat loops unrolled, backward-goto loops traced, single-use
+  helpers inlined.
+- **Dynamic code** — `load`/`loadstring` of literal text executed in the sandbox
+  with closures, globals and recursion preserved.
+- **VM interpretation** — a closed interpreter that decodes a byte string and
+  returns a primitive is executed and replaced by that primitive without an
+  opcode table.
+
+What BAKA does **not** claim:
+
+- VM bytecode is executed and folded, not lifted back to readable instructions.
+- Coroutines are eager; `yield` records a simulation note.
+- Roblox geometry (raycasts, terrain, physics) returns documented empty results.
+- Verification is path-based evidence on deterministic inputs, not a formal proof.
+
+## Benchmarks
+
+The binary ships a reproducible benchmark suite:
+
+```powershell
+.\BAKA.exe bench --runs 5
+.\BAKA.exe bench --runs 5 --json
+```
+
+Current release results on the reference machine (AMD Ryzen 5 5500, Windows 11):
+35,836 bytes processed in 69.30 ms, **0.52 MB/s per full pipeline pass**
+including verification. All seven workloads verified. Results, per-stage
+breakdowns and reproduction instructions are in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Testing
+
+```powershell
+cargo test --workspace
+```
+
+The suite contains 512 test functions across 13 crates, including:
+
+- pipeline tests for every transform, with positive and refusal cases;
+- a randomized obfuscation suite that generates dispatchers, loops, decoders
+  and payloads from random opcode maps;
+- a printer round-trip fuzzer and a 20,000-case stress run;
+- HTTP integration tests for the API, jobs and SSE;
+- an optional Lua 5.4 differential oracle (`crates/baka-runtime/tests/lua_oracle.rs`)
+  that runs a conformance corpus against a real `lua` binary when one is
+  available and skips honestly when it is not.
+
+## Security model
+
+Analyzed scripts are never executed on the host. The sandbox has bounded steps,
+stack depth, memory, string and output budgets, and no filesystem, process or
+network access. `require` returns an empty table with an unsupported note,
+`loadfile`/`dofile`/`setfenv` are refused, and network fetching is a separate
+hardened client with SSRF protection, per-hop redirect validation and a body
+cap. The API binds to loopback by default and runs engine work on fixed pools.
+
+Bugs in a deobfuscator are still bugs. Do not execute reconstructed output from
+an untrusted source outside a sandbox.
+
+## Repository layout
+
+```text
+crates/
+  baka-parser/      lexer, parser, AST, dialect detection
+  baka-ir/          MIR and lowering
+  baka-analysis/    facts, call graph, metrics, findings
+  baka-transform/   rewrite passes
+  baka-codegen/     Lua/Luau printer
+  baka-verify/      differential verification
+  baka-runtime/     sandboxed interpreter and libraries
+  baka-fetch/       hardened HTTP(S)
+  baka-diagnostics/ shared diagnostic type
+  baka-core/        engine and report
+  baka-api/         HTTP API and embedded workspace
+  baka-cli/         CLI and benchmarks
+  baka-ui/          workspace assets
+docs:
+  ARCHITECTURE.md   engine design and invariants
+  ENGINE_CAPABILITIES.md  authoritative capability matrix
+  ROADMAP.md        milestones, failure backlog and known limits
+  BENCHMARKS.md     reproducible performance history
+  API.md            HTTP API reference
+  CHANGELOG.md      release history
+  RELEASING.md      release checklist
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Before changing the engine, read
+[AGENTS.md](AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md). The hard rules
+are short: never execute untrusted code outside the sandbox, never fake a
+result, never add an obfuscator signature or a sample-specific fix, and keep
+the capability matrix current.
+
+Every pull request is expected to keep the workspace warning-free, keep
+`cargo test --workspace` green and include a refusal test for any new rewrite.
+
+## License
+
+MIT © 2026 TheNinoDev. See [LICENSE](LICENSE).

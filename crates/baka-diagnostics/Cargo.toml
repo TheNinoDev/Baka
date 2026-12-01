@@ -1,0 +1,13 @@
+[package]
+name = "baka-diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Structured, source-located diagnostics for BAKA"
+
+[dependencies]
+baka-parser = { path = "../baka-parser" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

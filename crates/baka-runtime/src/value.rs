@@ -1,0 +1,1298 @@
+use crate::error::{lua_err, LuaResult};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::{Rc, Weak};
+
+pub type Cell = Rc<RefCell<Value>>;
+pub type TableRef = Rc<RefCell<Table>>;
+/// Luau `buffer`: a fixed-size mutable byte array.
+pub type BufferRef = Rc<RefCell<Vec<u8>>>;
+
+#[derive(Clone)]
+pub enum Value {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Num(f64),
+    Str(Rc<[u8]>),
+    Table(TableRef),
+    Function(Rc<LuaFunction>),
+    Native(Rc<NativeFunction>),
+    Builtin(Rc<BuiltinFn>),
+    UserData(Rc<UserData>),
+    Buffer(BufferRef),
+    Thread(Rc<RefCell<Thread>>),
+}
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Nil => write!(f, "nil"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int(i) => write!(f, "{i}"),
+            Value::Num(n) => write!(f, "{n}"),
+            Value::Str(s) => write!(f, "{:?}", String::from_utf8_lossy(s)),
+            Value::Table(t) => write!(f, "table#{}", Rc::as_ptr(t) as *const u8 as usize),
+            Value::Function(g) => write!(f, "function#{}", g.id),
+            Value::Native(n) => write!(f, "native:{}", n.name),
+            Value::Builtin(b) => write!(f, "builtin:{}", b.name),
+            Value::UserData(u) => write!(f, "userdata:{}", u.type_name()),
+            Value::Buffer(b) => write!(f, "buffer#{}:{}b", Rc::as_ptr(b) as *const u8 as usize, b.borrow().len()),
+            Value::Thread(t) => write!(f, "thread#{}", Rc::as_ptr(t) as *const u8 as usize),
+        }
+    }
+}
+
+impl Value {
+    pub fn str(s: impl Into<Vec<u8>>) -> Value {
+        Value::Str(Rc::from(s.into().into_boxed_slice()))
+    }
+
+    pub fn from_str(s: &str) -> Value {
+        Value::Str(Rc::from(s.as_bytes().to_vec().into_boxed_slice()))
+    }
+
+    pub fn string(s: String) -> Value {
+        Value::Str(Rc::from(s.into_bytes().into_boxed_slice()))
+    }
+
+    pub fn table() -> Value {
+        Value::Table(Rc::new(RefCell::new(Table::new())))
+    }
+
+    pub fn buffer(bytes: Vec<u8>) -> Value {
+        Value::Buffer(Rc::new(RefCell::new(bytes)))
+    }
+
+    pub fn as_buffer(&self) -> Option<BufferRef> {
+        match self {
+            Value::Buffer(b) => Some(b.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn is_nil(&self) -> bool {
+        matches!(self, Value::Nil)
+    }
+
+    pub fn truthy(&self) -> bool {
+        !matches!(self, Value::Nil | Value::Bool(false))
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Nil => "nil",
+            Value::Bool(_) => "boolean",
+            Value::Int(_) | Value::Num(_) => "number",
+            Value::Str(_) => "string",
+            Value::Table(_) => "table",
+            Value::Function(_) | Value::Native(_) | Value::Builtin(_) => "function",
+            Value::UserData(_) => "userdata",
+            Value::Buffer(_) => "buffer",
+            Value::Thread(_) => "thread",
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<Rc<[u8]>> {
+        match self {
+            Value::Str(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn as_string_lossy(&self) -> Option<String> {
+        match self {
+            Value::Str(s) => Some(String::from_utf8_lossy(s).into_owned()),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(i) => Some(*i as f64),
+            Value::Num(n) => Some(*n),
+            Value::Str(s) => parse_number_bytes(s).map(|n| n.as_f64()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            // The upper bound is exclusive: f64 cannot represent i64::MAX, and
+            // 2^63 itself is out of range (Lua's lua_numbertointeger).
+            Value::Num(n) if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < i64::MAX as f64 => Some(*n as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_table(&self) -> Option<TableRef> {
+        match self {
+            Value::Table(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn as_function(&self) -> Option<Value> {
+        match self {
+            Value::Function(_) | Value::Native(_) | Value::Builtin(_) => Some(self.clone()),
+            _ => None,
+        }
+    }
+
+    /// Raw equality without metamethods.
+    pub fn raw_eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Nil, Value::Nil) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Int(a), Value::Num(b)) => baka_ir::num::int_eq_float(*a, *b),
+            (Value::Num(a), Value::Int(b)) => baka_ir::num::int_eq_float(*b, *a),
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Table(a), Value::Table(b)) => Rc::ptr_eq(a, b),
+            (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
+            (Value::Native(a), Value::Native(b)) => Rc::ptr_eq(a, b),
+            (Value::Builtin(a), Value::Builtin(b)) => Rc::ptr_eq(a, b),
+            (Value::UserData(a), Value::UserData(b)) => Rc::ptr_eq(a, b),
+            (Value::Buffer(a), Value::Buffer(b)) => Rc::ptr_eq(a, b),
+            (Value::Thread(a), Value::Thread(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Numeric value if this is a number (never coerces strings).
+    pub fn number(&self) -> Option<Number> {
+        match self {
+            Value::Int(i) => Some(Number::Int(*i)),
+            Value::Num(n) => Some(Number::Num(*n)),
+            _ => None,
+        }
+    }
+
+    /// Identity used for table keys and trace output.
+    pub fn identity(&self) -> usize {
+        match self {
+            Value::Table(t) => Rc::as_ptr(t) as *const u8 as usize,
+            Value::Function(f) => Rc::as_ptr(f) as *const u8 as usize,
+            Value::Native(f) => Rc::as_ptr(f) as *const u8 as usize,
+            Value::Builtin(f) => Rc::as_ptr(f) as *const u8 as usize,
+            Value::UserData(u) => Rc::as_ptr(u) as *const u8 as usize,
+            Value::Buffer(b) => Rc::as_ptr(b) as *const u8 as usize,
+            Value::Thread(t) => Rc::as_ptr(t) as *const u8 as usize,
+            Value::Str(s) => Rc::as_ptr(s) as *const u8 as usize,
+            Value::Bool(b) => usize::from(*b),
+            Value::Int(i) => *i as usize,
+            Value::Num(n) => n.to_bits() as usize,
+            Value::Nil => 0,
+        }
+    }
+}
+
+/// A text chunk compiled by load/loadstring.
+///
+/// Function values created inside the chunk carry an Rc to this record, so the
+/// lowered module and its compiled operations die with the last value that can
+/// reach them. No memory is leaked: the module is owned here instead of being
+/// stored in a static allocation.
+pub struct LoadedChunk {
+    /// Compiled operations borrow the module owned by the same record. This
+    /// field is declared before `module` so the references are dropped first.
+    pub(crate) ops: RefCell<HashMap<baka_ir::FuncId, Rc<Vec<crate::interp::Op<'static>>>>>,
+    pub(crate) module: Box<baka_ir::Module>,
+    pub(crate) source: Rc<String>,
+    pub(crate) map: baka_parser::SourceMap,
+    /// The environment table this chunk resolves globals against. Loaded
+    /// chunks inherit the caller's current environment unless `load` given an
+    /// explicit table.
+    pub(crate) env: TableRef,
+}
+
+impl LoadedChunk {
+    /// The module this chunk owns. The returned borrow cannot outlive the
+    /// `Rc<LoadedChunk>` that holds it.
+    pub(crate) fn module(&self) -> &baka_ir::Module {
+        &self.module
+    }
+
+    /// Number of lowered functions whose operations are cached in this chunk.
+    pub fn cached_op_count(&self) -> usize {
+        self.ops.borrow().len()
+    }
+}
+
+impl std::fmt::Debug for LoadedChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedChunk")
+            .field("source_len", &self.source.len())
+            .field("functions", &self.module.functions.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LuaFunction {
+    pub id: u64,
+    pub func: baka_ir::FuncId,
+    pub env: Rc<Frame>,
+    /// The variables this closure captured *at creation time*. Lua binds
+    /// upvalues per closure, so a later `declare` of the same VarId in a loop
+    /// must not retarget an existing closure; seeding the callee frame with
+    /// these cells preserves that identity while still sharing mutations.
+    pub captures: Vec<(u32, Cell)>,
+    pub name: Option<String>,
+    /// Set when this function was compiled from load/loadstring.
+    pub chunk: Option<Rc<LoadedChunk>>,
+}
+
+#[derive(Clone)]
+pub struct NativeFunction {
+    pub name: Rc<str>,
+    pub func: fn(&mut crate::interp::Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>,
+}
+
+impl std::fmt::Debug for NativeFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeFunction").field("name", &self.name).finish()
+    }
+}
+
+pub fn native(name: &str, func: fn(&mut crate::interp::Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>) -> Value {
+    Value::Native(Rc::new(NativeFunction { name: Rc::from(name), func }))
+}
+
+/// A native function carrying mutable state (iterators, gmatch, deferred
+/// tasks, event connections). State is per-instance; the function is a plain
+/// pointer so this stays cheap and cloneable.
+pub struct BuiltinFn {
+    pub name: Rc<str>,
+    pub state: RefCell<Vec<Value>>,
+    pub func: fn(&mut crate::interp::Interp<'_>, &mut Vec<Value>, Vec<Value>) -> LuaResult<Vec<Value>>,
+}
+
+impl std::fmt::Debug for BuiltinFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "builtin:{}", self.name)
+    }
+}
+
+pub fn builtin(
+    name: &str,
+    state: Vec<Value>,
+    func: fn(&mut crate::interp::Interp<'_>, &mut Vec<Value>, Vec<Value>) -> LuaResult<Vec<Value>>,
+) -> Value {
+    Value::Builtin(Rc::new(BuiltinFn { name: Rc::from(name), state: RefCell::new(state), func }))
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+/// A function activation record. Locals live in reference-counted cells so
+/// closures observe mutations, and every execution of a local declaration
+/// installs a fresh cell (Lua's per-iteration capture semantics).
+#[derive(Debug)]
+pub enum IterState {
+    Empty,
+    Num { value: i64, limit: i64, step: i64, first: bool },
+    NumF { value: f64, limit: f64, step: f64, first: bool },
+    Gen { func: Value, state: Value, control: Value },
+    /// Luau generalized iteration over a table: raw next-key traversal.
+    Table { table: TableRef, key: Value },
+}
+
+#[derive(Debug)]
+pub struct Frame {
+    pub slots: RefCell<BTreeMap<u32, Cell>>,
+    pub parent: Option<Rc<Frame>>,
+    pub varargs: Vec<Value>,
+    pub iters: RefCell<Vec<IterState>>,
+}
+
+impl Frame {
+    pub fn root() -> Rc<Frame> {
+        Self::root_with_args(Vec::new())
+    }
+
+    pub fn root_with_args(varargs: Vec<Value>) -> Rc<Frame> {
+        Rc::new(Frame {
+            slots: RefCell::new(BTreeMap::new()),
+            parent: None,
+            varargs,
+            iters: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn child(parent: Rc<Frame>, varargs: Vec<Value>) -> Rc<Frame> {
+        Rc::new(Frame {
+            slots: RefCell::new(BTreeMap::new()),
+            parent: Some(parent),
+            varargs,
+            iters: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn set_iter(&self, slot: usize, state: IterState) {
+        let mut iters = self.iters.borrow_mut();
+        if iters.len() <= slot {
+            iters.resize_with(slot + 1, || IterState::Empty);
+        }
+        iters[slot] = state;
+    }
+
+    pub fn declare(&self, id: u32, value: Value) -> Cell {
+        let cell = Rc::new(RefCell::new(value));
+        self.slots.borrow_mut().insert(id, cell.clone());
+        cell
+    }
+
+    pub fn find(&self, id: u32) -> Option<Cell> {
+        if let Some(c) = self.slots.borrow().get(&id) {
+            return Some(c.clone());
+        }
+        self.parent.as_ref().and_then(|p| p.find(id))
+    }
+
+    pub fn get(&self, id: u32) -> Value {
+        self.find(id).map(|c| c.borrow().clone()).unwrap_or(Value::Nil)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    pub array: Vec<Value>,
+    pub hash: BTreeMap<LuaKey, Value>,
+    pub metatable: Option<TableRef>,
+    pub readonly: bool,
+}
+
+impl Table {
+    pub fn new() -> Table {
+        Table { array: Vec::new(), hash: BTreeMap::new(), metatable: None, readonly: false }
+    }
+
+    pub fn len_hint(&self) -> usize {
+        self.array.len() + self.hash.len()
+    }
+
+    pub fn get(&self, key: &LuaKey) -> Value {
+        match key {
+            LuaKey::Int(i) if *i >= 1 => {
+                let idx = (*i - 1) as usize;
+                if idx < self.array.len() {
+                    return self.array[idx].clone();
+                }
+                self.hash.get(key).cloned().unwrap_or(Value::Nil)
+            }
+            _ => self.hash.get(key).cloned().unwrap_or(Value::Nil),
+        }
+    }
+
+    /// Raw set. Returns false when the table is readonly.
+    pub fn set(&mut self, key: LuaKey, value: Value) -> bool {
+        if self.readonly {
+            return false;
+        }
+        let nil = value.is_nil();
+        match key {
+            LuaKey::Int(i) if i >= 1 => {
+                let idx = (i - 1) as usize;
+                if idx < self.array.len() {
+                    self.array[idx] = value;
+                    if nil {
+                        self.compact();
+                    }
+                    return true;
+                }
+                if idx == self.array.len() && !nil {
+                    self.array.push(value);
+                    // Absorb any continuation stored in the hash part.
+                    let mut next = self.array.len() as i64 + 1;
+                    loop {
+                        let k = LuaKey::Int(next);
+                        match self.hash.remove(&k) {
+                            Some(v) if !v.is_nil() => {
+                                self.array.push(v);
+                                next += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    return true;
+                }
+                if !nil {
+                    self.hash.insert(key, value);
+                } else {
+                    self.hash.remove(&key);
+                }
+                true
+            }
+            _ => {
+                if nil {
+                    self.hash.remove(&key);
+                } else {
+                    self.hash.insert(key, value);
+                }
+                true
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        while matches!(self.array.last(), Some(v) if v.is_nil()) {
+            self.array.pop();
+        }
+    }
+
+    pub fn set_int(&mut self, i: i64, v: Value) {
+        let _ = self.set(LuaKey::Int(i), v);
+    }
+
+    pub fn get_str(&self, s: &str) -> Value {
+        self.hash.get(&LuaKey::Str(Rc::from(s.as_bytes().to_vec().into_boxed_slice()))).cloned().unwrap_or(Value::Nil)
+    }
+
+    pub fn set_str(&mut self, s: &str, v: Value) {
+        let _ = self.set(LuaKey::Str(Rc::from(s.as_bytes().to_vec().into_boxed_slice())), v);
+    }
+
+    pub fn insert(&mut self, t: &mut Table, _unused: ()) {
+        let _ = t;
+    }
+
+    /// Lua length operator: a border, computed over the array part and the
+    /// dense continuation in the hash part. When the array part ends in a nil
+    /// hole, the border is found by binary search, exactly like luaH_getn.
+    pub fn length(&self) -> i64 {
+        let size = self.array.len();
+        let mut n = size as i64;
+        if size > 0 && self.array[size - 1].is_nil() {
+            if size >= 2 && !self.array[size - 2].is_nil() {
+                return (size - 1) as i64;
+            }
+            let (mut lo, mut hi) = (0usize, size);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if self.array[mid - 1].is_nil() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return lo as i64;
+        }
+        while !self.hash.get(&LuaKey::Int(n + 1)).map(|v| v.is_nil()).unwrap_or(true) {
+            n += 1;
+        }
+        n
+    }
+
+    /// True when a positive integer key is missing between 1 and an existing
+    /// key. Such a table still has a border, but which border `#` returns is
+    /// deliberately unspecified by the manual.
+    pub fn has_holes(&self) -> bool {
+        if self.array.iter().any(|value| value.is_nil()) {
+            return true;
+        }
+        let dense = self.array.len() as i64;
+        self.hash
+            .keys()
+            .any(|key| matches!(key, LuaKey::Int(i) if *i >= 1 && *i > dense))
+    }
+
+    /// Deterministic iteration order: dense array then sorted hash keys.
+    pub fn next_key(&self, prev: &Value) -> LuaResult<Option<(Value, Value)>> {
+        if prev.is_nil() {
+            for (i, v) in self.array.iter().enumerate() {
+                if !v.is_nil() {
+                    return Ok(Some((Value::Int(i as i64 + 1), v.clone())));
+                }
+            }
+            return Ok(self.hash.iter().next().map(|(k, v)| (k.to_value(), v.clone())));
+        }
+        if let Some(i) = prev.as_i64() {
+            if i >= 1 {
+                let mut idx = i as usize;
+                while idx < self.array.len() {
+                    if !self.array[idx].is_nil() {
+                        return Ok(Some((Value::Int(idx as i64 + 1), self.array[idx].clone())));
+                    }
+                    idx += 1;
+                }
+                if (i as usize) <= self.array.len() {
+                    return Ok(self.hash.iter().next().map(|(k, v)| (k.to_value(), v.clone())));
+                }
+            }
+        }
+        let key = match LuaKey::from_value(prev) {
+            Some(k) => k,
+            None => return Err(lua_err("invalid key to 'next'")),
+        };
+        if !self.hash.contains_key(&key) {
+            return Err(lua_err("invalid key to 'next'"));
+        }
+        Ok(self
+            .hash
+            .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
+            .next()
+            .map(|(k, v)| (k.to_value(), v.clone())))
+    }
+    pub fn entries(&self) -> Vec<(Value, Value)> {
+        let mut out = Vec::with_capacity(self.len_hint());
+        for (i, v) in self.array.iter().enumerate() {
+            if !v.is_nil() {
+                out.push((Value::Int(i as i64 + 1), v.clone()));
+            }
+        }
+        for (k, v) in &self.hash {
+            if !v.is_nil() {
+                out.push((k.to_value(), v.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn get_metamethod(&self, name: &str) -> Option<Value> {
+        let mt = self.metatable.as_ref()?;
+        let v = mt.borrow().get_str(name);
+        if v.is_nil() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub enum LuaKey {
+    Bool(bool),
+    Int(i64),
+    Num(u64),
+    Str(Rc<[u8]>),
+    Ref(u8, usize),
+}
+
+impl LuaKey {
+    pub fn from_value(v: &Value) -> Option<LuaKey> {
+        match v {
+            Value::Nil => None,
+            Value::Bool(b) => Some(LuaKey::Bool(*b)),
+            Value::Int(i) => Some(LuaKey::Int(*i)),
+            Value::Num(n) => {
+                if n.is_nan() {
+                    None
+                } else if let Some(i) = baka_ir::num::float_to_int(*n) {
+                    Some(LuaKey::Int(i))
+                } else {
+                    Some(LuaKey::Num(n.to_bits()))
+                }
+            }
+            Value::Str(s) => Some(LuaKey::Str(s.clone())),
+            Value::Table(t) => Some(LuaKey::Ref(1, Rc::as_ptr(t) as *const u8 as usize)),
+            Value::Function(f) => Some(LuaKey::Ref(2, Rc::as_ptr(f) as *const u8 as usize)),
+            Value::Native(f) => Some(LuaKey::Ref(3, Rc::as_ptr(f) as *const u8 as usize)),
+            Value::Builtin(f) => Some(LuaKey::Ref(6, Rc::as_ptr(f) as *const u8 as usize)),
+            Value::UserData(u) => Some(LuaKey::Ref(4, Rc::as_ptr(u) as *const u8 as usize)),
+            Value::Thread(t) => Some(LuaKey::Ref(5, Rc::as_ptr(t) as *const u8 as usize)),
+            Value::Buffer(b) => Some(LuaKey::Ref(7, Rc::as_ptr(b) as *const u8 as usize)),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        match self {
+            LuaKey::Bool(b) => Value::Bool(*b),
+            LuaKey::Int(i) => Value::Int(*i),
+            LuaKey::Num(bits) => Value::Num(f64::from_bits(*bits)),
+            LuaKey::Str(s) => Value::Str(s.clone()),
+            LuaKey::Ref(_, _) => Value::Nil,
+        }
+    }
+}
+
+impl PartialEq for LuaKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (LuaKey::Bool(a), LuaKey::Bool(b)) => a == b,
+            (LuaKey::Int(a), LuaKey::Int(b)) => a == b,
+            (LuaKey::Num(a), LuaKey::Num(b)) => a == b,
+            (LuaKey::Str(a), LuaKey::Str(b)) => a == b,
+            (LuaKey::Ref(ta, a), LuaKey::Ref(tb, b)) => ta == tb && a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for LuaKey {}
+
+impl PartialOrd for LuaKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LuaKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        fn rank(k: &LuaKey) -> u8 {
+            match k {
+                LuaKey::Bool(_) => 0,
+                LuaKey::Int(_) | LuaKey::Num(_) => 1,
+                LuaKey::Str(_) => 2,
+                LuaKey::Ref(t, _) => 3 + *t,
+            }
+        }
+        let (ra, rb) = (rank(self), rank(other));
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        match (self, other) {
+            (LuaKey::Bool(a), LuaKey::Bool(b)) => a.cmp(b),
+            (LuaKey::Int(a), LuaKey::Int(b)) => a.cmp(b),
+            (LuaKey::Num(a), LuaKey::Num(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            // `from_value` canonicalises every integral float to `Int`, so an
+            // Int/Num pair is never numerically equal. The comparison must still
+            // be total, because a BTreeMap treats `Equal` as the same key:
+            // `2^63` (Num) must not alias `0x7FFFFFFFFFFFFFFF` (Int).
+            (LuaKey::Int(a), LuaKey::Num(b)) => {
+                let b = f64::from_bits(*b);
+                if baka_ir::num::int_lt_float(*a, b) || baka_ir::num::int_eq_float(*a, b) {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (LuaKey::Num(a), LuaKey::Int(b)) => {
+                let a = f64::from_bits(*a);
+                if baka_ir::num::int_lt_float(*b, a) || baka_ir::num::int_eq_float(*b, a) {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (LuaKey::Str(a), LuaKey::Str(b)) => a.cmp(b),
+            (LuaKey::Ref(_, a), LuaKey::Ref(_, b)) => a.cmp(b),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numbers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub enum Number {
+    Int(i64),
+    Num(f64),
+}
+
+impl Number {
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Number::Int(i) => i as f64,
+            Number::Num(n) => n,
+        }
+    }
+
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            Number::Int(i) => Some(i),
+            Number::Num(n) if n.is_finite() && n.fract() == 0.0 && n >= i64::MIN as f64 && n < i64::MAX as f64 => Some(n as i64),
+            _ => None,
+        }
+    }
+
+    pub fn is_int(self) -> bool {
+        matches!(self, Number::Int(_))
+    }
+
+    /// Lua ordering between two numbers without a precision-losing conversion
+    /// to `f64`. This is `LTnum` from the reference interpreter.
+    pub fn lt(self, other: Number) -> bool {
+        match (self, other) {
+            (Number::Int(a), Number::Int(b)) => a < b,
+            (Number::Int(a), Number::Num(b)) => baka_ir::num::int_lt_float(a, b),
+            (Number::Num(a), Number::Int(b)) => baka_ir::num::float_lt_int(a, b),
+            (Number::Num(a), Number::Num(b)) => a < b,
+        }
+    }
+
+    pub fn le(self, other: Number) -> bool {
+        self.lt(other) || self.num_eq(other)
+    }
+
+    /// Numeric equality; NaN is never equal to anything.
+    pub fn num_eq(self, other: Number) -> bool {
+        match (self, other) {
+            (Number::Int(a), Number::Int(b)) => a == b,
+            (Number::Int(a), Number::Num(b)) => baka_ir::num::int_eq_float(a, b),
+            (Number::Num(a), Number::Int(b)) => baka_ir::num::int_eq_float(b, a),
+            (Number::Num(a), Number::Num(b)) => a == b,
+        }
+    }
+
+    pub fn to_value(self) -> Value {
+        match self {
+            Number::Int(i) => Value::Int(i),
+            Number::Num(n) => Value::Num(n),
+        }
+    }
+}
+
+/// Lua-style numeral parsing: decimal and hexadecimal integers, decimal
+/// floats and C99 hexadecimal floats. "inf" and "nan" are not numerals in Lua,
+/// unlike in Rust's float parser, so the grammar is checked before delegating.
+pub fn parse_number_bytes(s: &[u8]) -> Option<Number> {
+    let text = std::str::from_utf8(s).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (neg, body) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest.trim_start())
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest.trim_start())
+    } else {
+        (false, text)
+    };
+    // Lua accepts at most one sign.
+    if body.is_empty() || body.starts_with(['+', '-']) {
+        return None;
+    }
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        if hex.contains('.') || hex.contains('p') || hex.contains('P') {
+            let f = parse_hex_float(hex)?;
+            return Some(Number::Num(if neg { -f } else { f }));
+        }
+        // Lua accumulates hex integers in an unsigned value and wraps, so
+        // "0xFFFFFFFFFFFFFFFF" is the integer -1 rather than an error.
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut value: u64 = 0;
+        for b in hex.bytes() {
+            value = value.wrapping_mul(16).wrapping_add((b as char).to_digit(16)? as u64);
+        }
+        return Some(Number::Int(if neg { 0u64.wrapping_sub(value) as i64 } else { value as i64 }));
+    }
+    if body.contains('.') || body.contains('e') || body.contains('E') {
+        if !valid_decimal_float(body) {
+            return None;
+        }
+        let f: f64 = body.parse().ok()?;
+        return Some(Number::Num(if neg { -f } else { f }));
+    }
+    // Decimal integer digits. A magnitude of exactly 2^63 is accepted only
+    // with a leading '-'; anything larger becomes a float.
+    if !body.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match body.parse::<u128>() {
+        Ok(magnitude) => {
+            let limit = i64::MAX as u128;
+            if magnitude <= limit {
+                let value = magnitude as i64;
+                return Some(Number::Int(if neg { -value } else { value }));
+            }
+            if neg && magnitude == limit + 1 {
+                return Some(Number::Int(i64::MIN));
+            }
+            let f: f64 = body.parse().ok()?;
+            Some(Number::Num(if neg { -f } else { f }))
+        }
+        Err(_) => {
+            let f: f64 = body.parse().ok()?;
+            Some(Number::Num(if neg { -f } else { f }))
+        }
+    }
+}
+
+/// C-style decimal float grammar: digits with an optional fraction and an
+/// optional exponent, at least one mantissa digit. This excludes Rust's
+/// "inf"/"NaN" extensions.
+fn valid_decimal_float(body: &str) -> bool {
+    let b = body.as_bytes();
+    let mut i = 0;
+    let mut digits = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+fn parse_hex_float(hex: &str) -> Option<f64> {
+    let (mantissa, exp) = match hex.find(['p', 'P']) {
+        Some(i) => (&hex[..i], hex[i + 1..].parse::<i32>().ok()?),
+        None => (hex, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let mut value = 0f64;
+    for c in int_part.chars() {
+        value = value * 16.0 + c.to_digit(16)? as f64;
+    }
+    let mut scale = 1.0 / 16.0;
+    for c in frac_part.chars() {
+        value += c.to_digit(16)? as f64 * scale;
+        scale /= 16.0;
+    }
+    Some(value * 2f64.powf(exp as f64))
+}
+
+/// C `printf("%.*g", precision, n)` formatting, which is what Lua and Luau
+/// use for numbers (`%.14g` for `tostring`). Rust's default float formatting
+/// prints full precision, which is not the same text and changes concatenated
+/// and printed output.
+pub fn format_g(n: f64, precision: usize, alt: bool, upper: bool) -> String {
+    if n.is_nan() {
+        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if n.is_infinite() {
+        return if n < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    let p = precision.max(1);
+    let neg = n.is_sign_negative();
+    if n == 0.0 {
+        let sign = if neg { "-" } else { "" };
+        if !alt {
+            return format!("{sign}0");
+        }
+        let mut out = String::from(sign);
+        out.push('0');
+        // '#' always keeps the radix point; with precision above one the
+        // significant zeros follow it, but `%.1g`/`%.0g` still print `0.`.
+        out.push('.');
+        if p > 1 {
+            out.push_str(&"0".repeat(p - 1));
+        }
+        return out;
+    }
+    let abs = n.abs();
+    let sci = format!("{:.*e}", p - 1, abs);
+    let (mantissa, exp_text) = sci.split_once('e').expect("scientific format");
+    let exp: i32 = exp_text.parse().expect("exponent");
+    let body = if exp < -4 || exp >= p as i32 {
+        let mut m = mantissa.to_string();
+        if !alt {
+            while m.contains('.') && m.ends_with('0') {
+                m.pop();
+            }
+            if m.ends_with('.') {
+                m.pop();
+            }
+        } else if !m.contains('.') {
+            // '#' keeps the radix point when rounding removed all decimals.
+            m.push('.');
+        }
+        let e = if upper { 'E' } else { 'e' };
+        format!("{m}{e}{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        let mut f = format!("{:.*}", decimals, abs);
+        if !alt {
+            if f.contains('.') {
+                while f.ends_with('0') {
+                    f.pop();
+                }
+                if f.ends_with('.') {
+                    f.pop();
+                }
+            }
+        } else if !f.contains('.') {
+            f.push('.');
+        }
+        f
+    };
+    if neg { format!("-{body}") } else { body }
+}
+
+/// Luau number-to-string: `%.14g` with no artificial `.0` suffix.
+pub fn format_number(n: f64) -> String {
+    format_g(n, 14, false, false)
+}
+
+/// Lua 5.4 number-to-string: `%.14g` plus `.0` when the result looks like an
+/// integer, so a float stays visibly a float (`tostring(1.0) == "1.0"`).
+pub fn format_number_lua(n: f64) -> String {
+    let mut s = format_number(n);
+    if s.bytes().all(|b| b == b'-' || b.is_ascii_digit()) {
+        s.push_str(".0");
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Userdata
+// ---------------------------------------------------------------------------
+
+pub struct UserData {
+    pub kind: UserDataKind,
+    pub metatable: RefCell<Option<TableRef>>,
+}
+
+impl std::fmt::Debug for UserData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "userdata:{}", self.type_name())
+    }
+}
+
+#[derive(Debug)]
+pub enum UserDataKind {
+    Instance(InstanceRef),
+    Vector3(f64, f64, f64),
+    Vector2(f64, f64),
+    Color3(f64, f64, f64),
+    CFrame { pos: [f64; 3], rot: [[f64; 3]; 3] },
+    UDim(f64, f64),
+    UDim2([f64; 2], [f64; 2]),
+    NumberRange(f64, f64),
+    Random(RefCell<u64>),
+    EnumItem { enum_name: String, item: String, value: i64 },
+    EnumCategory(String),
+    Signal(Rc<Signal>),
+    Connection { signal: Rc<Signal>, id: u64 },
+    Opaque { kind: String, fields: RefCell<BTreeMap<String, Value>> },
+}
+
+impl UserData {
+    pub fn new(kind: UserDataKind) -> Value {
+        Value::UserData(Rc::new(UserData { kind, metatable: RefCell::new(None) }))
+    }
+
+    pub fn type_name(&self) -> &str {
+        match &self.kind {
+            UserDataKind::Instance(_) => "Instance",
+            UserDataKind::Vector3(..) => "Vector3",
+            UserDataKind::Vector2(..) => "Vector2",
+            UserDataKind::Color3(..) => "Color3",
+            UserDataKind::CFrame { .. } => "CFrame",
+            UserDataKind::UDim(..) => "UDim",
+            UserDataKind::UDim2(..) => "UDim2",
+            UserDataKind::NumberRange(..) => "NumberRange",
+            UserDataKind::Random(_) => "Random",
+            UserDataKind::EnumItem { .. } => "EnumItem",
+            UserDataKind::EnumCategory(_) => "Enum",
+            UserDataKind::Signal(_) => "RBXScriptSignal",
+            UserDataKind::Connection { .. } => "RBXScriptConnection",
+            UserDataKind::Opaque { kind, .. } => kind,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instances and signals
+// ---------------------------------------------------------------------------
+
+pub type InstanceRef = Rc<RefCell<Instance>>;
+
+#[derive(Debug)]
+pub struct Instance {
+    pub id: u64,
+    pub class: String,
+    pub name: String,
+    pub parent: Option<Weak<RefCell<Instance>>>,
+    pub children: Vec<InstanceRef>,
+    pub props: BTreeMap<String, Value>,
+    pub signals: BTreeMap<String, Rc<Signal>>,
+    pub attributes: BTreeMap<String, Value>,
+    pub destroyed: bool,
+}
+
+impl Instance {
+    pub fn new(id: u64, class: &str, name: &str) -> InstanceRef {
+        Rc::new(RefCell::new(Instance {
+            id,
+            class: class.to_string(),
+            name: name.to_string(),
+            parent: None,
+            children: Vec::new(),
+            props: BTreeMap::new(),
+            signals: BTreeMap::new(),
+            attributes: BTreeMap::new(),
+            destroyed: false,
+        }))
+    }
+
+    pub fn signal(inst: &InstanceRef, name: &str) -> Rc<Signal> {
+        if let Some(sig) = inst.borrow().signals.get(name) {
+            return sig.clone();
+        }
+        let sig = Rc::new(Signal::new(name));
+        inst.borrow_mut().signals.insert(name.to_string(), sig.clone());
+        sig
+    }
+
+    pub fn set_parent(child: &InstanceRef, parent: Option<&InstanceRef>) {
+        if let Some(old) = child.borrow().parent.as_ref().and_then(|w| w.upgrade()) {
+            old.borrow_mut().children.retain(|c| !Rc::ptr_eq(c, child));
+        }
+        match parent {
+            Some(p) => {
+                child.borrow_mut().parent = Some(Rc::downgrade(p));
+                p.borrow_mut().children.push(child.clone());
+            }
+            None => child.borrow_mut().parent = None,
+        }
+    }
+
+    pub fn full_name(inst: &InstanceRef) -> String {
+        let mut parts = vec![inst.borrow().name.clone()];
+        let mut cur = inst.borrow().parent.as_ref().and_then(|w| w.upgrade());
+        let mut guard = 0;
+        while let Some(p) = cur {
+            parts.push(p.borrow().name.clone());
+            cur = p.borrow().parent.as_ref().and_then(|w| w.upgrade());
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        parts.reverse();
+        parts.join(".")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SignalHandler {
+    pub func: Value,
+    pub once: bool,
+    pub id: u64,
+}
+
+#[derive(Debug)]
+pub struct Signal {
+    pub name: String,
+    pub handlers: RefCell<Vec<SignalHandler>>,
+}
+
+impl Signal {
+    pub fn new(name: &str) -> Signal {
+        Signal { name: name.to_string(), handlers: RefCell::new(Vec::new()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threads (coroutines)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct Thread {
+    pub id: u64,
+    pub status: ThreadStatus,
+    pub func: Value,
+    pub started: bool,
+    pub dead: bool,
+    pub resumed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadStatus {
+    Suspended,
+    Running,
+    Normal,
+    Dead,
+}
+
+impl Thread {
+    pub fn new(id: u64, func: Value) -> Thread {
+        Thread { id, status: ThreadStatus::Suspended, func, started: false, dead: false, resumed: false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversions and helpers
+// ---------------------------------------------------------------------------
+
+pub fn tostring(v: &Value, luau: bool) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Num(n) => {
+            if luau {
+                format_number(*n)
+            } else {
+                format_number_lua(*n)
+            }
+        }
+        Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
+        Value::Table(t) => format!("table: 0x{:08x}", Rc::as_ptr(t) as *const u8 as usize),
+        Value::Function(f) => format!("function: 0x{:08x}", f.id),
+        Value::Native(f) => format!("function: 0x{:08x}", Rc::as_ptr(f) as *const u8 as usize),
+        Value::Builtin(f) => format!("function: 0x{:08x}", Rc::as_ptr(f) as *const u8 as usize),
+        Value::Buffer(b) => format!("buffer: 0x{:08x}", Rc::as_ptr(b) as *const u8 as usize),
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::Instance(i) => format!("{}", i.borrow().name),
+            UserDataKind::EnumItem { enum_name, item, .. } => format!("Enum.{enum_name}.{item}"),
+            UserDataKind::Vector3(x, y, z) => format!("{x}, {y}, {z}"),
+            UserDataKind::Vector2(x, y) => format!("{x}, {y}"),
+            UserDataKind::Color3(r, g, b) => format!("{r}, {g}, {b}"),
+            _ => format!("{}: 0x{:08x}", u.type_name(), Rc::as_ptr(u) as *const u8 as usize),
+        },
+        Value::Thread(t) => format!("thread: 0x{:08x}", Rc::as_ptr(t) as *const u8 as usize),
+    }
+}
+
+pub fn describe(v: &Value) -> String {
+    match v {
+        Value::Str(s) => format!("{:?}", String::from_utf8_lossy(s)),
+        other => format!("{other:?}"),
+    }
+}
+
+pub fn expect_table(v: &Value, fname: &str, arg: usize) -> LuaResult<TableRef> {
+    match v {
+        Value::Table(t) => Ok(t.clone()),
+        other => Err(lua_err(format!("bad argument #{arg} to '{fname}' (table expected, got {})", other.type_name()))),
+    }
+}
+
+pub fn expect_string(v: &Value, fname: &str, arg: usize) -> LuaResult<Rc<[u8]>> {
+    match v {
+        Value::Str(s) => Ok(s.clone()),
+        Value::Int(_) | Value::Num(_) => Ok(Rc::from(tostring(v, false).into_bytes().into_boxed_slice())),
+        other => Err(lua_err(format!("bad argument #{arg} to '{fname}' (string expected, got {})", other.type_name()))),
+    }
+}
+
+pub fn expect_buffer(v: &Value, fname: &str, arg: usize) -> LuaResult<BufferRef> {
+    match v {
+        Value::Buffer(b) => Ok(b.clone()),
+        other => Err(lua_err(format!(
+            "bad argument #{arg} to '{fname}' (buffer expected, got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+pub fn expect_number(v: &Value, fname: &str, arg: usize) -> LuaResult<f64> {
+    v.as_f64().ok_or_else(|| lua_err(format!("bad argument #{arg} to '{fname}' (number expected, got {})", v.type_name())))
+}
+
+pub fn expect_int(v: &Value, fname: &str, arg: usize) -> LuaResult<i64> {
+    // luaL_checkinteger accepts numeric strings as well as numbers.
+    let converted = match v {
+        Value::Int(i) => Some(*i),
+        Value::Num(n) => Number::Num(*n).as_i64(),
+        Value::Str(s) => parse_number_bytes(s).and_then(|n| n.as_i64()),
+        _ => None,
+    };
+    match converted {
+        Some(n) => Ok(n),
+        None => {
+            // Lua's interror: a value that *is* a number (directly or through
+            // string coercion) gets the representation message; anything else
+            // gets the plain type error.
+            let numeric = match v {
+                Value::Num(_) => true,
+                Value::Str(s) => parse_number_bytes(s).is_some(),
+                _ => false,
+            };
+            if numeric {
+                Err(lua_err(format!(
+                    "bad argument #{arg} to '{fname}' (number has no integer representation)"
+                )))
+            } else {
+                Err(lua_err(format!(
+                    "bad argument #{arg} to '{fname}' (number expected, got {})",
+                    v.type_name()
+                )))
+            }
+        }
+    }
+}
+
+/// Lossy JSON rendering used by reports and API responses.
+pub fn value_to_json(v: &Value, depth: usize) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        Value::Nil => J::Null,
+        Value::Bool(b) => J::Bool(*b),
+        Value::Int(i) => J::from(*i),
+        Value::Num(n) => serde_json::Number::from_f64(*n).map(J::Number).unwrap_or_else(|| J::String(format_number(*n))),
+        Value::Str(s) => J::String(String::from_utf8_lossy(s).into_owned()),
+        Value::Table(t) => {
+            if depth >= 3 {
+                return J::String(format!("table: 0x{:08x}", Rc::as_ptr(t) as *const u8 as usize));
+            }
+            let mut map = serde_json::Map::new();
+            for (k, val) in t.borrow().entries().into_iter().take(512) {
+                let key = match &k {
+                    Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
+                    other => tostring(other, false),
+                };
+                map.insert(key, value_to_json(&val, depth + 1));
+            }
+            if t.borrow().metatable.is_some() {
+                map.insert("__metatable".into(), J::Bool(true));
+            }
+            J::Object(map)
+        }
+        Value::Function(f) => J::String(format!("function#{}", f.id)),
+        Value::Native(f) => J::String(format!("function:{}", f.name)),
+        Value::Builtin(f) => J::String(format!("function:{}", f.name)),
+        Value::Buffer(b) => J::String(format!("buffer: 0x{:08x}", Rc::as_ptr(b) as *const u8 as usize)),
+        Value::Thread(_) => J::String("thread".into()),
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::Instance(i) => {
+                let inst = i.borrow();
+                let mut map = serde_json::Map::new();
+                map.insert("class".into(), J::String(inst.class.clone()));
+                map.insert("name".into(), J::String(inst.name.clone()));
+                map.insert("children".into(), J::from(inst.children.len() as i64));
+                J::Object(map)
+            }
+            UserDataKind::Vector3(x, y, z) => J::String(format!("Vector3({x}, {y}, {z})")),
+            UserDataKind::Vector2(x, y) => J::String(format!("Vector2({x}, {y})")),
+            UserDataKind::Color3(r, g, b) => J::String(format!("Color3({r}, {g}, {b})")),
+            UserDataKind::EnumItem { enum_name, item, .. } => J::String(format!("Enum.{enum_name}.{item}")),
+            other => J::String(format!("{other:?}")),
+        },
+    }
+}
+
+
+

@@ -1,0 +1,465 @@
+//! Proofs about the standard library tables a program can observe.
+//!
+//! Obfuscators routinely alias the standard library:
+//!
+//! ~~~lua
+//! local s, b = string, bit32
+//! return s.char(b.bxor(65, 1))
+//! ~~~
+//!
+//! Folding such a call is only valid if the program never replaced the library
+//! table or one of its members. This module collects two conservative answers
+//! once per pass:
+//!
+//! * aliases maps a single-assignment local to the immutable library path it
+//!   names (s -> ["string"]);
+//! * pristine is false when the program writes a library root, writes a
+//!   module-global that is folded by name, or calls a library mutator on one.
+//!
+//! Verification remains the final authority, but refusing these folds up front
+//! avoids presenting a rejected rewrite when the input simply redefines the
+//! function being folded.
+
+use baka_ir::*;
+use std::collections::BTreeMap;
+
+/// Library tables whose pure members may be evaluated on literals.
+pub const ROOTS: &[&str] = &["string", "table", "math", "bit32", "utf8", "buffer"];
+
+/// Globals that constant evaluation resolves by name and therefore must not be
+/// replaced for folding to stay valid.
+const FOLDED_GLOBALS: &[&str] = &["tostring", "tonumber"];
+
+/// Calls that can mutate the first argument or the global environment.
+const MUTATORS: &[&[&str]] = &[
+    &["setmetatable"],
+    &["rawset"],
+    &["table", "insert"],
+    &["table", "remove"],
+    &["table", "sort"],
+    &["table", "move"],
+    &["debug", "setmetatable"],
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct LibraryKnowledge {
+    /// No library table, library member or folded global was replaced.
+    pub pristine: bool,
+    /// The global environment has no metatable that could turn a global read
+    /// into a call, and the program never replaces its environment.
+    pub environment_plain: bool,
+    /// Single-assignment local -> immutable path into a standard library.
+    pub aliases: BTreeMap<VarId, Vec<String>>,
+    /// The module uses Luau number formatting (no artificial `.0` suffix).
+    pub luau: bool,
+}
+
+impl LibraryKnowledge {
+    pub fn analyze(module: &Module) -> Self {
+        let defs = collect_definitions(module);
+        let aliases = resolve_aliases(&defs);
+        let pristine = check_pristine(module, &aliases);
+        let environment_plain = check_environment(module, &aliases);
+        Self { pristine, environment_plain, aliases, luau: module.language.as_str() == "luau" }
+    }
+
+    /// A knowledge value that permits folding library calls but knows no
+    /// aliases. Useful for evaluating expressions in isolation.
+    pub fn pristine_only() -> Self {
+        Self { pristine: true, environment_plain: true, aliases: BTreeMap::new(), luau: false }
+    }
+
+    pub fn path_of(&self, e: &Expr) -> Option<Vec<String>> {
+        path_with(&self.aliases, e)
+    }
+
+    pub fn path_of_var(&self, v: VarId) -> Option<Vec<String>> {
+        self.aliases.get(&v).cloned()
+    }
+
+    pub fn is_library_root(name: &str) -> bool {
+        ROOTS.contains(&name)
+    }
+
+    /// Whether a standard-library member is a pure function of its arguments.
+    ///
+    /// Folding uses the sandbox as the reference implementation, so only
+    /// members with no dependence on time, randomness, table iteration order,
+    /// object identity or the host environment are allowed. Output-producing
+    /// and mutation-capable members are excluded as well.
+    pub fn call_is_foldable(path: &[String]) -> bool {
+        if path.len() != 2 || !ROOTS.contains(&path[0].as_str()) {
+            return false;
+        }
+        !matches!(
+            (path[0].as_str(), path[1].as_str()),
+            ("string", "dump" | "gmatch")
+                | ("table", "insert" | "remove" | "sort" | "move" | "freeze")
+                | ("math", "random" | "randomseed")
+                | ("buffer", _)
+        )
+    }
+
+    /// Whether a standard-library call only reads its arguments.
+    ///
+    /// Passing a proven literal table to such a call cannot change the table,
+    /// so the table stays a constant and may also be used as a compile-time
+    /// argument. Mutation-capable members keep the escape rule because they
+    /// write through the table they are given.
+    pub fn call_reads_only(path: &[String]) -> bool {
+        if path.len() != 2 || !ROOTS.contains(&path[0].as_str()) {
+            return false;
+        }
+        !matches!(
+            (path[0].as_str(), path[1].as_str()),
+            ("table", "insert" | "remove" | "sort" | "move" | "freeze")
+                | ("string", "dump")
+        )
+    }
+}
+
+/// Every binding written by the module, in declaration order. A binding with
+/// more than one write can still be inspected, but alias resolution only
+/// accepts exactly one.
+pub(crate) fn collect_definitions(module: &Module) -> BTreeMap<VarId, Vec<Option<Expr>>> {
+    let mut defs: BTreeMap<VarId, Vec<Option<Expr>>> = BTreeMap::new();
+    fn note(defs: &mut BTreeMap<VarId, Vec<Option<Expr>>>, v: VarId, e: Option<Expr>) {
+        defs.entry(v).or_default().push(e);
+    }
+    for f in &module.functions {
+        for p in &f.params {
+            note(&mut defs, *p, None);
+        }
+        collect_block_defs(&f.body, &mut defs);
+    }
+    defs
+}
+
+fn collect_block_defs(block: &Block, defs: &mut BTreeMap<VarId, Vec<Option<Expr>>>) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Local { vars, values } => {
+                for (i, v) in vars.iter().enumerate() {
+                    // Missing values may come from a multiple-return call or be
+                    // implicit nil. Both are unknown here, so record None.
+                    defs.entry(*v).or_default().push(values.get(i).cloned());
+                }
+            }
+            StmtKind::Assign { targets, values } => {
+                for (i, t) in targets.iter().enumerate() {
+                    if let Place::Var(v) = t {
+                        defs.entry(*v).or_default().push(values.get(i).cloned());
+                    }
+                }
+            }
+            StmtKind::Do(inner) => collect_block_defs(inner, defs),
+            StmtKind::If { branches, else_block } => {
+                for (_, b) in branches {
+                    collect_block_defs(b, defs);
+                }
+                if let Some(b) = else_block {
+                    collect_block_defs(b, defs);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                collect_block_defs(body, defs)
+            }
+            StmtKind::NumericFor { var, body, .. } => {
+                // A loop variable is written once per iteration.
+                defs.entry(*var).or_default().push(None);
+                collect_block_defs(body, defs);
+            }
+            StmtKind::GenericFor { vars, body, .. } => {
+                for v in vars {
+                    defs.entry(*v).or_default().push(None);
+                }
+                collect_block_defs(body, defs);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_aliases(defs: &BTreeMap<VarId, Vec<Option<Expr>>>) -> BTreeMap<VarId, Vec<String>> {
+    let mut aliases: BTreeMap<VarId, Vec<String>> = BTreeMap::new();
+    // Alias chains are short; a fixed point terminates in at most a few passes.
+    for _ in 0..4 {
+        let mut changed = false;
+        for (v, writes) in defs {
+            if aliases.contains_key(v) || writes.len() != 1 {
+                continue;
+            }
+            let value = match writes.first() {
+                Some(Some(e)) => e,
+                _ => continue,
+            };
+            if let Some(path) = path_with(&aliases, value) {
+                let is_library = path
+                    .first()
+                    .map(|r| LibraryKnowledge::is_library_root(r))
+                    .unwrap_or(false);
+                if is_library && path.len() <= 3 {
+                    aliases.insert(*v, path);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    aliases
+}
+
+pub(crate) fn path_with(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> Option<Vec<String>> {
+    match e {
+        Expr::Global(g) => Some(vec![g.clone()]),
+        Expr::Var(v) => aliases.get(v).cloned(),
+        Expr::Index(obj, key) => {
+            let mut path = path_with(aliases, obj)?;
+            let name = match key.as_ref() {
+                Expr::Const(Literal::Str(s)) => String::from_utf8_lossy(s).into_owned(),
+                _ => return None,
+            };
+            path.push(name);
+            normalize(path)
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => path_with(aliases, inner),
+        _ => None,
+    }
+}
+
+/// _G.string.char names the same function as string.char. Only one leading
+/// _G is stripped; deeper segments stay significant.
+fn normalize(mut path: Vec<String>) -> Option<Vec<String>> {
+    if path.first().map(|s| s == "_G").unwrap_or(false) && path.len() > 1 {
+        path.remove(0);
+    }
+    if path.len() > 4 {
+        return None;
+    }
+    Some(path)
+}
+
+fn is_library_path(path: &[String]) -> bool {
+    path.first()
+        .map(|r| LibraryKnowledge::is_library_root(r))
+        .unwrap_or(false)
+}
+
+fn is_mutator(path: &[String]) -> bool {
+    MUTATORS
+        .iter()
+        .any(|m| m.iter().map(|s| s.to_string()).eq(path.iter().cloned()))
+}
+
+fn check_pristine(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    let mut pristine = true;
+    for f in &module.functions {
+        check_block_pristine(&f.body, aliases, &mut pristine);
+        if !pristine {
+            return false;
+        }
+    }
+    pristine
+}
+
+fn check_block_pristine(
+    block: &Block,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+    pristine: &mut bool,
+) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Assign { targets, .. } => {
+                for t in targets {
+                    match t {
+                        Place::Global(g) => {
+                            if LibraryKnowledge::is_library_root(g)
+                                || FOLDED_GLOBALS.contains(&g.as_str())
+                                || g == "_G"
+                                || g == "setfenv"
+                                || g == "getfenv"
+                            {
+                                *pristine = false;
+                            }
+                        }
+                        Place::Index { obj, .. } => {
+                            if let Some(path) = path_with(aliases, obj) {
+                                if is_library_path(&path) || path == ["_G"] {
+                                    *pristine = false;
+                                }
+                            }
+                        }
+                        Place::Var(_) => {}
+                    }
+                }
+            }
+            StmtKind::Do(inner) => check_block_pristine(inner, aliases, pristine),
+            StmtKind::If { branches, else_block } => {
+                for (_, b) in branches {
+                    check_block_pristine(b, aliases, pristine);
+                }
+                if let Some(b) = else_block {
+                    check_block_pristine(b, aliases, pristine);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                check_block_pristine(body, aliases, pristine)
+            }
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                check_block_pristine(body, aliases, pristine)
+            }
+            _ => {}
+        }
+    }
+    // Calls can mutate through a library value even without an assignment
+    // target in the statement itself.
+    baka_analysis::walk::each_block_expr(block, &mut |e| {
+        if let Expr::Call { func, args } = e {
+            if let Some(path) = path_with(aliases, func) {
+                if path.len() == 1 && (path[0] == "setfenv" || path[0] == "getfenv") {
+                    *pristine = false;
+                }
+                if is_mutator(&path) {
+                    if let Some(first) = args.first() {
+                        if let Some(arg) = path_with(aliases, first) {
+                            if is_library_path(&arg) || arg == ["_G"] {
+                                *pristine = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A metatable on the global environment or a replaced environment can make any
+/// global read call arbitrary code. Reads are only pure when neither happened.
+fn check_environment(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    let mut plain = true;
+    for f in &module.functions {
+        baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
+            if let Expr::Call { func, args } = e {
+                let Some(path) = path_with(aliases, func) else {
+                    return;
+                };
+                match path.as_slice() {
+                    [name] if name == "setfenv" || name == "getfenv" => plain = false,
+                    [name] if name == "getmetatable" || name == "setmetatable" => {
+                        // Any metatable access can reach _G through a variable
+                        // we do not model; be conservative.
+                        if args.is_empty()
+                            || args.iter().any(|a| {
+                                path_with(aliases, a)
+                                    .map(|p| p == ["_G"])
+                                    .unwrap_or(false)
+                            })
+                        {
+                            plain = false;
+                        }
+                    }
+                    [lib, name] if (lib == "debug" && name == "setmetatable")
+                        || (lib == "debug" && name == "getmetatable") =>
+                    {
+                        plain = false;
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    plain
+}
+
+/// Purity of read-only expressions under a verified environment. This extends
+/// Expr::is_pure to global reads and to indexing a pristine library table,
+/// both of which have no observable side effects once the environment is plain
+/// and the library tables are untouched.
+pub fn read_is_pure(e: &Expr, libs: &LibraryKnowledge) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Var(_) | Expr::Closure(_) => true,
+        Expr::Global(_) => libs.environment_plain,
+        Expr::Index(obj, key) => {
+            if !read_is_pure(key, libs) {
+                return false;
+            }
+            match obj.as_ref() {
+                Expr::Table(entries) => entries.iter().all(|entry| match entry {
+                    TableEntry::Value(v) | TableEntry::Named { value: v, .. } => {
+                        read_is_pure(v, libs)
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        read_is_pure(key, libs) && read_is_pure(value, libs)
+                    }
+                }),
+                Expr::Const(Literal::Str(_)) => true,
+                other => {
+                    if !libs.pristine {
+                        return false;
+                    }
+                    match libs.path_of(other) {
+                        Some(path) if !path.is_empty() => {
+                            LibraryKnowledge::is_library_root(&path[0])
+                        }
+                        _ => false,
+                    }
+                }
+            }
+        }
+        Expr::Table(entries) => entries.iter().all(|entry| match entry {
+            TableEntry::Value(v) | TableEntry::Named { value: v, .. } => read_is_pure(v, libs),
+            TableEntry::Indexed { key, value } => {
+                read_is_pure(key, libs) && read_is_pure(value, libs)
+            }
+        }),
+        Expr::Binary { op, lhs, rhs } => {
+            if op.is_logical() {
+                read_is_pure(lhs, libs) && read_is_pure(rhs, libs)
+            } else if lhs.is_number_expr() && rhs.is_number_expr() {
+                true
+            } else {
+                matches!(lhs.as_const(), Some(Literal::Str(_)))
+                    && matches!(rhs.as_const(), Some(Literal::Str(_)))
+                    && *op == baka_parser::BinOp::Concat
+            }
+        }
+        Expr::Unary { op: baka_parser::UnOp::Not, operand } => read_is_pure(operand, libs),
+        Expr::Unary { op: baka_parser::UnOp::Len, operand } => {
+            matches!(operand.as_ref(), Expr::Const(Literal::Str(_)) | Expr::Table(_))
+        }
+        Expr::Unary { op: baka_parser::UnOp::Neg | baka_parser::UnOp::BNot, operand } => {
+            operand.is_number_expr()
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => read_is_pure(inner, libs),
+        Expr::IfExpr { cond, then_body, else_body } => {
+            read_is_pure(cond, libs)
+                && read_is_pure(then_body, libs)
+                && read_is_pure(else_body, libs)
+        }
+        Expr::Interp(parts) => parts.iter().all(|p| match p {
+            InterpPartIr::Str(_) => true,
+            InterpPartIr::Expr(e) => read_is_pure(e, libs),
+        }),
+        Expr::Call { func, args } => {
+            // Loading a literal chunk that is itself proven pure has no
+            // observable effect; the function it returns carries no state
+            // beyond the sandbox environment.
+            match (func.as_ref(), args.as_slice()) {
+                (Expr::Global(g), [source])
+                    if (g == "load" || g == "loadstring") =>
+                {
+                    match source.as_literal() {
+                        Some(Literal::Str(bytes)) => {
+                            crate::evalcalls::pure_load_source(&bytes)
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        }
+        Expr::MethodCall { .. } | Expr::Vararg => false,
+    }
+}

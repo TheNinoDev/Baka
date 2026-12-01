@@ -1,0 +1,15 @@
+# Build output
+/target/
+/dist/
+
+# Local editor and OS files
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
+
+# Local session logs and scratch files
+baka-lua-deobfuscation-engine.json
+*.log

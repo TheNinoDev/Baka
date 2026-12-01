@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>BAKA — Semantic Recovery</title>
+  <link rel="icon" href="/favicon.svg" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="frame">
+    <aside class="rail">
+      <div class="brand">
+        <div class="brand-mark">BAKA</div>
+        <div class="brand-sub">Lua · Luau · recovery</div>
+      </div>
+
+      <nav class="nav" aria-label="Sections">
+        <button class="nav-item active" data-focus="workspace">
+          <span class="nav-index">01</span><span>Workspace</span>
+        </button>
+        <button class="nav-item" data-focus="analysis">
+          <span class="nav-index">02</span><span>Analysis</span>
+        </button>
+        <button class="nav-item" data-focus="verify">
+          <span class="nav-index">03</span><span>Verification</span>
+        </button>
+        <button class="nav-item" id="nav-capabilities">
+          <span class="nav-index">04</span><span>Capabilities</span>
+        </button>
+      </nav>
+
+      <div class="rail-notes">
+        <div class="rail-note">
+          <span class="label">Engine</span>
+          <span id="engine-version">—</span>
+        </div>
+        <div class="rail-note">
+          <span class="label">Mode</span>
+          <span>Local · offline</span>
+        </div>
+      </div>
+
+      <div class="rail-foot">
+        <span id="rail-dot" class="dot"></span>
+        <span id="rail-status">idle</span>
+      </div>
+    </aside>
+
+    <main class="stage">
+      <header class="topbar">
+        <div class="doc">
+          <input id="filename" class="filename" value="untitled.lua" spellcheck="false" aria-label="Document name" />
+          <span id="lang-badge" class="badge">lua</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-fetch" class="btn ghost" title="Fetch source from a URL">Load URL</button>
+          <button id="btn-analyze" class="btn" title="Analyze without rewriting">Analyze</button>
+          <button id="btn-run" class="btn primary" title="Reconstruct (Ctrl+Enter)">
+            <span class="btn-label">Reconstruct</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="progress" id="progress" aria-hidden="true">
+        <div class="progress-bar" id="progress-bar"></div>
+      </div>
+
+      <section class="work" id="workspace">
+        <div class="pane input-pane">
+          <div class="pane-head">
+            <span class="label">Input</span>
+            <span class="meta" id="input-meta">0 bytes · 0 lines</span>
+          </div>
+          <div class="editor">
+            <div class="gutter" id="gutter"></div>
+            <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off"
+              placeholder="Paste Lua or Luau source, or load a URL."></textarea>
+          </div>
+          <div class="options" id="options">
+            <label class="check"><input type="checkbox" id="opt-verify" checked /><span>Verify</span></label>
+            <label class="check"><input type="checkbox" id="opt-differential" checked /><span>Differential run</span></label>
+            <label class="check"><input type="checkbox" id="opt-evaluate" checked /><span>Evaluate decoders</span></label>
+            <label class="check"><input type="checkbox" id="opt-prefix" checked /><span>Fold prefixes</span></label>
+            <label class="check"><input type="checkbox" id="opt-inline" checked /><span>Inline helpers</span></label>
+            <div class="select-wrap">
+              <span class="label">Mode</span>
+              <select id="opt-mode">
+                <option value="clean">Clean</option>
+                <option value="faithful">Faithful</option>
+                <option value="aggressive">Aggressive</option>
+                <option value="analysis">Analysis</option>
+              </select>
+            </div>
+            <div class="select-wrap">
+              <span class="label">Dialect</span>
+              <select id="opt-dialect">
+                <option value="match-input">Match input</option>
+                <option value="lua">Lua</option>
+                <option value="luau">Luau</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="pane output-pane">
+          <div class="pane-head">
+            <div class="tabs" id="tabs" role="tablist">
+              <button class="tab active" data-tab="code" role="tab">Reconstructed</button>
+              <button class="tab" data-tab="diff" role="tab">Diff</button>
+              <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
+              <button class="tab" data-tab="analysis" role="tab">Analysis</button>
+              <button class="tab" data-tab="verify" role="tab">Verification</button>
+            </div>
+            <div class="pane-tools">
+              <button class="icon-btn" id="btn-copy" title="Copy output">Copy</button>
+              <button class="icon-btn" id="btn-download" title="Download output">Save</button>
+            </div>
+          </div>
+
+          <div class="views">
+            <div class="view active" id="view-code" role="tabpanel">
+              <div class="code-wrap">
+                <div class="gutter code-gutter" id="code-gutter"></div>
+                <pre class="code" id="code"><code id="code-body"></code></pre>
+              </div>
+              <div class="empty" id="code-empty">
+                <div class="empty-mark">∅</div>
+                <p>No reconstruction yet.</p>
+                <p class="dim">Paste a script and press Reconstruct.</p>
+              </div>
+            </div>
+
+            <div class="view" id="view-diff" role="tabpanel">
+              <div class="empty" id="diff-empty"><p>No differences to show.</p><p class="dim">Reconstruct a script to compare it with the input.</p></div>
+              <div class="diff" id="diff-body"></div>
+            </div>
+
+            <div class="view" id="view-diagnostics" role="tabpanel">
+              <div class="empty" id="diag-empty"><p>No diagnostics.</p></div>
+              <div class="list" id="diag-list"></div>
+            </div>
+
+            <div class="view" id="view-analysis" role="tabpanel">
+              <div class="empty" id="analysis-empty"><p>No analysis yet.</p><p class="dim">Run Analyze or Reconstruct.</p></div>
+              <div id="analysis-body" class="analysis-body"></div>
+            </div>
+
+            <div class="view" id="view-verify" role="tabpanel">
+              <div class="empty" id="verify-empty"><p>No verification yet.</p></div>
+              <div id="verify-body" class="analysis-body"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer class="statusbar">
+        <span id="status-dot" class="dot"></span>
+        <span id="status-text">Ready</span>
+        <span class="spacer"></span>
+        <span class="stat"><span class="label">Total</span><span id="stat-total">—</span></span>
+        <span class="stat"><span class="label">Changes</span><span id="stat-changes">—</span></span>
+        <span class="stat"><span class="label">In</span><span id="stat-in">—</span></span>
+        <span class="stat"><span class="label">Out</span><span id="stat-out">—</span></span>
+      </footer>
+    </main>
+  </div>
+
+  <dialog id="url-dialog" class="dialog">
+    <form method="dialog" class="dialog-body">
+      <span class="label">Load source</span>
+      <h2>Fetch a script</h2>
+      <p class="dim">Public HTTP(S) only. Private and loopback addresses are refused. The body is never executed during fetch.</p>
+      <input id="url-input" type="url" placeholder="https://example.com/script.lua" spellcheck="false" />
+      <div class="dialog-actions">
+        <button class="btn ghost" value="cancel">Cancel</button>
+        <button class="btn primary" id="url-confirm" value="ok">Fetch</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="cap-dialog" class="dialog wide">
+    <div class="dialog-body">
+      <span class="label">Capability matrix</span>
+      <h2>What the engine does</h2>
+      <p class="dim">Generated from the engine's own constants. Nothing here is a marketing claim.</p>
+      <div id="cap-list" class="cap-list"></div>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="cap-close">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

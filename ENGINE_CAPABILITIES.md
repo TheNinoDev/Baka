@@ -1,0 +1,515 @@
+# ENGINE_CAPABILITIES.md
+
+This is the authoritative capability matrix for BAKA 0.2.0. It is generated from
+the same constants the engine exposes through `GET /api/v1/capabilities` and
+`BAKA capabilities --json`, so the product, the API and this document cannot
+drift apart without an obvious diff. The `baka-core` test
+`document_matrix_matches_the_engine_constants` enforces it: every
+`### <title> - <support>` heading must match a capability in declaration order.
+
+## Support levels
+
+| Level | Meaning |
+| --- | --- |
+| supported | Implemented, exercised by tests, no known semantic caveats beyond the stated limit |
+| partial | Implemented for a proven subset; everything outside the subset is preserved |
+| detected | Recognised and reported, but not transformed |
+| unsupported | Not implemented; the engine says so instead of guessing |
+
+## Matrix
+
+### Lua 5.1-5.4 and Luau syntax - supported
+
+Hand-written lexer and parser for the union of Lua 5.1-5.4 and Luau: type
+annotations, compound assignment, `continue`, if-expressions, interpolated
+strings, generics, goto/labels and long brackets.
+
+Limit: Luau-specific syntax is rejected when the chosen output dialect is plain
+Lua.
+
+### Lua semantics preservation - supported
+
+Structured MIR keeps evaluation order, multiple returns, varargs, closures,
+upvalues, metamethods and aliasing explicit. Rewrites only run when their
+preconditions are proven on the MIR.
+
+### Behavioral risk assessment - supported
+
+Analysis resolves API reference paths on the MIR and classifies what a program
+can reach: process execution (`os.execute`, `io.popen`), network access
+(`http.request`, `HttpService:PostAsync`), filesystem writes, dynamic code
+(`load`, `loadstring`, `require`), environment mutation, Roblox services and
+debug probes. Literal URLs and webhook endpoints are reported with their line.
+
+A resolved path counts when it is called and when it is passed to another
+function, so `pcall(os.execute, ...)` is a process capability; a path that is
+only tested (`if os.execute then`) is not counted. Endpoints are read from
+individual string literals, so a URL assembled by concatenation is reported as
+its literal fragments.
+
+Limit: the 0-100 score measures capability breadth, not intent. Runtime-computed
+API targets, API paths behind reassigned or captured aliases and APIs outside
+the modelled set are not counted, so a score of zero does not prove a script is
+safe. Line numbers are real only when the source text is supplied; the analysis
+of a bare module reports line 0 rather than guessing.
+
+### Constant propagation and folding - supported
+
+Flow-sensitive propagation with branch refinement; arithmetic, comparison,
+concat and bitwise folding with Lua number semantics.
+
+Limit: values that depend on unspecified table iteration order are never folded.
+
+### Flow-sensitive table folding - partial
+
+A single-definition literal table is tracked through literal-key stores,
+including the `t[#t + 1] = value` append idiom. Reads at a literal key, `#t`
+and `table.concat` are replaced by the tracked contents once the table is
+proven not to escape. Keys and values may themselves be folded arithmetic.
+
+Limit: tracking stops at any escape (passing, returning, capturing or storing
+the table), a computed-key write, a non-literal value, a write inside a loop, or
+a branch join where the two states differ. `#t` is only folded for a clean dense
+array `1..n`.
+
+### Pure string/decoder evaluation - partial
+
+Closures proven independent of program state are executed in the sandbox against
+literal arguments and their primitive result is inlined. Both named helpers and
+immediately invoked function expressions are evaluated, and an argument may be
+a table constructor whose keys and values are all literals. A helper that
+returns several values is folded when the call site observes only the first (a
+parenthesised call, a non-final value or a non-final call argument), and a
+trailing call in a local, assignment, return, argument or final table-field
+list is expanded into all its literal values.
+
+Captured locals that hold literals are bound directly. A capture that aliases a
+pristine standard library (`local S = string`) is resolved to the sandbox's own
+library, and Luau `buffer` is supported the same way, so buffer-backed decoders
+fold. Library mutation is detected through alias-aware reachability, so a write
+that cannot reach a standard library or the global environment no longer
+disables evaluation.
+
+A helper whose body is one order-independent table reduction and whose last
+statement returns the integer accumulator is evaluated against its literal table
+argument. The loop may use `pairs(t)`, the desugared `next, t` form, or Luau
+generalized iteration (`for k, v in t`). The returned `Int` is the certificate:
+every entry was an exact integer, so the fold is identical in every iteration
+order. The parameter must be bound only by the call, the loop must be the
+helper's only iterator, and the returned value must be the accumulator itself; a
+float entry, a transformed result, a reassigned parameter or a second loop
+refuses the fold.
+
+Limit: only closures whose captures are literals or pristine library aliases,
+with no global writes and whitelisted deterministic library calls. A closure
+created by the body is allowed only when a library call invokes it during the
+same call and never retains it; closures handed to an arbitrary function are
+refused because they can outlive the rewrite. Decoders that need runtime state,
+IO or randomness are left intact.
+
+### Whole-program evaluation - partial
+
+A main chunk proven closed and pure is executed once in the sandbox and replaced
+by the values it returns and by literal `print` calls for the output it
+produced. Purity covers literal `load` sources, helper closures, deterministic
+library calls and literal-bound inputs. Output replay is exact for the
+deterministic sandbox observation: each captured line becomes one literal
+`print`, and the return values follow it. A returned table is rebuilt as a
+constructor when its contents are literal and its geometry is exact, including
+nested tables.
+
+An order-independent table reduction is sanctioned as well: a loop over a fresh
+local constructor table that folds every entry into one integer accumulator with
+`+`, `*`, `&`, `|` or `~` has the same result in every iteration order, because
+integer arithmetic modulo 2^64 is associative and commutative. The loop may use
+`pairs(t)`, the desugared `next, t` form, or Luau generalized iteration
+(`for k, v in t`); the last is a single expression and still requires the
+subject to be a fresh literal table or a parameter bound to one. The runtime type
+of the accumulator is the certificate: an `Int` final value proves every addend
+was an exact integer, since an integer operation never widens to a float. The
+subject must have one constructor definition, must not be captured by a closure
+and must not escape to a call (so no helper can attach a metatable or a `__iter`
+metamethod), and the accumulator must have exactly the initializer and the loop
+update as writes. Every other iteration shape is refused.
+
+String conversion of a primitive is deterministic. `tostring` and
+`string.format` are therefore admitted during whole-program evaluation, but the
+sandbox run carries a stable-string certificate: converting a table, function,
+thread, userdata or buffer aborts the run instead of producing an address-like
+text. A value derived indirectly from that text (for example its length) is
+covered too, because the abort happens at the conversion. `%q` refuses
+non-primitives, and `%p` is implemented for the runtime but always records a
+pointer simulation note; a call that records any simulation note is refused by
+compile-time folding, so no address can be embedded in reconstructed source.
+
+Limit: programs that mutate globals or libraries, read unknown globals, read
+main-chunk varargs, iterate a table directly outside a certified reduction,
+convert an object to text, return functions or threads, or produce address-like
+output are preserved. A table result is refused when it
+carries a metatable, has a hole or an out-of-range integer key, contains a
+non-literal value, is shared between two results, or is cyclic. Errors, budget
+exhaustion and any simulated or unsupported call refuse the fold. Replay is also
+refused when the captured output has more lines than the program has
+expressions, so a compact output loop is not expanded into hundreds of prints.
+The evaluation environment is the union of the Lua and Luau libraries, so a
+syntactically ambiguous chunk sees Luau members such as `buffer` and
+`string.split` even when a deployment Lua runtime would not provide them.
+Every folded result is still differentially verified against the input.
+
+### Closed-prefix evaluation - partial
+
+When the main chunk is not fully closed, the longest leading sequence that only
+touches its own locals is executed on its own: the sandbox receives that prefix
+plus a synthetic `return` of the locals the remaining suffix reads. The prefix
+is then replaced by literal `print` calls for what it printed and one `local`
+declaration with the serialised live values. Primitives, tables whose contents
+are entirely literal and whose identity is not shared with another live local,
+and aliases of a pristine library path are supported. This recovers the common
+shape where an inline bytecode interpreter or decoder runs before the script
+touches `game`, `load` or another host dependency.
+
+Deterministic array builders fold too: `table.insert`, `table.remove`,
+`table.move` and single-argument `table.sort` are executed when their
+destination is a table the prefix itself declared, so a decoder that fills an
+accumulator with `table.insert` collapses to its resulting contents.
+
+A local table that only ever receives validated pure closures (a handler table)
+may be indexed and the entry called, either directly as `ops[k](...)` or
+through a single-definition alias such as `local h = ops[k]; h(...)`. A
+non-closure write or any plain-value use demotes the table, so no unproven
+function can be reached through it. `goto` and labels inside the prefix execute
+normally; only a jump that crosses the replacement boundary refuses the fold.
+`assert(load(<literal source>))` is unwrapped to the loaded chunk when the
+assert form is the one-argument global, so a decoder that wraps its dynamic load
+in `assert` still folds.
+
+A table reduction inside the prefix is admitted only under the same
+order-independence proof whole-program evaluation uses: one integer accumulator,
+one associative and commutative operation, a confined subject and an `Int`
+certificate after the probe. The loop may use `pairs`, `next` or Luau
+generalized iteration. The prefix probe watches the accumulator and keeps the
+fold only when the final runtime value is an exact integer, so a float entry or
+another uncertified loop leaves the prefix intact.
+
+Limit: a prefix ends before the first statement that writes a global or a
+library, reads an unknown global, calls `setmetatable`/`getmetatable`/
+`rawset`, iterates with anything but `ipairs` (or a single-definition alias)
+over a compile-time array, `string.gmatch` over a provably string subject, or a
+certified order-independent table reduction over a confined local table, mutates
+a table it did not create, reads varargs, passes a closure to an unknown
+function, leaves a closure or a shared table live, or jumps across the
+replacement boundary. Replay is refused when it would produce more lines than
+the program has expressions. A prefix that errors,
+times out, reports an unsupported feature or depends on simulation is kept. A
+fully closed chunk is left to whole-program evaluation. The result is still
+checked by the differential verifier, so a wrong serialisation falls back to the
+faithful reprint.
+
+### Dynamic text chunk execution - partial
+
+`load` and `loadstring` compile UTF-8 source text into a lazy chunk that runs in
+the same sandbox. Loaded chunks can define and return closures, write globals,
+recurse and call closures created by the host chunk.
+
+Limit: a custom environment must be a table; binary chunks, `loadfile` and
+`dofile` are refused.
+At most 64 distinct chunks are compiled per run; loaded-call nesting is bounded
+by that budget and the sandbox stack depth.
+
+### Flattened dispatch reconstruction - partial
+
+While/if, repeat/until and backward-goto state machines driven by a literal
+program counter are traced and rebuilt as straight-line code when the trace is
+unambiguous, including a `while true` loop whose exit test trails the branch
+chain. The state may be an integer, string, boolean or nil scalar local
+(including a truthiness test such as `while state do`), or a literal cell of a
+fresh local table read through a snapshot local, tested directly in the
+conditions, or used as the loop's exit test. A next state may be a literal, an
+arithmetic step, a copy of another proven-constant cell, a cell of a fresh
+literal transition map such as `state = next[state]` (a missing key yields
+`nil`, which ends a truthiness loop), or a shared update kept after the branch
+chain. A single dispatch branch with a terminating default is also recovered.
+A dispatch table of single-use closures is linearised in place, and redundant
+nested guards on a proven state are resolved into their enclosing branch.
+
+Two recovered loops may share one scalar state or state table: reads are
+accounted per loop, and a dispatcher whose final state is observed afterwards
+writes that state back after the recovered block.
+
+Limit: requires a finite, statically traceable transition set. A transition
+table that is captured, mutated or observed outside the consumed update is
+refused, as are non-provable conditional updates, jumps and data-dependent
+dispatch. A handler closure that is also called outside the dispatcher refuses
+the rewrite.
+
+### Pure standard-library call folding - partial
+
+A call to a whitelisted pure member of `string`, `table`, `math`, `bit32` or
+`utf8` is executed in the sandbox when every argument is a literal, a fully
+literal table, or a pure Lua closure. This folds `table.concat` over a literal
+array, `string.gsub` with a literal replacement map or a pure function
+callback, and chains of `string.find`, `byte`, `char` and `sub`. A callback
+passes the same capture and purity proof as a decoder; its literal captures and
+pristine library aliases are bound in a fresh root frame, and it may call the
+sandbox's own standard library.
+
+Limit: only members proven independent of time, randomness, table iteration
+order, object identity, output and mutation. Buffer functions are excluded
+because their arguments are non-primitive, a non-primitive result is never
+folded. A callback must not capture runtime state or write globals, and any
+closure it creates must itself be used only as a synchronous callback.
+
+### VM interpretation recovery - partial
+
+A self-contained interpreter that decodes a byte string and returns a primitive
+is executed in the sandbox by whole-program evaluation and replaced by that
+primitive, without knowing its instruction set. The randomized suite builds
+programs for a random opcode map and embeds them in while, repeat, table-cell,
+handler-table and nested-function shapes. Interpreters whose result is a table, a
+closure or a runtime-dependent value are preserved unchanged, and the
+instruction semantics are not lifted back to readable source.
+
+Limit: requires a closed, deterministic chunk with a primitive result. A VM whose
+opcodes stay encoded behind runtime input, that writes globals, or whose decoded
+payload is loaded and then reaches the host environment is not reconstructed; the
+decoded payload itself is recovered as a literal when the decoder call can be
+folded.
+
+### Single-return helper inlining - partial
+
+Locally bound closures whose body is a single return expression, that are never
+reassigned and not captured, are inlined at their call sites when evaluation
+order allows it. A local initialised from a literal-key field of a local
+constructor table is resolved to the stored closure when the table is never
+written, captured or used as a value.
+
+### Bounded loop unrolling - partial
+
+A `for` loop whose start, limit and step are integer literals is emitted once
+per iteration. The loop variable is replaced by the literal it would carry, so
+constant propagation, table folding and decoder evaluation can resolve each
+iteration. A `while` loop qualifies when its condition compares an induction
+cell with a literal bound and the cell has a proven literal initial value in the
+same block. The cell is a local or a literal field of a local table that is a
+confined constructor: one constructor definition, every use a literal-key read
+or write, and no escape to a call, return or closure. The field form unrolls
+`while state.i < n do state.i = state.i + 1 ... end` as long as every index
+through the table names a literal key and no statement replaces the table. A
+`repeat/until` loop qualifies when its post-body condition tests the same kind
+of cell; its body always runs once, exactly like Lua's post-body test. The body
+must contain exactly one `v = v + step` update, which may sit before, after or
+in the middle of the other statements; a `while true` body whose leading
+statement is `if <counter bound> then break end` counts as the same loop. The
+final counter value is preserved, including a final field value. A loop written
+as a label with a trailing conditional back edge (`::top:: ... if <counter
+bound> then goto top end`) unrolls under the same counter proof when the label
+is defined and targeted exactly once in the function and the region between
+them contains no other goto, label, return, break or nested loop; the body runs
+at least once, exactly like the back edge it replaces.
+
+The budget depends on the body. Any loop may expand up to 16 iterations. A body
+that writes no global and only calls proven pure standard-library members is
+local computation, the shape of a literal bytecode interpreter or a payload
+builder, and may expand up to 128 iterations; such loops normally fold
+completely. This exposes payloads built in a loop and literal-bytecode
+interpreter loops, when whole-program evaluation is unavailable, for example
+because the chunk reads host state.
+
+Limit: refused when the loop variable is assigned anywhere else, a closure
+captures the loop variable or a local declared by the body, a `goto` or label
+occurs in the body, `break`/`continue` can leave the loop, the bound is
+dynamic, or the trip count exceeds the applicable budget. A loop whose body
+writes a global, calls an unknown closure, or calls a mutating or
+environment-dependent library member is capped at 16 iterations so a compact
+loop is not replaced by many observable side effects. A field cell additionally
+requires that its table is a confined constructor: a captured table, a table
+passed to a call, a computed-key write through the table, or a whole-table
+replacement refuses the unroll.
+
+### Ordered ipairs iteration unrolling - partial
+
+A `for ... in ipairs(array)` loop is emitted once per element when the array
+is a direct literal constructor or a local with exactly one table-literal
+definition that never escapes. The index and value variables are replaced by
+the literals `ipairs` would produce, and each copy is wrapped so the value
+binding has its own scope. Dense arrays only: iteration stops at the first nil,
+matching `ipairs` itself.
+
+The array must not be written through an index, reassigned, returned, passed to
+unknown code or captured by a closure that can mutate it. The global
+`ipairs` must not be replaced. A `break`, `continue` or `goto` that leaves the
+loop refuses the rewrite, as does a closure that captures a loop variable. The
+same 16/128 budget as other loop unrolling applies.
+
+### Dead code and unused binding elimination - partial
+
+Unreachable statements after returns, gotos and terminating branches are
+removed; unused pure locals and pure expression statements are dropped. A fresh
+literal table that is only written and never read is removed together with its
+pure stores, including the residual stores left after flow-sensitive table
+folding. Closure bodies that no reachable expression can create are pruned, so
+their capture lists no longer block constant propagation.
+
+Limit: statements with observable effects are never removed, and reachability
+is computed conservatively from every closure value in a reachable body.
+
+### Independent output verification - supported
+
+Emitted source is reparsed, re-lowered, printed to a fixed point and executed
+side by side with the input under deterministic profiles.
+
+Limit: path-based evidence, not a formal proof. Non-terminating or
+environment-dependent programs are reported as unverified.
+
+### Sandboxed Lua runtime - supported
+
+A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau
+buffers, coroutines, metatables and a deterministic Roblox simulation. Every
+string shares one live metatable whose `__index` is the string library, so
+`getmetatable("abc")`, members added to that table and `__metatable` protection
+behave like Lua. Ordering comparisons prefer `__le` for `<=`/`>=` and fall back
+to the swapped `__lt` comparison.
+
+Limit: resource limits and unsupported host APIs are reported explicitly as
+budget, timeout or unsupported statuses. Error text raised by a library function
+is BAKA's own wording, not a byte-for-byte copy of Lua's, because Lua derives
+the reported function name from the call site.
+
+### Luau buffer library - supported
+
+`buffer.create`, `buffer.fromstring`, `buffer.tostring`, `buffer.len`,
+`buffer.copy`, `buffer.fill`, `buffer.readstring`, `buffer.writestring`,
+`buffer.readbits`, `buffer.writebits` and the fixed-width integer and float
+accessors run on a real byte-buffer value. Offsets are zero based, integer
+writes truncate like a C cast, floats are IEEE-754, overlapping copies behave as
+if the source was read first, and every access is bounds checked.
+
+Limit: buffers are non-primitive, so whole-program evaluation never folds a
+returned buffer; a string or number derived from one can still fold. Allocation
+is capped by the sandbox string budget, and multi-byte values use native byte
+order exactly as Luau does.
+
+### Roblox environment simulation - partial
+
+Instances, properties, signals, vectors, CFrames, task scheduling, JSON and
+deterministic geometry stubs are available to analysis.
+
+Limit: raycasts, terrain and physics return documented empty results. Unknown
+members resolve to nil with a simulation note, never a fabricated value.
+
+### AI-assisted reconstruction - unsupported
+
+BAKA is fully local and deterministic. It does not call any language model or
+cloud service.
+
+## Runtime library coverage
+
+The sandbox implements the following as real behaviour, not stubs:
+
+- base: `print`, `warn`, `type`, `tostring`, `tonumber`, `ipairs`, `pairs`,
+  `next`, `select`, `rawget`, `rawset`, `rawequal`, `rawlen`, `setmetatable`,
+  `getmetatable`, `assert`, `error`, `pcall`, `xpcall`, `unpack`,
+  `collectgarbage`, `getfenv`, `load`, `loadstring`;
+- `string` including byte, char, find, format, gmatch, gsub, len, lower, match,
+  pack, packsize, rep, reverse, sub, unpack, upper and Lua patterns. Packing
+  follows the Lua 5.4 format language (`<`, `>`, `=`, `!n`, `Xop`, `i[n]`,
+  `I[n]`, `f`, `d`, `n`, `s[n]`, `c[n]`, `z`, `x`);
+- `table` including concat, insert, remove, sort, pack, unpack;
+- `math` including integer/float helpers, min/max, floor/ceil, abs, sqrt,
+  random with a deterministic per-sandbox generator;
+- `os` with deterministic clock/date/time and no host process access;
+- `io` with no host filesystem access;
+- `coroutine` (see limitation), `utf8`, `bit32`, `debug` (limited). `bit32`
+  follows Luau's `lbitlib`: results are unsigned 32-bit numbers, arguments are
+  truncated to 32 bits, and band/bor/bxor/btest are variadic;
+- number-to-text uses C `%.14g` like Lua (`tostring(1.0)` is `1.0` in Lua and
+  `1` in Luau, `1/3` is `0.33333333333333`, `1e14` is `1e+14`), and
+  `string.format` implements the whole C conversion set (`c`, `d`, `i`, `u`,
+  `o`, `x`, `X`, `a`, `A`, `f`, `e`, `E`, `g`, `G`, `p`, `q`, `s`, `%`) with
+  Lua 5.4's scanner and per-conversion validator. Width and precision take at
+  most two digits, each conversion accepts only its own flags, `%a`/`%A` reject
+  every modifier, unknown conversions echo the offending form in the error,
+  subnormals print with a normalised leading `1` (`0x1p-1074`), a bare `%.`
+  means precision zero, `#` keeps the radix point when the precision removes
+  every fractional digit, and zero padding after a sign or a space follows C.
+  `%p` prints the sandbox identity and is marked simulated, so it is never
+  folded;
+- Luau: `buffer` including create, fromstring, tostring, len, copy, fill,
+  string and bit-field access, and the fixed-width integer and float accessors;
+- Roblox: `Instance`, `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim`,
+  `UDim2`, `Enum`, `task`, signals and JSON encode/decode.
+
+`load` and `loadstring` compile UTF-8 text into a lazy chunk that shares the
+caller's globals, string library, RNG, identity counters and remaining step
+budget. A loaded chunk may return closures, define global functions, recurse and
+call closures created by the host chunk; those closures keep the compiled module
+alive. At most 64 distinct chunks are compiled per run; loaded-call nesting is
+bounded by that budget and the sandbox stack depth. `load` accepts a table as its
+fourth argument and the chunk resolves globals against that table; a non-table
+environment, binary chunks, `loadfile` and `dofile` are refused.
+
+`setfenv` is refused with an unsupported error. `require` never loads a host
+module: it returns an empty table and records an unsupported note.
+`collectgarbage` is a deterministic no-op. `io` never touches the host
+filesystem.
+
+Luau generalized iteration is implemented for analysis: a plain table iterates
+by raw next-key traversal, and a table with `__iter` uses the metamethod's
+iterator triple.
+
+Documented limitations inside the runtime:
+
+- Coroutines are eager: `coroutine.yield` does not suspend, and the engine records
+  a simulation note instead of pretending it resumed correctly.
+- `os.time` and `os.clock` return deterministic sandbox values.
+- `io` and `require` of host modules do not touch the filesystem or network.
+- Loaded chunks with a non-table environment or binary bytecode are refused.
+- Buffers use native byte order, exactly like Luau; a multi-byte value written
+  on one architecture and read as a different integer type is not portable.
+- `_ENV` is not synthesised as an upvalue; a script that reads or writes `_ENV`
+  directly sees it as an ordinary global in the selected environment.
+- Whole-program evaluation refuses direct table iteration because Lua and Luau
+  leave iteration order unspecified.
+- Raycasts, terrain, physics and real DataModel services return empty results.
+
+## Verification methodology
+
+1. The generated source is reparsed.
+2. It is re-lowered and printed again; the printer must reach a fixed point.
+3. Original and output run in fresh sandboxes under deterministic vararg
+   profiles (5 by default).
+4. Status, returns, captured output and normalized error text are compared.
+5. The original is executed twice to detect nondeterminism.
+
+Verdicts are `Verified`, `Unverified`, `Mismatch` and `Failed`. On a mismatch the
+rewrite is rejected and a faithful reprint of the input is returned with
+`fallback_used = true` and `ok = false`. This is path-based evidence, not a
+formal equivalence proof, and the report says so.
+
+## Non-capabilities
+
+BAKA does not:
+
+- execute downloaded scripts outside the sandbox;
+- lift a bytecode VM;
+- call an AI model or a cloud deobfuscation service;
+- promise that an unverified output is equivalent;
+- invent values for unknown Roblox members;
+- keep going past its step, time or size limits.
+
+## Limits summary
+
+| Resource | Default |
+| --- | --- |
+| source bytes | 32 MiB |
+| HTTP request body | 64 MiB |
+| fetched body | 8 MiB |
+| fixpoint rounds | 16 |
+| differential profiles | 5 |
+| sandbox steps per run | 5,000,000 |
+| compile-time evaluation steps | 2,000,000 per call |
+| whole-program evaluation steps | 2,000,000 per run |
+| loaded chunks per run | 64 |
+| unrolled iterations per loop | 16 |
+| loaded chunk nesting | bounded by the 64-chunk budget and stack depth |
+| retained API jobs | 32 |

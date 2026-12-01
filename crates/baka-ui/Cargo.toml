@@ -1,0 +1,6 @@
+[package]
+name = "baka-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded BAKA workspace assets"

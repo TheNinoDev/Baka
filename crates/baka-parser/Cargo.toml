@@ -1,0 +1,9 @@
+[package]
+name = "baka-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lua and Luau lexer, AST and parser for BAKA"
+
+[dependencies]
+serde = { workspace = true }

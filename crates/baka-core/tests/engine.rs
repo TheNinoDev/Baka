@@ -1,0 +1,154 @@
+use baka_core::*;
+
+fn opts() -> EngineOptions {
+    EngineOptions { analysis: true, ..EngineOptions::default() }
+}
+
+#[test]
+fn folds_constant_arithmetic_and_verifies() {
+    let src = "local a = 2 * 3 + 4\nreturn a\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
+    assert!(report.ok);
+    assert!(report.code.contains("10"), "{}", report.code);
+    assert!(!report.code.contains("2 * 3"), "{}", report.code);
+    assert!(report.transform.total_changes > 0);
+    assert_eq!(report.output_lines, report.code.lines().count() as u64);
+    assert!(report.metrics_before.is_some());
+    assert!(report.metrics_after.is_some());
+}
+
+#[test]
+fn evaluates_string_decoder() {
+    let src = "local function d(s, k)\n  return string.char(bit32.bxor(string.byte(s), k))\nend\nreturn d(\"\\104\\105\", 1)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
+    // string.byte(s) yields only the first byte without an index, so the
+    // correct decoded value really is the single character "i".
+    assert!(report.code.contains("\"i\""), "decoder not folded:\n{}", report.code);
+    assert_eq!(report.transform.evaluated_calls, 1);
+}
+
+#[test]
+fn reports_parse_errors_without_output() {
+    let report = deobfuscate("local x = )\nreturn x", &opts());
+    assert_eq!(report.status, Status::Error);
+    assert!(!report.ok);
+    assert!(report.diagnostics.has_errors());
+    assert_eq!(report.diagnostics.errors(), 1);
+    assert_eq!(report.code, "local x = )\nreturn x");
+}
+
+#[test]
+fn rejects_binary_and_empty_input() {
+    let report = deobfuscate("return \u{0}1", &opts());
+    assert_eq!(report.status, Status::Error);
+    assert!(report.diagnostics.items.iter().any(|d| d.code == "input/binary"));
+
+    let report = deobfuscate("   \n\t", &opts());
+    assert_eq!(report.status, Status::Error);
+    assert!(report.diagnostics.items.iter().any(|d| d.code == "input/empty"));
+}
+
+#[test]
+fn enforces_the_size_limit() {
+    let options = EngineOptions { max_source_bytes: 16, ..opts() };
+    let report = deobfuscate("return 1 + 1 + 1 + 1 + 1 + 1", &options);
+    assert_eq!(report.status, Status::Error);
+    assert!(report.diagnostics.items.iter().any(|d| d.code == "input/too-large"));
+}
+
+#[test]
+fn strips_a_byte_order_mark() {
+    let src = "\u{feff}return 7";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
+    assert!(report.notes.iter().any(|n| n.contains("byte-order mark")));
+}
+
+#[test]
+fn output_is_stable_when_processed_again() {
+    let src = "local function f(x) return x + 1 end\nlocal t = {1, 2, 3}\nlocal s = 0\nfor _, v in ipairs(t) do s = s + f(v) end\nreturn s\n";
+    let first = deobfuscate(src, &opts());
+    assert_eq!(first.status, Status::Verified, "{:#?}", first.diagnostics);
+    let second = deobfuscate(&first.code, &opts());
+    assert!(matches!(second.status, Status::Verified | Status::Unverified), "{:#?}", second.diagnostics);
+    assert_eq!(second.transform.total_changes, 0, "second pass changed code:\n{}", second.code);
+    assert_eq!(second.code.trim(), first.code.trim());
+}
+
+#[test]
+fn analysis_reports_functions_calls_and_literals() {
+    let src = "local function helper(n)\n  return n * 2\nend\nlocal payload = \"\\104\\101\\108\\108\\111\"\nlocal x = helper(3)\nloadstring(payload)()\nreturn x\n";
+    let outcome = analyze_source(src, &opts());
+    assert!(outcome.ok, "{:#?}", outcome.diagnostics);
+    let report = outcome.report.expect("report");
+    assert!(report.functions.len() >= 2);
+    assert!(report.calls.iter().any(|c| c.to == "helper" && c.via == "local"));
+    assert!(report.literals.strings.iter().any(|s| s.text == "hello"));
+    let hello = report.literals.strings.iter().find(|s| s.text == "hello").unwrap();
+    assert!(hello.line >= 4, "line {}", hello.line);
+    assert!(report.findings.iter().any(|f| f.kind == "dynamic-code"));
+    assert!(report.globals.contains(&"loadstring".to_string()));
+}
+
+#[test]
+fn sandbox_executes_in_isolation() {
+    let report = run_sandboxed("local s = 0 for i = 1, 10 do s = s + i end print(s) return s", &Default::default())
+        .expect("sandbox");
+    assert_eq!(report.status, "completed");
+    assert!(report.steps > 0);
+    assert!(report.output.iter().any(|l| l.contains("55")));
+    assert_eq!(report.returns, vec!["55"]);
+}
+
+#[test]
+fn sandbox_reports_parse_failure() {
+    let err = run_sandboxed("return )", &Default::default()).expect_err("must fail");
+    assert!(err.has_errors());
+}
+
+#[test]
+fn disabled_verification_is_reported_honestly() {
+    let options = EngineOptions { verify: false, ..opts() };
+    let report = deobfuscate("return 1 + 1", &options);
+    assert_eq!(report.status, Status::Unverified);
+    assert!(report.verification.is_none());
+    assert!(report.notes.iter().any(|n| n.contains("Verification was disabled")));
+}
+
+#[test]
+fn capability_matrix_is_explicit_about_vm_support() {
+    let matrix = capabilities::matrix();
+    let vm = matrix.iter().find(|c| c.id == "vm").expect("vm entry");
+    // Closed deterministic interpreters fold to their result, but the opcode
+    // semantics are not lifted, so this is a partial capability.
+    assert_eq!(vm.support, Support::Partial);
+    assert!(vm.detail.contains("primitive"), "{}", vm.detail);
+    let ai = matrix.iter().find(|c| c.id == "ai").expect("ai entry");
+    assert_eq!(ai.support, Support::Unsupported);
+}
+
+#[test]
+fn recovers_combined_alias_table_upvalue_and_load_payload() {
+    let src = r#"local s = string
+local t = { [1] = "N", [2] = "i", [3] = "q", [4] = "f", [5] = "k", [6] = "n", [7] = "c" }
+local key = 7
+local function dec()
+  local p = t[1] .. t[2] .. t[3] .. t[4] .. t[5] .. t[6] .. t[7]
+  local out = {}
+  for i = 1, #p do
+    out[i] = string.char(bit32.bxor(string.byte(p, i), key))
+  end
+  return table.concat(out)
+end
+local f = load("return ... .. '!'")
+return f(dec()) .. s.char(63)
+"#;
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}\n{}", report.diagnostics, report.code);
+    assert!(report.ok);
+    assert!(report.code.contains("\"Invalid!?\""), "payload not recovered:\n{}", report.code);
+    assert!(report.transform.folded_table_reads >= 7, "{:?}", report.transform);
+    assert!(report.transform.evaluated_calls >= 2, "{:?}", report.transform);
+}

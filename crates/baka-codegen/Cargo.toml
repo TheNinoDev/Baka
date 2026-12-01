@@ -1,0 +1,11 @@
+[package]
+name = "baka-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Readable Lua/Luau source reconstruction for BAKA"
+
+[dependencies]
+baka-ir = { path = "../baka-ir" }
+baka-parser = { path = "../baka-parser" }
+serde = { workspace = true }

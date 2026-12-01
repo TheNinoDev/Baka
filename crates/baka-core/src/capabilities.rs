@@ -1,0 +1,203 @@
+//! Honest description of what the engine can and cannot do.
+//!
+//! The capability matrix is generated from the same constants the engine uses,
+//! so it cannot drift into marketing claims. Anything not implemented is
+//! reported as such here and at runtime.
+
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Support {
+    /// Implemented and covered by behavioral tests.
+    Supported,
+    /// Implemented for a well-defined subset, with the limit documented.
+    Partial,
+    /// Recognized but not reconstructed; the construct is preserved.
+    Detected,
+    /// Not implemented. The input is preserved unchanged.
+    Unsupported,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Capability {
+    pub id: String,
+    pub title: String,
+    pub support: Support,
+    pub detail: String,
+    /// Concrete limitation, if any.
+    pub limit: Option<String>,
+}
+
+pub const FORMATS: &[&str] = &["lua-5.1", "lua-5.2", "lua-5.3", "lua-5.4", "luau", "roblox-luau"];
+
+pub fn matrix() -> Vec<Capability> {
+    let mut out = Vec::new();
+    let mut add = |id: &str, title: &str, support: Support, detail: &str, limit: Option<&str>| {
+        out.push(Capability {
+            id: id.to_string(),
+            title: title.to_string(),
+            support,
+            detail: detail.to_string(),
+            limit: limit.map(|s| s.to_string()),
+        });
+    };
+
+    add(
+        "syntax",
+        "Lua 5.1-5.4 and Luau syntax",
+        Support::Supported,
+        "Hand-written lexer and parser for the union of Lua 5.1-5.4 and Luau, including type annotations, compound assignment, continue, if-expressions, interpolated strings, generics, goto/labels and long brackets.",
+        Some("Luau-specific syntax is rejected when the chosen output dialect is plain Lua."),
+    );
+    add(
+        "semantics",
+        "Lua semantics preservation",
+        Support::Supported,
+        "Structured MIR keeps evaluation order, multiple returns, varargs, closures, upvalues, metamethods and aliasing explicit. Rewrites only run when their preconditions are proven on the MIR.",
+        None,
+    );
+    add(
+        "behavioral-risk",
+        "Behavioral risk assessment",
+        Support::Supported,
+        "Analysis resolves API reference paths on the MIR and classifies the capabilities a program can reach: process execution, network access, filesystem, dynamic code, environment mutation, Roblox services and anti-analysis probes, plus literal URLs and webhook endpoints.",
+        Some("The score measures capability breadth, not intent. Runtime-computed API targets, API paths behind reassigned or captured aliases and APIs outside the modelled set are not counted, so a score of zero does not prove a script is safe."),
+    );
+    add(
+        "constant-folding",
+        "Constant propagation and folding",
+        Support::Supported,
+        "Flow-sensitive propagation with branch refinement; arithmetic, comparison, concat and bitwise folding with Lua number semantics.",
+        Some("Values that depend on unspecified table iteration order are never folded."),
+    );
+    add(
+        "table-flow",
+        "Flow-sensitive table folding",
+        Support::Partial,
+        "A single-definition literal table is tracked through literal-key stores, including the t[#t + 1] append idiom, and literal-key reads, #t and table.concat are folded from the tracked contents.",
+        Some("Folding stops at any escape, computed-key write, non-literal value, loop write or branch join that disagrees. #t is folded only for a clean dense array 1..n."),
+    );
+    add(
+        "string-decoder",
+        "Pure string/decoder evaluation",
+        Support::Partial,
+        "Closures proven independent of program state are executed in the sandbox against literal arguments, including fully literal table constructors, and their primitive result is inlined. Named helpers and immediately invoked function expressions are both supported. Captured locals that hold literals are bound directly, and a capture that aliases a pristine standard library (for example local S = string) resolves to the sandbox's own library. A helper whose body is one order-independent pairs reduction and whose last statement returns the integer accumulator is evaluated as well; the returned Int certifies that every entry was an exact integer.",
+        Some("Only closures whose captures are literals or pristine library aliases, with no global writes and only whitelisted deterministic library calls. A table argument must be a constructor whose keys and values are all literals. A reduction helper must return the accumulator itself, must not write its parameter and must not contain a second iteration; a float entry makes the result a float and refuses the fold. Library mutation is detected through alias-aware reachability, so an unrelated user-global write does not disable evaluation. Decoders that need runtime state, IO or randomness are left intact."),
+    );
+    add(
+        "whole-program",
+        "Whole-program evaluation",
+        Support::Partial,
+        "A main chunk proven closed and pure is executed once in the sandbox and replaced by the values it returns and by literal print calls for the output it produced. A returned table is rebuilt as a constructor when its contents are literal and its geometry is exact. An order-independent reduction over a fresh local table folds when every entry is combined into one integer accumulator with +, *, &, | or ~; the runtime Int type certifies exact integer arithmetic. The same proof covers pairs, the desugared next form and Luau generalized iteration over a table. String conversion of a primitive is folded: the certificate run aborts on any table, function, thread, userdata or buffer rendering, so no address text is ever captured, even indirectly. Output replay keeps the observable text exactly; it is refused when a line looks like an address or a runtime diagnostics marker, when the replay would be larger than the program's own expression count, or when the program errors.",
+        Some("Refused for global or library writes, unknown globals, main-chunk varargs, direct table iteration outside a certified reduction, an object string conversion, functions or threads as results, address-like output, errors and any simulated or unsupported call. A reduction is refused when the subject is captured or passed to any call, the accumulator has another write, the addend calls or reads the accumulator, or the final value is not an integer. A table result is refused when it has a metatable, a hole, an out-of-range integer key, a non-literal value, a shared subtable or a cycle. The evaluation environment is the union of the Lua and Luau libraries, so a syntactically ambiguous chunk is evaluated with Luau members available even when a deployment Lua runtime would not have them."),
+    );
+    add(
+        "closed-prefix",
+        "Closed-prefix evaluation",
+        Support::Partial,
+        "When the main chunk is not fully closed, the longest leading sequence that touches only its own locals is executed on its own and replaced by literal print calls plus one local declaration holding the serialised live values. Primitives, literal tables with unique identity and aliases of a pristine library path are supported, so an inline decoder before a host dependency folds without whole-program purity. A local handler table that only receives validated pure closures may be indexed and called, goto/labels execute inside the prefix, assert(load(literal)) is unwrapped, and an order-independent reduction over a confined table (pairs, next or Luau generalized iteration) runs when its accumulator certifies as an exact integer. A live value derived from a primitive string conversion is replayed; an object rendering aborts the certificate run.",
+        Some("A prefix ends before a global or library write, an unknown global read, setmetatable/getmetatable/rawset, an uncertified direct table iteration, varargs, a closure passed to an unknown function, a live closure or a shared table, or a goto/label that crosses the replacement boundary. Address-like strings are refused. The result is still differentially verified."),
+    );
+    add(
+        "dynamic-loading",
+        "Dynamic text chunk execution",
+        Support::Partial,
+        "load and loadstring compile UTF-8 text in the shared sandbox. Loaded chunks can define and return closures, write globals, recurse and call closures from the host chunk.",
+        Some("A custom environment must be a table; binary chunks, loadfile and dofile are refused. At most 64 distinct chunks are compiled per run, and loaded-call nesting is bounded by the sandbox stack depth."),
+    );
+    add(
+        "control-flow",
+        "Flattened dispatch reconstruction",
+        Support::Partial,
+        "While/if, repeat/until and backward-goto state machines driven by a literal program counter are traced and rebuilt as straight-line code, including while-true loops whose exit test trails the branch chain. The state may be an integer, string, boolean or nil local, a literal cell of a fresh local table (snapshot or direct, including as the loop exit test), and the next state may come from a literal, arithmetic, another proven cell, a fresh literal transition map, or a shared update after the branch chain. A dispatch table of single-use closures is linearised in place, and redundant nested guards on a proven state are resolved.",
+        Some("Requires a finite, statically traceable transition set; escaped or mutated transition tables, non-provable conditional updates, jumps and data-dependent dispatch are preserved. A handler closure that is also called outside the dispatcher refuses the rewrite."),
+    );
+    add(
+        "library-folding",
+        "Pure standard-library call folding",
+        Support::Partial,
+        "A call to a whitelisted pure member of string, table, math, bit32 or utf8 is executed in the sandbox when every argument is a literal, a fully literal table, or a pure Lua closure. This folds table.concat over a literal array, string.gsub with a literal replacement map or a pure function callback, and chains of string.find, byte, char and sub. A callback uses the same capture and purity proof as a decoder and receives its captures in a fresh root frame.",
+        Some("Only members proven independent of time, randomness, table iteration order, object identity, output and mutation. A call that records a simulation note, such as string.format with %p, is refused because its text depends on the host. Buffer functions are excluded because their arguments are non-primitive and a non-primitive result is never folded. A callback must not capture runtime state or write globals, and any closure it creates must itself be used only as a synchronous callback."),
+    );
+    add(
+        "vm",
+        "VM interpretation recovery",
+        Support::Partial,
+        "A self-contained interpreter that decodes a byte string and returns a primitive is executed in the sandbox by whole-program evaluation and replaced by that primitive, without knowing its instruction set. The randomized suite builds programs for a random opcode map and embeds them in while, repeat, table-cell, handler-table and nested-function shapes. Interpreters whose result is a table, a closure or a runtime-dependent value are preserved unchanged, and the instruction semantics are not lifted back to readable source.",
+        Some("Requires a closed, deterministic chunk with a primitive result. A VM whose opcodes stay encoded behind runtime input, that writes globals, or whose decoded payload is loaded and then reaches the host environment is not reconstructed; the decoded payload itself is recovered as a literal when the decoder call can be folded."),
+    );
+    add(
+        "inlining",
+        "Single-return helper inlining",
+        Support::Partial,
+        "Locally bound closures whose body is a single return expression, that are never reassigned and not captured, are inlined at their call sites when evaluation order allows it. A local initialised from a literal-key field of a local constructor table counts as such a binding when the table is never written, captured or used as a value.",
+        None,
+    );
+    add(
+        "loop-unrolling",
+        "Bounded loop unrolling",
+        Support::Partial,
+        "A numeric for whose start, limit and step are integer literals, a while loop whose induction cell is compared with a literal bound, a repeat/until loop whose post-body condition tests such a cell, or a label with a trailing conditional back edge is emitted once per iteration with the cell replaced by its literal value. The cell is a local, or a literal field of a local table that is a confined constructor and is never captured, passed, returned or replaced as a whole. Each form must contain exactly one v = v + step update. A repeat body always runs once, matching the post-body test, and a goto loop runs its body before testing the back edge. The final counter value is preserved, including a final field value. Up to 16 iterations are expanded for any body; a body that writes no global and only calls proven pure library members may expand up to 128 iterations, which exposes literal bytecode interpreter loops and library-driven payload builders to constant and table folding.",
+        Some("Refused when the loop variable is assigned anywhere else, a closure captures the loop variable or a body-declared local, a goto or label occurs in the body (a goto loop admits only its own label and trailing back edge), break/continue can leave the loop, the bound is dynamic, the goto label is defined or targeted more than once, or the trip count exceeds the applicable budget (16, or 128 when the body writes no global and only calls proven pure library members). A field cell is refused when the table is captured, passed to a call, indexed with a computed key, or replaced as a whole."),
+    );
+    add(
+        "ipairs-unrolling",
+        "Ordered ipairs iteration unrolling",
+        Support::Partial,
+        "A for-in loop over ipairs of a literal array, or of a local whose single definition is a literal array that never escapes, is emitted once per element with the index and value replaced by their literals. The array must be dense, the loop must not break, continue or goto out, and no closure may capture a loop variable. The resulting index stores fold through the table passes.",
+        Some("Refused when the array is indexed for writing, reassigned, passed to unknown code, or returned; when the global ipairs was replaced; when a break or capture occurs; or when the element count exceeds the loop-unrolling budget."),
+    );
+    add(
+        "dce",
+        "Dead code and unused binding elimination",
+        Support::Partial,
+        "Unreachable statements after returns, gotos and terminating branches are removed; unused pure locals and pure expression statements are dropped. A fresh literal table that is only written and never read is removed together with its pure stores. Closure bodies that no reachable expression can create are pruned, so their captures no longer block constant propagation.",
+        Some("Statements with observable effects are never removed, and reachability is computed conservatively from every closure value in a reachable body."),
+    );
+    add(
+        "verification",
+        "Independent output verification",
+        Support::Supported,
+        "Emitted source is reparsed, re-lowered, printed to a fixed point and executed side by side with the input under deterministic profiles.",
+        Some("Path-based evidence, not a formal proof. Non-terminating or environment-dependent programs are reported as unverified."),
+    );
+    add(
+        "runtime",
+        "Sandboxed Lua runtime",
+        Support::Supported,
+        "A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau buffers and bit32, metatables and a deterministic Roblox simulation. Number-to-text follows Lua's %.14g formatting, and bit32 follows Luau's unsigned 32-bit semantics. Every string shares one live metatable whose __index is the string library, so getmetatable(\"abc\"), custom string members and __metatable protection behave like Lua. <= and >= prefer __le and fall back to the swapped __lt comparison.",
+        Some("Coroutines are eager, so yield records a simulation note instead of suspending. Resource limits and unsupported host APIs are reported explicitly as budget, timeout or unsupported statuses."),
+    );
+    add(
+        "luau-buffer",
+        "Luau buffer library",
+        Support::Supported,
+        "buffer.create, fromstring, tostring, len, copy, fill, readstring, writestring, readbits, writebits and the fixed-width integer and float accessors run on a real byte-buffer value with Luau's zero-based offsets, bounds errors, truncating integer writes and native byte order.",
+        Some("Buffers are non-primitive, so whole-program evaluation refuses to fold a returned buffer; a string or number derived from one can still fold."),
+    );
+    add(
+        "roblox",
+        "Roblox environment simulation",
+        Support::Partial,
+        "Instances, properties, signals, vectors, CFrames, task scheduling, JSON and deterministic geometry stubs are available to analysis.",
+        Some("Raycasts, terrain and physics return documented empty results. Unknown members resolve to nil with a simulation note, never a fabricated value."),
+    );
+    add(
+        "ai",
+        "AI-assisted reconstruction",
+        Support::Unsupported,
+        "BAKA is fully local and deterministic. It does not call any language model or cloud service.",
+        None,
+    );
+    out
+}
+
+/// Runtime notes surfaced to clients alongside results.
+pub fn honesty_notes() -> Vec<&'static str> {
+    vec![
+        "Verification compares observable behavior on deterministic execution paths; it is not a formal equivalence proof.",
+        "Programs whose behavior depends on the host environment, wall clock, randomness or a real Roblox DataModel cannot be fully reproduced.",
+        "When the input cannot be parsed or reconstructed safely, the original text is preserved and the failure is reported.",
+    ]
+}

@@ -1,0 +1,165 @@
+//! Regression tests for exact numeric constant evaluation and the structural
+//! rewrites that depend on its safety.
+//!
+//! These tests drive the transform crate directly instead of comparing against
+//! the sandbox runtime, so they remain valid while the runtime's own numeric
+//! layer is repaired independently.
+
+use baka_codegen::CodegenConfig;
+use baka_ir::{lower_chunk, Expr, Literal, Module, StmtKind};
+use baka_parser::parse;
+use baka_transform::const_eval::eval_with;
+use baka_transform::library::LibraryKnowledge;
+use baka_transform::{simplify, tables};
+
+fn lower(src: &str) -> Module {
+    let chunk = parse(src).expect("parse");
+    lower_chunk(&chunk).expect("lower")
+}
+
+fn code(module: &Module) -> String {
+    baka_codegen::generate(module, &CodegenConfig::default()).code
+}
+
+fn main_return_values(src: &str) -> Vec<Expr> {
+    let module = lower(src);
+    let function = &module.functions[module.main as usize];
+    match &function.body.stmts.last().expect("main chunk statement").kind {
+        StmtKind::Return { values } => values.clone(),
+        other => panic!("expected a return statement, found {other:?}"),
+    }
+}
+
+fn eval_source(src: &str, libs: &LibraryKnowledge) -> Option<Literal> {
+    let values = main_return_values(src);
+    assert_eq!(values.len(), 1, "expected one returned value in {src}");
+    eval_with(&values[0], libs)
+}
+
+fn eval_closed(src: &str) -> Option<Literal> {
+    eval_source(src, &LibraryKnowledge::default())
+}
+
+fn eval_pristine(src: &str) -> Option<Literal> {
+    eval_source(src, &LibraryKnowledge::pristine_only())
+}
+
+#[test]
+fn mixed_int_float_comparisons_above_two_pow_53_are_exact() {
+    // Both operands round to the same f64, but the integer is one larger.
+    assert_eq!(
+        eval_closed("return 9007199254740993 > 9007199254740992.0"),
+        Some(Literal::Bool(true))
+    );
+    assert_eq!(
+        eval_closed("return 9007199254740993 == 9007199254740992.0"),
+        Some(Literal::Bool(false))
+    );
+    // A float that really is 2^53 still equals the integer 2^53.
+    assert_eq!(
+        eval_closed("return 9007199254740992 == 9007199254740992.0"),
+        Some(Literal::Bool(true))
+    );
+    // i64::MAX has no f64 representation; 2^63 is strictly larger.
+    assert_eq!(
+        eval_closed("return 9223372036854775807 < 9223372036854775808.0"),
+        Some(Literal::Bool(true))
+    );
+}
+
+#[test]
+fn float_modulo_by_infinity_is_corrected_to_lua_semantics() {
+    let by_division = eval_closed("return 5 % (1 / 0)").expect("constant modulo");
+    assert!(
+        matches!(by_division, Literal::Num(v) if v == 5.0),
+        "{by_division:?}"
+    );
+
+    let by_huge = eval_pristine("return 5 % math.huge").expect("constant modulo");
+    assert!(matches!(by_huge, Literal::Num(v) if v == 5.0), "{by_huge:?}");
+
+    // A negative dividend has to pick up the divisor's sign, exactly like
+    // Lua's fmod correction does; plain Rust % would leave -5 here.
+    let negative = eval_pristine("return -5 % math.huge").expect("constant modulo");
+    assert!(
+        matches!(negative, Literal::Num(v) if v.is_infinite() && v > 0.0),
+        "{negative:?}"
+    );
+}
+
+#[test]
+fn modulo_by_math_huge_requires_pristine_libraries() {
+    // The default knowledge does not prove that math is untouched.
+    assert_eq!(eval_closed("return 5 % math.huge"), None);
+}
+
+#[test]
+fn math_floor_of_two_pow_63_stays_a_float() {
+    let out_of_range = eval_pristine("return math.floor(2^63)").expect("constant floor");
+    assert!(
+        matches!(out_of_range, Literal::Num(v) if v == 9_223_372_036_854_775_808.0),
+        "{out_of_range:?}"
+    );
+
+    let in_range = eval_pristine("return math.floor(2^62)").expect("constant floor");
+    assert_eq!(in_range, Literal::Int(4_611_686_018_427_387_904));
+}
+
+#[test]
+fn two_pow_63_is_distinct_from_the_max_integer_table_key() {
+    // A max-integer key normalizes and folds.
+    let mut max_int = lower(
+        r#"local t = {[9223372036854775807] = "int"} return t[9223372036854775807]"#,
+    );
+    tables::run(&mut max_int);
+    let folded = code(&max_int);
+    assert!(
+        folded.contains(r#"return "int""#),
+        "the max integer key was not folded: {folded}"
+    );
+
+    // 2^63 is not an integer key. If it collapsed onto i64::MAX, reading the
+    // max-integer cell would incorrectly yield the float-keyed value.
+    let mut out_of_range = lower(
+        r#"local t = {[9223372036854775808.0] = "float"} return t[9223372036854775807]"#,
+    );
+    tables::run(&mut out_of_range);
+    let kept = code(&out_of_range);
+    assert!(
+        !kept.contains(r#"return "float""#),
+        "2^63 collapsed onto the max integer key: {kept}"
+    );
+    assert!(kept.contains("t["), "the indexed read was dropped: {kept}");
+}
+
+#[test]
+fn repeat_with_break_is_not_collapsed_to_a_plain_block() {
+    let mut module = lower("repeat break until true return 1");
+    simplify::run(&mut module);
+    let output = code(&module);
+    assert!(output.contains("repeat"), "{output}");
+    assert!(
+        baka_parser::parse(&output).is_ok(),
+        "collapsing the repeat produced invalid Lua: {output}"
+    );
+}
+
+#[test]
+fn empty_if_with_an_impure_condition_keeps_the_condition() {
+    let src = "local n = 0 local function bump() n = n + 1 end if bump() then end return n";
+    let mut module = lower(src);
+    simplify::run(&mut module);
+    let output = code(&module);
+    assert!(
+        output.contains("bump()"),
+        "the call condition was dropped with the empty branch: {output}"
+    );
+}
+
+#[test]
+fn empty_if_with_a_pure_condition_is_removed() {
+    let mut module = lower("local x = 1 if x then end return x");
+    simplify::run(&mut module);
+    let output = code(&module);
+    assert!(!output.contains("if"), "the empty if survived: {output}");
+}

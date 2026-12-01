@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/baka-parser",
+  "crates/baka-ir",
+  "crates/baka-analysis",
+  "crates/baka-transform",
+  "crates/baka-runtime",
+  "crates/baka-fetch",
+  "crates/baka-codegen",
+  "crates/baka-verify",
+  "crates/baka-diagnostics",
+  "crates/baka-core",
+  "crates/baka-api",
+  "crates/baka-cli",
+  "crates/baka-ui",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Universal semantic recovery engine for obfuscated Lua and Luau"
+homepage = "https://github.com/TheNinoDev/Baka"
+repository = "https://github.com/TheNinoDev/Baka"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "charset", "cookies", "blocking", "json"] }
+sha2 = "0.10"
+base64 = "0.22"
+bytes = "1"
+futures-core = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.bench]
+inherits = "release"
+debug = true

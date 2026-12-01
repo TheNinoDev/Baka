@@ -1,0 +1,314 @@
+//! Sandboxed Lua/Luau analysis runtime.
+//!
+//! The runtime executes lowered MIR with explicit resource limits, full
+//! instrumentation and a configurable Roblox simulation layer. It is designed
+//! for observation, not for hosting untrusted games: filesystem access, process
+//! execution and real network I/O are unavailable.
+
+mod buffer;
+mod error;
+pub mod interp;
+pub mod pack;
+pub mod pattern;
+pub mod roblox;
+pub mod roblox_data;
+pub mod roblox_json;
+pub mod stdlib;
+pub mod trace;
+pub mod value;
+
+pub use error::{ErrorKind, Flow, LuaError, LuaResult, RuntimeError};
+pub use interp::{ExecResult, Interp, RuntimeConfig, RunStatus};
+pub use trace::{Trace, TraceCounters, TraceEvent, TraceKind, TraceLevel};
+pub use value::{
+    Frame, Instance, InstanceRef, LuaFunction, LuaKey, NativeFunction, Signal, Table, TableRef,
+    Thread, UserData, UserDataKind, Value,
+};
+
+use baka_parser::parse;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+/// Parse, lower and execute a source string in a fresh sandbox.
+pub fn execute(source: &str, config: &RuntimeConfig) -> Result<ExecResult, baka_parser::ParseError> {
+    let chunk = parse(source)?;
+    Ok(execute_chunk(&chunk, source, config))
+}
+
+/// Execute an already parsed chunk in a fresh sandbox.
+pub fn execute_chunk(chunk: &baka_parser::Chunk, source: &str, config: &RuntimeConfig) -> ExecResult {
+    match baka_ir::lower_chunk(chunk) {
+        Ok(module) => execute_module(&module, source, config),
+        Err(e) => ExecResult {
+            status: RunStatus::Error,
+            returns: Vec::new(),
+            output: Vec::new(),
+            error: Some(RuntimeError {
+                message: format!("lowering error: {}", e.message),
+                kind: ErrorKind::Internal,
+                line: 0,
+                traceback: Vec::new(),
+            }),
+            trace: Trace::new(TraceLevel::Off, 64),
+            steps: 0,
+            elapsed_ms: 0.0,
+            unsupported: BTreeSet::new(),
+            simulated: BTreeSet::new(),
+            watched: std::collections::BTreeMap::new(),
+        },
+    }
+}
+
+/// Execute an already lowered module in a fresh sandbox.
+pub fn execute_module(module: &baka_ir::Module, source: &str, config: &RuntimeConfig) -> ExecResult {
+    let mut interp = Interp::new(module, source, config.clone());
+    interp.run()
+}
+
+/// Additional host inputs for a sandboxed run. Only values that a script can
+/// observe through its varargs are supplied; globals can be overridden for
+/// deterministic differential testing.
+#[derive(Clone, Debug, Default)]
+pub struct RunInputs {
+    pub varargs: Vec<Value>,
+    pub globals: Vec<(String, Value)>,
+}
+
+/// Execute a lowered module with explicit varargs and global overrides.
+pub fn execute_module_with_inputs(
+    module: &baka_ir::Module,
+    source: &str,
+    config: &RuntimeConfig,
+    inputs: &RunInputs,
+) -> ExecResult {
+    let mut interp = Interp::new(module, source, config.clone());
+    for (name, value) in &inputs.globals {
+        interp.set_global(name, value.clone());
+    }
+    interp.run_with_args(inputs.varargs.clone())
+}
+
+/// Invoke one function of an already lowered module with concrete host
+/// arguments. Compile-time evaluation uses this instead of printing and
+/// reparsing a call, which keeps the cost proportional to the code that
+/// actually runs.
+pub fn call_module_function(
+    module: &baka_ir::Module,
+    fid: baka_ir::FuncId,
+    args: Vec<Value>,
+    config: &RuntimeConfig,
+) -> ExecResult {
+    let mut interp = Interp::new(module, "", config.clone());
+    interp.run_function_with_args(fid, args)
+}
+
+/// Invoke a lowered function with explicit captured values.
+///
+/// The caller must prove that every capture is immutable and holds the supplied
+/// value at every call site. Used by compile-time decoder evaluation, where a
+/// closure captures a constant key or alphabet.
+pub fn call_module_function_with_env(
+    module: &baka_ir::Module,
+    fid: baka_ir::FuncId,
+    args: Vec<Value>,
+    captures: &[(baka_ir::VarId, Value)],
+    config: &RuntimeConfig,
+) -> ExecResult {
+    let mut interp = Interp::new(module, "", config.clone());
+    let env = Frame::root();
+    for (var, value) in captures {
+        env.declare(*var as u32, value.clone());
+    }
+    interp.run_function_with_env(fid, args, env)
+}
+
+/// Invoke a lowered function with constant captures and proven library
+/// aliases. A library capture is bound to the sandbox's own pristine table
+/// resolved through `path` (for example `["string"]`), so a decoder that
+/// captured `local S = string` evaluates exactly as it would in place.
+pub fn call_module_function_with_captures(
+    module: &baka_ir::Module,
+    fid: baka_ir::FuncId,
+    args: Vec<Value>,
+    captures: &[(baka_ir::VarId, Value)],
+    libraries: &[(baka_ir::VarId, Vec<String>)],
+    config: &RuntimeConfig,
+) -> ExecResult {
+    let mut interp = Interp::new(module, "", config.clone());
+    let env = Frame::root();
+    for (var, value) in captures {
+        env.declare(*var as u32, value.clone());
+    }
+    for (var, path) in libraries {
+        if let Some(value) = interp.global_path(path) {
+            env.declare(*var as u32, value);
+        }
+    }
+    interp.run_function_with_env(fid, args, env)
+}
+
+/// Invoke a pristine standard-library function by its global path.
+///
+/// Compile-time folding uses this when an argument is a literal table. The
+/// transform layer must not maintain a second model of pattern matching,
+/// number formatting or table helpers: the sandbox that verifies a rewrite is
+/// also the implementation that produces the folded value.
+///
+/// Returns `None` when the path does not name a function or the call raises.
+pub fn call_library_function(path: &[String], args: Vec<Value>, luau: bool) -> Option<Vec<Value>> {
+    let module = baka_ir::Module {
+        language: if luau { baka_parser::Language::Luau } else { baka_parser::Language::Lua },
+        main: 0,
+        functions: vec![baka_ir::Function::placeholder(0, None, baka_parser::Span::default())],
+        vars: Vec::new(),
+        globals: Default::default(),
+        warnings: Vec::new(),
+        source_len: 0,
+    };
+    let config = RuntimeConfig {
+        max_steps: 2_000_000,
+        max_depth: 32,
+        trace: TraceLevel::Off,
+        roblox: false,
+        capture_output: false,
+        ..Default::default()
+    };
+    let mut interp = Interp::new(&module, "", config);
+    let function = interp.global_path(path)?;
+    let values = interp.call_value(&function, args).ok()?;
+    // A simulation note means the result depends on the host (a pointer, a NaN
+    // spelling, ...). Such a value is not a portable literal, so compile-time
+    // folding must refuse it instead of embedding host text in the output.
+    if !interp.simulated.is_empty() {
+        return None;
+    }
+    Some(values)
+}
+
+/// A captured value for a callback passed to a library function.
+///
+/// The transform layer proves that the captured local has one literal
+/// definition (or aliases a pristine library). The runtime materialises it in a
+/// fresh root frame, so the callback runs in the same sandbox as the library
+/// call and cannot reach the host.
+pub enum CallbackCapture {
+    Literal(baka_ir::VarId, baka_ir::Literal),
+    Table(baka_ir::VarId, Vec<(baka_ir::Literal, baka_ir::Literal)>),
+    Library(baka_ir::VarId, Vec<String>),
+}
+
+/// A pure Lua closure supplied to a library function by argument position.
+pub struct CallbackArg {
+    pub index: usize,
+    pub fid: baka_ir::FuncId,
+    pub captures: Vec<CallbackCapture>,
+}
+
+fn literal_value(l: &baka_ir::Literal) -> Value {
+    match l {
+        baka_ir::Literal::Nil => Value::Nil,
+        baka_ir::Literal::Bool(b) => Value::Bool(*b),
+        baka_ir::Literal::Int(i) => Value::Int(*i),
+        baka_ir::Literal::Num(n) => Value::Num(*n),
+        baka_ir::Literal::Str(bytes) => Value::Str(Rc::from(bytes.as_slice())),
+    }
+}
+
+fn table_value(pairs: &[(baka_ir::Literal, baka_ir::Literal)]) -> Option<Value> {
+    let mut table = Table::new();
+    for (k, v) in pairs {
+        let key = LuaKey::from_value(&literal_value(k))?;
+        table.set(key, literal_value(v));
+    }
+    Some(Value::Table(Rc::new(RefCell::new(table))))
+}
+
+/// Invoke a pristine standard-library function with pure Lua closures among its
+/// arguments. The callbacks execute against the supplied module, so a callback
+/// may call its own helpers and the standard library, but only through the
+/// sandbox globals. Every arithmetic and allocation is bounded by the usual
+/// runtime limits.
+///
+/// Returns None when the path is not a function, an argument index is out of
+/// range, a capture cannot be materialised or the call raises.
+pub fn call_library_function_with_callbacks(
+    module: &baka_ir::Module,
+    path: &[String],
+    mut args: Vec<Value>,
+    callbacks: &[CallbackArg],
+) -> Option<Vec<Value>> {
+    let config = RuntimeConfig {
+        max_steps: 2_000_000,
+        max_depth: 32,
+        trace: TraceLevel::Off,
+        roblox: false,
+        capture_output: false,
+        ..Default::default()
+    };
+    let mut interp = Interp::new(module, "", config);
+    for callback in callbacks {
+        if callback.index >= args.len() {
+            return None;
+        }
+        let env = Frame::root();
+        for capture in &callback.captures {
+            match capture {
+                CallbackCapture::Literal(var, lit) => {
+                    env.declare(*var, literal_value(lit));
+                }
+                CallbackCapture::Table(var, pairs) => {
+                    env.declare(*var, table_value(pairs)?);
+                }
+                CallbackCapture::Library(var, path) => {
+                    env.declare(*var, interp.global_path(path)?);
+                }
+            }
+        }
+        let function = LuaFunction {
+            id: interp.next_func_id(),
+            func: callback.fid,
+            env,
+            captures: Vec::new(),
+            name: None,
+            chunk: None,
+        };
+        args[callback.index] = Value::Function(Rc::new(function));
+    }
+    let function = interp.global_path(path)?;
+    let values = interp.call_value(&function, args).ok()?;
+    if !interp.simulated.is_empty() {
+        return None;
+    }
+    Some(values)
+}
+
+/// Parse, lower and execute a source string as a main chunk with varargs.
+///
+/// This is the host side of a literal load(...) call: it performs exactly what
+/// the sandboxed loader would do, without touching the host environment.
+/// Compile-time evaluation only uses it after proving the chunk pure.
+pub fn call_chunk_with_args(
+    source: &str,
+    args: Vec<Value>,
+    config: &RuntimeConfig,
+) -> Option<ExecResult> {
+    let chunk = parse(source).ok()?;
+    let module = baka_ir::lower_chunk(&chunk).ok()?;
+    Some(execute_module_with_inputs(
+        &module,
+        source,
+        config,
+        &RunInputs { varargs: args, globals: Vec::new() },
+    ))
+}
+
+/// Parse and execute, returning the parse error separately from runtime results.
+pub fn execute_report(source: &str, config: &RuntimeConfig) -> (Option<baka_parser::ParseError>, Option<ExecResult>) {
+    match parse(source) {
+        Ok(chunk) => (None, Some(execute_chunk(&chunk, source, config))),
+        Err(e) => (Some(e), None),
+    }
+}
+
+pub use stdlib::install as install_stdlib;

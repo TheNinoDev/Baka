@@ -1,0 +1,2143 @@
+use crate::error::*;
+use crate::trace::{Trace, TraceKind, TraceLevel};
+use crate::value::*;
+use baka_ir::{Block, Expr, FuncId, InterpPartIr, Literal, Module, Place, Statement, StmtKind, TableEntry, VarId};
+use baka_parser::{BinOp, Language, SourceMap, Span, UnOp};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// Configuration and results
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct RuntimeConfig {
+    pub max_steps: u64,
+    pub max_depth: u32,
+    pub max_table_entries: usize,
+    pub max_string_len: usize,
+    /// Upper bound on distinct load/loadstring chunks per sandbox run.
+    pub max_loaded_chunks: u32,
+    pub trace: TraceLevel,
+    pub trace_cap: usize,
+    pub roblox: bool,
+    pub capture_output: bool,
+    pub print_limit: usize,
+    /// Main-chunk locals whose final value is captured in
+    /// [`ExecResult::watched`]. Transform passes use this as a runtime type
+    /// certificate for a value the program does not return.
+    pub watch: Vec<VarId>,
+    /// Refuse a default object rendering (`table: 0x...`) instead of producing
+    /// it. String conversion of a primitive is deterministic, but the text of a
+    /// table, function, thread, userdata or buffer encodes an address and is
+    /// not portable. Transform passes set this to turn a successful run into a
+    /// proof that every executed conversion observed a primitive value.
+    pub stable_strings: bool,
+    pub deadline: Option<Instant>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 25_000_000,
+            max_depth: 180,
+            max_table_entries: 4_000_000,
+            max_string_len: 64 * 1024 * 1024,
+            max_loaded_chunks: 64,
+            trace: TraceLevel::Summary,
+            trace_cap: 200_000,
+            roblox: true,
+            capture_output: true,
+            print_limit: 20_000,
+            watch: Vec::new(),
+            stable_strings: false,
+            deadline: None,
+            cancel: None,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn with_step_limit(mut self, steps: u64) -> Self {
+        self.max_steps = steps;
+        self
+    }
+
+    pub fn quiet(mut self) -> Self {
+        self.trace = TraceLevel::Off;
+        self.capture_output = false;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Completed,
+    Error,
+    Unsupported,
+    BudgetExceeded,
+    Timeout,
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecResult {
+    pub status: RunStatus,
+    pub returns: Vec<Value>,
+    pub output: Vec<String>,
+    pub error: Option<RuntimeError>,
+    pub trace: Trace,
+    pub steps: u64,
+    pub elapsed_ms: f64,
+    pub unsupported: BTreeSet<String>,
+    pub simulated: BTreeSet<String>,
+    /// Final value of every variable listed in [`RuntimeConfig::watch`] in the
+    /// main chunk's frame. Empty for a run that never entered the main chunk.
+    pub watched: std::collections::BTreeMap<VarId, Value>,
+}
+
+impl ExecResult {
+    pub fn succeeded(&self) -> bool {
+        self.status == RunStatus::Completed
+    }
+
+    pub fn returned_json(&self) -> Vec<serde_json::Value> {
+        self.returns.iter().map(|v| value_to_json(v, 0)).collect()
+    }
+
+    pub fn looks_like_error(&self) -> bool {
+        match &self.error {
+            Some(e) => e.kind == ErrorKind::Runtime || e.kind == ErrorKind::Syntax,
+            None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compiled operations
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+enum OpKind<'a> {
+    Local { vars: &'a [VarId], values: &'a [Expr] },
+    Assign { targets: &'a [Place], values: &'a [Expr] },
+    ExprStmt(&'a Expr),
+    Return(&'a [Expr]),
+    Jump(usize),
+    JumpIfFalse(&'a Expr, usize),
+    JumpIfTrue(&'a Expr, usize),
+    NumForInit { slot: usize, var: VarId, start: &'a Expr, limit: &'a Expr, step: Option<&'a Expr>, exit: usize },
+    NumForNext { slot: usize, var: VarId, exit: usize },
+    GenForInit { slot: usize, vars: &'a [VarId], exprs: &'a [Expr], exit: usize },
+    GenForNext { slot: usize, vars: &'a [VarId], exit: usize },
+}
+
+#[allow(dead_code)]
+pub(crate) struct Op<'a> {
+    kind: OpKind<'a>,
+    line: u32,
+    span: Span,
+}
+
+/// Interpreter module state saved across a cross-chunk call.
+struct SavedModule<'a> {
+    module: &'a Module,
+    source: Rc<String>,
+    map: SourceMap,
+    globals: TableRef,
+    luau: bool,
+    chunk: Option<Rc<LoadedChunk>>,
+}
+
+#[derive(Default)]
+struct LoopCtx {
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
+struct Compiler<'a, 'm> {
+    #[allow(dead_code)]
+    module: &'a Module,
+    map: &'m SourceMap,
+    ops: Vec<Op<'a>>,
+    labels: Vec<(String, usize, Vec<u32>)>,
+    gotos: Vec<(String, usize, Vec<u32>)>,
+    loops: Vec<LoopCtx>,
+    path: Vec<u32>,
+    block_seq: u32,
+    for_slots: usize,
+    error: Option<String>,
+}
+
+impl<'a, 'm> Compiler<'a, 'm> {
+    fn new(module: &'a Module, map: &'m SourceMap) -> Self {
+        Self {
+            module,
+            map,
+            ops: Vec::new(),
+            labels: Vec::new(),
+            gotos: Vec::new(),
+            loops: Vec::new(),
+            path: Vec::new(),
+            block_seq: 0,
+            for_slots: 0,
+            error: None,
+        }
+    }
+
+    fn line(&self, span: Span) -> u32 {
+        self.map.line_col(span.start).0
+    }
+
+    fn emit(&mut self, kind: OpKind<'a>, span: Span) -> usize {
+        let idx = self.ops.len();
+        self.ops.push(Op { kind, line: self.line(span), span });
+        idx
+    }
+
+    fn patch(&mut self, idx: usize, target: usize) {
+        match &mut self.ops[idx].kind {
+            OpKind::Jump(t)
+            | OpKind::JumpIfFalse(_, t)
+            | OpKind::JumpIfTrue(_, t)
+            | OpKind::NumForInit { exit: t, .. }
+            | OpKind::NumForNext { exit: t, .. }
+            | OpKind::GenForInit { exit: t, .. }
+            | OpKind::GenForNext { exit: t, .. } => *t = target,
+            _ => {}
+        }
+    }
+
+    fn fail(&mut self, msg: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(msg.into());
+        }
+    }
+
+    fn block(&mut self, b: &'a Block) {
+        self.block_seq += 1;
+        let id = self.block_seq;
+        self.path.push(id);
+        for st in &b.stmts {
+            self.stmt(st);
+        }
+        self.path.pop();
+    }
+
+    fn stmt(&mut self, st: &'a Statement) {
+        match &st.kind {
+            StmtKind::Local { vars, values } => {
+                self.emit(OpKind::Local { vars, values }, st.span);
+            }
+            StmtKind::Assign { targets, values } => {
+                self.emit(OpKind::Assign { targets, values }, st.span);
+            }
+            StmtKind::Expr(e) => {
+                self.emit(OpKind::ExprStmt(e), st.span);
+            }
+            StmtKind::Return { values } => {
+                self.emit(OpKind::Return(values), st.span);
+            }
+            StmtKind::Do(b) => self.block(b),
+            StmtKind::If { branches, else_block } => {
+                let mut ends = Vec::new();
+                for (cond, body) in branches {
+                    let jf = self.emit(OpKind::JumpIfFalse(cond, usize::MAX), st.span);
+                    self.block(body);
+                    ends.push(self.emit(OpKind::Jump(usize::MAX), st.span));
+                    let next = self.ops.len();
+                    self.patch(jf, next);
+                }
+                if let Some(eb) = else_block {
+                    self.block(eb);
+                }
+                let end = self.ops.len();
+                for j in ends {
+                    self.patch(j, end);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                let start = self.ops.len();
+                let jf = self.emit(OpKind::JumpIfFalse(cond, usize::MAX), st.span);
+                self.loops.push(LoopCtx::default());
+                self.block(body);
+                let ctx = self.loops.pop().unwrap();
+                self.emit(OpKind::Jump(start), st.span);
+                let end = self.ops.len();
+                self.patch(jf, end);
+                for j in ctx.breaks {
+                    self.patch(j, end);
+                }
+                for j in ctx.continues {
+                    self.patch(j, start);
+                }
+            }
+            StmtKind::Repeat { body, cond } => {
+                let start = self.ops.len();
+                self.loops.push(LoopCtx::default());
+                self.block(body);
+                let cont = self.ops.len();
+                let jt = self.emit(OpKind::JumpIfTrue(cond, usize::MAX), st.span);
+                self.emit(OpKind::Jump(start), st.span);
+                let end = self.ops.len();
+                self.patch(jt, end);
+                let ctx = self.loops.pop().unwrap();
+                for j in ctx.breaks {
+                    self.patch(j, end);
+                }
+                for j in ctx.continues {
+                    self.patch(j, cont);
+                }
+            }
+            StmtKind::NumericFor { var, start, limit, step, body } => {
+                let slot = self.for_slots;
+                self.for_slots += 1;
+                let init = self.emit(
+                    OpKind::NumForInit { slot, var: *var, start, limit, step: step.as_ref(), exit: usize::MAX },
+                    st.span,
+                );
+                let next = self.ops.len();
+                let next_op = self.emit(OpKind::NumForNext { slot, var: *var, exit: usize::MAX }, st.span);
+                self.loops.push(LoopCtx::default());
+                self.block(body);
+                self.emit(OpKind::Jump(next), st.span);
+                let end = self.ops.len();
+                self.patch(init, end);
+                self.patch(next_op, end);
+                let ctx = self.loops.pop().unwrap();
+                for j in ctx.breaks {
+                    self.patch(j, end);
+                }
+                for j in ctx.continues {
+                    self.patch(j, next);
+                }
+            }
+            StmtKind::GenericFor { vars, exprs, body } => {
+                let slot = self.for_slots;
+                self.for_slots += 1;
+                let init = self.emit(
+                    OpKind::GenForInit { slot, vars, exprs, exit: usize::MAX },
+                    st.span,
+                );
+                let next = self.ops.len();
+                let next_op = self.emit(OpKind::GenForNext { slot, vars, exit: usize::MAX }, st.span);
+                self.loops.push(LoopCtx::default());
+                self.block(body);
+                self.emit(OpKind::Jump(next), st.span);
+                let end = self.ops.len();
+                self.patch(init, end);
+                self.patch(next_op, end);
+                let ctx = self.loops.pop().unwrap();
+                for j in ctx.breaks {
+                    self.patch(j, end);
+                }
+                for j in ctx.continues {
+                    self.patch(j, next);
+                }
+            }
+            StmtKind::Break => {
+                let j = self.emit(OpKind::Jump(usize::MAX), st.span);
+                match self.loops.last_mut() {
+                    Some(ctx) => ctx.breaks.push(j),
+                    None => self.fail("break outside a loop"),
+                }
+            }
+            StmtKind::Continue => {
+                let j = self.emit(OpKind::Jump(usize::MAX), st.span);
+                match self.loops.last_mut() {
+                    Some(ctx) => ctx.continues.push(j),
+                    None => self.fail("continue outside a loop"),
+                }
+            }
+            StmtKind::Goto(name) => {
+                let j = self.emit(OpKind::Jump(usize::MAX), st.span);
+                self.gotos.push((name.clone(), j, self.path.clone()));
+            }
+            StmtKind::Label(name) => {
+                self.labels.push((name.clone(), self.ops.len(), self.path.clone()));
+            }
+            StmtKind::TypeAlias { .. } => {}
+        }
+    }
+
+    fn finish(mut self) -> Result<Vec<Op<'a>>, String> {
+        if let Some(err) = self.error.take() {
+            return Err(err);
+        }
+        for (name, idx, path) in std::mem::take(&mut self.gotos) {
+            let mut best: Option<(usize, usize)> = None;
+            for (lname, lidx, lpath) in &self.labels {
+                if lname != &name {
+                    continue;
+                }
+                if path.starts_with(lpath.as_slice()) {
+                    let depth = lpath.len();
+                    if best.map_or(true, |(_, bd)| depth > bd) {
+                        best = Some((*lidx, depth));
+                    }
+                }
+            }
+            match best {
+                Some((target, _)) => self.patch(idx, target),
+                None => return Err(format!("no visible label '{name}' for goto")),
+            }
+        }
+        Ok(self.ops)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallInfo {
+    name: String,
+    line: u32,
+}
+
+pub struct Interp<'a> {
+    pub(crate) module: &'a Module,
+    pub(crate) config: RuntimeConfig,
+    pub(crate) globals: TableRef,
+    /// The root chunk's global table, restored when returning from a loaded
+    /// chunk with a custom environment.
+    pub(crate) root_globals: TableRef,
+    pub(crate) string_lib: TableRef,
+    /// The shared metatable of every string value. Lua installs it when the
+    /// string library opens and exposes it through `getmetatable("")`; user
+    /// code may read or replace its fields, so it has to be one live table.
+    pub(crate) string_metatable: TableRef,
+    pub(crate) frame: Rc<Frame>,
+    pub(crate) compiled: HashMap<FuncId, Rc<Vec<Op<'a>>>>,
+    pub(crate) source: Rc<String>,
+    pub(crate) map: SourceMap,
+    pub(crate) steps: u64,
+    pub(crate) depth: u32,
+    pub(crate) call_stack: Vec<CallInfo>,
+    pub(crate) trace: Trace,
+    pub(crate) output: Vec<String>,
+    pub(crate) unsupported: BTreeSet<String>,
+    pub(crate) simulated: BTreeSet<String>,
+    pub(crate) func_seq: u64,
+    pub(crate) thread_seq: u64,
+    pub(crate) luau: bool,
+    pub(crate) world: crate::roblox::World,
+    pub(crate) rng: u64,
+    /// The loaded chunk whose code this interpreter is currently running.
+    pub(crate) chunk: Option<Rc<LoadedChunk>>,
+    /// The chunk the interpreter was created for, used to re-enter it from a
+    /// loaded callback.
+    pub(crate) root_module: &'a Module,
+    pub(crate) root_source: Rc<String>,
+    pub(crate) root_map: SourceMap,
+    /// Distinct chunks compiled by load/loadstring in this run.
+    pub(crate) loaded_chunks: u32,
+    /// Snapshot of watched main-chunk locals, taken when the main chunk ends.
+    pub(crate) observed: std::collections::BTreeMap<VarId, Value>,
+}
+
+impl<'a> Interp<'a> {
+    pub fn new(module: &'a Module, source: &str, config: RuntimeConfig) -> Self {
+        let mut interp = Self::base(module, source, config);
+        crate::stdlib::install(&mut interp);
+        if interp.config.roblox {
+            crate::roblox::install(&mut interp);
+        }
+        interp
+    }
+
+    /// An interpreter with no standard library installed. Loaded chunks share
+    /// the caller's global table, so rebuilding the library per call would be
+    /// wasted work.
+    fn base(module: &'a Module, source: &str, config: RuntimeConfig) -> Self {
+        let trace = Trace::new(config.trace, config.trace_cap);
+        let globals: TableRef = Rc::new(RefCell::new(Table::new()));
+        let string_lib: TableRef = Rc::new(RefCell::new(Table::new()));
+        let string_metatable: TableRef = Rc::new(RefCell::new(Table::new()));
+        string_metatable
+            .borrow_mut()
+            .set_str("__index", Value::Table(string_lib.clone()));
+        let world = crate::roblox::World::new();
+        let source_rc = Rc::new(source.to_string());
+        let map = SourceMap::new(source);
+        Interp {
+            module,
+            config,
+            globals: globals.clone(),
+            root_globals: globals,
+            string_lib,
+            string_metatable,
+            frame: Frame::root(),
+            compiled: HashMap::new(),
+            source: source_rc.clone(),
+            map: map.clone(),
+            root_module: module,
+            root_source: source_rc,
+            root_map: map,
+            steps: 0,
+            depth: 0,
+            call_stack: Vec::new(),
+            trace,
+            output: Vec::new(),
+            unsupported: BTreeSet::new(),
+            simulated: BTreeSet::new(),
+            func_seq: 1,
+            thread_seq: 1,
+            luau: module.language == Language::Luau,
+            world,
+            rng: 0x2545F4914F6CDD1D,
+            chunk: None,
+            loaded_chunks: 0,
+            observed: std::collections::BTreeMap::new(),
+        }
+    }
+
+    // -- public accessors ---------------------------------------------------
+
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    pub fn module(&self) -> &'a Module {
+        self.module
+    }
+
+    pub fn globals(&self) -> TableRef {
+        self.globals.clone()
+    }
+
+    pub fn string_library(&self) -> TableRef {
+        self.string_lib.clone()
+    }
+
+    pub fn is_luau(&self) -> bool {
+        self.luau
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn line_of(&self, offset: u32) -> u32 {
+        self.map.line_col(offset).0
+    }
+
+    pub fn get_global(&mut self, name: &str) -> LuaResult<Value> {
+        let v = self.globals.borrow().get_str(name);
+        if !v.is_nil() {
+            return Ok(v);
+        }
+        let mm = self.globals.borrow().get_metamethod("__index");
+        if let Some(mm) = mm {
+            let key = Value::from_str(name);
+            let obj = Value::Table(self.globals.clone());
+            let r = self.call_value(&mm, vec![obj, key])?;
+            return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+        }
+        Ok(Value::Nil)
+    }
+
+    /// Resolve a dotted path such as `string.char` in the current global
+    /// table without invoking metamethods. Used to bind proven library aliases
+    /// into a compile-time evaluation environment.
+    pub fn global_path(&self, path: &[String]) -> Option<Value> {
+        let first = path.first()?;
+        let mut current = self.globals.borrow().get_str(first);
+        for key in &path[1..] {
+            let table = current.as_table()?;
+            current = table.borrow().get_str(key);
+        }
+        if current.is_nil() {
+            None
+        } else {
+            Some(current)
+        }
+    }
+
+    pub fn set_global(&mut self, name: &str, v: Value) {
+        let key = LuaKey::Str(Rc::from(name.as_bytes().to_vec().into_boxed_slice()));
+        self.globals.borrow_mut().set(key, v);
+    }
+
+    /// Install a native function into the global table.
+    pub fn register(&mut self, name: &str, f: fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>) {
+        self.set_global(name, native(name, f));
+    }
+
+    /// Install a native function into a table.
+    pub fn register_in(&mut self, table: &TableRef, name: &str, f: fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>) {
+        table.borrow_mut().set_str(name, native(name, f));
+    }
+
+    pub fn make_table(&mut self, entries: Vec<(&str, Value)>) -> Value {
+        let t = Table::new();
+        let mut t = t;
+        for (k, v) in entries {
+            t.set_str(k, v);
+        }
+        Value::Table(Rc::new(RefCell::new(t)))
+    }
+
+    pub fn table_ref(&mut self, entries: Vec<(&str, Value)>) -> TableRef {
+        match self.make_table(entries) {
+            Value::Table(t) => t,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn tostring_value(&mut self, v: &Value) -> LuaResult<String> {
+        if let Some(mm) = self.metamethod(v, "__tostring") {
+            let r = self.call_value(&mm, vec![v.clone()])?;
+            let first = r.into_iter().next().unwrap_or(Value::Nil);
+            return match &first {
+                Value::Str(s) => Ok(String::from_utf8_lossy(s).into_owned()),
+                _ => Err(lua_err("'__tostring' must return a string")),
+            };
+        }
+        if self.config.stable_strings
+            && matches!(
+                v,
+                Value::Table(_)
+                    | Value::Function(_)
+                    | Value::Native(_)
+                    | Value::Builtin(_)
+                    | Value::UserData(_)
+                    | Value::Buffer(_)
+                    | Value::Thread(_)
+            )
+        {
+            // The default rendering embeds a process address. A transform that
+            // needs portable text must not observe it, even indirectly (for
+            // example through the length of the string).
+            return Err(lua_err("value has no deterministic text"));
+        }
+        if matches!(v, Value::Num(n) if n.is_nan()) {
+            // Every host spells NaN differently (Windows Lua prints
+            // `-nan(ind)`). A value derived from that text is not portable,
+            // so the run is marked as approximated.
+            self.note_simulated("text of a NaN value");
+        }
+        Ok(tostring(v, self.luau))
+    }
+
+    pub fn typeof_value(&mut self, v: &Value) -> String {
+        match v {
+            Value::UserData(u) => {
+                if let UserDataKind::Instance(i) = &u.kind {
+                    return i.borrow().class.clone();
+                }
+                u.type_name().to_string()
+            }
+            Value::Table(t) => {
+                if let Some(mm) = t.borrow().get_metamethod("__type") {
+                    if let Value::Str(s) = mm {
+                        return String::from_utf8_lossy(&s).into_owned();
+                    }
+                }
+                "table".into()
+            }
+            other => other.type_name().to_string(),
+        }
+    }
+
+    pub fn metamethod(&self, v: &Value, name: &str) -> Option<Value> {
+        match v {
+            Value::Table(t) => t.borrow().get_metamethod(name),
+            Value::UserData(u) => {
+                if let Some(mt) = u.metatable.borrow().as_ref() {
+                    let mm = mt.borrow().get_str(name);
+                    if !mm.is_nil() {
+                        return Some(mm);
+                    }
+                }
+                None
+            }
+            // Every string shares one metatable, installed with the string
+            // library. It normally only carries `__index`, but user code can
+            // reach it through `getmetatable("")` and add any metamethod.
+            Value::Str(_) => {
+                let mm = self.string_metatable.borrow().get_str(name);
+                if mm.is_nil() {
+                    None
+                } else {
+                    Some(mm)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn unsupported_api(&mut self, api: &str) -> Flow {
+        self.unsupported.insert(api.to_string());
+        self.trace.note_unsupported(api);
+        Flow::Error(LuaError::unsupported(api))
+    }
+
+    pub fn note_unsupported(&mut self, api: &str) {
+        self.unsupported.insert(api.to_string());
+        self.trace.note_unsupported(api);
+    }
+
+    /// Record a semantic approximation that is deliberate and documented, as
+    /// opposed to an API that cannot be executed at all.
+    pub fn note_simulated(&mut self, what: &str) {
+        self.simulated.insert(what.to_string());
+    }
+
+    pub fn rng_next(&mut self) -> u64 {
+        // xorshift64*
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    pub fn rng_float(&mut self) -> f64 {
+        (self.rng_next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    pub fn next_func_id(&mut self) -> u64 {
+        let id = self.func_seq;
+        self.func_seq += 1;
+        id
+    }
+
+    // -- execution ----------------------------------------------------------
+
+    pub fn run(&mut self) -> ExecResult {
+        self.run_with_args(Vec::new())
+    }
+
+    /// Execute the main chunk with host-provided varargs.
+    pub fn run_with_args(&mut self, args: Vec<Value>) -> ExecResult {
+        let started = Instant::now();
+        let mut result = self.run_main_with_args(args);
+        if result.is_ok() {
+            if let Err(e) = self.drain_tasks() {
+                result = Err(e);
+            }
+        }
+        self.conclude(started, result)
+    }
+
+    /// Run a single lowered function directly with host arguments.
+    ///
+    /// Compile-time evaluation uses this to avoid a codegen, parse and lowering
+    /// round trip per call. The function sees a pristine sandbox with the same
+    /// limits as any other run.
+    pub fn run_function_with_args(&mut self, fid: FuncId, args: Vec<Value>) -> ExecResult {
+        self.run_function_with_env(fid, args, Frame::root())
+    }
+
+    /// Run a function whose captured upvalues live in an explicit environment.
+    /// Compile-time evaluation uses this to bind proven-constant captures.
+    pub fn run_function_with_env(
+        &mut self,
+        fid: FuncId,
+        args: Vec<Value>,
+        env: Rc<Frame>,
+    ) -> ExecResult {
+        let started = Instant::now();
+        let func = Value::Function(Rc::new(LuaFunction {
+            id: self.next_func_id(),
+            func: fid,
+            env,
+            captures: Vec::new(),
+            name: None,
+            chunk: None,
+        }));
+        let mut result = self.call_value(&func, args);
+        if result.is_ok() {
+            if let Err(e) = self.drain_tasks() {
+                result = Err(e);
+            }
+        }
+        self.conclude(started, result)
+    }
+
+    fn conclude(&mut self, started: Instant, result: LuaResult<Vec<Value>>) -> ExecResult {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (status, returns, error) = match result {
+            Ok(vals) => (RunStatus::Completed, vals, None),
+            Err(Flow::Error(e)) => {
+                let status = match e.kind {
+                    ErrorKind::Budget | ErrorKind::Timeout => RunStatus::BudgetExceeded,
+                    ErrorKind::Cancelled => RunStatus::Cancelled,
+                    ErrorKind::Unsupported => RunStatus::Unsupported,
+                    _ => RunStatus::Error,
+                };
+                (status, Vec::new(), Some(RuntimeError::from(e)))
+            }
+            Err(Flow::Return(vals)) => (RunStatus::Completed, vals, None),
+            Err(flow) => {
+                let err = LuaError::new(format!("unexpected control flow in main chunk: {flow:?}"));
+                (RunStatus::Error, Vec::new(), Some(RuntimeError::from(err)))
+            }
+        };
+        ExecResult {
+            status,
+            returns,
+            output: std::mem::take(&mut self.output),
+            error,
+            trace: self.trace.clone(),
+            steps: self.steps,
+            elapsed_ms,
+            unsupported: self.unsupported.clone(),
+            simulated: self.simulated.clone(),
+            watched: std::mem::take(&mut self.observed),
+        }
+    }
+
+    fn drain_tasks(&mut self) -> LuaResult<()> {
+        let mut ran = 0usize;
+        while let Some(task) = self.world.pop_task() {
+            self.world.clock = self.world.clock.max(task.delay);
+            if ran >= 100_000 {
+                return Err(LuaError::fatal(ErrorKind::Budget, "task queue budget exhausted").into());
+            }
+            ran += 1;
+            match self.call_value(&task.func, task.args) {
+                Ok(_) => {}
+                Err(Flow::Error(e)) if !e.fatal => {
+                    if self.config.capture_output && self.output.len() < self.config.print_limit {
+                        self.output.push(format!("[task error] {}", e.message));
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_main(&mut self) -> LuaResult<Vec<Value>> {
+        self.run_main_with_args(Vec::new())
+    }
+
+    pub fn run_main_with_args(&mut self, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+        self.frame = Frame::root_with_args(args);
+        self.call_stack.clear();
+        self.call_stack.push(CallInfo { name: "main chunk".into(), line: 0 });
+        let main = self.module.main;
+        let ops = self.ops_for(main)?;
+        let result = self.exec_ops(ops);
+        self.call_stack.pop();
+        self.observed = self
+            .config
+            .watch
+            .iter()
+            .map(|var| (*var, self.frame.get(*var as u32)))
+            .collect();
+        result
+    }
+
+    /// Call a closure from host code, sharing the sandbox state.
+    pub fn call_host(&mut self, f: Value, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+        self.call_value(&f, args)
+    }
+
+    pub fn task_step(&mut self) -> LuaResult<()> {
+        self.step()
+    }
+
+    fn ops_for(&mut self, fid: FuncId) -> LuaResult<Rc<Vec<Op<'a>>>> {
+        if let Some(chunk) = self.chunk.clone() {
+            if let Some(ops) = chunk.ops.borrow().get(&fid) {
+                return Ok(ops.clone());
+            }
+            let module = chunk.module();
+            let f = module.function(fid);
+            let mut c = Compiler::new(module, &chunk.map);
+            c.block(&f.body);
+            let ops = c.finish().map_err(|e| {
+                let mut err = LuaError::new(e);
+                err.kind = ErrorKind::Internal;
+                Flow::Error(err)
+            })?;
+            // SAFETY: the operations borrow `module`, which the same
+            // `LoadedChunk` owns. They are reachable only through that Rc and
+            // the ops map is dropped before the module, so the erased lifetime
+            // never outlives its referent.
+            let rc: Rc<Vec<Op<'static>>> = unsafe { std::mem::transmute(Rc::new(ops)) };
+            chunk.ops.borrow_mut().insert(fid, rc.clone());
+            return Ok(rc);
+        }
+        if let Some(o) = self.compiled.get(&fid) {
+            return Ok(o.clone());
+        }
+        let f = self.module.function(fid);
+        let mut c = Compiler::new(self.module, &self.map);
+        c.block(&f.body);
+        let ops = c.finish().map_err(|e| {
+            let mut err = LuaError::new(e);
+            err.kind = ErrorKind::Internal;
+            Flow::Error(err)
+        })?;
+        let rc = Rc::new(ops);
+        self.compiled.insert(fid, rc.clone());
+        Ok(rc)
+    }
+
+    pub(crate) fn step(&mut self) -> LuaResult<()> {
+        self.steps += 1;
+        if self.steps >= self.config.max_steps {
+            return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "execution step budget exhausted")));
+        }
+        if self.steps & 0x3FF == 0 {
+            if let Some(d) = self.config.deadline {
+                if Instant::now() >= d {
+                    return Err(Flow::Error(LuaError::fatal(ErrorKind::Timeout, "execution deadline exceeded")));
+                }
+            }
+            if let Some(c) = &self.config.cancel {
+                if c.load(Ordering::Relaxed) {
+                    return Err(Flow::Error(LuaError::fatal(ErrorKind::Cancelled, "execution cancelled")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_ops(&mut self, ops: Rc<Vec<Op<'a>>>) -> LuaResult<Vec<Value>> {
+        let mut pc = 0usize;
+        loop {
+            self.step()?;
+            if pc >= ops.len() {
+                return Ok(Vec::new());
+            }
+            let op = &ops[pc];
+            let outcome = self.exec_op(op, &mut pc);
+            match outcome {
+                Ok(()) => {}
+                Err(Flow::Return(vals)) => return Ok(vals),
+                Err(Flow::Error(mut e)) => {
+                    if e.line == 0 {
+                        e.line = op.line;
+                    }
+                    if e.traceback.is_empty() {
+                        e.traceback = self.traceback();
+                    }
+                    return Err(Flow::Error(e));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    fn exec_op(&mut self, op: &Op<'a>, pc: &mut usize) -> LuaResult<()> {
+        match &op.kind {
+            OpKind::Local { vars, values } => {
+                for v in vars.iter() {
+                    self.frame.declare(*v, Value::Nil);
+                }
+                let vals = self.eval_list(values)?;
+                for (i, v) in vars.iter().enumerate() {
+                    let val = vals.get(i).cloned().unwrap_or(Value::Nil);
+                    if let Some(cell) = self.frame.slots.borrow().get(v) {
+                        *cell.borrow_mut() = val;
+                    } else {
+                        self.frame.declare(*v, val);
+                    }
+                }
+                *pc += 1;
+            }
+            OpKind::Assign { targets, values } => {
+                // Lua evaluates the prefix expressions of the assignment
+                // variables as they are parsed, before the value list. For
+                // `t[f()] = g()`, f runs before g.
+                let mut prepared = Vec::with_capacity(targets.len());
+                for t in targets.iter() {
+                    match t {
+                        Place::Var(v) => {
+                            let cell = match self.frame.find(*v) {
+                                Some(c) => c,
+                                None => self.frame.declare(*v, Value::Nil),
+                            };
+                            prepared.push(Target::Cell(cell));
+                        }
+                        Place::Global(g) => prepared.push(Target::Global(g.clone())),
+                        Place::Index { obj, key } => {
+                            let o = self.eval(obj)?;
+                            let k = self.eval(key)?;
+                            prepared.push(Target::Index(o, k));
+                        }
+                    }
+                }
+                let vals = self.eval_list(values)?;
+                for (i, target) in prepared.into_iter().enumerate() {
+                    let val = vals.get(i).cloned().unwrap_or(Value::Nil);
+                    match target {
+                        Target::Cell(c) => *c.borrow_mut() = val,
+                        Target::Global(name) => self.set_global(&name, val),
+                        Target::Index(o, k) => self.set_index(&o, &k, val)?,
+                    }
+                }
+                *pc += 1;
+            }
+            OpKind::ExprStmt(e) => {
+                self.discard_call(e)?;
+                *pc += 1;
+            }
+            OpKind::Return(values) => {
+                let vals = self.eval_list(values)?;
+                return Err(Flow::Return(vals));
+            }
+            OpKind::Jump(t) => *pc = *t,
+            OpKind::JumpIfFalse(e, t) => {
+                let v = self.eval(e)?;
+                if v.truthy() {
+                    *pc += 1;
+                } else {
+                    *pc = *t;
+                }
+            }
+            OpKind::JumpIfTrue(e, t) => {
+                let v = self.eval(e)?;
+                if v.truthy() {
+                    *pc = *t;
+                } else {
+                    *pc += 1;
+                }
+            }
+            OpKind::NumForInit { slot, start, limit, step, .. } => {
+                let start_v = self.eval(start)?;
+                let limit_v = self.eval(limit)?;
+                let step_v = match step {
+                    Some(s) => self.eval(s)?,
+                    None => Value::Int(1),
+                };
+                let state = match (start_v.number(), limit_v.number(), step_v.number()) {
+                    (Some(Number::Int(a)), Some(Number::Int(b)), Some(Number::Int(c))) => {
+                        if c == 0 {
+                            return Err(lua_err("'for' step is zero"));
+                        }
+                        IterState::Num { value: a, limit: b, step: c, first: true }
+                    }
+                    (Some(a), Some(b), Some(c)) => {
+                        let (a, b, c) = (a.as_f64(), b.as_f64(), c.as_f64());
+                        if c == 0.0 {
+                            return Err(lua_err("'for' step is zero"));
+                        }
+                        IterState::NumF { value: a, limit: b, step: c, first: true }
+                    }
+                    _ => {
+                        return Err(lua_err("'for' initial value must be a number"));
+                    }
+                };
+                self.frame.set_iter(*slot, state);
+                *pc += 1;
+            }
+            OpKind::NumForNext { slot, var, exit } => {
+                let mut iters = self.frame.iters.borrow_mut();
+                let state = &mut iters[*slot];
+                let mut done = false;
+                let next_val = match state {
+                    IterState::Num { value, limit, step, first } => {
+                        if *first {
+                            *first = false;
+                        } else {
+                            match value.checked_add(*step) {
+                                Some(v) => *value = v,
+                                None => done = true,
+                            }
+                        }
+                        let active = if *step > 0 { *value <= *limit } else { *value >= *limit };
+                        done |= !active;
+                        Value::Int(*value)
+                    }
+                    IterState::NumF { value, limit, step, first } => {
+                        if *first {
+                            *first = false;
+                        } else {
+                            *value += *step;
+                        }
+                        let active = if *step > 0.0 { *value <= *limit } else { *value >= *limit };
+                        done |= !active;
+                        Value::Num(*value)
+                    }
+                    _ => {
+                        done = true;
+                        Value::Nil
+                    }
+                };
+                drop(iters);
+                if done {
+                    *pc = *exit;
+                } else {
+                    self.frame.declare(*var, next_val);
+                    *pc += 1;
+                }
+            }
+            OpKind::GenForInit { slot, exprs, .. } => {
+                let mut vals = self.eval_list(exprs)?;
+                // Luau generalized iteration accepts a table directly and
+                // honours an __iter metamethod. Classic Lua requires all three
+                // iterator values, so this branch is language gated.
+                let mut direct_table = None;
+                if self.luau && exprs.len() == 1 {
+                    if let Value::Table(tab) = vals.first().cloned().unwrap_or(Value::Nil) {
+                        let iter_mm = { tab.borrow().get_metamethod("__iter") };
+                        match iter_mm {
+                            Some(mm) => {
+                                let mut r =
+                                    self.call_value(&mm, vec![Value::Table(tab.clone())])?;
+                                while r.len() < 3 {
+                                    r.push(Value::Nil);
+                                }
+                                r.truncate(3);
+                                vals = r;
+                            }
+                            None => direct_table = Some(tab),
+                        }
+                    }
+                }
+                if let Some(tab) = direct_table {
+                    self.frame.set_iter(
+                        *slot,
+                        IterState::Table { table: tab, key: Value::Nil },
+                    );
+                } else {
+                    while vals.len() < 3 {
+                        vals.push(Value::Nil);
+                    }
+                    self.frame.set_iter(
+                        *slot,
+                        IterState::Gen {
+                            func: vals[0].clone(),
+                            state: vals[1].clone(),
+                            control: vals[2].clone(),
+                        },
+                    );
+                }
+                *pc += 1;
+            }
+            OpKind::GenForNext { slot, vars, exit } => {
+                let direct = {
+                    let iters = self.frame.iters.borrow();
+                    match &iters[*slot] {
+                        IterState::Table { table, key } => Some((table.clone(), key.clone())),
+                        _ => None,
+                    }
+                };
+                if let Some((table, key)) = direct {
+                    match table.borrow().next_key(&key)? {
+                        Some((next_key, value)) => {
+                            if let IterState::Table { key, .. } =
+                                &mut self.frame.iters.borrow_mut()[*slot]
+                            {
+                                *key = next_key.clone();
+                            }
+                            let results = [next_key, value];
+                            for (i, var) in vars.iter().enumerate() {
+                                let val = results.get(i).cloned().unwrap_or(Value::Nil);
+                                self.frame.declare(*var, val);
+                            }
+                            *pc += 1;
+                        }
+                        None => *pc = *exit,
+                    }
+                    return Ok(());
+                }
+                let (f, s, ctrl) = {
+                    let iters = self.frame.iters.borrow();
+                    match &iters[*slot] {
+                        IterState::Gen { func, state, control } => (func.clone(), state.clone(), control.clone()),
+                        _ => (Value::Nil, Value::Nil, Value::Nil),
+                    }
+                };
+                let results = self.call_value(&f, vec![s, ctrl])?;
+                let first = results.first().cloned().unwrap_or(Value::Nil);
+                if first.is_nil() {
+                    *pc = *exit;
+                } else {
+                    if let IterState::Gen { control, .. } = &mut self.frame.iters.borrow_mut()[*slot] {
+                        *control = first;
+                    }
+                    for (i, v) in vars.iter().enumerate() {
+                        let val = results.get(i).cloned().unwrap_or(Value::Nil);
+                        self.frame.declare(*v, val);
+                    }
+                    *pc += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn discard_call(&mut self, e: &'a Expr) -> LuaResult<()> {
+        match e {
+            Expr::Call { .. } | Expr::MethodCall { .. } => {
+                let _ = self.eval_multi(e)?;
+                Ok(())
+            }
+            _ => {
+                let _ = self.eval(e)?;
+                Ok(())
+            }
+        }
+    }
+
+    // -- expressions --------------------------------------------------------
+
+    pub(crate) fn eval(&mut self, e: &'a Expr) -> LuaResult<Value> {
+        self.step()?;
+        match e {
+            Expr::Const(lit) => Ok(literal_value(lit)),
+            Expr::Var(v) => {
+                let cell = self.frame.find(*v);
+                match cell {
+                    Some(c) => Ok(c.borrow().clone()),
+                    None => Ok(Value::Nil),
+                }
+            }
+            Expr::Global(name) => {
+                if self.trace.level == TraceLevel::Full {
+                    self.trace.push(TraceKind::GlobalRead, 0, name.clone(), None);
+                }
+                self.get_global(name)
+            }
+            Expr::Index(obj, key) => {
+                let o = self.eval(obj)?;
+                let k = self.eval(key)?;
+                self.get_index(&o, &k)
+            }
+            Expr::Call { .. } | Expr::MethodCall { .. } => {
+                let mut vals = self.eval_multi(e)?;
+                Ok(if vals.is_empty() { Value::Nil } else { vals.remove(0) })
+            }
+            Expr::Closure(fid) => {
+                let name = self.module.function(*fid).name.clone();
+                self.trace.counters.closures += 1;
+                // Snapshot the visible cells now. A loop iteration declares a
+                // fresh cell for its control/local variables, so resolving
+                // them through `env` at call time would see the last
+                // iteration instead of the one this closure was created in.
+                let captures = self.capture_cells();
+                Ok(Value::Function(Rc::new(LuaFunction {
+                    id: self.next_func_id(),
+                    func: *fid,
+                    env: self.frame.clone(),
+                    captures,
+                    name,
+                    chunk: self.chunk.clone(),
+                })))
+            }
+            Expr::Table(entries) => self.eval_table(entries),
+            Expr::Binary { op, lhs, rhs } => match op {
+                BinOp::And => {
+                    let l = self.eval(lhs)?;
+                    if !l.truthy() {
+                        Ok(l)
+                    } else {
+                        self.eval(rhs)
+                    }
+                }
+                BinOp::Or => {
+                    let l = self.eval(lhs)?;
+                    if l.truthy() {
+                        Ok(l)
+                    } else {
+                        self.eval(rhs)
+                    }
+                }
+                _ => {
+                    let l = self.eval(lhs)?;
+                    let r = self.eval(rhs)?;
+                    self.binary(*op, &l, &r)
+                }
+            },
+            Expr::Unary { op, operand } => {
+                let v = self.eval(operand)?;
+                self.unary(*op, &v)
+            }
+            Expr::Truncate(inner) => self.eval(inner),
+            Expr::Vararg => Ok(self.frame.varargs.first().cloned().unwrap_or(Value::Nil)),
+            Expr::IfExpr { cond, then_body, else_body } => {
+                let c = self.eval(cond)?;
+                if c.truthy() {
+                    self.eval(then_body)
+                } else {
+                    self.eval(else_body)
+                }
+            }
+            Expr::Interp(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    match p {
+                        InterpPartIr::Str(s) => out.extend_from_slice(s),
+                        InterpPartIr::Expr(e) => {
+                            let v = self.eval(e)?;
+                            let s = self.tostring_value(&v)?;
+                            out.extend_from_slice(s.as_bytes());
+                        }
+                    }
+                }
+                self.trace.counters.strings += 1;
+                Ok(Value::str(out))
+            }
+            Expr::TypeAssert(inner, _) => self.eval(inner),
+        }
+    }
+
+    pub(crate) fn eval_multi(&mut self, e: &'a Expr) -> LuaResult<Vec<Value>> {
+        match e {
+            Expr::Call { func, args } => {
+                let f = self.eval(func)?;
+                let call_args = self.eval_list(args)?;
+                self.call_value(&f, call_args)
+            }
+            Expr::MethodCall { obj, method, args } => {
+                let o = self.eval(obj)?;
+                let key = Value::Str(Rc::from(method.clone().into_boxed_slice()));
+                let f = self.get_index(&o, &key)?;
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                call_args.push(o);
+                call_args.extend(self.eval_list(args)?);
+                self.call_value(&f, call_args)
+            }
+            Expr::Vararg => Ok(self.frame.varargs.clone()),
+            _ => Ok(vec![self.eval(e)?]),
+        }
+    }
+
+    pub(crate) fn eval_list(&mut self, exprs: &'a [Expr]) -> LuaResult<Vec<Value>> {
+        let mut out = Vec::with_capacity(exprs.len().max(1));
+        for (i, e) in exprs.iter().enumerate() {
+            if i + 1 == exprs.len() {
+                if matches!(e, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg) {
+                    out.extend(self.eval_multi(e)?);
+                } else {
+                    out.push(self.eval(e)?);
+                }
+            } else {
+                out.push(self.eval(e)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_table(&mut self, entries: &'a [TableEntry]) -> LuaResult<Value> {
+        // A list field is a positional entry; Lua sizes the array part to the
+        // number of list fields, so a nil hole still counts toward the border.
+        let mut pending: Vec<(Value, Value, bool)> = Vec::with_capacity(entries.len());
+        let mut array_index = 0i64;
+        for (i, entry) in entries.iter().enumerate() {
+            match entry {
+                TableEntry::Value(e) => {
+                    let is_last = i + 1 == entries.len();
+                    if is_last && matches!(e, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg) {
+                        for v in self.eval_multi(e)? {
+                            array_index += 1;
+                            pending.push((Value::Int(array_index), v, true));
+                        }
+                    } else {
+                        let v = self.eval(e)?;
+                        array_index += 1;
+                        pending.push((Value::Int(array_index), v, true));
+                    }
+                }
+                TableEntry::Named { name, value } => {
+                    let v = self.eval(value)?;
+                    pending.push((Value::Str(Rc::from(name.clone().into_boxed_slice())), v, false));
+                }
+                TableEntry::Indexed { key, value } => {
+                    let k = self.eval(key)?;
+                    let v = self.eval(value)?;
+                    pending.push((k, v, false));
+                }
+            }
+        }
+        self.trace.counters.tables += 1;
+        if array_index as usize > self.config.max_table_entries {
+            return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "table entry budget exceeded")));
+        }
+        let t = Rc::new(RefCell::new(Table::new()));
+        t.borrow_mut().array.resize(array_index as usize, Value::Nil);
+        for (k, v, list) in pending {
+            if list {
+                if let Value::Int(i) = k {
+                    let idx = i as usize;
+                    if idx >= 1 && idx <= array_index as usize {
+                        if !v.is_nil() {
+                            t.borrow_mut().array[idx - 1] = v;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let key = match LuaKey::from_value(&k) {
+                Some(k) => k,
+                None => return Err(lua_err("table index is nil")),
+            };
+            if v.is_nil() {
+                continue;
+            }
+            if t.borrow().len_hint() >= self.config.max_table_entries {
+                return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "table entry budget exceeded")));
+            }
+            t.borrow_mut().set(key, v);
+        }
+        Ok(Value::Table(t))
+    }
+
+    // -- calls --------------------------------------------------------------
+
+    pub(crate) fn call_value(&mut self, f: &Value, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+        match f {
+            Value::Function(lf) => self.call_lua(lf, args),
+            Value::Native(nf) => {
+                if self.depth >= self.config.max_depth {
+                    return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
+                }
+                self.depth += 1;
+                self.call_stack.push(CallInfo { name: nf.name.to_string(), line: 0 });
+                self.trace.push(TraceKind::Call, 0, nf.name.to_string(), Some(self.depth));
+                let result = (nf.func)(self, args);
+                self.call_stack.pop();
+                self.depth -= 1;
+                match result {
+                    Ok(v) => {
+                        self.trace.push(TraceKind::Return, 0, nf.name.to_string(), None);
+                        Ok(v)
+                    }
+                    Err(Flow::Error(mut e)) => {
+                        if e.traceback.is_empty() {
+                            e.traceback = self.traceback();
+                        }
+                        Err(Flow::Error(e))
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Value::Builtin(bf) => {
+                if self.depth >= self.config.max_depth {
+                    return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
+                }
+                self.depth += 1;
+                self.call_stack.push(CallInfo { name: bf.name.to_string(), line: 0 });
+                self.trace.counters.stdlib_calls += 1;
+                let mut state = bf.state.borrow_mut();
+                let result = (bf.func)(self, &mut state, args);
+                drop(state);
+                self.call_stack.pop();
+                self.depth -= 1;
+                match result {
+                    Ok(v) => Ok(v),
+                    Err(Flow::Error(mut e)) => {
+                        if e.traceback.is_empty() {
+                            e.traceback = self.traceback();
+                        }
+                        Err(Flow::Error(e))
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Value::Table(t) => {
+                let mm = t.borrow().get_metamethod("__call");
+                match mm {
+                    Some(mm) => {
+                        let mut full = Vec::with_capacity(args.len() + 1);
+                        full.push(f.clone());
+                        full.extend(args);
+                        self.call_value(&mm, full)
+                    }
+                    None => Err(lua_err("attempt to call a table value")),
+                }
+            }
+            Value::UserData(u) => {
+                let mm = u.metatable.borrow().as_ref().map(|mt| mt.borrow().get_str("__call"));
+                match mm {
+                    Some(mm) if !mm.is_nil() => {
+                        let mut full = Vec::with_capacity(args.len() + 1);
+                        full.push(f.clone());
+                        full.extend(args);
+                        self.call_value(&mm, full)
+                    }
+                    _ => Err(lua_err(format!("attempt to call a {} value", u.type_name()))),
+                }
+            }
+            other => Err(lua_err(format!("attempt to call a {} value", other.type_name()))),
+        }
+    }
+
+    /// Switch the interpreter to a module while a function call runs.
+    ///
+    /// One interpreter owns the sandbox, so a callback passed from the root
+    /// chunk into loaded code (or the other way around) executes against its
+    /// own module instead of being interpreted with the wrong function table.
+    fn enter_module(&mut self, target: Option<Rc<LoadedChunk>>) -> SavedModule<'a> {
+        let saved = SavedModule {
+            module: self.module,
+            source: self.source.clone(),
+            map: self.map.clone(),
+            globals: self.globals.clone(),
+            luau: self.luau,
+            chunk: self.chunk.clone(),
+        };
+        match target {
+            Some(chunk) => {
+                // SAFETY: the chunk is moved into `self.chunk` below and stays
+                // alive while `self.module` points into it. `leave_module`
+                // always restores a module owned either by the caller's root
+                // borrow or by another live chunk.
+                let module: &'a Module = unsafe { &*(chunk.module() as *const Module) };
+                self.module = module;
+                self.source = chunk.source.clone();
+                self.map = chunk.map.clone();
+                self.globals = chunk.env.clone();
+                self.luau = module.language == Language::Luau;
+                self.chunk = Some(chunk);
+            }
+            None => {
+                self.module = self.root_module;
+                self.source = self.root_source.clone();
+                self.map = self.root_map.clone();
+                self.globals = self.root_globals.clone();
+                self.luau = self.root_module.language == Language::Luau;
+                self.chunk = None;
+            }
+        }
+        saved
+    }
+
+    fn leave_module(&mut self, saved: SavedModule<'a>) {
+        self.module = saved.module;
+        self.source = saved.source;
+        self.map = saved.map;
+        self.globals = saved.globals;
+        self.luau = saved.luau;
+        self.chunk = saved.chunk;
+    }
+
+    /// Every cell visible from the current frame, innermost first. VarIds are
+    /// globally unique, so a flat snapshot is unambiguous.
+    fn capture_cells(&self) -> Vec<(VarId, Cell)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut frame = Some(self.frame.clone());
+        while let Some(f) = frame {
+            for (id, cell) in f.slots.borrow().iter() {
+                // A callee frame is seeded with its closure's captures, so the
+                // same VarId can occur again in an ancestor frame (with a newer
+                // cell from a loop iteration). The innermost binding wins.
+                if seen.insert(*id) {
+                    out.push((*id, cell.clone()));
+                }
+            }
+            frame = f.parent.clone();
+        }
+        out
+    }
+
+    fn call_lua(&mut self, lf: &Rc<LuaFunction>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+        let same = match (&lf.chunk, &self.chunk) {
+            (Some(target), Some(active)) => Rc::ptr_eq(target, active),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return self.call_lua_active(lf, args);
+        }
+        let saved = self.enter_module(lf.chunk.clone());
+        let result = self.call_lua_active(lf, args);
+        self.leave_module(saved);
+        result
+    }
+
+    fn call_lua_active(&mut self, lf: &Rc<LuaFunction>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+        if self.depth >= self.config.max_depth {
+            return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
+        }
+        let func = self.module.function(lf.func);
+        let nparams = func.params.len();
+        let varargs: Vec<Value> = if func.vararg && args.len() > nparams {
+            args[nparams..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let frame = Frame::child(lf.env.clone(), varargs);
+        // Bind the exact cells captured when the closure was created.
+        for (id, cell) in &lf.captures {
+            frame.slots.borrow_mut().insert(*id, cell.clone());
+        }
+        for (i, p) in func.params.iter().enumerate() {
+            frame.declare(*p, args.get(i).cloned().unwrap_or(Value::Nil));
+        }
+        let ops = match self.ops_for(lf.func) {
+            Ok(o) => o,
+            Err(e) => return Err(e),
+        };
+        let line = self.map.line_col(func.span.start).0;
+        let name = lf.name.clone().unwrap_or_else(|| "anonymous".into());
+        self.depth += 1;
+        self.call_stack.push(CallInfo { name: name.clone(), line });
+        self.trace.push(TraceKind::Call, line, name, Some(self.depth));
+        let old = std::mem::replace(&mut self.frame, frame);
+        let result = self.exec_ops(ops);
+        self.frame = old;
+        self.call_stack.pop();
+        self.depth -= 1;
+        match result {
+            Ok(v) => {
+                self.trace.push(TraceKind::Return, line, "return", None);
+                Ok(v)
+            }
+            Err(Flow::Error(mut e)) => {
+                if e.traceback.is_empty() {
+                    e.traceback = self.traceback();
+                }
+                Err(Flow::Error(e))
+            }
+            Err(Flow::Return(v)) => Ok(v),
+            Err(other) => Err(other),
+        }
+    }
+
+    pub(crate) fn traceback(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for frame in self.call_stack.iter().rev() {
+            if frame.line > 0 {
+                out.push(format!("{} (line {})", frame.name, frame.line));
+            } else {
+                out.push(frame.name.clone());
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    // -- indexing -----------------------------------------------------------
+
+    pub(crate) fn get_index(&mut self, obj: &Value, key: &Value) -> LuaResult<Value> {
+        let mut cur = obj.clone();
+        let k = key.clone();
+        for _ in 0..100 {
+            match &cur {
+                Value::Table(t) => {
+                    let key_n = match LuaKey::from_value(&k) {
+                        Some(kn) => kn,
+                        None => return Ok(Value::Nil),
+                    };
+                    let v = t.borrow().get(&key_n);
+                    if !v.is_nil() {
+                        return Ok(v);
+                    }
+                    let mm = t.borrow().get_metamethod("__index");
+                    match mm {
+                        Some(mm) => {
+                            if matches!(mm, Value::Table(_)) {
+                                cur = mm;
+                                continue;
+                            }
+                            let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                            return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+                        }
+                        None => return Ok(Value::Nil),
+                    }
+                }
+                Value::Str(_s) => {
+                    // A string indexes through its shared metatable, whose
+                    // `__index` is the string library. Following the chain
+                    // instead of reading `string_lib` directly keeps user
+                    // edits to `getmetatable("").__index` visible, and a
+                    // missing field resolves to nil exactly like Lua.
+                    match self.metamethod(&cur, "__index") {
+                        Some(mm) => {
+                            if matches!(mm, Value::Table(_)) {
+                                cur = mm;
+                                continue;
+                            }
+                            let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                            return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+                        }
+                        None => {
+                            return Err(lua_err("attempt to index a string value"));
+                        }
+                    }
+                }
+                Value::UserData(u) => {
+                    if let Some(r) = crate::roblox::index_userdata(self, u, &k)? {
+                        return Ok(r);
+                    }
+                    if let Some(mm) = self.metamethod(&cur, "__index") {
+                        if matches!(mm, Value::Table(_)) {
+                            cur = mm;
+                            continue;
+                        }
+                        let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                        return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+                    }
+                    return Err(lua_err(format!(
+                        "attempt to index {} with '{}'",
+                        u.type_name(),
+                        k.as_string_lossy().unwrap_or_default()
+                    )));
+                }
+                other => {
+                    if let Some(mm) = self.metamethod(other, "__index") {
+                        if matches!(mm, Value::Table(_)) {
+                            cur = mm;
+                            continue;
+                        }
+                        let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                        return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+                    }
+                    return Err(lua_err(format!("attempt to index a {} value", other.type_name())));
+                }
+            }
+        }
+        Err(lua_err("'__index' chain too long; possible loop"))
+    }
+
+    pub(crate) fn set_index(&mut self, obj: &Value, key: &Value, value: Value) -> LuaResult<()> {
+        let mut cur = obj.clone();
+        for _ in 0..100 {
+            match &cur {
+                Value::Table(t) => {
+                    let key_n = match LuaKey::from_value(key) {
+                        Some(kn) => kn,
+                        None => {
+                            return Err(lua_err(if key.is_nil() {
+                                "table index is nil"
+                            } else {
+                                "table index is NaN"
+                            }));
+                        }
+                    };
+                    let existing = t.borrow().get(&key_n);
+                    let mm = if existing.is_nil() {
+                        t.borrow().get_metamethod("__newindex")
+                    } else {
+                        None
+                    };
+                    match mm {
+                        Some(mm) => {
+                            if matches!(mm, Value::Table(_)) {
+                                cur = mm;
+                                continue;
+                            }
+                            let _ = self.call_value(&mm, vec![cur.clone(), key.clone(), value])?;
+                            return Ok(());
+                        }
+                        None => {
+                            if t.borrow().readonly {
+                                return Err(lua_err("attempt to modify a readonly table"));
+                            }
+                            if t.borrow().len_hint() >= self.config.max_table_entries && existing.is_nil() {
+                                return Err(Flow::Error(LuaError::fatal(
+                                    ErrorKind::Budget,
+                                    "table entry budget exceeded",
+                                )));
+                            }
+                            self.trace.push(TraceKind::TableWrite, 0, key.type_name().to_string(), None);
+                            t.borrow_mut().set(key_n, value);
+                            return Ok(());
+                        }
+                    }
+                }
+                Value::UserData(u) => {
+                    if crate::roblox::set_userdata(self, u, key, &value)? {
+                        return Ok(());
+                    }
+                    if let Some(mm) = self.metamethod(&cur, "__newindex") {
+                        if matches!(mm, Value::Table(_)) {
+                            cur = mm;
+                            continue;
+                        }
+                        let _ = self.call_value(&mm, vec![cur.clone(), key.clone(), value])?;
+                        return Ok(());
+                    }
+                    return Err(lua_err(format!("attempt to index {} value", u.type_name())));
+                }
+                other => {
+                    if let Some(mm) = self.metamethod(other, "__newindex") {
+                        if matches!(mm, Value::Table(_)) {
+                            cur = mm;
+                            continue;
+                        }
+                        let _ = self.call_value(&mm, vec![cur.clone(), key.clone(), value])?;
+                        return Ok(());
+                    }
+                    return Err(lua_err(format!("attempt to index a {} value", other.type_name())));
+                }
+            }
+        }
+        Err(lua_err("'__newindex' chain too long; possible loop"))
+    }
+
+    // -- operators ----------------------------------------------------------
+
+    fn metamethod2(&self, a: &Value, b: &Value, name: &str) -> Option<Value> {
+        self.metamethod(a, name).or_else(|| self.metamethod(b, name))
+    }
+
+    fn coerce_number(&self, v: &Value) -> Option<Number> {
+        v.number().or_else(|| match v {
+            Value::Str(s) => parse_number_bytes(s),
+            _ => None,
+        })
+    }
+
+
+    fn binary(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
+        match op {
+            BinOp::Eq => {
+                if a.raw_eq(b) {
+                    return Ok(Value::Bool(true));
+                }
+                let both_complex = matches!((a, b), (Value::Table(_), Value::Table(_)) | (Value::UserData(_), Value::UserData(_)));
+                if both_complex {
+                    if let Some(mm) = self.metamethod2(a, b, "__eq") {
+                        let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+                        return Ok(Value::Bool(r.first().map(|v| v.truthy()).unwrap_or(false)));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            BinOp::Ne => {
+                let eq = self.binary(BinOp::Eq, a, b)?;
+                Ok(Value::Bool(!eq.truthy()))
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => self.compare(op, a, b),
+            BinOp::And | BinOp::Or => unreachable!("logical operators are short-circuited"),
+            BinOp::Concat => self.concat(a, b),
+            BinOp::BAnd | BinOp::BOr | BinOp::BXor | BinOp::Shl | BinOp::Shr => self.bitwise(op, a, b),
+            _ => self.arith(op, a, b),
+        }
+    }
+
+    fn compare(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
+        if let (Value::Int(i), Value::Int(j)) = (a, b) {
+            return Ok(Value::Bool(match op {
+                BinOp::Lt => i < j,
+                BinOp::Le => i <= j,
+                BinOp::Gt => i > j,
+                BinOp::Ge => i >= j,
+                _ => false,
+            }));
+        }
+        if let (Some(x), Some(y)) = (a.number(), b.number()) {
+            let result = match op {
+                BinOp::Lt => x.lt(y),
+                BinOp::Le => x.le(y),
+                BinOp::Gt => y.lt(x),
+                BinOp::Ge => y.le(x),
+                _ => false,
+            };
+            return Ok(Value::Bool(result));
+        }
+        if let (Value::Str(x), Value::Str(y)) = (a, b) {
+            let ord = x.as_ref().cmp(y.as_ref());
+            return Ok(Value::Bool(match op {
+                BinOp::Lt => ord == std::cmp::Ordering::Less,
+                BinOp::Le => ord != std::cmp::Ordering::Greater,
+                BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                BinOp::Ge => ord != std::cmp::Ordering::Less,
+                _ => false,
+            }));
+        }
+        // Lua evaluates `a > b` as `b < a` and `a >= b` as `b <= a`, so the
+        // operand order is swapped for the reversed comparisons before the
+        // metamethod is looked up. `<=` must prefer `__le`; `__lt` is only the
+        // compatibility fallback (Lua 5.1-5.3 and Luau negate `b < a`, while
+        // Lua 5.4 requires `__le`). The union runtime follows Luau here.
+        let (l, r) = if matches!(op, BinOp::Gt | BinOp::Ge) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let result = match op {
+            BinOp::Lt | BinOp::Gt => self.order_lt(l, r)?,
+            BinOp::Le | BinOp::Ge => self.order_le(l, r)?,
+            _ => false,
+        };
+        Ok(Value::Bool(result))
+    }
+
+    fn order_lt(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
+        if let Some(mm) = self.metamethod2(a, b, "__lt") {
+            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            return Ok(r.first().map(|v| v.truthy()).unwrap_or(false));
+        }
+        Err(lua_err(format!(
+            "attempt to compare {} with {}",
+            a.type_name(),
+            b.type_name()
+        )))
+    }
+
+    fn order_le(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
+        if let Some(mm) = self.metamethod2(a, b, "__le") {
+            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            return Ok(r.first().map(|v| v.truthy()).unwrap_or(false));
+        }
+        // Lua 5.4 removed the `not (b < a)` fallback and raises an order
+        // error when __le is absent. Luau keeps the Lua 5.1 fallback, so the
+        // union runtime follows the dialect of the source: Luau negates the
+        // swapped __lt call, Lua refuses.
+        if self.luau {
+            if let Some(mm) = self.metamethod2(b, a, "__lt") {
+                let r = self.call_value(&mm, vec![b.clone(), a.clone()])?;
+                return Ok(!r.first().map(|v| v.truthy()).unwrap_or(false));
+            }
+        }
+        Err(lua_err(format!(
+            "attempt to compare {} with {}",
+            a.type_name(),
+            b.type_name()
+        )))
+    }
+
+    fn arith(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
+        if let (Some(x), Some(y)) = (self.coerce_number(a), self.coerce_number(b)) {
+            if let (Number::Int(_), Number::Int(0)) = (x, y) {
+                if matches!(op, BinOp::IDiv | BinOp::Mod) {
+                    return Err(lua_err(if op == BinOp::IDiv {
+                        "attempt to divide by zero"
+                    } else {
+                        "attempt to perform 'n%0'"
+                    }));
+                }
+            }
+            return Ok(arith_numbers(op, x, y).to_value());
+        }
+        let name = match op {
+            BinOp::Add => "__add",
+            BinOp::Sub => "__sub",
+            BinOp::Mul => "__mul",
+            BinOp::Div => "__div",
+            BinOp::IDiv => "__idiv",
+            BinOp::Mod => "__mod",
+            BinOp::Pow => "__pow",
+            _ => "__add",
+        };
+        if let Some(mm) = self.metamethod2(a, b, name) {
+            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+        }
+        let bad = if self.coerce_number(a).is_none() { a } else { b };
+        Err(lua_err(format!("attempt to perform arithmetic on a {} value", bad.type_name())))
+    }
+
+    fn bitwise(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
+        let name = match op {
+            BinOp::BAnd => "__band",
+            BinOp::BOr => "__bor",
+            BinOp::BXor => "__bxor",
+            BinOp::Shl => "__shl",
+            BinOp::Shr => "__shr",
+            _ => "__band",
+        };
+        let ia = integral(a);
+        let ib = integral(b);
+        if let (Some(x), Some(y)) = (ia, ib) {
+            let r = match op {
+                BinOp::BAnd => x & y,
+                BinOp::BOr => x | y,
+                BinOp::BXor => x ^ y,
+                BinOp::Shl => shift_left(x, y),
+                BinOp::Shr => shift_right(x, y),
+                _ => 0,
+            };
+            return Ok(Value::Int(r));
+        }
+        if let Some(mm) = self.metamethod2(a, b, name) {
+            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+        }
+        let bad = if ia.is_none() { a } else { b };
+        Err(lua_err(format!("number has no integer representation ({} value)", bad.type_name())))
+    }
+
+    fn concat(&mut self, a: &Value, b: &Value) -> LuaResult<Value> {
+        if matches!(a, Value::Num(n) if n.is_nan()) || matches!(b, Value::Num(n) if n.is_nan()) {
+            self.note_simulated("text of a NaN value");
+        }
+        let luau = self.luau;
+        let as_bytes = |v: &Value| -> Option<Rc<[u8]>> {
+            match v {
+                Value::Str(s) => Some(s.clone()),
+                Value::Int(i) => Some(Rc::from(i.to_string().into_bytes().into_boxed_slice())),
+                Value::Num(n) => {
+                    let text = if luau { format_number(*n) } else { format_number_lua(*n) };
+                    Some(Rc::from(text.into_bytes().into_boxed_slice()))
+                }
+                _ => None,
+            }
+        };
+        match (as_bytes(a), as_bytes(b)) {
+            (Some(x), Some(y)) => {
+                if x.len() + y.len() > self.config.max_string_len {
+                    return Err(LuaError::fatal(ErrorKind::Budget, "string length budget exceeded").into());
+                }
+                let mut out = Vec::with_capacity(x.len() + y.len());
+                out.extend_from_slice(&x);
+                out.extend_from_slice(&y);
+                self.trace.counters.strings += 1;
+                Ok(Value::str(out))
+            }
+            _ => {
+                if let Some(mm) = self.metamethod2(a, b, "__concat") {
+                    let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+                    return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+                }
+                let bad = if as_bytes(a).is_some() { b } else { a };
+                Err(lua_err(format!("attempt to concatenate a {} value", bad.type_name())))
+            }
+        }
+    }
+
+    fn unary(&mut self, op: UnOp, v: &Value) -> LuaResult<Value> {
+        match op {
+            UnOp::Not => Ok(Value::Bool(!v.truthy())),
+            UnOp::Neg => {
+                if let Some(n) = self.coerce_number(v) {
+                    return Ok(match n {
+                        Number::Int(i) => Value::Int(i.wrapping_neg()),
+                        Number::Num(n) => Value::Num(-n),
+                    });
+                }
+                if let Some(mm) = self.metamethod(v, "__unm") {
+                    let r = self.call_value(&mm, vec![v.clone(), v.clone()])?;
+                    return Ok(r.into_iter().next().unwrap_or(Value::Nil));
+                }
+                Err(lua_err(format!("attempt to perform arithmetic on a {} value", v.type_name())))
+            }
+            UnOp::Len => match v {
+                Value::Str(s) => Ok(Value::Int(s.len() as i64)),
+                Value::Table(t) => {
+                    if let Some(mm) = t.borrow().get_metamethod("__len") {
+                        let r = self.call_value(&mm, vec![v.clone()])?;
+                        Ok(r.into_iter().next().unwrap_or(Value::Nil))
+                    } else {
+                        let holey = t.borrow().has_holes();
+                        if holey {
+                            self.note_simulated("length of a table with holes");
+                        }
+                        Ok(Value::Int(t.borrow().length()))
+                    }
+                }
+                _ => {
+                    if let Some(mm) = self.metamethod(v, "__len") {
+                        let r = self.call_value(&mm, vec![v.clone()])?;
+                        Ok(r.into_iter().next().unwrap_or(Value::Nil))
+                    } else {
+                        Err(lua_err(format!("attempt to get length of a {} value", v.type_name())))
+                    }
+                }
+            },
+            UnOp::BNot => match integral(v) {
+                Some(i) => Ok(Value::Int(!i)),
+                None => {
+                    if let Some(mm) = self.metamethod(v, "__bnot") {
+                        let r = self.call_value(&mm, vec![v.clone(), v.clone()])?;
+                        Ok(r.into_iter().next().unwrap_or(Value::Nil))
+                    } else {
+                        Err(lua_err(format!("number has no integer representation ({} value)", v.type_name())))
+                    }
+                }
+            },
+        }
+    }
+}
+
+enum Target {
+    Cell(Cell),
+    Global(String),
+    Index(Value, Value),
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+fn literal_value(lit: &Literal) -> Value {
+    match lit {
+        Literal::Nil => Value::Nil,
+        Literal::Bool(b) => Value::Bool(*b),
+        Literal::Int(i) => Value::Int(*i),
+        Literal::Num(n) => Value::Num(*n),
+        Literal::Str(s) => Value::Str(Rc::from(s.clone().into_boxed_slice())),
+    }
+}
+
+fn integral(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        Value::Num(n) => baka_ir::num::float_to_int(*n),
+        _ => None,
+    }
+}
+
+fn shift_left(a: i64, b: i64) -> i64 {
+    if b < 0 {
+        shift_right(a, b.wrapping_neg())
+    } else if b >= 64 {
+        0
+    } else {
+        (a as u64).wrapping_shl(b as u32) as i64
+    }
+}
+
+fn shift_right(a: i64, b: i64) -> i64 {
+    if b < 0 {
+        shift_left(a, b.wrapping_neg())
+    } else if b >= 64 {
+        0
+    } else {
+        ((a as u64) >> b) as i64
+    }
+}
+
+fn arith_numbers(op: BinOp, a: Number, b: Number) -> Number {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => match op {
+            BinOp::Add => Number::Int(x.wrapping_add(y)),
+            BinOp::Sub => Number::Int(x.wrapping_sub(y)),
+            BinOp::Mul => Number::Int(x.wrapping_mul(y)),
+            BinOp::Div => Number::Num(x as f64 / y as f64),
+            BinOp::IDiv => {
+                if x == i64::MIN && y == -1 {
+                    Number::Int(i64::MIN)
+                } else {
+                    let q = x / y;
+                    let r = x % y;
+                    Number::Int(if r != 0 && (r < 0) != (y < 0) { q - 1 } else { q })
+                }
+            }
+            BinOp::Mod => {
+                if y == -1 {
+                    Number::Int(0)
+                } else {
+                    let r = x % y;
+                    Number::Int(if r != 0 && (r < 0) != (y < 0) { r + y } else { r })
+                }
+            }
+            BinOp::Pow => Number::Num((x as f64).powf(y as f64)),
+            _ => Number::Num(f64::NAN),
+        },
+        (a, b) => {
+            let (x, y) = (a.as_f64(), b.as_f64());
+            match op {
+                BinOp::Add => Number::Num(x + y),
+                BinOp::Sub => Number::Num(x - y),
+                BinOp::Mul => Number::Num(x * y),
+                BinOp::Div => Number::Num(x / y),
+                BinOp::IDiv => Number::Num((x / y).floor()),
+                BinOp::Mod => Number::Num(baka_ir::num::float_mod(x, y)),
+                BinOp::Pow => Number::Num(x.powf(y)),
+                _ => Number::Num(f64::NAN),
+            }
+        }
+    }
+}
+

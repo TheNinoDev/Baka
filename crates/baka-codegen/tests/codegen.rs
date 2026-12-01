@@ -1,0 +1,275 @@
+use baka_codegen::{generate, CodegenConfig, Dialect};
+use baka_ir::lower_chunk;
+use baka_parser::parse;
+
+fn gen(src: &str, cfg: CodegenConfig) -> String {
+    let chunk = parse(src).expect("parse input");
+    let m = lower_chunk(&chunk).expect("lower");
+    generate(&m, &cfg).code
+}
+
+fn roundtrip(src: &str, cfg: CodegenConfig) -> String {
+    let out = gen(src, cfg);
+    parse(&out).unwrap_or_else(|e| panic!("generated output failed to parse: {e}\n---\n{out}"));
+    out
+}
+
+#[test]
+fn simple_output() {
+    let out = roundtrip("local x = 1 print(x)", CodegenConfig::default());
+    assert_eq!(out, "local x = 1\nprint(x)\n");
+}
+
+#[test]
+fn recursive_local_function() {
+    let out = roundtrip(
+        "local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end return fact(5)",
+        CodegenConfig::default(),
+    );
+    assert!(out.contains("local function fact(n)"), "{out}");
+    assert!(out.contains("return n * fact(n - 1)"), "{out}");
+}
+
+#[test]
+fn method_declaration_uses_colon() {
+    let out = roundtrip(
+        "local obj = {} function obj:greet(name) return 'hi ' .. name end return obj",
+        CodegenConfig::default(),
+    );
+    assert!(out.contains("function obj:greet(name)"), "{out}");
+}
+
+#[test]
+fn if_chain_formatting() {
+    let out = roundtrip("local x = 1 if x == 1 then x = 2 elseif x == 2 then x = 3 else x = 4 end print(x)", CodegenConfig::default());
+    assert!(out.contains("if x == 1 then\n  x = 2\nelseif x == 2 then\n  x = 3\nelse\n  x = 4\nend"), "{out}");
+}
+
+#[test]
+fn luau_if_expr_and_types() {
+    let src = "--!strict\nlocal health: number = 10 local label: string = if health > 5 then 'ok' else 'low' return label";
+    let out = gen(src, CodegenConfig { dialect: Dialect::Luau, mode: baka_codegen::OutputMode::Faithful, ..Default::default() });
+    assert!(out.contains("local health: number = 10"), "{out}");
+    assert!(out.contains("if health > 5 then"), "{out}");
+    parse(&out).expect("reparse");
+}
+
+#[test]
+fn lua_if_expr_uses_iife() {
+    let src = "local health = 10 local label = if health > 5 then 'ok' else 'low' return label";
+    let cfg = CodegenConfig { dialect: Dialect::Lua, mode: baka_codegen::OutputMode::Clean, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("(function("), "{out}");
+}
+
+#[test]
+fn continue_in_lua_target_uses_goto() {
+    let src = "for i = 1, 10 do if i == 2 then continue end print(i) end";
+    let cfg = CodegenConfig { dialect: Dialect::Lua, mode: baka_codegen::OutputMode::Clean, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("goto __baka_continue_1"), "{out}");
+    assert!(out.contains("::__baka_continue_1::"), "{out}");
+}
+
+#[test]
+fn continue_in_luau_target_is_native() {
+    let src = "for i = 1, 10 do if i == 2 then continue end print(i) end";
+    let cfg = CodegenConfig { dialect: Dialect::Luau, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("continue"), "{out}");
+    assert!(!out.contains("goto"), "{out}");
+}
+
+#[test]
+fn strings_roundtrip_bytes() {
+    let src = "local s = \"a\\n\\0\\255\\\"b\" return s";
+    let out = roundtrip(src, CodegenConfig::default());
+    let m = lower_chunk(&parse(&out).unwrap()).unwrap();
+    match &m.functions[0].body.stmts[0].kind {
+        baka_ir::StmtKind::Local { values, .. } => {
+            let lit = values[0].as_const().unwrap();
+            assert_eq!(lit.as_str().unwrap(), b"a\n\0\xff\"b");
+        }
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn large_table_is_multiline_and_roundtrips() {
+    let src = "local t = { a = 1, b = 2, c = 3, d = 4, ['e f'] = 5 } return t";
+    let out = roundtrip(src, CodegenConfig::default());
+    assert!(out.contains("{\n  a = 1,"), "{out}");
+}
+
+#[test]
+fn avoids_shadowing_globals() {
+    let out = roundtrip("local print = print print(1)", CodegenConfig::default());
+    assert!(out.starts_with("local print2 = print"), "{out}");
+}
+
+#[test]
+fn does_not_shadow_captured_variable_with_local_function() {
+    let src = "local f = 1 do local g = function() return f end print(g) end";
+    let out = roundtrip(src, CodegenConfig::default());
+    assert!(!out.contains("local function f"), "{out}");
+}
+
+#[test]
+fn comprehensive_luau_roundtrip() {
+    let src = r#"
+--!strict
+type Point = { x: number, y: number }
+local players = {}
+local function distance(a: Point, b: Point): number
+    local dx = a.x - b.x
+    local dy = a.y - b.y
+    return math.sqrt(dx * dx + dy * dy)
+end
+local function process(list: {Point}): number
+    local total = 0
+    for _, p in ipairs(list) do
+        if p.x < 0 then continue end
+        total += distance(p, { x = 0, y = 0 })
+    end
+    return total
+end
+local label = if #players > 0 then "players" else "empty"
+print(label, process(players))
+"#;
+    let cfg = CodegenConfig { mode: baka_codegen::OutputMode::Faithful, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("type Point"), "{out}");
+    assert!(out.contains("for _, p in ipairs(list) do"), "{out}");
+    assert!(out.contains("total = total + distance"), "{out}");
+}
+
+#[test]
+fn precedence_roundtrips() {
+    let cases = [
+        "return -2 ^ 2",
+        "return (-2) ^ 2",
+        "return 2 ^ 3 ^ 2",
+        "return 1 + 2 * 3 - 4 / 5",
+        "return (1 + 2) * 3",
+        "return 1 .. 2 .. 3",
+        "return ('a' .. 'b'):upper()",
+        "return not (a and b or c)",
+        "return (f())",
+        "return f()",
+        "return {1, 2, 3}[2]",
+    ];
+    for src in cases {
+        let out = gen(src, CodegenConfig::default());
+        parse(&out).unwrap_or_else(|e| panic!("{src} -> {out}: {e}"));
+    }
+}
+
+#[test]
+fn luau_if_expression_is_parenthesized_in_operand_position() {
+    let src = "--!strict\nlocal a = UNKNOWN or true\nprint((if a then 1 else 2) + 10)";
+    let cfg = CodegenConfig { dialect: Dialect::Luau, mode: baka_codegen::OutputMode::Faithful, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("(if a then 1 else 2) + 10"), "{out}");
+}
+
+#[test]
+fn lua_interpolation_expansion_is_parenthesized() {
+    let src = "local n = 1\nlocal s = `a{n}`\nprint(#s)\nprint(#`a{n}`)";
+    let cfg = CodegenConfig { dialect: Dialect::Lua, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("local s = (\"a\" .. tostring(n))"), "{out}");
+    assert!(out.contains("print(#(\"a\" .. tostring(n)))"), "{out}");
+    assert!(!out.contains("local s = \"a\" .."), "{out}");
+}
+
+#[test]
+fn lua_continue_in_repeat_hoists_block_locals() {
+    let src = "local i = 0\nrepeat\n  i = i + 1\n  if i == 2 then continue end\n  local x = i\n  print(x)\nuntil i >= 3";
+    let cfg = CodegenConfig { dialect: Dialect::Lua, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    let label = out.find("::__baka_continue_1::").expect("continue label");
+    assert_eq!(out.matches("::__baka_continue_1::").count(), 1, "{out}");
+    assert!(out.contains("repeat\n  local x\n"), "{out}");
+    assert!(!out.contains("local x = i"), "{out}");
+    assert!(out.contains("x = i"), "{out}");
+    let hoisted = out.find("local x").expect("hoisted declaration");
+    let jump = out.find("goto __baka_continue_1").expect("continue goto");
+    assert!(hoisted < jump, "{out}");
+    assert!(jump < label, "{out}");
+    assert!(label < out.find("until i >= 3").expect("until"), "{out}");
+}
+
+#[test]
+fn lua_continue_after_trailing_return_wraps_return() {
+    let src = "function f()\n  for i = 1, 3 do\n    if i == 2 then continue end\n    return i\n  end\nend\nprint(f())";
+    let cfg = CodegenConfig { dialect: Dialect::Lua, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    let ret = out.find("do return i end").expect("wrapped return");
+    let label = out.find("::__baka_continue_1::").expect("continue label");
+    assert!(ret < label, "{out}");
+    assert_eq!(out.matches("::__baka_continue_1::").count(), 1, "{out}");
+}
+
+#[test]
+fn lua_loop_without_continue_keeps_local_initializer() {
+    let src = "for i = 1, 3 do\n  local x = i\n  print(x)\nend";
+    let cfg = CodegenConfig { dialect: Dialect::Lua, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("local x = i"), "{out}");
+    assert!(!out.contains("__baka_continue"), "{out}");
+}
+
+#[test]
+fn lua_multiple_continues_share_one_label() {
+    let src = "for i = 1, 4 do\n  if i == 1 then continue end\n  do\n    if i == 2 then continue end\n  end\n  local x = i\n  print(x)\nend";
+    let cfg = CodegenConfig { dialect: Dialect::Lua, ..Default::default() };
+    let out = roundtrip(src, cfg);
+    assert_eq!(out.matches("::__baka_continue_1::").count(), 1, "{out}");
+    assert_eq!(out.matches("goto __baka_continue_1").count(), 2, "{out}");
+    assert!(out.contains("for i = 1, 4 do\n  local x\n"), "{out}");
+}
+
+#[test]
+fn unary_minus_never_forms_a_comment() {
+    // A negative literal prints its own leading '-'. The operator must be
+    // separated from it, otherwise the output is a comment.
+    for src in ["return -0xFFFFFFFFFFFFFFFF", "return - -1"] {
+        let out = roundtrip(src, CodegenConfig::default());
+        assert!(out.contains("-(-1)"), "{src} -> {out}");
+        assert!(!out.contains("--1"), "{src} -> {out}");
+        let second = gen(&out, CodegenConfig::default());
+        assert_eq!(out, second, "{src}");
+    }
+}
+
+#[test]
+fn lua_if_expression_in_table_forces_multiline_and_is_stable() {
+    // In the Lua dialect an if-expression is synthesised as a multi-line
+    // immediately invoked closure, so a one-entry table that contains it
+    // must also use multi-line layout.
+    let cfg = CodegenConfig { dialect: Dialect::Lua, ..Default::default() };
+    let src = "local t = { f(if cond then pcall else ipairs) }\nreturn t";
+    let first = roundtrip(src, cfg.clone());
+    assert!(first.contains("{\n"), "{first}");
+    assert!(first.contains("(function("), "{first}");
+    let second = gen(&first, cfg.clone());
+    assert_eq!(first, second);
+}
+
+#[test]
+fn unary_minus_through_type_assertion_never_forms_a_comment() {
+    let src = "--!strict\nif x then y() elseif (-0xFFFFFFFFFFFFFFFF :: number) then z() end";
+    let out = gen(src, CodegenConfig::default());
+    assert!(out.contains("-(-1)"), "{out}");
+    assert!(!out.contains("--1"), "{out}");
+    let second = gen(&out, CodegenConfig::default());
+    assert_eq!(out, second);
+}
+
+#[test]
+fn integer_min_roundtrips_as_an_integer_literal() {
+    let out = roundtrip("return 0x8000000000000000", CodegenConfig::default());
+    assert!(out.contains("0x8000000000000000"), "{out}");
+    let second = roundtrip(&out, CodegenConfig::default());
+    assert_eq!(out, second);
+}

@@ -1,0 +1,4282 @@
+use baka_ir::{lower_chunk, Module};
+use baka_parser::parse;
+use baka_runtime::{execute_module, ExecResult, RuntimeConfig};
+use baka_transform::{deobfuscate, transform, TransformConfig};
+
+fn lower(src: &str) -> Module {
+    let chunk = parse(src).expect("parse");
+    lower_chunk(&chunk).expect("lower")
+}
+
+fn run(src: &str) -> ExecResult {
+    let cfg = RuntimeConfig::default();
+    baka_runtime::execute(src, &cfg).expect("parse")
+}
+
+fn run_module(module: &Module, src: &str) -> ExecResult {
+    execute_module(module, src, &RuntimeConfig::default())
+}
+
+fn value_signature(value: &baka_runtime::Value, seen: &mut Vec<usize>) -> String {
+    match value {
+        baka_runtime::Value::Table(table) => {
+            let pointer = std::rc::Rc::as_ptr(table) as usize;
+            if seen.contains(&pointer) {
+                return "table<seen>".into();
+            }
+            seen.push(pointer);
+            let table = table.borrow();
+            let mut parts = Vec::new();
+            for (index, item) in table.array.iter().enumerate() {
+                parts.push(format!("{}={}", index + 1, value_signature(item, seen)));
+            }
+            for (key, item) in &table.hash {
+                if item.is_nil() {
+                    continue;
+                }
+                parts.push(format!("{key:?}={}", value_signature(item, seen)));
+            }
+            seen.pop();
+            format!("table{{{}}}", parts.join(","))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+fn signature(r: &ExecResult) -> String {
+    // `Value`'s own Debug renders a table by pointer, which differs between the
+    // two sandbox runs. Compare the contents instead, with cycle/shared-node
+    // markers so a self-referential table is still stable and finite.
+    let mut seen = Vec::new();
+    let returns: Vec<String> = r
+        .returns
+        .iter()
+        .map(|value| value_signature(value, &mut seen))
+        .collect();
+    format!("{:?}|[{}]|{:?}", r.status, returns.join(", "), r.output)
+}
+
+fn check_passes(src: &str) -> (String, String) {
+    let config = TransformConfig {
+        whole_program: false,
+        // These tests isolate the structural passes; prefix evaluation would
+        // execute the whole example and hide what the pass under test did.
+        closed_prefix: false,
+        ..TransformConfig::default()
+    };
+    let original = run(src);
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    let transformed = run_module(&module, src);
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    (code, signature(&original))
+}
+
+fn check(src: &str) -> (String, String) {
+    let original = run(src);
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    let transformed = run_module(&module, src);
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    (code, signature(&original))
+}
+
+fn deobfuscate_to_code(src: &str) -> String {
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code
+}
+
+#[test]
+fn folds_constant_arithmetic() {
+    let (code, sig) = check("return 1 + 2 * 3");
+    assert!(sig.contains("7"), "{sig}");
+    assert!(!code.contains("+"), "folded output still contains arithmetic: {code}");
+}
+
+#[test]
+fn folds_dead_branch() {
+    let (code, sig) = check("local x = 1 if false then x = 2 end return x");
+    assert!(sig.contains("1"), "{sig}");
+    assert!(!code.contains("if"), "dead branch survived: {code}");
+}
+
+#[test]
+fn does_not_propagate_across_conditional_assignment() {
+    let src = "local x = 1 if _G.flag then x = 2 end return x";
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("return 1"), "unsound propagation: {code}");
+}
+
+#[test]
+fn does_not_propagate_captured_variable() {
+    let src = "local x = 1 local f = function() return x end x = 2 return f()";
+    let (code, sig) = check(src);
+    assert!(sig.contains("2"), "{sig}: {code}");
+}
+
+#[test]
+fn inlines_single_return_helper() {
+    let (code, sig) = check("local function add(a, b) return a + b end return add(2, 3)");
+    assert!(sig.contains("5"), "{sig}");
+    assert!(!code.contains("function"), "helper was not inlined: {code}");
+}
+
+#[test]
+fn folds_calls_through_a_stable_table_field_alias() {
+    // The field of a constructor table that is never written, captured or used
+    // as a value still names the closure stored in it.
+    let code = deobfuscate_to_code(
+        r#"local t = { f = function(x) return x + 1 end }
+           local f = t.f
+           sink(f(41))"#,
+    );
+    assert_eq!(code.trim(), "sink(42)", "table-field alias was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_call_through_a_reassigned_closure() {
+    // Two definitions mean the binding may hold a different function at each
+    // call. Folding every call through the last definition would rewrite the
+    // earlier one to the wrong body.
+    let (code, sig) = check(
+        r#"local f = function(x) return x + 1 end
+           print(f(41))
+           f = function(x) return x * 10 end
+           print(f(41))"#,
+    );
+    assert!(sig.contains("42"), "first call changed meaning: {sig}\n{code}");
+    assert!(sig.contains("410"), "second call changed meaning: {sig}\n{code}");
+}
+
+#[test]
+fn keeps_side_effects_when_binding_is_dead() {
+    let src = "local t = {} local function bump() t.n = (t.n or 0) + 1 return t.n end local unused = bump() return t.n";
+    let (_code, sig) = check(src);
+    assert!(sig.contains("1"), "{sig}");
+}
+
+#[test]
+fn removes_unreachable_after_return_in_nested_block() {
+    let src = "do return 1 end return 2";
+    let (code, sig) = check(src);
+    assert!(sig.contains("1"), "{sig}: {code}");
+    assert!(!code.contains("return 2"), "unreachable code kept: {code}");
+}
+
+#[test]
+fn goto_label_protects_reachable_code() {
+    let src = "local x = 1 goto skip x = 2 ::skip:: return x";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("1"), "{sig}: {code}");
+    // The skipped store is unreachable and the jump now falls into its label,
+    // so the whole goto/label pair folds away. What matters is the value.
+    assert!(!code.contains("x = 2"), "unreachable store survived: {code}");
+    assert!(code.contains("return 1") || code.contains("x"), "{code}");
+}
+
+#[test]
+fn unflattens_literal_dispatcher() {
+    let src = "\
+local pc = 1
+local out = \x22\x22
+while true do
+  if pc == 1 then out = out .. \x22a\x22 pc = 2
+  elseif pc == 2 then out = out .. \x22b\x22 pc = 3
+  elseif pc == 3 then out = out .. \x22c\x22 pc = 4
+  elseif pc == 4 then break end
+end
+return out";
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while true"), "dispatcher survived:\n{code}");
+    assert!(signature(&transformed).contains("abc"), "{:?}", signature(&transformed));
+}
+
+#[test]
+fn unflattens_dispatcher_with_default_break() {
+    let src = r#"local pc = 1
+local out = ""
+while true do
+  if pc == 1 then out = out .. "a" pc = 3
+  elseif pc == 3 then out = out .. "b" pc = 0
+  else break
+  end
+end
+return out"#;
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while true"), "dispatcher survived:\n{code}");
+    assert!(signature(&transformed).contains("ab"), "{:?}", signature(&transformed));
+}
+
+#[test]
+fn folds_a_truncated_multi_return_call() {
+    let src = r#"local function pair()
+  return 1, 2
+end
+local a = (pair())
+print(a)
+return a"#;
+    let (code, _sig) = check_passes(src);
+    assert!(!code.contains("pair("), "truncated call was not folded:\n{code}");
+    assert!(code.contains("print(1)"), "folded value is wrong:\n{code}");
+    assert!(code.contains("return 1"), "returned value is wrong:\n{code}");
+}
+
+#[test]
+fn expands_a_trailing_multi_return_call() {
+    let src = r#"local function pair()
+  return 1, 2
+end
+local a, b = pair()
+print(a, b)
+return a, b"#;
+    let (code, _sig) = check_passes(src);
+    assert!(!code.contains("pair("), "trailing call was not expanded:\n{code}");
+    assert!(code.contains("print(1, 2)"), "values were not expanded:\n{code}");
+    assert!(code.contains("return 1, 2"), "returned values are wrong:\n{code}");
+}
+
+#[test]
+fn keeps_an_unfoldable_multi_return_call() {
+    let src = r#"local function pair(n)
+  return n, 1
+end
+local n = UNKNOWN
+local a, b = pair(n)
+return a, b"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("pair("), "unfoldable call was removed:\n{code}");
+    assert!(sig.contains("nil"), "{sig}");
+}
+
+#[test]
+fn expands_a_multi_return_call_in_the_last_argument() {
+    let src = r#"local function pair()
+  return 1, 2
+end
+local function add(a, b)
+  return a + b
+end
+local sum = add(0, pair())
+print(sum)
+return sum"#;
+    let (code, _sig) = check_passes(src);
+    assert!(!code.contains("pair("), "argument call was not expanded:\n{code}");
+    assert!(!code.contains("add("), "outer call was not folded:\n{code}");
+    assert!(code.contains("print(1)"), "folded sum is wrong:\n{code}");
+}
+
+#[test]
+fn expands_a_multi_return_call_in_the_last_table_field() {
+    let src = r#"local function pair()
+  return 1, 2
+end
+local t = { 0, pair() }
+local sum = t[1] + t[2] + t[3]
+print(sum)
+return sum"#;
+    let (code, _sig) = check_passes(src);
+    assert!(!code.contains("pair("), "table field call was not expanded:\n{code}");
+    assert!(code.contains("print(3)"), "folded table value is wrong:\n{code}");
+}
+
+#[test]
+fn unflattens_two_dispatchers_sharing_a_state_local() {
+    let src = r#"local pc = 1
+local out = {}
+while true do
+  if pc == 1 then out[#out + 1] = "a" pc = 2
+  elseif pc == 2 then out[#out + 1] = "b" pc = 3
+  elseif pc == 3 then break end
+end
+pc = 1
+while true do
+  if pc == 1 then out[#out + 1] = "c" pc = 2
+  elseif pc == 2 then out[#out + 1] = "d" pc = 3
+  elseif pc == 3 then break end
+end
+return table.concat(out)"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(code.matches("while").count(), 0, "dispatchers remain:\n{code}");
+    assert!(sig.contains("\"abcd\""), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_two_dispatchers_sharing_a_state_table() {
+    let src = r#"local pc = { 1 }
+local out = {}
+while true do
+  local s = pc[1]
+  if s == 1 then out[#out + 1] = "a" pc[1] = 2
+  elseif s == 2 then out[#out + 1] = "b" pc[1] = 3
+  elseif s == 3 then break end
+end
+pc[1] = 1
+while true do
+  local s = pc[1]
+  if s == 1 then out[#out + 1] = "c" pc[1] = 2
+  elseif s == 2 then out[#out + 1] = "d" pc[1] = 3
+  elseif s == 3 then break end
+end
+return table.concat(out)"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(code.matches("while").count(), 0, "dispatchers remain:\n{code}");
+    assert!(sig.contains("\"abcd\""), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_the_final_state_of_a_recovered_dispatcher() {
+    let src = r#"local pc = 1
+local out = ""
+while true do
+  if pc == 1 then out = out .. "a" pc = 2
+  elseif pc == 2 then out = out .. "b" pc = 5
+  elseif pc == 5 then break end
+end
+return out, pc"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(code.matches("while").count(), 0, "dispatcher remains:\n{code}");
+    assert!(sig.contains("\"ab\""), "wrong text: {sig}");
+    assert!(sig.contains("\"ab\", 5"), "final state is wrong: {sig}");
+}
+
+#[test]
+fn stops_a_repeat_dispatcher_at_its_until_test() {
+    let src = r#"local pc = 1
+local out = ""
+repeat
+  if pc == 1 then out = out .. "a" pc = 2
+  elseif pc == 2 then out = out .. "b" pc = 3
+  elseif pc == 3 then out = out .. "X" pc = 4 end
+until pc == 3
+return out, pc"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(code.matches("repeat").count(), 0, "dispatcher remains:\n{code}");
+    assert!(!sig.contains("\"abX\""), "exit state ran a branch: {sig}");
+    assert!(sig.contains("\"ab\", 3"), "wrong result: {sig}");
+}
+
+#[test]
+fn evaluates_a_decoder_when_the_program_writes_an_unrelated_global() {
+    let src = r#"local function d(s)
+        local out = {}
+        for i = 1, #s do out[i] = string.char(string.byte(s, i) - 1) end
+        return table.concat(out)
+    end
+    WRITTEN = 1
+    return d("IBM")"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("function d"), "decoder survived:\n{code}");
+    assert!(!code.contains("d(\"IBM\")"), "decoder call survived:\n{code}");
+    assert!(code.contains("HAL"), "decoder result missing:\n{code}");
+    assert!(code.contains("WRITTEN = 1"), "global write was dropped:\n{code}");
+    assert!(sig.contains("HAL"), "{sig}");
+}
+
+#[test]
+fn folds_a_decoder_capturing_a_string_alias() {
+    let src = r#"local S = string
+    local function d(s)
+        local out = {}
+        for i = 1, #s do out[i] = S.char(S.byte(s, i) - 1) end
+        return table.concat(out)
+    end
+    return d("IBM")"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("function d"), "decoder survived:\n{code}");
+    assert!(code.contains("HAL"), "decoder result missing:\n{code}");
+    assert!(sig.contains("HAL"), "{sig}");
+}
+
+#[test]
+fn refuses_a_decoder_capturing_a_reassigned_library_alias() {
+    let src = r#"local S = string
+    local function d(s) return S.upper(s) end
+    S = string
+    return d("abc")"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("function d"), "reassigned alias was treated as stable:\n{code}");
+    assert!(sig.contains("ABC"), "{sig}");
+}
+
+#[test]
+fn refuses_a_banned_call_reached_through_an_alias() {
+    let src = r#"local function d(s)
+        local r = math.random
+        return string.rep(s, r(1, 2))
+    end
+    return d("A")"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("function d"), "random alias was evaluated:\n{code}");
+    assert!(code.contains("math.random"), "random call was removed:\n{code}");
+}
+
+#[test]
+fn evaluates_a_buffer_based_decoder_closure() {
+    let src = r#"local function dec(s)
+        local b = buffer.create(#s)
+        buffer.writestring(b, 0, s)
+        for i = 0, #s - 1 do
+            local byte = buffer.readu8(b, i)
+            buffer.writeu8(b, i, byte - 1)
+        end
+        return buffer.tostring(b)
+    end
+    return dec("IBM")"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("buffer."), "buffer calls survived:\n{code}");
+    assert!(code.contains("HAL"), "decoder result missing:\n{code}");
+    assert!(sig.contains("[\"HAL\"]"), "{sig}");
+}
+
+#[test]
+fn evaluates_a_buffer_decoder_through_a_library_alias() {
+    let src = r#"local B = buffer
+    local function dec(s)
+        local b = B.create(#s)
+        B.writestring(b, 0, s)
+        B.writeu8(b, 0, B.readu8(b, 0) + 1)
+        return B.tostring(b)
+    end
+    return dec("ABC")"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("B."), "aliased buffer calls survived:\n{code}");
+    assert!(code.contains("BBC"), "decoder result missing:\n{code}");
+    assert!(sig.contains("[\"BBC\"]"), "{sig}");
+}
+
+#[test]
+fn folds_a_closed_buffer_payload() {
+    let (code, sig) = check(
+        r#"local b = buffer.create(3)
+    buffer.writeu8(b, 0, 72)
+    buffer.writeu8(b, 1, 73)
+    buffer.writeu8(b, 2, 33)
+    return buffer.tostring(b)"#,
+    );
+    assert!(sig.contains("HI!"), "{sig}");
+    assert!(code.contains("return \"HI!\""), "payload was not folded:\n{code}");
+    assert!(!code.contains("buffer"), "buffer code survived:\n{code}");
+}
+
+#[test]
+fn evaluates_string_pack_through_the_sandbox() {
+    let src = r#"local s = string.pack("<I2", 258)
+return string.unpack("<I2", s)"#;
+    let (code, sig) = check(src);
+    assert!(code.contains("return 258"), "packed value was not evaluated:\n{code}");
+    assert!(!code.contains("string.pack"), "pack call survived:\n{code}");
+    assert!(sig.contains("[258, 3]"), "{sig}");
+}
+
+#[test]
+fn reprints_a_binary_string_result_with_escapes() {
+    let src = r#"return string.pack("<I2B", 258, 255)"#;
+    let (code, sig) = check(src);
+    assert!(
+        code.contains(r#"\002\001\255"#),
+        "binary string is not escaped:\n{code}"
+    );
+    assert!(!code.as_bytes().contains(&0), "raw NUL in output");
+    assert!(sig.contains("\"\\u{2}\\u{1}"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_table_backed_dispatcher() {
+    let src = r#"local pc = { 1 }
+local out = ""
+while true do
+  local s = pc[1]
+  if s == 1 then out = out .. "a" pc[1] = 2
+  elseif s == 2 then out = out .. "b" pc[1] = 3
+  elseif s == 3 then out = out .. "c" pc[1] = 0
+  else break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while true"), "table dispatcher survived:\n{code}");
+    assert!(!code.contains("pc[1]"), "state cell survived:\n{code}");
+    assert!(sig.contains("abc"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_table_dispatcher_with_arithmetic_state() {
+    let src = r#"local pc = { 1 }
+local out = ""
+while true do
+  local s = pc[1]
+  if s == 1 then out = out .. "a" pc[1] = pc[1] + 1
+  elseif s == 2 then out = out .. "b" pc[1] = pc[1] + 1
+  elseif s == 3 then break
+  else break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while true"), "arithmetic table dispatcher survived:\n{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn refuses_a_table_dispatcher_that_observes_its_cell() {
+    let src = r#"local pc = { 1 }
+local out = ""
+while true do
+  local s = pc[1]
+  if s == 1 then
+    out = out .. s
+    pc[1] = 0
+  else
+    break
+  end
+end
+return out"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("while true"), "observed state cell was removed:\n{code}");
+    assert!(code.contains("pc[1] = "), "state update was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_cell_dispatcher_whose_state_table_escapes_to_a_call() {
+    // f(pc) writes pc[1] before the loop runs, so the traced initial state is
+    // not the state the loop actually sees. Unflattening would return "a"
+    // where the original returns "".
+    let src = r#"local pc = { 1 }
+local function f(t) t[1] = 2 end
+f(pc)
+local out = ""
+while true do
+  local s = pc[1]
+  if s == 1 then
+    out = out .. "a"
+    pc[1] = 0
+  else
+    break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(
+        code.contains("while true"),
+        "dispatcher with an escaped state table was removed:\n{code}"
+    );
+    assert!(!sig.contains("\"a\""), "expected an empty result, got {sig}");
+}
+
+#[test]
+fn refuses_a_cell_dispatcher_whose_state_table_is_aliased() {
+    // q aliases pc, so the write through q changes the cell the dispatcher
+    // reads even though pc itself is never written before the loop.
+    let src = r#"local pc = { 1 }
+local q = pc
+q[1] = 2
+local out = ""
+while true do
+  local s = pc[1]
+  if s == 1 then
+    out = out .. "a"
+    pc[1] = 0
+  else
+    break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(
+        code.contains("while true"),
+        "dispatcher with an aliased state table was removed:\n{code}"
+    );
+    assert!(!sig.contains("\"a\""), "expected an empty result, got {sig}");
+}
+
+#[test]
+fn unflattens_a_cell_dispatcher_next_to_unrelated_calls() {
+    // A call that never touches the state table must not stop the pass.
+    let src = r#"local pc = { 1 }
+local function tick() return 1 end
+local out = ""
+while true do
+  local s = pc[1]
+  if s == 1 then
+    out = out .. "a"
+    pc[1] = 0
+  else
+    break
+  end
+end
+tick()
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while true"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("a"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_with_a_constant_conditional_next_state() {
+    let src = r#"local pc = 1
+local out = ""
+local flag = true
+while true do
+  if pc == 1 then
+    out = out .. "a"
+    if flag then pc = 2 else pc = 0 end
+  elseif pc == 2 then
+    out = out .. "b"
+    pc = 0
+  else
+    break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while true"), "conditional-next dispatcher survived:\n{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn unflattens_nested_dispatchers() {
+    let src = r#"local pc = 1
+local out = ""
+while true do
+  if pc == 1 then
+    local qc = 1
+    while true do
+      if qc == 1 then out = out .. "a" qc = 2
+      elseif qc == 2 then out = out .. "b" qc = 0
+      else break end
+    end
+    pc = 2
+  elseif pc == 2 then
+    out = out .. "c"
+    pc = 0
+  else
+    break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while true"), "nested dispatcher survived:\n{code}");
+    assert!(!code.contains("qc"), "inner state survived:\n{code}");
+    assert!(sig.contains("abc"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_direct_table_dispatcher() {
+    let src = r#"local pc = { 1 }
+local out = ""
+while true do
+  if pc[1] == 1 then out = out .. "a" pc[1] = 2
+  elseif pc[1] == 2 then out = out .. "b" pc[1] = 3
+  elseif pc[1] == 3 then out = out .. "c" pc[1] = 0
+  else break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while true"), "direct table dispatcher survived:\n{code}");
+    assert!(!code.contains("pc[1]"), "state cell survived:\n{code}");
+    assert!(sig.contains("abc"), "{sig}");
+}
+
+#[test]
+fn refuses_a_direct_table_dispatcher_with_an_untraceable_update() {
+    let src = r#"local pc = { 1 }
+local out = ""
+while true do
+  if pc[1] == 1 then out = out .. "a" pc[1] = NEXT
+  elseif pc[1] == 2 then out = out .. "b" pc[1] = 0
+  else break
+  end
+end
+return out"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("while true"), "untraceable dispatcher was removed:\n{code}");
+    assert!(code.contains("pc[1] = NEXT"), "update was removed:\n{code}");
+}
+
+#[test]
+fn unflattens_dispatcher_inside_do_block() {
+    let src = r#"local pc = 1
+local out = ""
+do
+  while true do
+    if pc == 1 then out = out .. "x" pc = 2
+    elseif pc == 2 then out = out .. "y" pc = 0
+    else break
+    end
+  end
+end
+return out"#;
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while true"), "dispatcher survived:\n{code}");
+    assert!(signature(&transformed).contains("xy"), "{:?}", signature(&transformed));
+}
+
+#[test]
+fn folds_calls_through_library_aliases() {
+    let src = "local s = string local b = bit32 local char = s.char return char(b.bxor(64, 1)) .. s.char(105)";
+    let (code, sig) = check(src);
+    assert!(sig.contains("Ai"), "{sig}");
+    assert!(code.contains("\"Ai\""), "aliased calls were not folded:\n{code}");
+    assert!(!code.contains("string"), "library reference survived:\n{code}");
+}
+
+#[test]
+fn refuses_to_fold_redefined_library_member() {
+    let src = "string.rep = function(s) return \"X\" end return string.rep(\"abc\", 2)";
+    let (code, sig) = check(src);
+    assert!(sig.contains("X"), "{sig}");
+    assert!(code.contains("string.rep"), "redefinition was removed:\n{code}");
+    assert!(!code.contains("abcabc"), "folded a redefined function:\n{code}");
+}
+
+#[test]
+fn refuses_alias_folding_when_library_is_mutated() {
+    let src = "local s = string s.rep = function() return \"Y\" end return s.rep(\"a\", 2)";
+    let (code, sig) = check(src);
+    assert!(sig.contains("Y"), "{sig}");
+    assert!(code.contains("function"), "replaced member was dropped:\n{code}");
+    assert!(!code.contains("\"YY\""), "folded through a mutated alias:\n{code}");
+}
+
+#[test]
+fn folds_literal_table_reads() {
+    let src = "local t = {[1] = \"He\", [2] = \"llo\", name = \"world\"} return t[1] .. t[2] .. \" \" .. t.name";
+    let (code, sig) = check(src);
+    assert!(sig.contains("Hello world"), "{sig}");
+    assert!(code.contains("\"Hello world\""), "table reads were not folded:\n{code}");
+    assert!(!code.contains("local t"), "unused table survived:\n{code}");
+}
+
+#[test]
+fn folds_missing_table_key_to_nil() {
+    let src = "local t = {[1] = \"a\", [3] = \"c\"} return t[1] .. tostring(t[2]) .. t[3]";
+    let (code, sig) = check(src);
+    assert!(sig.contains("anilc"), "{sig}");
+    assert!(code.contains("anilc"), "hole was not folded to nil:\n{code}");
+}
+
+#[test]
+fn folds_integral_float_table_keys() {
+    let src = "local t = {[1] = \"x\"} return t[1.0]";
+    let (code, sig) = check(src);
+    assert!(sig.contains("\"x\""), "{sig}");
+    assert!(code.contains("\"x\""), "float key was not normalised:\n{code}");
+}
+
+#[test]
+fn refuses_table_that_escapes_to_a_callee() {
+    let src = "local t = {a = \"x\"} local function f(x) if x.a then return x.a end return \"?\" end return f(t)";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("x"), "{sig}");
+    assert!(code.contains("f(t)"), "escaped table was folded:\n{code}");
+}
+
+#[test]
+fn folds_a_table_mutated_through_a_literal_key() {
+    let src = "local t = {a = \"x\"} t.a = \"y\" return t.a";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("\"y\""), "{sig}");
+    assert!(code.contains("\"y\""), "{code}");
+}
+
+
+#[test]
+fn evaluates_decoder_with_constant_upvalue() {
+    let src = "local k = 1 local function d(s) local out = {} for i = 1, #s do out[i] = string.char(bit32.bxor(string.byte(s, i), k)) end return table.concat(out) end return d(\"Idmmn\")";
+    let (code, sig) = check(src);
+    assert!(sig.contains("Hello"), "{sig}");
+    assert!(code.contains("\"Hello\""), "decoder with captured key was not evaluated:\n{code}");
+    assert!(!code.contains("function d"), "decoder survived:\n{code}");
+}
+
+#[test]
+fn refuses_decoder_with_mutable_upvalue() {
+    let src = "local k = 1 local function d(s) return string.char(bit32.bxor(string.byte(s), k)) end k = 2 return d(\"Idmmn\")";
+    let code = check_passes(src).0;
+    assert!(code.contains("k"), "mutable capture was treated as constant:\n{code}");
+}
+
+#[test]
+fn unflattens_dispatcher_with_arithmetic_state() {
+    let src = r#"local pc = 1
+local acc = 0
+while true do
+  if pc == 1 then acc = acc + 10 pc = pc + 1
+  elseif pc == 2 then acc = acc + 20 pc = pc + 1
+  elseif pc == 3 then acc = acc + 12 pc = 0
+  else break end
+end
+return acc"#;
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(code.contains("42"), "constant state did not fold:\n{code}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+}
+
+#[test]
+fn unflattens_dispatcher_with_while_condition() {
+    let src = r#"local pc = 1
+local out = ""
+while pc ~= 0 do
+  if pc == 1 then out = out .. "a" pc = 2
+  elseif pc == 2 then out = out .. "b" pc = 0
+  else break end
+end
+return out"#;
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_repeat_until_dispatcher() {
+    let src = r#"local pc = 1
+local acc = 0
+repeat
+  if pc == 1 then acc = acc + 10 pc = 2
+  elseif pc == 2 then acc = acc + 20 pc = 0
+  else break end
+until pc == 0
+return acc"#;
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("repeat"), "dispatcher survived:\n{code}");
+    assert!(code.contains("30"), "{code}");
+}
+
+#[test]
+fn refuses_dispatcher_with_unknown_loop_condition() {
+    // The bound stays a parameter: constant propagation cannot turn it into a
+    // literal, so the loop test is not a dispatcher exit test and the loop
+    // must survive.
+    let src = r#"local function run(limit)
+  local pc = 1
+  local out = ""
+  while pc < limit do
+    if pc == 1 then out = out .. "a" pc = 2 else break end
+  end
+  return out
+end
+return run(3)"#;
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 0, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+}
+
+#[test]
+fn does_not_propagate_across_loop_back_edge() {
+    let src = r#"local pc = 1
+local out = ""
+while pc <= 3 do
+  out = out .. tostring(pc)
+  pc = pc + 1
+end
+return out"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("123"), "{sig}");
+    // Constant propagation must not paste the initial value over the back
+    // edge; the bounded loop unroller later proves the trip count instead.
+    assert!(!code.contains("while 1 <="), "invalid back-edge substitution:\n{code}");
+    assert!(!code.contains("while"), "bounded loop was not unrolled:\n{code}");
+    assert!(code.contains("\"123\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn still_folds_loop_invariant_bounds() {
+    let src = r#"local n = 3
+local i = 1
+local out = ""
+while i <= n do
+  out = out .. tostring(i)
+  i = i + 1
+end
+return out"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("123"), "{sig}");
+    // The bound folds and the bounded loop is unrolled end to end.
+    assert!(!code.contains("while"), "bounded loop was not unrolled:\n{code}");
+    assert!(code.contains("\"123\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn evaluates_literal_load() {
+    let src = "local f = load(\"return 3 * 7\") return f()";
+    let (code, sig) = check(src);
+    assert!(sig.contains("21"), "{sig}");
+    assert!(code.contains("21"), "literal load was not evaluated:\n{code}");
+    assert!(!code.contains("load"), "load survived:\n{code}");
+}
+
+#[test]
+fn evaluates_literal_load_with_arguments() {
+    let src = "local f = load(\"return ... + 1\") return f(41)";
+    let (code, sig) = check(src);
+    assert!(sig.contains("42"), "{sig}");
+    assert!(code.contains("42"), "literal load was not evaluated:\n{code}");
+}
+
+#[test]
+fn evaluates_loadstring_using_the_library() {
+    let src = "local f = loadstring(\"return string.rep('ab', 2)\") return f()";
+    let (code, sig) = check(src);
+    assert!(sig.contains("abab"), "{sig}");
+    assert!(code.contains("\"abab\""), "literal loadstring was not evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_load_reading_an_unknown_global() {
+    let src = "local f = load(\"return os.time()\") return f()";
+    let (code, _sig) = check(src);
+    assert!(code.contains("load"), "load with unknown global was evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_load_with_a_global_write() {
+    let src = "local f = load(\"x = 5 return 1\") return f()";
+    let (code, _sig) = check(src);
+    assert!(code.contains("load"), "load with a global write was evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_load_with_side_effects() {
+    // The structural pass under test must not evaluate a loader whose chunk
+    // prints. Whole-program replay is a different pass and may fold the closed
+    // program, so it is disabled here.
+    let src = "local f = load(\"print('x') return 1\") return f()";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("x"), "{sig}");
+    assert!(code.contains("load"), "load with a side effect was evaluated:\n{code}");
+    assert!(code.contains("print"), "the loader body was rewritten:\n{code}");
+}
+
+#[test]
+fn evaluates_decoder_after_its_table_capture_is_folded() {
+    let src = r#"local t = { [1] = "N", [2] = "i", [3] = "q", [4] = "f", [5] = "k", [6] = "n", [7] = "c" }
+local key = 7
+local function dec()
+  local p = t[1] .. t[2] .. t[3] .. t[4] .. t[5] .. t[6] .. t[7]
+  local out = {}
+  for i = 1, #p do
+    out[i] = string.char(bit32.bxor(string.byte(p, i), key))
+  end
+  return table.concat(out)
+end
+return dec()"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("Invalid"), "{sig}");
+    assert!(code.contains("\"Invalid\""), "decoder was not evaluated:\n{code}");
+    assert!(!code.contains("function dec"), "decoder survived:\n{code}");
+}
+
+#[test]
+fn evaluates_a_closed_byte_array_program() {
+    let src = r#"local out = ""
+for _, c in ipairs({72, 101, 108, 108, 111}) do
+  out = out .. string.char(c)
+end
+return out"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("Hello"), "{sig}");
+    assert!(code.contains("\"Hello\""), "closed program was not evaluated:\n{code}");
+    assert!(!code.contains("ipairs"), "loop survived:\n{code}");
+}
+
+#[test]
+fn evaluates_a_closed_program_with_multiple_returns() {
+    let src = "local function pair() return 1, 2 end return pair()";
+    let (code, sig) = check(src);
+    assert!(sig.contains("[1, 2]"), "{sig}");
+    assert!(code.contains("return 1, 2"), "multiple returns were not evaluated:\n{code}");
+}
+
+#[test]
+fn replays_the_output_of_a_closed_program() {
+    let src = r#"local out = ""
+for _, c in ipairs({ 65, 66, 67 }) do
+  out = out .. string.char(c)
+end
+print(out)
+return 1"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("ABC"), "{sig}");
+    assert!(code.contains("print(\"ABC\")"), "output was not replayed:\n{code}");
+    assert!(!code.contains("ipairs"), "decoder loop survived:\n{code}");
+}
+
+#[test]
+fn replays_multiple_printed_lines_and_a_return() {
+    let src = r#"local out = ""
+for _, c in ipairs({ 72, 105 }) do
+  out = out .. string.char(c)
+end
+print(out)
+print("!")
+return 5"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("Hi"), "{sig}");
+    assert!(code.contains("print(\"Hi\")"), "first line was not replayed:\n{code}");
+    assert!(code.contains("print(\"!\")"), "second line was not replayed:\n{code}");
+    assert!(code.contains("return 5"), "return was not preserved:\n{code}");
+    assert!(!code.contains("ipairs"), "decoder loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_output_replay_when_the_program_errors_after_printing() {
+    let src = "print(\"before\") error(\"boom\")";
+    let (code, sig) = check(src);
+    assert!(sig.contains("before"), "{sig}");
+    assert!(sig.contains("Error"), "{sig}");
+    assert!(code.contains("error"), "an erroring program was replayed:\n{code}");
+}
+
+#[test]
+fn refuses_output_replay_for_address_like_text() {
+    let src = r#"local t = setmetatable({}, { __tostring = function() return "table: 0xdead" end })
+print(t)"#;
+    let (code, _sig) = check(src);
+    assert!(code.contains("setmetatable"), "an address-like line was replayed:\n{code}");
+}
+
+#[test]
+fn keeps_a_compact_output_loop_instead_of_expanding_it() {
+    let src = r#"for i = 1, 100 do
+  print(i)
+end"#;
+    let (code, sig) = check(src);
+    assert!(code.contains("for "), "an ordinary output loop was expanded:\n{code}");
+    assert!(sig.contains("100"), "{sig}");
+}
+
+#[test]
+fn folds_a_gsub_callback_decoder() {
+    // The callback is a closure, but string.gsub invokes it during the call and
+    // never retains it. Refusing every closure meant the most common Lua string
+    // decoder could not be evaluated at all.
+    let src = r#"local function decode(s, key)
+  local out = s:gsub(".", function(c)
+    return string.char(bit32.bxor(string.byte(c), key))
+  end)
+  return out
+end
+local source = decode("\101\114\099\098\101\121\055\033\055\061\055\032", 23)
+local f = load(source)
+return f()"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("42"), "{sig}");
+    assert_eq!(code.trim(), "return 42", "the gsub decoder was not folded:\n{code}");
+}
+
+#[test]
+fn folds_string_conversion_of_primitives() {
+    // tostring and string.format are deterministic for primitive values. The
+    // sandbox runs with a certificate that aborts on any object rendering, so
+    // allowing them does not bake in an address.
+    let src = r#"local a = tostring(42)
+local b = string.format("%d:%s", 7, "x")
+local c = tostring(true)
+return a .. "|" .. b .. "|" .. c"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("42|7:x|true"), "{sig}");
+    assert_eq!(code.trim(), "return \"42|7:x|true\"", "{code}");
+}
+
+#[test]
+fn folds_hex_float_text_with_lua_normalisation() {
+    // Lua's `%a` and `%q` normalise subnormals to a leading 1 and reject
+    // modifiers; a folded result must use the same text.
+    let (code, sig) = check(
+        r#"local a = string.format("%a", 5e-324)
+           local b = string.format("%q", 5e-324)
+           local c = string.format("%#.0g", 1)
+           return a .. "|" .. b .. "|" .. c"#,
+    );
+    assert!(sig.contains("0x1p-1074"), "{sig}");
+    assert_eq!(code.trim(), "return \"0x1p-1074|0x1p-1074|1.\"", "{code}");
+}
+
+#[test]
+fn folds_string_format_with_integer_precision_and_alternate_forms() {
+    // Compile-time folding shares the runtime formatter now; these forms used
+    // to be computed by a partial duplicate and then rejected by verification.
+    let (code, sig) = check(
+        r#"local a = string.format("%.3d", 7)
+           local b = string.format("%#.0f", 1)
+           local c = string.format("%#.0e", 1)
+           local d = string.format("%#.0x", 0)
+           local e = string.format("%+08.3d", 7)
+           return a .. "|" .. b .. "|" .. c .. "|" .. d .. "|" .. e"#,
+    );
+    assert!(sig.contains("007|1.|1.e+00||"), "{sig}");
+    assert_eq!(code.trim(), "return \"007|1.|1.e+00||    +007\"", "{code}");
+}
+
+#[test]
+fn refuses_string_conversion_of_an_object() {
+    // The object rendering is not portable. The certificate run aborts, so the
+    // fold is refused even when the text is only used through its length.
+    let src = r#"local s = tostring({})
+return #s"#;
+    let (code, _) = check(src);
+    assert!(code.contains("tostring"), "the object rendering was folded:\n{code}");
+
+    let fmt = r#"local s = string.format("%s", {})
+return s"#;
+    // The two sandbox runs render the table at different addresses, so this
+    // case is checked without the signature harness: the program must stay
+    // unfolded.
+    let code = deobfuscate_to_code(fmt);
+    assert!(code.contains("format"), "the object rendering was folded:\n{code}");
+}
+
+#[test]
+fn refuses_pointer_formatting_at_compile_time() {
+    // `%p` works at runtime, but its spelling is the host's address. The fold
+    // must be refused at both entry points: the direct literal evaluator and
+    // the sandboxed library evaluator.
+    let code = deobfuscate_to_code(r#"return string.format("%p", "x")"#);
+    assert!(code.contains("format"), "the pointer text was folded:\n{code}");
+    let code = deobfuscate_to_code(r#"local s = string.format("%p", "x") return #s"#);
+    assert!(code.contains("format"), "the pointer text was folded:\n{code}");
+}
+
+#[test]
+fn recovers_a_vm_decoded_payload_that_cannot_be_executed() {
+    // The payload reads the host environment, so the whole program must not be
+    // executed. The VM call itself is pure and folds to the decoded source,
+    // which is the useful result: the loader is gone and the payload is text.
+    let src = r#"local code = "\036\036\036\036\039\039\036\038\038\038\033\036\039\038\032\033\038"
+local key = 37
+local function vm(code, consts)
+  local regs = {}
+  local pc = 1
+  while pc <= #code do
+    local op = bit32.bxor(string.byte(code, pc), key)
+    if op == 1 then
+      regs[bit32.bxor(string.byte(code, pc + 1), key)] = consts[bit32.bxor(string.byte(code, pc + 2), key)]
+      pc = pc + 3
+    elseif op == 3 then
+      local r = bit32.bxor(string.byte(code, pc + 1), key)
+      local a = bit32.bxor(string.byte(code, pc + 2), key)
+      local b = bit32.bxor(string.byte(code, pc + 3), key)
+      regs[r] = regs[a] .. regs[b]
+      pc = pc + 4
+    else
+      error("bad opcode")
+    end
+  end
+  return regs[5]
+end
+local source = vm(code, { "local Players = game:Get", "Service(\"Players\") ", "return Players" })
+local f = load(source)
+return f()"#;
+    let (code, _sig) = check(src);
+    assert!(code.contains("game:GetService"), "the decoded payload was not recovered:\n{code}");
+    assert!(!code.contains("while"), "the VM loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_closure_passed_to_an_unknown_function() {
+    // keep() could store the closure and call it later. Folding calc() would
+    // remove the closure creation while saved still points at it, so the call
+    // must stay.
+    let src = r#"local saved
+local function keep(f) saved = f end
+local function calc()
+  keep(function() return 7 end)
+  return 3
+end
+local x = calc()
+return x + saved()"#;
+    let (_code, sig) = check_passes(src);
+    assert!(sig.contains("10"), "{sig}");
+}
+
+#[test]
+fn refuses_a_callback_that_writes_shared_state() {
+    let src = r#"local function decode(s)
+  return (s:gsub(".", function(c)
+    SIDE = c
+    return c
+  end))
+end
+local out = decode("ab")
+return out, SIDE"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("\"ab\""), "{sig}");
+    assert!(code.contains("SIDE"), "a side-effecting callback was folded away:\n{code}");
+}
+
+#[test]
+fn folds_a_closed_bytecode_vm() {
+    // A register machine in the shape real Lua VMs are written in: a byte
+    // string, a constant pool, a register file and a dispatch loop guarded by
+    // error("bad opcode"). The guard is unreachable here, and an error that
+    // aborts the sandbox is never folded, so its presence must not stop
+    // evaluation.
+    let src = r#"local code = "\001\001\001\001\002\002\003\003\001\002"
+local consts = { "Hello", " World" }
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    local k = string.byte(code, pc + 2)
+    regs[r] = consts[k]
+    pc = pc + 3
+  elseif op == 3 then
+    local r = string.byte(code, pc + 1)
+    local a = string.byte(code, pc + 2)
+    local b = string.byte(code, pc + 3)
+    regs[r] = regs[a] .. regs[b]
+    pc = pc + 4
+  else
+    error("bad opcode")
+  end
+end
+return regs[3]"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("Hello World"), "{sig}");
+    assert_eq!(code.trim(), "return \"Hello World\"", "the VM was not folded:\n{code}");
+}
+
+#[test]
+fn a_reached_error_is_never_folded() {
+    let src = r#"local x = 2
+if x > 1 then error("boom") end
+return x"#;
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("error"), "a program that aborts was folded:\n{code}");
+}
+
+#[test]
+fn refuses_whole_program_evaluation_with_an_unknown_global() {
+    let src = "local t = os.time() return t";
+    let (code, _sig) = check(src);
+    assert!(code.contains("os.time"), "program reading an unknown global was evaluated:\n{code}");
+}
+
+#[test]
+fn a_literal_table_result_survives_its_own_replay() {
+    // The result is already the replay, so the pass must be a fixed point and
+    // report no rewrite rather than replacing the constructor with itself.
+    let src = "return { 1, 2, 3 }";
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("{ 1, 2, 3 }") || code.contains("{1, 2, 3}"), "table result was mishandled:\n{code}");
+}
+
+#[test]
+fn folds_a_computed_table_result() {
+    let (code, sig) = check(
+        r#"local t = {}
+t[1] = "x"
+t[2] = 2
+t.k = "v"
+return t"#,
+    );
+    assert!(sig.contains("table") || sig.contains("x"), "{sig}");
+    assert!(code.contains(r#"return { "x", 2, k = "v" }"#), "table result was not serialised:\n{code}");
+    assert!(!code.contains("t[1]"), "the table build survived:\n{code}");
+}
+
+#[test]
+fn folds_a_generalized_iteration_sum() {
+    // Luau iterates a table directly, without `pairs`. The order is still
+    // unspecified, so the integer-accumulator proof applies exactly as for
+    // pairs; += marks the dialect as Luau, where the runtime iterates the
+    // table instead of calling it as an iterator function.
+    let (code, sig) = check(
+        r#"local t = { a = 1, b = 2, c = 3 }
+local total = 0
+for k, v in t do
+  total += v
+end
+return total"#,
+    );
+    assert_eq!(sig, "Completed|[6]|[]");
+    assert_eq!(code.trim(), "return 6", "generalized sum was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_generalized_iteration_with_an_order_dependent_update() {
+    // Subtraction depends on the iteration order, so no type certificate can
+    // make the result portable.
+    let code = deobfuscate_to_code(
+        r#"local t = { a = 1, b = 2, c = 3 }
+local total = 0
+for k, v in t do
+  total -= v
+end
+return total"#,
+    );
+    assert!(code.contains("for "), "an order-dependent fold survived:\n{code}");
+}
+
+#[test]
+fn folds_an_order_independent_pairs_sum() {
+    let (code, sig) = check(
+        r#"local t = { a = 1, b = 2, c = 3 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+return total"#,
+    );
+    assert_eq!(sig, "Completed|[6]|[]");
+    assert_eq!(code.trim(), "return 6", "reduction was not folded:\n{code}");
+}
+
+#[test]
+fn folds_a_pairs_count_and_a_bitwise_fold() {
+    let (code, _) = check(
+        r#"local t = { a = 1, b = 2, c = 5 }
+local n = 0
+for k, v in pairs(t) do
+  n = n + 1
+end
+return n"#,
+    );
+    assert_eq!(code.trim(), "return 3", "count was not folded:\n{code}");
+    let (code, _) = check(
+        r#"local t = { 1, 2, 4 }
+local s = 0
+for k, v in next, t do
+  s = s | v
+end
+return s"#,
+    );
+    assert_eq!(code.trim(), "return 7", "bitwise fold was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_pairs_reduction_with_a_float_entry() {
+    // A float addend makes the running sum a float, so the final type cannot
+    // certify exact integer folding; the order could change the rounding.
+    let src = r#"local t = { a = 1, b = 2.5 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+return total"#;
+    let code = deobfuscate_to_code(src);
+    assert!(code.contains("pairs"), "a float reduction was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_pairs_reduction_on_an_escaping_table() {
+    // setmetatable is a call with the subject as an argument, so the table
+    // could carry a __pairs metamethod that changes what iteration means.
+    let src = r#"local t = { a = 1, b = 2 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+setmetatable(t, { __index = function() return 100 end })
+return total"#;
+    let code = deobfuscate_to_code(src);
+    assert!(code.contains("pairs"), "an escaping subject was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_pairs_reduction_with_a_reassigned_accumulator() {
+    let src = r#"local t = { a = 1, b = 2 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+total = total + 1
+return total"#;
+    let code = deobfuscate_to_code(src);
+    assert!(code.contains("pairs"), "a reassigned accumulator was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_second_unsanctioned_pairs_loop() {
+    // The second loop feeds the same accumulator, so its update is not the
+    // certified two-write shape. The first reduction must not sanction it.
+    let src = r#"local t = { a = 1, b = 2 }
+local u = { a = 10 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+for k, v in pairs(u) do
+  total = total + v
+end
+return total"#;
+    let code = deobfuscate_to_code(src);
+    assert!(code.contains("pairs"), "an unsanctioned loop was folded:\n{code}");
+}
+
+#[test]
+fn folds_a_pairs_reduction_inside_a_certified_helper() {
+    // The helper's parameter is a fresh literal table at every folded call
+    // site, and the returned Int certifies that every entry was an integer.
+    let code = deobfuscate_to_code(
+        r#"local function total(t)
+  local s = 0
+  for k, v in pairs(t) do
+    s = s + v
+  end
+  return s
+end
+local x = total({ a = 1, b = 2, c = 3 })
+sink(x)"#,
+    );
+    assert!(!code.contains("pairs"), "helper reduction survived:\n{code}");
+    assert_eq!(code.trim(), "sink(6)", "helper result was not folded:\n{code}");
+}
+
+#[test]
+fn folds_a_generalized_iteration_helper() {
+    // The same parameter-subject proof covers Luau's direct table iteration.
+    // += keeps the module in the Luau dialect, where the loop means iteration
+    // rather than a call through an iterator value.
+    let code = deobfuscate_to_code(
+        r#"local function total(t)
+  local s = 0
+  for k, v in t do
+    s += v
+  end
+  return s
+end
+local x = total({ a = 1, b = 2, c = 3 })
+sink(x)"#,
+    );
+    assert!(!code.contains("for "), "helper reduction survived:\n{code}");
+    assert_eq!(code.trim(), "sink(6)", "helper result was not folded:\n{code}");
+}
+
+#[test]
+fn folds_two_calls_of_a_certified_helper() {
+    let code = deobfuscate_to_code(
+        r#"local function total(t)
+  local s = 0
+  for k, v in pairs(t) do
+    s = s + v
+  end
+  return s
+end
+local x = total({ a = 1, b = 2 }) + total({ c = 3, d = 4 })
+sink(x)"#,
+    );
+    assert!(!code.contains("pairs"), "helper reduction survived:\n{code}");
+    assert_eq!(code.trim(), "sink(10)", "helper results were not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_helper_reduction_with_a_float_entry() {
+    let code = deobfuscate_to_code(
+        r#"local function total(t)
+  local s = 0
+  for k, v in pairs(t) do
+    s = s + v
+  end
+  return s
+end
+local x = total({ a = 1.5, b = 2 })
+sink(x)"#,
+    );
+    assert!(code.contains("pairs"), "a float helper reduction was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_helper_that_transforms_the_accumulator() {
+    // `s * 2` is an integer for integer input, but the return value no longer
+    // certifies the fold itself, so the helper is refused.
+    let code = deobfuscate_to_code(
+        r#"local function total(t)
+  local s = 0
+  for k, v in pairs(t) do
+    s = s + v
+  end
+  return s * 2
+end
+local x = total({ a = 1, b = 2 })
+sink(x)"#,
+    );
+    assert!(code.contains("pairs"), "a transformed helper result was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_helper_reduction_with_a_reassigned_subject() {
+    let code = deobfuscate_to_code(
+        r#"local function total(t)
+  t = { a = 100 }
+  local s = 0
+  for k, v in pairs(t) do
+    s = s + v
+  end
+  return s
+end
+local x = total({ a = 1, b = 2 })
+sink(x)"#,
+    );
+    assert!(code.contains("pairs"), "a reassigned subject was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_result_with_a_hole() {
+    // #t is only promised to be *some* border; a constructor cannot reproduce
+    // the original geometry, so the table must be left alone.
+    let src = r#"local t = {}
+t[1] = 1
+t[3] = 3
+return t"#;
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("t[3] = 3"), "a table with a hole was replayed:\n{code}");
+}
+
+#[test]
+fn refuses_a_shared_table_result() {
+    let src = r#"local t = { 1 }
+return t, t"#;
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("return t, t"), "a shared table identity was duplicated:\n{code}");
+}
+
+#[test]
+fn refuses_a_cyclic_table_result() {
+    let src = r#"local t = {}
+t.self = t
+return t"#;
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("t.self = t"), "a cyclic table was serialised:\n{code}");
+}
+
+#[test]
+fn evaluates_a_closed_program_through_load() {
+    let src = "local f = load(\"return 6 * 7\") return f()";
+    let (code, sig) = check(src);
+    assert!(sig.contains("42"), "{sig}");
+    assert!(code.contains("42"), "load call was not evaluated:\n{code}");
+}
+
+#[test]
+fn evaluates_a_closed_program_with_a_decoded_load_argument() {
+    let src = r#"local S = string
+local chars = { 78, 105, 113, 102, 107, 110, 99 }
+local key = 7
+local function dec()
+  local out = {}
+  for i = 1, #chars do
+    out[i] = S.char(bit32.bxor(chars[i], key))
+  end
+  return table.concat(out)
+end
+local f = load("return ... .. '!'")
+return f(dec())"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("Invalid!"), "{sig}");
+    assert!(code.contains("\"Invalid!\""), "combined payload was not evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_to_evaluate_a_load_that_reads_an_unknown_global() {
+    let src = "local f = load(\"return os.time()\") return f()";
+    let (code, _sig) = check(src);
+    assert!(code.contains("load"), "unfaithful load was evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_to_evaluate_a_load_that_writes_a_global() {
+    let src = "local f = load(\"g = 1 return g\") return f()";
+    let (code, _sig) = check(src);
+    assert!(code.contains("load"), "global-writing load was evaluated:\n{code}");
+}
+
+#[test]
+fn evaluates_a_closed_program_with_helper_varargs() {
+    let src = "local function f(...) return select(\"#\", ...) end return f(1, 2, 3)";
+    let (code, sig) = check(src);
+    assert!(sig.contains("3"), "{sig}");
+    assert!(code.contains("return 3"), "helper varargs were not evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_whole_program_evaluation_of_order_dependent_table_iteration() {
+    // Luau generalized iteration over a table has unspecified order. An
+    // integer sum is order-independent, but subtraction and a positional
+    // base-10 accumulation observe the order, so they must survive.
+    for src in [
+        "local t = { 10, 20, 30 } local sum = 0 for _, v in t do sum -= v end return sum",
+        "local t = { 10, 20, 30 } local sum = 0 for _, v in t do sum = sum * 10 + v end return sum",
+    ] {
+        let mut module = lower(src);
+        deobfuscate(&mut module);
+        let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+        assert!(code.contains("for"), "order-dependent iteration was folded:\n{code}");
+    }
+}
+
+#[test]
+fn evaluates_a_closed_program_using_a_loaded_closure() {
+    let src = r#"local make = load("local n = 0 return function() n = n + 1 return n end")
+local counter = make()
+counter()
+return counter() + 10"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("12"), "{sig}");
+    assert!(code.contains("12"), "loaded closure was not evaluated:\n{code}");
+}
+
+#[test]
+fn fixpoint_is_idempotent() {
+    let src = "local function f(a) return a * 2 end local x = f(3) + 1 return x";
+    let mut module = lower(src);
+    let config = TransformConfig::default();
+    let first = transform(&mut module, &config);
+    assert!(first.total_changes > 0);
+    let second = transform(&mut module, &config);
+    assert_eq!(second.total_changes, 0, "pipeline did not reach a fixpoint: {second:?}");
+}
+
+#[test]
+fn evaluates_pure_decoder_on_literals() {
+    let src = "local function dec(s, k)\n\
+  local out = {}\n\
+  for i = 1, #s do out[i] = string.char(bit32.bxor(string.byte(s, i), k)) end\n\
+  return table.concat(out)\n\
+end\n\
+return dec(\x22\x5c111\x5c110\x22, 7)";
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.evaluated_calls, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("\x22hi\x22"), "decoder was not folded:\n{code}");
+    assert!(!code.contains("function"), "decoder survived:\n{code}");
+}
+
+#[test]
+fn refuses_decoder_with_upvalue_state() {
+    let src = "local x = 0\n\
+local function dec(s) x = x + 1 return s end\n\
+return dec(\x22a\x22), x";
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.evaluated_calls, 0, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+}
+
+#[test]
+fn refuses_decoder_reading_unknown_global() {
+    let src = "local function dec(s) return s .. tostring(tick()) end return dec(\x22a\x22)";
+    let mut module = lower(src);
+    let report = deobfuscate(&mut module);
+    assert_eq!(report.evaluated_calls, 0, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+}
+
+#[test]
+fn evaluates_nested_decoder_calls() {
+    let src = "local function wrap(s) return \x22<\x22 .. s .. \x22>\x22 end\n\
+return wrap(wrap(\x22x\x22))";
+    let mut module = lower(src);
+    deobfuscate(&mut module);
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("\x22<<x>>\x22"), "nested calls not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_bounded_loop_and_folds_each_iteration() {
+    let src = r#"local out = {}
+for i = 1, 3 do
+  out[i] = string.char(string.byte("abc", i) + 0)
+end
+print(table.concat(out))
+return table.concat(out)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("for "), "loop survived:\n{code}");
+    assert!(!code.contains("string.byte"), "iteration was not folded:\n{code}");
+    assert!(!code.contains("out"), "dead table survived:\n{code}");
+    assert!(code.contains("\"abc\""), "unrolled result was not folded:\n{code}");
+    assert!(sig.contains("abc"), "{sig}");
+}
+
+#[test]
+fn unrolls_a_pure_loop_beyond_the_small_budget() {
+    let src = r#"local acc = 0
+for i = 1, 30 do
+  acc = acc + i
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("for "), "a pure 30-iteration loop survived:\n{code}");
+    assert!(sig.contains("465"), "{sig}");
+    assert!(code.contains("465"), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn extends_unrolling_for_pure_library_calls() {
+    let src = r#"local acc = 0
+for i = 1, 40 do
+  acc = acc + math.floor(i / 2)
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("for "), "a pure library loop survived:\n{code}");
+    assert!(sig.contains("400"), "{sig}");
+    assert!(code.contains("400"), "library loop result was not folded:\n{code}");
+}
+
+#[test]
+fn extends_unrolling_for_an_aliased_library_call() {
+    let src = r#"local m = math
+local acc = 0
+for i = 1, 40 do
+  acc = acc + m.abs(-i)
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("for "), "an aliased library loop survived:\n{code}");
+    assert!(sig.contains("820"), "{sig}");
+    assert!(code.contains("820"), "aliased library result was not folded:\n{code}");
+}
+
+#[test]
+fn keeps_a_large_loop_with_a_mutating_library_call() {
+    let src = r#"local t = {}
+for i = 1, 40 do
+  table.insert(t, i)
+end
+return #t"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("for "), "a mutating library loop was expanded:\n{code}");
+    assert!(code.contains("table.insert"), "the mutation disappeared:\n{code}");
+    assert!(sig.contains("40"), "{sig}");
+}
+
+#[test]
+fn keeps_a_large_loop_when_the_library_was_replaced() {
+    let src = r#"math.floor = function(v)
+  return v
+end
+local acc = 0
+for i = 1, 40 do
+  acc = acc + math.floor(i)
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("for "), "a replaced library loop was expanded:\n{code}");
+    assert!(sig.contains("820"), "{sig}");
+}
+
+#[test]
+fn keeps_a_large_loop_that_calls_a_printing_closure() {
+    let src = r#"local function say(v)
+  print(v)
+end
+for i = 1, 40 do
+  say(i)
+end"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("for "), "a loop calling a printing closure was expanded:\n{code}");
+    assert!(code.contains("print"), "the observable call disappeared:\n{code}");
+    assert!(sig.contains("40"), "{sig}");
+}
+
+#[test]
+fn keeps_a_large_loop_with_observable_calls() {
+    let src = r#"local acc = 0
+for i = 1, 30 do
+  print(i)
+  acc = acc + i
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("for "), "a loop with output was expanded:\n{code}");
+    assert!(code.contains("print"), "loop body disappeared:\n{code}");
+    assert!(sig.contains("465"), "{sig}");
+}
+
+#[test]
+fn unrolls_a_literal_bytecode_interpreter_beyond_the_small_budget() {
+    let src = r#"local ops = { 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4 }
+local pc = 1
+local acc = 0
+while pc <= #ops do
+  local op = ops[pc]
+  if op == 1 then
+    acc = acc + 3
+  elseif op == 2 then
+    acc = acc * 2
+  elseif op == 3 then
+    acc = acc - 1
+  else
+    acc = acc + 7
+  end
+  pc = pc + 1
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "a 20-step interpreter survived:\n{code}");
+    assert!(sig.contains("372"), "{sig}");
+    assert!(code.contains("372"), "interpreter result was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_pure_loop_above_the_hard_cap() {
+    let src = r#"local acc = 0
+for i = 1, 130 do
+  acc = acc + 1
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("for "), "a loop above the hard cap was expanded:\n{code}");
+    assert!(sig.contains("130"), "{sig}");
+}
+
+#[test]
+fn unrolls_ipairs_over_a_literal_array() {
+    let src = r#"local out = ""
+for i, v in ipairs({ "a", "b", "c" }) do
+  out = out .. i .. v
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("ipairs"), "ipairs survived:\n{code}");
+    assert!(sig.contains("1a2b3c"), "{sig}");
+    assert!(code.contains("\"1a2b3c\""), "array loop was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_ipairs_over_a_frozen_local_array_beyond_the_small_budget() {
+    let src = r#"local data = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 }
+local acc = 0
+for _, v in ipairs(data) do
+  acc = acc + v
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("ipairs"), "ipairs loop survived:\n{code}");
+    assert!(sig.contains("465"), "{sig}");
+    assert!(code.contains("465"), "long array loop was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_single_variable_ipairs_loop() {
+    let src = r#"local out = ""
+for i in ipairs({ "a", "b" }) do
+  out = out .. i
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("ipairs"), "single-variable ipairs survived:\n{code}");
+    assert!(sig.contains("12"), "{sig}");
+    assert!(code.contains("\"12\""), "index loop was not folded:\n{code}");
+}
+
+#[test]
+fn keeps_ipairs_when_the_array_is_mutated() {
+    let src = r#"local data = { 1, 2, 3 }
+data[2] = 5
+local acc = 0
+for _, v in ipairs(data) do
+  acc = acc + v
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("ipairs"), "a mutated array was unrolled:\n{code}");
+    assert!(sig.contains("9"), "{sig}");
+}
+
+#[test]
+fn keeps_ipairs_when_a_closure_can_mutate_the_array() {
+    let src = r#"local data = { 1, 2, 3 }
+local function poke()
+  data[1] = 9
+end
+for _, v in ipairs(data) do
+  if v == 1 then
+    poke()
+  end
+end
+return data[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("ipairs"), "an escaping array was unrolled:\n{code}");
+    assert!(sig.contains("9"), "{sig}");
+}
+
+#[test]
+fn keeps_ipairs_with_an_escaping_break() {
+    let src = r#"local data = { 1, 2, 3 }
+local acc = 0
+for i, v in ipairs(data) do
+  acc = acc + v
+  if i == 2 then break end
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("ipairs"), "a loop with break was unrolled:\n{code}");
+    assert!(sig.contains("3"), "{sig}");
+}
+
+#[test]
+fn refuses_ipairs_when_the_value_is_captured() {
+    let src = r#"local data = { 1, 2, 3 }
+local fns = {}
+for _, v in ipairs(data) do
+  fns[#fns + 1] = function()
+    return v
+  end
+end
+return type(fns[1])"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("ipairs"), "a captured value was unrolled:\n{code}");
+    assert!(sig.contains("function"), "{sig}");
+}
+
+#[test]
+fn refuses_ipairs_when_the_global_was_replaced() {
+    let src = r#"ipairs = function(t)
+  return function()
+    return nil
+  end, t, 0
+end
+local acc = 0
+for _, v in ipairs({ 1, 2, 3 }) do
+  acc = acc + v
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("ipairs"), "a replaced ipairs was treated as builtin:\n{code}");
+    assert!(sig.contains("0"), "{sig}");
+}
+
+#[test]
+fn unrolls_a_repeat_until_counter_loop() {
+    let src = r#"local i = 0
+local acc = 0
+repeat
+  i = i + 1
+  acc = acc + i
+until i >= 5
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("repeat"), "repeat loop survived:\n{code}");
+    assert!(sig.contains("15"), "{sig}");
+    assert!(code.contains("15"), "repeat result was not folded:\n{code}");
+}
+
+#[test]
+fn runs_a_repeat_body_once_when_the_condition_is_already_false() {
+    let src = r#"local i = 10
+repeat
+  i = i + 1
+until i > 10
+return i"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("repeat"), "repeat loop survived:\n{code}");
+    assert!(sig.contains("11"), "{sig}");
+    assert!(code.contains("11"), "single repeat iteration was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_repeat_with_an_escaping_break() {
+    let src = r#"local i = 0
+repeat
+  i = i + 1
+  if i == 3 then break end
+until i >= 5
+return i"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("repeat"), "a loop with break was unrolled:\n{code}");
+    assert!(sig.contains("3"), "{sig}");
+}
+
+#[test]
+fn refuses_repeat_unrolling_when_a_closure_captures_the_counter() {
+    let src = r#"local i = 0
+local function read()
+  return i
+end
+repeat
+  i = i + 1
+until i >= 3
+return read()"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("repeat"), "a captured counter was unrolled:\n{code}");
+    assert!(sig.contains("3"), "{sig}");
+}
+
+#[test]
+fn keeps_a_long_repeat_with_observable_calls() {
+    let src = r#"local i = 0
+repeat
+  i = i + 1
+  print(i)
+until i >= 20"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("repeat"), "an observable repeat loop was expanded:\n{code}");
+    assert!(code.contains("print"), "the body disappeared:\n{code}");
+    assert!(sig.contains("20"), "{sig}");
+}
+
+#[test]
+fn unrolls_a_negative_step_loop() {
+    let src = r#"local s = ""
+for i = 3, 1, -1 do
+  s = s .. i
+end
+return s"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("for "), "loop survived:\n{code}");
+    assert!(sig.contains("321"), "{sig}");
+    assert!(code.contains("\"321\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_zero_trip_loop_away() {
+    let src = r#"for i = 2, 1 do
+  print("no")
+end
+return 1"#;
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("for "), "dead loop survived:\n{code}");
+    assert!(!code.contains("print"), "dead body survived:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_captured_loop_variable() {
+    let src = r#"local fs = {}
+for i = 1, 2 do
+  fs[i] = function() return i end
+end
+return fs[1]()"#;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("for "), "a captured loop variable was unrolled:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_loop_with_a_break() {
+    let src = r#"local out = ""
+for i = 1, 3 do
+  if i == 2 then break end
+  out = out .. i
+end
+return out"#;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("for "), "a loop with break was unrolled:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_loop_that_assigns_its_variable() {
+    let src = r#"local out = 0
+for i = 1, 2 do
+  i = i + 1
+  out = out + i
+end
+return out"#;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("for "), "a loop that mutates its variable was unrolled:\n{code}");
+}
+
+#[test]
+fn unrolls_a_bounded_while_loop_and_preserves_the_final_counter() {
+    let src = r#"local pc = 1
+local acc = 0
+while pc < 4 do
+  acc = acc + pc
+  pc = pc + 1
+end
+return acc * 100 + pc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "loop survived:\n{code}");
+    assert!(sig.contains("604"), "{sig}");
+    assert!(code.contains("604"), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_while_loop_with_a_step_and_a_table_read() {
+    let src = r#"local ops = { 2, 3, 4 }
+local pc = 1
+local acc = 0
+while pc <= 3 do
+  acc = acc + ops[pc]
+  pc = pc + 1
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "loop survived:\n{code}");
+    assert!(!code.contains("ops"), "table reads were not folded:\n{code}");
+    assert!(sig.contains("9"), "{sig}");
+}
+
+#[test]
+fn unrolls_a_while_loop_with_a_two_step_increment() {
+    let src = r#"local pc = 1
+local out = ""
+while pc <= 5 do
+  out = out .. pc
+  pc = pc + 2
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "loop survived:\n{code}");
+    assert!(sig.contains("135"), "{sig}");
+    assert!(code.contains("\"135\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_while_loop_with_a_negative_step() {
+    let src = r#"local pc = 5
+local out = ""
+while pc >= 1 do
+  out = out .. pc
+  pc = pc - 2
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "loop survived:\n{code}");
+    assert!(sig.contains("531"), "{sig}");
+    assert!(code.contains("\"531\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_while_loop_whose_increment_comes_first() {
+    let src = r#"local pc = 1
+local out = ""
+while pc <= 3 do
+  pc = pc + 1
+  out = out .. pc
+end
+return out .. ":" .. pc"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "loop survived:\n{code}");
+    assert!(sig.contains("234:4"), "{sig}");
+    assert!(code.contains("\"234:4\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_while_loop_with_the_increment_in_the_middle() {
+    let src = r#"local pc = 1
+local out = ""
+while pc <= 3 do
+  out = out .. "x" .. pc
+  pc = pc + 1
+  out = out .. "y" .. pc
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "loop survived:\n{code}");
+    assert!(sig.contains("x1y2x2y3x3y4"), "{sig}");
+    assert!(code.contains("\"x1y2x2y3x3y4\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_table_field_counter_with_a_mid_loop_call() {
+    // A counter kept in a table field is unrolled when the table is a confined
+    // constructor: every access goes through a literal key, so the forward walk
+    // sees every write. The mid-loop call becomes a literal argument.
+    let src = r#"local s = { i = 0, total = 0 }
+while s.i < 4 do
+  s.i = s.i + 1
+  s.total = s.total + s.i
+  if s.i == 3 then
+    print(s.total)
+  end
+end
+return s.total"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "loop survived:\n{code}");
+    assert!(code.contains("print(6)"), "mid-loop call was not folded:\n{code}");
+    assert!(sig.contains("10"), "{sig}");
+    assert!(code.contains("10"), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn unrolls_a_table_field_repeat_loop() {
+    let src = r#"local s = { i = 0 }
+repeat
+  s.i = s.i + 1
+until s.i >= 3
+return s.i"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("repeat"), "loop survived:\n{code}");
+    assert!(sig.contains("3"), "{sig}");
+    assert!(code.contains("3"), "final field value was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_field_loop_when_the_table_escapes() {
+    // Passing the table to a library call lets the callee mutate it, so no
+    // field value is stable and the loop must stay.
+    let src = r#"local s = { i = 0 }
+while s.i < 2 do
+  s.i = s.i + 1
+  table.insert(s, 1)
+end
+return s.i"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("while"), "escaping table was unrolled:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_field_loop_with_a_computed_key_write() {
+    // s[k] could alias the cursor, so the substitution proof does not hold.
+    let src = r#"local s = { i = 0 }
+local k = "i"
+while s.i < 2 do
+  s.i = s.i + 1
+  s[k] = 99
+end
+return s.i"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("while"), "computed-key loop was unrolled:\n{code}");
+    assert!(sig.contains("99"), "{sig}");
+}
+
+#[test]
+fn refuses_a_table_field_loop_with_a_whole_table_write() {
+    // The reassignment replaces the table the cursor lives in, so the loop is
+    // no longer a field induction and the copies would use the wrong object.
+    let src = r#"local s = { i = 0 }
+while s.i < 2 do
+  s.i = s.i + 1
+  s = { i = 5 }
+end
+return s.i"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("while"), "reassigned table was unrolled:\n{code}");
+    assert!(sig.contains("5"), "{sig}");
+}
+
+#[test]
+fn unrolls_a_while_true_loop_with_a_leading_counter_guard() {
+    let src = r#"local pc = 1
+local out = ""
+while true do
+  if pc > 3 then break end
+  out = out .. pc
+  pc = pc + 1
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "guarded loop survived:\n{code}");
+    assert!(sig.contains("123"), "{sig}");
+    assert!(code.contains("\"123\""), "loop result was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_while_true_loop_with_a_trailing_guard() {
+    // A trailing guard is a do-while: the body runs once before the exit test,
+    // which is not the same as a leading guard.
+    let src = r#"local pc = 1
+local out = ""
+while true do
+  out = out .. pc
+  pc = pc + 1
+  if pc > 3 then break end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("while"), "a trailing-guard loop was unrolled:\n{code}");
+    assert!(sig.contains("123"), "{sig}");
+}
+
+#[test]
+fn unrolls_a_zero_trip_while_loop_away() {
+    let src = r#"local pc = 5
+while pc < 4 do
+  print("no")
+  pc = pc + 1
+end
+return 1"#;
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("while"), "dead loop survived:\n{code}");
+    assert!(!code.contains("print"), "dead body survived:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_while_loop_with_an_unknown_initial_value() {
+    // The number of main-chunk varargs is runtime state, not a literal.
+    let (code, _) = check_passes(
+        r#"local pc = #(...)
+local acc = 0
+while pc <= 3 do
+  acc = acc + pc
+  pc = pc + 1
+end
+return acc"#,
+    );
+    assert!(code.contains("while"), "a loop with an unknown counter was unrolled:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_while_loop_that_writes_its_counter_in_the_body() {
+    let (code, _) = check_passes(
+        r#"local pc = 1
+local acc = 0
+while pc <= 3 do
+  pc = pc + 1
+  pc = pc + 1
+  acc = acc + pc
+end
+return acc"#,
+    );
+    assert!(code.contains("while"), "a loop that mutates its counter twice was unrolled:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_while_loop_with_a_break() {
+    let (code, _) = check_passes(
+        r#"local pc = 1
+local acc = 0
+while pc <= 3 do
+  acc = acc + pc
+  if pc == 2 then break end
+  pc = pc + 1
+end
+return acc"#,
+    );
+    assert!(code.contains("while"), "a loop with break was unrolled:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_while_loop_with_a_dynamic_bound() {
+    let (code, _) = check_passes(
+        r#"local n = #(...)
+local pc = 1
+local acc = 0
+while pc <= n do
+  acc = acc + pc
+  pc = pc + 1
+end
+return acc"#,
+    );
+    assert!(code.contains("while"), "a loop with a dynamic bound was unrolled:\n{code}");
+}
+
+#[test]
+fn folds_a_table_built_by_literal_writes() {
+    let src = r##"local t = {}
+t[1] = "H"
+t[2] = "i"
+print(table.concat(t))
+return table.concat(t)"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("Hi"), "{sig}");
+    assert!(!code.contains("table.concat"), "concat survived:\n{code}");
+    assert!(code.contains("return \"Hi\""), "{code}");
+}
+
+#[test]
+fn folds_a_table_concat_with_separator_and_range() {
+    let src = r##"local t = {}
+t[1] = "a"
+t[2] = "b"
+t[3] = "c"
+return table.concat(t, "-", 2, 3), #t"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("b-c"), "{sig}");
+    assert!(code.contains("\"b-c\""), "{code}");
+    assert!(code.contains(", 3"), "{code}");
+}
+
+#[test]
+fn folds_a_table_length_after_writes() {
+    let src = r##"local t = {}
+t[1] = 4
+t[2] = 5
+return #t"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("2"), "{sig}");
+    assert!(code.contains("return 2"), "{code}");
+}
+
+#[test]
+fn refuses_to_fold_a_table_whose_branches_disagree() {
+    let src = r##"local t = {}
+if select("#", ...) > 0 then
+  t[1] = "a"
+else
+  t[1] = "b"
+end
+return table.concat(t)"##;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("table.concat"), "a branch-dependent table was folded:\n{code}");
+}
+
+#[test]
+fn refuses_to_fold_a_table_that_escapes() {
+    let src = r##"local t = {}
+t[1] = "a"
+observe(t)
+return table.concat(t)"##;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("table.concat"), "an escaping table was folded:\n{code}");
+}
+
+#[test]
+fn refuses_to_fold_a_table_with_a_computed_write() {
+    let src = r##"local t = {}
+t[select("#", ...) + 1] = "a"
+return table.concat(t)"##;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("table.concat"), "a computed-key table was folded:\n{code}");
+}
+
+#[test]
+fn folds_tostring_and_concat_with_lua_float_text() {
+    let (code, _) = check_passes(
+        r#"local x = 1.0
+           local y = 1 / 3
+           return tostring(x), tostring(y), x .. "x", string.format("%.14g", y)"#,
+    );
+    assert!(code.contains("\"1.0\""), "{code}");
+    assert!(code.contains("\"0.33333333333333\""), "{code}");
+    assert!(code.contains("\"1.0x\""), "{code}");
+}
+
+#[test]
+fn folds_tostring_with_luau_float_text() {
+    let (code, _) = check_passes(
+        r#"local x: number = 1.0
+           local y: number = 1 / 3
+           return tostring(x), x .. "x", tostring(y)"#,
+    );
+    assert!(code.contains("\"1\""), "{code}");
+    assert!(code.contains("\"1x\""), "{code}");
+    assert!(code.contains("\"0.33333333333333\""), "{code}");
+}
+
+#[test]
+fn folds_immediately_invoked_function_expressions() {
+    let (code, _) = check_passes(
+        r#"local a = (function() return "a" .. "b" end)()
+           local k = 3
+           local b = (function(x) return x * k end)(4)
+           return a, b"#,
+    );
+    assert!(code.contains("\"ab\""), "{code}");
+    assert!(code.contains("12"), "{code}");
+    assert!(!code.contains("function"), "{code}");
+}
+
+#[test]
+fn folds_iife_multiple_returns_only_where_observable() {
+    let (code, _) = check_passes(
+        r#"local t = {(function() return 1, 2, 3 end)()}
+           local first = (function() return 7, 8 end)()
+           return #t, first"#,
+    );
+    assert!(code.contains("3"), "{code}");
+    assert!(code.contains("7"), "{code}");
+}
+
+#[test]
+fn refuses_iife_with_a_mutable_capture() {
+    let (code, _) = check_passes(
+        r#"local k = 1
+           k = 2
+           return (function() return k end)()"#,
+    );
+    assert!(code.contains("function"), "{code}");
+}
+
+#[test]
+fn folds_calls_with_literal_table_arguments() {
+    let (code, _) = check_passes(
+        r#"local function dec(bytes)
+             local out = {}
+             for i = 1, #bytes do
+               out[i] = string.char(bytes[i])
+             end
+             return table.concat(out)
+           end
+           local function join(t) return t.a .. t.b end
+           return dec({104, 105}), join({a = "x", b = "y"})"#,
+    );
+    assert!(code.contains("\"hi\""), "{code}");
+    assert!(code.contains("\"xy\""), "{code}");
+    assert!(!code.contains("dec("), "{code}");
+    assert!(!code.contains("join("), "{code}");
+}
+
+#[test]
+fn refuses_table_arguments_that_are_not_fully_literal() {
+    let (code, _) = check_passes(
+        r#"local function first(t) return t[1] end
+           return first({external_value, 2})"#,
+    );
+    assert!(code.contains("first("), "{code}");
+}
+
+#[test]
+fn refuses_to_fold_a_call_that_returns_the_argument_table() {
+    let (code, _) = check_passes(
+        r#"local function keep(t)
+             local n = #t
+             return t, n
+           end
+           local t = keep({1, 2})
+           return #t"#,
+    );
+    assert!(code.contains("keep("), "{code}");
+}
+
+#[test]
+fn unflatten_drops_an_unreachable_default_branch() {
+    let (code, _) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               out = out .. "a"
+               state = 2
+             elseif state == 2 then
+               out = out .. "b"
+               state = 3
+             elseif state == 3 then
+               out = out .. "c"
+               state = 0
+             else
+               error("bad state")
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("error"), "{code}");
+    assert!(code.contains("abc"), "state order was not preserved\n{code}");
+}
+
+#[test]
+fn unflatten_refuses_when_the_default_is_reachable() {
+    let (code, _) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               out = out .. "a"
+               state = 5
+             elseif state == 2 then
+               out = out .. "b"
+               state = 0
+             else
+               error("bad state")
+             end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "{code}");
+    assert!(code.contains("error"), "{code}");
+}
+
+#[test]
+fn unflatten_recovers_string_states() {
+    let (code, _) = check_passes(
+        r#"local state = "a"
+           local out = ""
+           while state ~= "done" do
+             if state == "a" then
+               out = out .. "A"
+               state = "b"
+             elseif state == "b" then
+               out = out .. "B"
+               state = "done"
+             else
+               error("no")
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"AB\""), "{code}");
+}
+
+#[test]
+fn unflatten_recovers_boolean_states_with_a_default_branch() {
+    let (code, _) = check_passes(
+        r#"local state = true
+           local out = ""
+           while true do
+             if state == true then
+               out = out .. "a"
+               state = false
+             else
+               out = out .. "b"
+               break
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_transition_map_dispatcher() {
+    let (code, _) = check_passes(
+        r#"local next_state = {[1] = 2, [2] = 3, [3] = 0}
+           local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               out = out .. "a"
+             elseif state == 2 then
+               out = out .. "b"
+             elseif state == 3 then
+               out = out .. "c"
+             end
+             state = next_state[state]
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"abc\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_string_keyed_transition_map() {
+    let (code, _) = check_passes(
+        r#"local next_state = {start = "middle", middle = "stop"}
+           local state = "start"
+           local out = ""
+           while state ~= "stop" do
+             if state == "start" then
+               out = out .. "x"
+             elseif state == "middle" then
+               out = out .. "y"
+             end
+             state = next_state[state]
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"xy\""), "{code}");
+}
+
+#[test]
+fn refuses_a_transition_map_that_is_mutated_in_the_loop() {
+    let (code, _) = check_passes(
+        r#"local next_state = {[1] = 2, [2] = 0}
+           local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               out = out .. "a"
+               next_state[1] = 2
+             elseif state == 2 then
+               out = out .. "b"
+             end
+             state = next_state[state]
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "{code}");
+}
+
+#[test]
+fn refuses_a_transition_map_that_escapes() {
+    let (code, _) = check_passes(
+        r#"local next_state = {[1] = 2, [2] = 0}
+           local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               if next_state ~= nil then
+                 out = out .. "a"
+               end
+             elseif state == 2 then
+               out = out .. "b"
+             end
+             state = next_state[state]
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "{code}");
+}
+
+#[test]
+fn unflattens_a_cell_dispatcher_with_a_loop_exit_test() {
+    let (code, _) = check_passes(
+        r#"local state = {1}
+           local out = ""
+           while state[1] ~= 0 do
+             if state[1] == 1 then
+               out = out .. "a"
+               state[1] = 2
+             elseif state[1] == 2 then
+               out = out .. "b"
+               state[1] = 0
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_snapshot_cell_dispatcher_with_a_loop_exit_test() {
+    let (code, _) = check_passes(
+        r#"local state = {1}
+           local out = ""
+           while state[1] ~= 0 do
+             local s = state[1]
+             if s == 1 then
+               out = out .. "a"
+               state[1] = 2
+             elseif s == 2 then
+               out = out .. "b"
+               state[1] = 0
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_repeat_cell_dispatcher() {
+    let (code, _) = check_passes(
+        r#"local state = {1}
+           local out = ""
+           repeat
+             if state[1] == 1 then
+               out = out .. "a"
+               state[1] = 2
+             elseif state[1] == 2 then
+               out = out .. "b"
+               state[1] = 0
+             end
+           until state[1] == 0
+           return out"#,
+    );
+    assert!(!code.contains("repeat"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn refuses_a_cell_dispatcher_with_a_conditional_update() {
+    let (code, _) = check_passes(
+        r#"local state = {1}
+           local out = ""
+           while state[1] ~= 0 do
+             if state[1] == 1 then
+               out = out .. "a"
+               state[1] = (state[1] == 1) and 2 or 0
+             elseif state[1] == 2 then
+               out = out .. "b"
+               state[1] = 0
+             end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "{code}");
+}
+
+#[test]
+fn does_not_fold_a_table_read_in_a_loop_condition_written_by_the_body() {
+    let src = r#"local state = {1}
+local out = ""
+while state[1] ~= 0 do
+  out = out .. "a"
+  state[1] = state[1] - 1
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[\"a\"]|[]");
+    assert!(code.contains("while state[1] ~= 0"), "loop condition was folded across the back edge:\n{code}");
+}
+
+#[test]
+fn unflattens_a_nested_dispatcher_with_inner_side_effects() {
+    let (code, _) = check_passes(
+        r#"local outer = 1
+           local out = ""
+           while true do
+             if outer == 1 then
+               local inner = 1
+               while true do
+                 if inner == 1 then
+                   out = out .. "a"
+                   outer = 2
+                   inner = 0
+                 else
+                   break
+                 end
+               end
+             elseif outer == 2 then
+               out = out .. "b"
+               break
+             else
+               break
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_truthiness_terminated_dispatcher() {
+    let (code, _) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while state do
+             if state == 1 then
+               out = out .. "a"
+               state = 2
+             elseif state == 2 then
+               out = out .. "b"
+               state = nil
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_nil_comparison_dispatcher() {
+    let (code, _) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while state ~= nil do
+             if state == 1 then
+               out = out .. "a"
+               state = nil
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"a\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_truthiness_terminated_cell_dispatcher() {
+    let (code, _) = check_passes(
+        r#"local state = {1}
+           local out = ""
+           while state[1] do
+             if state[1] == 1 then
+               out = out .. "a"
+               state[1] = 2
+             elseif state[1] == 2 then
+               out = out .. "b"
+               state[1] = nil
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_transition_map_with_a_missing_terminal_key() {
+    let (code, _) = check_passes(
+        r#"local next_state = {[1] = 2, [2] = 3}
+           local state = 1
+           local out = ""
+           while state do
+             if state == 1 then
+               out = out .. "a"
+             elseif state == 2 then
+               out = out .. "b"
+             elseif state == 3 then
+               out = out .. "c"
+             end
+             state = next_state[state]
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"abc\""), "{code}");
+}
+
+#[test]
+fn evaluates_a_decoder_that_captures_a_read_only_literal_table() {
+    let (code, _) = check_passes(
+        r#"local alphabet = { ["1"] = "A", ["2"] = "B", ["3"] = "C" }
+           local function dec(s)
+             local out = {}
+             for i = 1, #s do
+               out[i] = alphabet[s:sub(i, i)]
+             end
+             return table.concat(out)
+           end
+           return dec("123")"#,
+    );
+    assert!(code.contains("\"ABC\""), "{code}");
+    assert!(!code.contains("alphabet["), "{code}");
+}
+
+#[test]
+fn refuses_a_decoder_capture_that_the_program_writes_to() {
+    let (code, _) = check_passes(
+        r#"local alphabet = { ["1"] = "A", ["2"] = "B" }
+           local function dec(s)
+             return alphabet[s]
+           end
+           alphabet["1"] = "Z"
+           return dec("1")"#,
+    );
+    assert!(!code.contains("\"A\"") || code.contains("alphabet"), "{code}");
+}
+
+#[test]
+fn refuses_a_decoder_capture_that_escapes_to_a_call() {
+    let (code, _) = check_passes(
+        r#"local alphabet = { ["1"] = "A", ["2"] = "B" }
+           local function dec(s)
+             return alphabet[s]
+           end
+           local function mutate(t)
+             t["1"] = "Z"
+           end
+           mutate(alphabet)
+           return dec("1")"#,
+    );
+    assert!(code.contains("mutate(alphabet)"), "{code}");
+}
+
+#[test]
+fn unflattens_a_handler_table_dispatcher() {
+    let (code, _) = check_passes(
+        r#"local acc = 0
+           local state = 1
+           local handlers = {
+             [1] = function() acc = acc + 1 state = 2 end,
+             [2] = function() acc = acc * 3 state = 3 end,
+             [3] = function() acc = acc + 10 state = 0 end,
+           }
+           while state ~= 0 do
+             handlers[state]()
+           end
+           return acc"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    // The linearised handler bodies are fully constant folded afterwards.
+    assert!(code.contains("return 13"), "{code}");
+}
+
+#[test]
+fn unflattens_a_handler_table_with_string_states_and_residual_locals() {
+    let (code, _) = check_passes(
+        r#"local out = ""
+           local state = "start"
+           local handlers = {
+             start = function()
+               local piece = "a"
+               out = out .. piece
+               state = "middle"
+             end,
+             middle = function()
+               out = out .. "b"
+               state = "done"
+             end,
+           }
+           while state ~= "done" do
+             handlers[state]()
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    // The linearised handler bodies are fully constant folded afterwards.
+    assert!(code.contains("return \"ab\""), "{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_that_is_called_elsewhere() {
+    let (code, _) = check_passes(
+        r#"local acc = 0
+           local state = 1
+           local handlers = {
+             [1] = function() acc = acc + 1 state = 0 end,
+           }
+           handlers[1]()
+           while state ~= 0 do
+             handlers[state]()
+           end
+           return acc"#,
+    );
+    assert!(code.contains("while"), "{code}");
+}
+
+#[test]
+fn eliminates_a_dead_literal_table_and_its_stores() {
+    let (code, _) = check_passes(
+        r#"local out = {}
+           out[1] = "H"
+           out[2] = "i"
+           return "Hi""#,
+    );
+    assert!(!code.contains("out"), "{code}");
+    assert!(code.contains("\"Hi\""), "{code}");
+}
+
+#[test]
+fn keeps_a_literal_table_that_is_read_by_a_callback() {
+    let (code, _) = check_passes(
+        r#"local out = {}
+           out[1] = "H"
+           local function get() return out[1] end
+           return get()"#,
+    );
+    assert!(code.contains("out"), "{code}");
+}
+
+#[test]
+fn keeps_a_literal_table_that_escapes() {
+    let (code, _) = check_passes(
+        r#"local out = {}
+           out[1] = "H"
+           return type(out)"#,
+    );
+    assert!(code.contains("out"), "{code}");
+}
+
+#[test]
+fn keeps_a_literal_table_with_an_impure_store() {
+    let (code, _) = check_passes(
+        r#"local out = {}
+           out[1] = print("side")
+           return "x""#,
+    );
+    assert!(code.contains("out"), "{code}");
+    assert!(code.contains("print(\"side\")"), "{code}");
+}
+
+#[test]
+fn removes_gotos_that_fall_into_the_next_label() {
+    let (code, sig) = check_passes(
+        r#"local x = 1
+           goto L1
+           ::L1::
+           x = x + 1
+           goto L2
+           ::L2::
+           return x"#,
+    );
+    assert!(!code.contains("goto"), "{code}");
+    assert!(!code.contains("::"), "{code}");
+    assert!(sig.contains("2"), "{sig}");
+}
+
+#[test]
+fn keeps_a_goto_that_skips_reachable_code() {
+    let (code, sig) = check_passes(
+        r#"local x = 0
+           if x == 0 then goto done end
+           x = 1
+           ::done::
+           return x"#,
+    );
+    assert!(code.contains("goto done"), "{code}");
+    assert!(code.contains("::done::"), "{code}");
+    assert!(sig.contains("0"), "{sig}");
+}
+
+#[test]
+fn recovers_a_goto_loop_with_a_conditional_back_edge() {
+    let (code, sig) = check_passes(
+        r#"local x = 0
+           ::again::
+           x = x + 1
+           if x < 3 then goto again end
+           return x"#,
+    );
+    assert!(!code.contains("goto"), "{code}");
+    assert!(!code.contains("::"), "{code}");
+    assert!(sig.contains("3"), "{sig}");
+}
+
+fn unroll_only(src: &str) -> (String, u64) {
+    let mut module = lower(src);
+    let stats = baka_transform::unroll::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    (code, stats.loops)
+}
+
+#[test]
+fn unrolls_a_goto_loop_with_a_side_effect_before_the_counter() {
+    // The body runs before the trailing back edge decides whether to repeat,
+    // so the call is preserved once per proven iteration and the counter is
+    // replaced by its literal value.
+    let (code, sig) = check_passes(
+        r#"local x = 1
+           ::top::
+           x = x + 1
+           print(x)
+           if x < 3 then goto top end
+           return x"#,
+    );
+    assert!(!code.contains("goto"), "{code}");
+    assert!(!code.contains("::"), "{code}");
+    assert!(sig.contains("[\"2\", \"3\"]"), "{sig}");
+    assert!(code.contains("return 3"), "{code}");
+}
+
+#[test]
+fn unrolls_a_goto_loop_with_a_table_field_counter() {
+    let (code, sig) = check_passes(
+        r#"local s = { pc = 0 }
+           ::spin::
+           s.pc = s.pc + 1
+           print(s.pc)
+           if s.pc < 3 then goto spin end
+           return s.pc"#,
+    );
+    assert!(!code.contains("goto"), "{code}");
+    assert!(sig.contains("[\"1\", \"2\", \"3\"]"), "{sig}");
+    assert!(code.contains("return 3"), "{code}");
+}
+
+#[test]
+fn refuses_a_goto_loop_with_a_nested_loop() {
+    let src = r#"local x = 1
+::top::
+x = x + 1
+do
+  local y = 0
+  while y < 2 do y = y + 1 end
+  print(y)
+end
+if x < 3 then goto top end
+return x"#;
+    let (code, loops) = unroll_only(src);
+    // The inner loop unrolls; the goto loop keeps its back edge because its
+    // body hides control flow that the rewrite must not duplicate blindly.
+    assert!(code.contains("goto top"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert_eq!(loops, 1, "{code}");
+}
+
+#[test]
+fn refuses_a_goto_loop_with_a_return_inside() {
+    let src = r#"local x = 1
+::top::
+x = x + 1
+if x == 2 then return x end
+if x < 3 then goto top end
+return 0"#;
+    let (code, loops) = unroll_only(src);
+    assert_eq!(loops, 0, "{code}");
+    assert!(code.contains("goto top"), "{code}");
+}
+
+#[test]
+fn unrolls_two_sequential_goto_loops_on_one_counter() {
+    // The first loop leaves the counter at 2; the second must start from that
+    // proven value instead of losing the fact when the first region ends.
+    let (code, sig) = check_passes(
+        r#"local x = 0
+           ::first::
+           x = x + 1
+           if x < 2 then goto first end
+           ::second::
+           x = x + 1
+           print(x)
+           if x < 4 then goto second end
+           return x"#,
+    );
+    assert!(!code.contains("goto"), "{code}");
+    assert!(!code.contains("::"), "{code}");
+    assert!(sig.contains("[\"3\", \"4\"]"), "{sig}");
+    assert!(code.contains("return 4"), "{code}");
+}
+
+#[test]
+fn refuses_a_goto_loop_whose_label_is_targeted_twice() {
+    let src = r#"local x = 1
+::top::
+x = x + 1
+if x < 3 then goto top end
+do
+  if x == 0 then goto top end
+end
+return x"#;
+    let (code, loops) = unroll_only(src);
+    assert_eq!(loops, 0, "{code}");
+    assert!(code.contains("goto top"), "{code}");
+}
+
+#[test]
+fn keeps_a_goto_that_skips_a_statement_before_its_label() {
+    let (code, sig) = check_passes(
+        r#"local s = ""
+           for i = 1, 3 do
+             if i == 2 then goto cont end
+             s = s .. i
+             ::cont::
+           end
+           return s"#,
+    );
+    assert!(code.contains("goto cont"), "{code}");
+    assert!(sig.contains("13"), "{sig}");
+}
+
+#[test]
+fn recovers_a_goto_dispatcher() {
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local out = ""
+           ::again::
+           if state == 1 then
+             out = out .. "a"
+             state = 2
+             goto again
+           elseif state == 2 then
+             out = out .. "b"
+             state = 0
+           end
+           if state ~= 0 then goto again end
+           return out"#,
+    );
+    assert!(!code.contains("goto"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("ab"), "{sig}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn recovers_a_while_true_dispatcher_with_a_trailing_guard() {
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while true do
+             if state == 1 then
+               out = out .. "a"
+               state = 2
+             elseif state == 2 then
+               out = out .. "b"
+               state = 0
+             end
+             if state == 0 then break end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("ab"), "{sig}");
+    assert!(code.contains("\"ab\""), "{code}");
+}
+
+#[test]
+fn refuses_a_guard_dispatcher_that_reads_the_state_in_a_branch() {
+    let (code, _) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while true do
+             if state == 1 then
+               out = out .. tostring(state)
+               state = 2
+             elseif state == 2 then
+               state = 0
+             end
+             if state == 0 then break end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "{code}");
+    assert!(code.contains("state"), "{code}");
+}
+
+#[test]
+fn unrolls_a_goto_loop_with_a_mid_body_back_edge() {
+    let (code, sig) = check_passes(
+        r#"local i = 0
+           local out = ""
+           ::again::
+           i = i + 1
+           if i < 3 then goto again end
+           out = out .. tostring(i)
+           return out"#,
+    );
+    assert!(sig.contains("3"), "{sig}");
+    // The loop runs until the counter reaches 3 and then falls through to the
+    // suffix, so the rewrite leaves straight-line code with the literal value.
+    assert!(!code.contains("goto"), "{code}");
+    assert!(code.contains("\"3\""), "{code}");
+}
+
+#[test]
+fn recovers_a_nested_redundant_state_guard() {
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               do
+                 if state == 1 then
+                   out = out .. "a"
+                   state = 2
+                 end
+               end
+             elseif state == 2 then
+               out = out .. "b"
+               state = 0
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("\"ab\""), "{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn resolves_a_nested_false_state_guard_into_its_else_branch() {
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               do
+                 if state == 2 then
+                   out = out .. "X"
+                 else
+                   out = out .. "a"
+                 end
+               end
+               state = 2
+             elseif state == 2 then
+               out = out .. "b"
+               state = 0
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("\"X\""), "{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn refuses_a_nested_guard_branch_that_observes_the_state() {
+    let (code, _) = check_passes(
+        r#"local state = 1
+           local out = ""
+           while state ~= 0 do
+             if state == 1 then
+               if state == 1 then out = out .. "a" end
+               out = out .. tostring(state)
+               state = 2
+             elseif state == 2 then
+               out = out .. "b"
+               state = 0
+             end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "{code}");
+}
+
+#[test]
+fn folds_a_gsub_with_a_pure_function_callback() {
+    let (code, sig) = check_passes(
+        r#"local out = ("KHOOR"):gsub(".", function(c)
+             return string.char(string.byte(c) - 3)
+           end)
+           return out"#,
+    );
+    assert!(!code.contains("gsub"), "{code}");
+    assert!(code.contains("\"HELLO\""), "{code}");
+    assert!(sig.contains("HELLO"), "{sig}");
+}
+
+#[test]
+fn folds_a_gsub_with_a_named_callback_that_captures_a_literal() {
+    let (code, sig) = check_passes(
+        r#"local shift = 3
+           local function dec(c)
+             return string.char(string.byte(c) - shift)
+           end
+           local out = ("KHOOR"):gsub(".", dec)
+           return out"#,
+    );
+    assert!(!code.contains("gsub"), "{code}");
+    assert!(code.contains("\"HELLO\""), "{code}");
+    assert!(sig.contains("HELLO"), "{sig}");
+}
+
+#[test]
+fn folds_a_gsub_with_a_callback_that_captures_a_literal_table() {
+    let (code, sig) = check_passes(
+        r#"local map = { K = "H", H = "E", O = "L" }
+           local out = ("KHO"):gsub(".", function(c) return map[c] end)
+           return out"#,
+    );
+    assert!(!code.contains("gsub"), "{code}");
+    assert!(code.contains("\"HEL\""), "{code}");
+    assert!(sig.contains("HEL"), "{sig}");
+}
+
+#[test]
+fn refuses_a_gsub_callback_that_captures_runtime_state() {
+    let (code, _) = check_passes(
+        r#"local shift = #(...)
+           local function dec(c)
+             return string.char(string.byte(c) - shift)
+           end
+           local out = ("KHOOR"):gsub(".", dec)
+           return out"#,
+    );
+    assert!(code.contains("gsub"), "an impure callback was evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_a_gsub_callback_that_writes_a_global() {
+    let code = check_passes(
+        r#"local function dec(c)
+             WRITTEN = 1
+             return c
+           end
+           local out = ("KHOOR"):gsub(".", dec)
+           return out"#,
+    ).0;
+    assert!(code.contains("gsub"), "a callback with a global write was evaluated:\n{code}");
+}
+
+#[test]
+fn folds_a_gsub_with_a_literal_table_map() {
+    let (code, sig) = check_passes(
+        r#"local map = { a = "x", b = "y", c = "z" }
+           local out, n = ("abc"):gsub(".", map)
+           print(out, n)"#,
+    );
+    assert!(!code.contains("gsub"), "{code}");
+    assert!(code.contains("\"xyz\""), "{code}");
+    assert!(sig.contains("xyz"), "{sig}");
+    assert!(sig.contains("3"), "{sig}");
+}
+
+#[test]
+fn expands_a_multi_return_library_call_in_a_trailing_position() {
+    let (code, sig) = check_passes(
+        r#"local map = { a = "x", b = "y", c = "z" }
+           print(("abc"):gsub(".", map))"#,
+    );
+    assert!(!code.contains("gsub"), "{code}");
+    assert!(code.contains("\"xyz\""), "{code}");
+    assert!(code.contains("3"), "{code}");
+    assert!(sig.contains("xyz"), "{sig}");
+}
+
+#[test]
+fn folds_table_concat_of_a_constant_table() {
+    let (code, _) = check_passes(
+        r#"local words = { "alpha", "beta", "gamma" }
+           print(table.concat(words, "-"))"#,
+    );
+    assert!(!code.contains("concat"), "{code}");
+    assert!(code.contains("alpha-beta-gamma"), "{code}");
+}
+
+#[test]
+fn refuses_a_library_table_argument_the_program_writes() {
+    let (code, sig) = check_passes(
+        r#"local map = { a = "x", b = "y", c = "z" }
+           print(("abc"):gsub(".", map))
+           map.b = "Q"
+           print(("abc"):gsub(".", map))"#,
+    );
+    assert!(code.contains("gsub"), "{code}");
+    assert!(sig.contains("xQz"), "{sig}");
+}
+
+#[test]
+fn refuses_a_table_argument_passed_to_an_unknown_callee() {
+    let (code, sig) = check_passes(
+        r#"local map = { a = "x", b = "y", c = "z" }
+           local function mutate(t) t.b = "Q" end
+           mutate(map)
+           print(("abc"):gsub(".", map))"#,
+    );
+    assert!(code.contains("gsub"), "{code}");
+    assert!(sig.contains("xQz"), "{sig}");
+}
+
+#[test]
+fn folds_an_inline_vm_loop_before_a_runtime_dependency() {
+    let src = r#"local code = "\036\036\036\036\039\039\036\038\038\038\033\036\039\038\032\033\038"
+local key = 37
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = bit32.bxor(string.byte(code, pc), key)
+  if op == 1 then
+    regs[bit32.bxor(string.byte(code, pc + 1), key)] = { "local Players = game:Get", "Service(\"Players\") ", "return Players" }[bit32.bxor(string.byte(code, pc + 2), key)]
+    pc = pc + 3
+  elseif op == 3 then
+    local r = bit32.bxor(string.byte(code, pc + 1), key)
+    local a = bit32.bxor(string.byte(code, pc + 2), key)
+    local b = bit32.bxor(string.byte(code, pc + 3), key)
+    regs[r] = regs[a] .. regs[b]
+    pc = pc + 4
+  else
+    error("bad opcode")
+  end
+end
+local source = regs[5]
+local f = load(source)
+return f()"#;
+    let (code, _sig) = check(src);
+    assert!(code.contains("local Players"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+}
+
+fn check_prefix(src: &str) -> (String, String) {
+    let config = TransformConfig {
+        whole_program: false,
+        ..TransformConfig::default()
+    };
+    let original = run(src);
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    let transformed = run_module(&module, src);
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    assert!(report.evaluated_prefixes > 0, "the prefix was not evaluated: {:?}", report);
+    (code, signature(&original))
+}
+
+#[test]
+fn folds_a_closed_prefix_before_an_unknown_global() {
+    let (code, sig) = check_prefix(
+        r#"local a = 1
+local b = a + 41
+local z = game
+return b, z"#,
+    );
+    assert!(sig.contains("42"), "{sig}");
+    assert!(!code.contains("41"), "the closed prefix survived:\n{code}");
+    assert!(code.contains("game"), "the runtime dependency was removed:\n{code}");
+}
+
+#[test]
+fn replays_a_closed_prefix_print() {
+    let (code, _sig) = check_prefix(
+        r#"local x = ("abc"):upper()
+print(x)
+local z = game
+return x"#,
+    );
+    assert!(code.contains("print(\"ABC\")"), "the printed line was not replayed:\n{code}");
+    assert!(!code.contains("upper"), "the computed prefix survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_prefix_with_a_live_closure() {
+    let mut module = lower(
+        r#"local a = 1 + 1
+local f = function() return a end
+local z = game
+return f(), z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "a live closure was replaced: {report:?}");
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("game"), "{out}");
+}
+
+#[test]
+fn refuses_two_live_aliases_of_one_table() {
+    let mut module = lower(
+        r#"local a = { 1 }
+a[2] = 2
+local b = a
+local z = game
+return a == b, a[1] + b[2]"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "aliased live tables were split: {report:?}");
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("a[2] = 2"), "{out}");
+}
+
+#[test]
+fn folds_a_prefix_table_the_tail_mutates() {
+    let (code, sig) = check_prefix(
+        r#"local t = {}
+for i = 1, 3 do
+  t[i] = i * 2
+end
+local z = game
+t[4] = 8
+return t[1] + t[4]"#,
+    );
+    assert!(sig.contains("10"), "{sig}");
+    assert!(!code.contains("for "), "the table-building loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_prefix_that_reads_the_clock() {
+    let mut module = lower(
+        r#"local t = os.time()
+local z = game
+return t, z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "a nondeterministic prefix was evaluated: {report:?}");
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("os.time"), "{out}");
+}
+
+#[test]
+fn folds_a_prefix_with_a_library_alias() {
+    let (code, sig) = check_prefix(
+        r#"local S = string
+local out = S.char(72) .. S.char(105)
+local z = game
+return S.byte(out)"#,
+    );
+    assert!(sig.contains("72"), "{sig}");
+    assert!(!code.contains("S.char"), "the computed prefix survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_prefix_that_captures_an_allocation_address() {
+    let mut module = lower(
+        r#"local s = string.format("%s", {})
+local z = game
+return s, z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "an address string was folded: {report:?}");
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("string.format"), "{out}");
+}
+
+#[test]
+fn folds_randomized_prefix_tables_before_a_runtime_dependency() {
+    for seed in 0u32..8 {
+        let n = 20 + (seed as usize % 5) * 7;
+        let k = (seed * 13 + 7) % 90;
+        let src = format!(
+            "local regs = {{}}\nlocal k = {k}\nfor i = 1, {n} do\n  regs[i] = string.char((i * 7 + k) % 90 + 33)\nend\nlocal z = game\nreturn table.concat(regs)\n"
+        );
+        let expected: Vec<u8> = (1..=n)
+            .map(|i| (((i * 7 + k as usize) % 90) + 33) as u8)
+            .collect();
+        let mut module = lower(&src);
+        let config = TransformConfig {
+            whole_program: false,
+            ..TransformConfig::default()
+        };
+        let report = transform(&mut module, &config);
+        assert_eq!(report.evaluated_prefixes, 1, "seed {seed}: {report:?}");
+        let out = run_module(&module, &src);
+        match out.returns.first() {
+            Some(baka_runtime::Value::Str(s)) => {
+                assert_eq!(&s[..], expected.as_slice(), "seed {seed}")
+            }
+            other => panic!("seed {seed}: expected a string, got {other:?}"),
+        }
+        let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+        assert!(!code.contains("for "), "seed {seed} kept the loop:\n{code}");
+        assert!(!code.contains("string.char"), "seed {seed} kept the decoder:\n{code}");
+    }
+}
+
+#[test]
+fn folds_a_pairs_sum_in_a_closed_prefix() {
+    let (code, sig) = check_prefix(
+        r#"local t = { a = 1, b = 2, c = 3 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+local z = game
+return total"#,
+    );
+    assert!(!code.contains("pairs"), "pairs loop survived:\n{code}");
+    assert!(!code.contains("for "), "loop survived:\n{code}");
+    assert!(sig.contains("6"), "{sig}");
+}
+
+#[test]
+fn folds_a_generalized_sum_in_a_closed_prefix() {
+    let (code, sig) = check_prefix(
+        r#"local t = { a = 1, b = 2, c = 3 }
+local total = 0
+for k, v in t do
+  total += v
+end
+local z = game
+return total"#,
+    );
+    assert!(!code.contains("for "), "generalized loop survived:\n{code}");
+    assert!(sig.contains("6"), "{sig}");
+}
+
+#[test]
+fn folds_a_pairs_expression_in_a_closed_prefix() {
+    let (code, sig) = check_prefix(
+        r#"local t = { a = 1, b = 2, c = 3 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v * 2
+end
+local z = game
+return total"#,
+    );
+    assert!(!code.contains("pairs"), "pairs loop survived:\n{code}");
+    assert!(sig.contains("12"), "{sig}");
+}
+
+#[test]
+fn refuses_a_prefix_pairs_sum_with_a_float_entry() {
+    let src = r#"local t = { a = 1.5, b = 2 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+local z = game
+return total"#;
+    let mut module = lower(src);
+    let config = TransformConfig {
+        whole_program: false,
+        ..TransformConfig::default()
+    };
+    transform(&mut module, &config);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("pairs"), "float reduction was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_prefix_pairs_sum_on_an_escaping_table() {
+    let src = r#"local t = { a = 1, b = 2 }
+local total = 0
+for k, v in pairs(t) do
+  total = total + v
+end
+local z = game
+sink(t)
+return total"#;
+    let mut module = lower(src);
+    let config = TransformConfig {
+        whole_program: false,
+        ..TransformConfig::default()
+    };
+    transform(&mut module, &config);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("pairs"), "escaping table reduction was folded:\n{code}");
+}
+
+#[test]
+fn folds_a_prefix_gmatch_decoder() {
+    let (code, sig) = check_prefix(
+        r#"local encoded = "KHOOR"
+local out = {}
+for c in encoded:gmatch(".") do
+  out[#out + 1] = string.char(string.byte(c) - 3)
+end
+local z = game
+return table.concat(out)"#,
+    );
+    assert!(sig.contains("HELLO"), "{sig}");
+    assert!(!code.contains("gmatch"), "the decoder loop survived:\n{code}");
+}
+
+#[test]
+fn folds_a_prefix_direct_string_gmatch_loop() {
+    let (code, sig) = check_prefix(
+        r#"local out = {}
+for c in string.gmatch("KHOOR", ".") do
+  out[#out + 1] = string.char(string.byte(c) - 3)
+end
+local z = game
+return table.concat(out)"#,
+    );
+    assert!(sig.contains("HELLO"), "{sig}");
+    assert!(!code.contains("gmatch"), "the decoder loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_method_call_on_a_local_table() {
+    let mut module = lower(
+        r#"local t = { insert = table.insert }
+t:insert(1)
+local z = game
+return 1"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "an unvalidated method ran: {report:?}");
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("t:insert"), "{out}");
+}
+
+#[test]
+fn refuses_a_library_mutator_called_through_an_alias() {
+    let mut module = lower(
+        r#"local ins = table.insert
+ins(table, 1)
+local z = game
+return 1"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "an aliased mutator ran: {report:?}");
+}
+
+#[test]
+fn folds_a_gmatch_loop_over_a_concatenated_string() {
+    let (code, sig) = check_prefix(
+        r#"local s = table.concat({ "KHOOR", "!" })
+local out = {}
+for c in s:gmatch(".") do
+  out[#out + 1] = c
+end
+local z = game
+return table.concat(out)"#,
+    );
+    assert!(sig.contains("KHOOR!"), "{sig}");
+    assert!(!code.contains("gmatch"), "the decoder loop survived:\n{code}");
+}
+
+#[test]
+fn folds_a_prefix_with_an_ipairs_alias() {
+    let (code, sig) = check_prefix(
+        r#"local ip = ipairs
+local src = { 72, 73 }
+local out = {}
+for _, c in ip(src) do
+  out[#out + 1] = string.char(c)
+end
+local z = game
+return table.concat(out)"#,
+    );
+    assert!(sig.contains("HI"), "{sig}");
+    assert!(!code.contains("ipairs"), "the aliased loop survived:\n{code}");
+}
+
+#[test]
+fn folds_a_prefix_using_table_insert() {
+    let (code, sig) = check_prefix(
+        r#"local out = {}
+for i = 1, 5 do
+  table.insert(out, string.char(64 + i))
+end
+local z = game
+return table.concat(out)"#,
+    );
+    assert!(sig.contains("ABCDE"), "{sig}");
+    assert!(!code.contains("table.insert"), "the accumulator loop survived:\n{code}");
+}
+
+#[test]
+fn folds_a_prefix_using_table_remove() {
+    let (code, sig) = check_prefix(
+        r#"local out = { "A", "B", "C", "D" }
+table.remove(out)
+table.remove(out, 1)
+local z = game
+return table.concat(out)"#,
+    );
+    assert!(sig.contains("BC"), "{sig}");
+    assert!(!code.contains("table.remove"), "the mutation survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_mutator_on_a_closure_parameter() {
+    // The parameter could be the string or table library at the call site.
+    // Mutating it would escape the replacement.
+    let mut module = lower(
+        r#"local function push(t) table.insert(t, 1) end
+push(table)
+local z = game
+return 1"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "a parameter receiver was mutated: {report:?}");
+}
+
+#[test]
+fn folds_infinity_to_a_stable_decimal_literal() {
+    let (code, _sig) = check("return 1/0");
+    assert!(code.contains("1e9999"), "infinity was not printed as a literal: {code}");
+    let (code, _sig) = check("return -1/0");
+    assert!(code.contains("-1e9999"), "negative infinity was not printed: {code}");
+}
+
+#[test]
+fn keeps_a_nan_expression_because_it_has_no_literal_spelling() {
+    let (code, sig) = check("local x = 0/0\nreturn x ~= x");
+    assert!(!code.contains("NaN") && !code.contains("nan"), "{code}");
+    assert!(sig.contains("true"), "{sig}");
+}
+
+#[test]
+fn folds_math_huge_to_a_stable_literal() {
+    let (code, _sig) = check("local x = math.huge\nreturn x");
+    assert!(code.contains("1e9999"), "math.huge was not folded: {code}");
+}
+
+#[test]
+fn keeps_a_nan_return_value() {
+    let (code, _sig) = check("return 0/0");
+    assert!(!code.contains("1e9999"), "{code}");
+}
+
+#[test]
+fn folds_a_long_chain_of_nested_true_branches() {
+    // Every level used to be simplified twice: the folded if became a Do and
+    // the block was simplified again, which is exponential in the depth. A
+    // regression makes this test effectively hang instead of finishing.
+    let depth = 40usize;
+    let src = format!(
+        "{}return 1 {}",
+        "if true then ".repeat(depth),
+        "end ".repeat(depth)
+    );
+    let mut module = lower(&src);
+    let config = TransformConfig {
+        whole_program: false,
+        max_rounds: 2,
+        ..TransformConfig::default()
+    };
+    let _report = transform(&mut module, &config);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("if "), "a provably true branch survived:\n{code}");
+    assert!(!code.contains("do"), "a folded branch left a redundant do wrapper:\n{code}");
+    assert_eq!(code.trim(), "return 1", "{code}");
+}
+
+#[test]
+fn keeps_semantics_when_a_label_shadows_an_outer_name() {
+    // The inner label is not visible to the outer goto, so the goto must land
+    // on the later label and return 2. Splicing the always-exiting do block
+    // would make the inner label visible and silently change the target.
+    let (_code, sig) = check_passes(
+        r#"goto L
+           do
+             ::L::
+             return 1
+           end
+           ::L::
+           return 2"#,
+    );
+    assert!(sig.contains("2"), "{sig}");
+}
+
+#[test]
+fn refuses_to_replay_a_table_with_a_hole() {
+    // #t is only promised to be *a* border of a table with holes. Replaying
+    // {1,2,3} with t[2] = nil as an explicit-key constructor changes which
+    // border the suffix observes, so the prefix must stay unfolded.
+    let config = TransformConfig {
+        whole_program: false,
+        ..TransformConfig::default()
+    };
+    let src = r#"local t = { 1, 2, 3 }
+                 t[2] = nil
+                 local witness = game
+                 return t, #t"#;
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "{report:?}");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("t[2] = nil"), "the hole was replayed away:\n{code}");
+}
+
+
+#[test]
+fn folds_a_direct_closure_dispatch_table() {
+    let (code, sig) = check_prefix(
+        r#"local ops = {
+  function(p) return p + 1 end,
+  function(p) return p + 2 end,
+}
+local pc = 1
+while pc <= 4 do
+  pc = ops[(pc % 2) + 1](pc)
+end
+local z = game
+return pc, z"#,
+    );
+    assert!(sig.contains("5"), "{sig}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(!code.contains("ops["), "the dispatch table survived:\n{code}");
+}
+
+#[test]
+fn folds_an_indexed_closure_handler_alias() {
+    let (code, sig) = check_prefix(
+        r#"local ops = { function(p) return p + 1 end }
+local handler = ops[1]
+local pc = 1
+while pc <= 3 do
+  pc = handler(pc)
+end
+local z = game
+return pc, z"#,
+    );
+    assert!(sig.contains("4"), "{sig}");
+    assert!(!code.contains("handler"), "the handler alias survived:\n{code}");
+}
+
+#[test]
+fn folds_a_table_of_named_handler_functions() {
+    let (code, sig) = check_prefix(
+        r#"local t = {}
+function t.add(x) return x + 1 end
+function t.mul(x) return x * 2 end
+local n = t.mul(t.add(20))
+local z = game
+return n, z"#,
+    );
+    assert!(sig.contains("42"), "{sig}");
+    assert!(!code.contains("t.add"), "the handler table survived:\n{code}");
+}
+
+#[test]
+fn folds_a_dispatch_vm_with_named_handlers() {
+    let (code, sig) = check_prefix(
+        r#"local code = { 1, 2, 255 }
+local regs = {}
+local function load(p)
+  regs[1] = code[p]
+  return p + 1
+end
+local function add(p)
+  regs[2] = regs[1] + 10
+  return p + 1
+end
+local ops = { load, add }
+local pc = 1
+while pc <= #code do
+  local op = code[pc]
+  local handler = ops[op]
+  if not handler then break end
+  pc = handler(pc)
+end
+local z = game
+return regs[1], regs[2], z"#,
+    );
+    assert!(sig.contains("11"), "{sig}");
+    assert!(!code.contains("while"), "the dispatch VM survived:\n{code}");
+    assert!(!code.contains("handler"), "the handler dispatch survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_table_after_a_non_closure_write() {
+    let mut module = lower(
+        r#"local ops = { function(p) return p + 1 end }
+ops[2] = "not a function"
+local pc = ops[1](1)
+local z = game
+return pc, z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "a tainted dispatch table was used: {report:?}");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("not a function"), "{code}");
+}
+
+#[test]
+fn refuses_an_escaping_dispatch_table() {
+    let mut module = lower(
+        r#"local ops = { function(p) return p + 1 end }
+local escaped = ops
+local pc = ops[1](1)
+local z = game
+return pc, escaped, z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "an escaped dispatch table was used: {report:?}");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("escaped"), "{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_table_with_an_impure_handler() {
+    let mut module = lower(
+        r#"local ops = { function(p) return p + game end }
+local pc = ops[1](1)
+local z = game
+return pc, z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_prefixes, 0, "an impure handler was dispatched: {report:?}");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("ops[1]"), "{code}");
+}
+
+#[test]
+fn folds_a_prefix_goto_dispatcher() {
+    let (code, sig) = check_prefix(
+        r#"local state = 1
+local acc = 0
+::dispatch::
+if state == 1 then
+  acc = acc + 3
+  state = 2
+  goto dispatch
+elseif state == 2 then
+  acc = acc * 4
+  state = 3
+  goto dispatch
+end
+local z = game
+return acc, z"#,
+    );
+    assert!(sig.contains("12"), "{sig}");
+    assert!(!code.contains("goto"), "the goto dispatcher survived:\n{code}");
+}
+
+#[test]
+fn folds_a_prefix_backward_goto_loop() {
+    let (code, sig) = check_prefix(
+        r#"local acc = 0
+local i = 1
+::top::
+acc = acc + i
+i = i + 1
+if i <= 3 then goto top end
+local z = game
+return acc, z"#,
+    );
+    assert!(sig.contains("6"), "{sig}");
+    assert!(!code.contains("goto"), "the goto loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_prefix_goto_into_the_suffix() {
+    let mut module = lower(
+        r#"local x = 1 + 1
+goto done
+local y = 0
+local z = game
+::done::
+return x, z"#,
+    );
+    let stats = baka_transform::prefix::run(&mut module, true);
+    assert_eq!(stats.prefixes, 0, "a cross-boundary goto was folded");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("goto done"), "{code}");
+}
+
+#[test]
+fn refuses_a_suffix_goto_into_a_replaced_prefix_label() {
+    let mut module = lower(
+        r#"local x = 1 + 1
+::top::
+local z = game
+goto top"#,
+    );
+    let stats = baka_transform::prefix::run(&mut module, true);
+    assert_eq!(stats.prefixes, 0, "a suffix goto was left dangling");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("::top::"), "{code}");
+}
+
+#[test]
+fn folds_assert_load_of_a_literal_chunk() {
+    let (code, sig) = check_prefix(
+        r#"local chunk = assert(load("return 40 + 2"))
+local z = game
+return chunk(), z"#,
+    );
+    assert!(sig.contains("42"), "{sig}");
+    assert!(!code.contains("assert"), "the assert wrapper survived:\n{code}");
+    assert!(!code.contains("load"), "the load call survived:\n{code}");
+}
+
+#[test]
+fn refuses_assert_load_with_a_message_argument() {
+    let mut module = lower(
+        r#"local chunk = assert(load("return 1"), "load failed")
+local z = game
+return chunk(), z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(report.evaluated_calls, 0, "a two-argument assert was unwrapped: {report:?}");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("assert"), "{code}");
+    assert!(code.contains("load"), "{code}");
+}

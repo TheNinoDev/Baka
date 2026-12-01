@@ -1,0 +1,236 @@
+# ROADMAP.md
+
+Status of BAKA against the product goal: an exceptional, universal Lua/Luau
+semantic recovery engine that runs entirely locally.
+
+Legend: DONE = implemented and tested; PARTIAL = implemented with documented
+limits; NEXT = planned and actionable; RESEARCH = requires investigation before
+a design can be promised.
+
+## Current state (v0.2.0)
+
+| Area | Status | Evidence |
+| --- | --- | --- |
+| Lua 5.1-5.4 + Luau parsing | DONE | `baka-parser` tests, union grammar |
+| Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
+| Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
+| Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist |
+| Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay |
+| Closed-prefix evaluation | DONE | longest deterministic prefix of an impure chunk folds to literal locals; `prefix` benchmark |
+| Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks |
+| Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
+| Flattened dispatcher recovery | PARTIAL | int/string/bool state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards |
+| Single-return inlining | PARTIAL | strict single-use precondition |
+| Dead code elimination | DONE | pipeline tests |
+| Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 128 for pure local bodies, final counter preserved |
+| Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
+| Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
+| Sandboxed runtime | DONE | `baka-runtime` tests, limits |
+| Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
+| Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
+| CLI | DONE | 9 commands, exit codes, benchmark suite |
+| Headless API | DONE | 17 HTTP integration tests, bounded request and job pools |
+| Embedded workspace | DONE | served from the binary, API-driven |
+| Portable single executable | DONE | 8.6 MB release binary |
+| Randomized obfuscation regression suite | DONE | 309 generated cases across nine families: dispatchers, state machines, loops, decoders, buffers and payloads |
+| Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
+| Coroutine suspension | PARTIAL | eager execution, simulation note |
+| Native desktop window | PARTIAL | bundled workspace in the system browser |
+
+## Next milestones
+
+### M1 - expand recovery coverage (NEXT)
+
+- Nested dispatchers: recover a dispatcher whose state transition itself runs
+  through a second literal dispatcher.
+- Opaque predicates whose operands become provably constant after propagation.
+- Multi-return helper inlining when every call site truncates to one value.
+- Whole-program proof for programs that define but never invoke closures.
+
+### M2 - randomized and adversarial testing (NEXT)
+
+- Extend the generator to mixed Lua/Luau syntax, metatables, varargs and
+  multiple returns.
+- Add mutation fuzzing for the parser and printer (parse -> print -> parse).
+- Add differential tests for known-tricky semantics: error order in argument
+  lists, numeric edge cases, string pattern captures, `__index` chains.
+- Track a per-capability score in `BENCHMARKS.md` so regressions are visible.
+
+### M3 - VM research (IN PROGRESS)
+
+Goal: recover semantics of a bytecode interpreter without an opcode table.
+
+Implemented: a closed interpreter that decodes a byte string and returns a
+primitive is executed once by whole-program evaluation and replaced by that
+primitive. The randomized suite builds a random opcode map and embeds it in
+while, repeat, table-cell, handler-table and nested-function shapes, so the
+recovery does not depend on a known instruction set. A decoder call inside a
+larger program is folded to the literal payload it produces even when the loaded
+chunk itself reads the host environment.
+
+Still research:
+
+1. Lift the decoded instruction stream to readable MIR instead of its result.
+2. Recover opcode effects when the VM's state depends on runtime input.
+3. Verify the lifted program against the interpreter on generated inputs.
+
+Until then BAKA preserves such scripts rather than guessing, and the capability
+matrix says exactly which subset is covered.
+
+### M4 - runtime fidelity (NEXT)
+
+- Suspend and resume coroutines instead of eager execution.
+- More of the Roblox surface: typed property tables, attributes, tags,
+  CollectionService, TweenService-shaped stubs with documented results.
+- Remaining string-library edge cases; `string.pack` / `string.unpack` are done.
+- Optional deterministic seed control in the API for reproducibility.
+
+### M5 - product polish (NEXT)
+
+- API: request cancellation, per-request timeouts, optional bearer token.
+- UI: drag-and-drop files, diff view between input and output, keyboard
+  navigation for diagnostics, explicit capability badges.
+- Packaging: Linux and macOS release builds, checksum manifest.
+- Documentation: generated API schema, screenshots in the README.
+
+## Completed milestones
+
+### Foundation (v0.1.0)
+
+- Workspace with 13 crates and a single release profile.
+- Hand-written lexer/parser for the Lua/Luau union.
+- Structured MIR and lowering with explicit multiple-return semantics.
+- Conservative transform pipeline with real change accounting.
+- Precedence-aware printer for Lua and Luau.
+- Sandboxed MIR interpreter with Lua libraries and Roblox simulation.
+- Differential verifier with printer fixed-point check and fallback.
+- Hardened HTTP(S) fetch with SSRF and size protection.
+- Shared diagnostics with stable codes and caret snippets.
+- Engine orchestration, honest capability matrix and report schema.
+- Headless API with background jobs and server-sent events.
+- Embedded monochrome workspace and a nine-command CLI.
+- Built-in benchmark suite and this documentation set.
+
+### Semantic evaluation (v0.2.0)
+
+- Whole-program evaluation of closed pure chunks to literal results and replayed
+  output, with an explicit refusal set and differential verification. A returned
+  table is rebuilt as a literal constructor when its contents are literal and its
+  geometry and identity are exact; shared, cyclic, holed and metatable-bearing
+  tables are refused. A `pairs`, `next` or Luau generalized-iteration loop that
+  folds a fresh local table into one integer accumulator with a commutative
+  integer operation is proven order-independent and sanctioned; every other
+  direct iteration stays refused. String conversion of a primitive is folded
+  under a certificate that aborts on any object rendering, so no address text is
+  captured even indirectly.
+- Closed-prefix evaluation of impure chunks: the longest statement sequence that
+  touches only its own locals executes alone, and its live locals, library
+  aliases and printed output are rebuilt as literals, so an inline decoder before
+  a host dependency folds without whole-program purity. A handler table that only
+  receives validated pure closures can be dispatched through, prefix-internal
+  goto/labels execute, and `assert(load(<literal>))` is unwrapped.
+- Real text loading: loaded chunks can define closures, globals and recursive
+  functions, and can call closures from the host chunk.
+- Luau generalized iteration in the analysis runtime.
+- A real Luau `buffer` value with bounds-checked byte, string, bit-field and
+  fixed-width integer/float access; buffer-backed decoders fold through captured
+  library aliases, including randomized payloads.
+- Alias-aware compile-time evaluation: captured pristine library aliases resolve
+  to the sandbox library, banned calls follow aliases, and library mutation is
+  decided by reachability instead of any global write.
+- Bounded numeric-loop unrolling with capture, escape and trip-count proofs, and
+  single-value `string.byte` folding for top-level decoder expressions.
+
+### Structural recovery (v0.2.0)
+
+- Handler-table dispatchers are linearised when every handler closure is
+  single-use; unreachable handler bodies and capture lists are pruned so the
+  linearised code folds.
+- Backward-goto loops become structured loops, while-true dispatchers with a
+  trailing exit test are treated as guards, and redundant nested state guards
+  are resolved.
+- Dead literal tables and their pure stores are removed after table folding.
+- Pure standard-library calls over literal arguments (including fully literal
+  tables) are executed in the sandbox and folded, covering `table.concat`,
+  `string.gsub` maps and `string.find`/`char`/`sub` chains.
+- A pure Lua callback supplied to a pure library call is executed by the
+  sandbox, so `string.gsub` with a self-contained replacement function folds.
+- A `while` loop with a proven literal counter, literal bound and one increment
+  is unrolled, so literal bytecode interpreter loops fold without whole-program
+  evaluation. The counter may also be a literal field of a confined local
+  constructor table (`while state.i < n do state.i = state.i + 1 ...`); every
+  index through that table must name a literal key and the table must not be
+  captured, passed or replaced. A `repeat/until` loop uses the same proof with
+  the condition tested after the body, including the mandatory first iteration.
+- A body that writes no global and only calls proven pure library members may
+  use a 128-iteration budget. This folds payload builders that call
+  `string.char`, `math.floor` or an aliased library across a long loop; a body
+  with unknown calls, mutating library members or global writes stays at 16 to
+  avoid expanding observable loops.
+- A `for ... in ipairs` loop over a literal or frozen local array is expanded
+  per element, so ordered payload tables fold without whole-program evaluation.
+- The randomized suite grew to 309 cases across nine generator families,
+  including repeat/until counters, table-field induction, backward-goto loops,
+  ordered ipairs arrays, generalized-iteration sums and long library-driven
+  payload builders.
+
+## Failure backlog
+
+These are known, reproduced weaknesses. Each entry should gain a test before a
+fix is attempted, and the test must stay in the suite afterwards.
+
+| ID | Symptom | Status |
+| --- | --- | --- |
+| F-001 | Dispatcher wrapped in `do ... end` was not recovered | fixed: initialisations are inherited into do/if blocks |
+| F-002 | Dispatcher terminating through a default `else break` was not recovered | fixed: default branch is traced as a stop |
+| F-003 | Plain Lua containing `local function` was labelled Luau | fixed: syntax-weighted dialect detection |
+| F-004 | Decoder evaluation reprinted and reparsed each call (794 ms for 120 calls) | fixed: direct MIR invocation, 16 ms |
+| F-005 | `repeat/until` dispatchers | fixed: traced like while dispatchers |
+| F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
+| F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
+| F-008 | `yield` does not suspend | open (documented) |
+| F-009 | VM bytecode is not lifted | open (research): closed deterministic VMs now fold to their primitive result; opcode semantics are still not lifted |
+| F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
+| F-014 | `_ENV` is not synthesised as an upvalue | open (documented): direct `_ENV` access resolves as a normal global |
+| F-011 | Direct table iteration refuses whole-program folding | open by design: iteration order is unspecified; an order-independent integer fold over a confined table is certified by its `Int` result in whole-program, prefix and helper-call evaluation, including `pairs`, `next` and Luau generalized iteration, while every other direct-iteration shape stays refused |
+| F-013 | A second table dispatcher sharing a state table is refused | fixed: read accounting is per loop and a literal cell store re-establishes the state |
+| F-015 | A repeat/until dispatcher could execute the exit state's branch | fixed: the until test is evaluated after the body, before the next branch |
+| F-012 | `string.pack` / `string.unpack` are missing | fixed: the Lua 5.4 packing format language is implemented and tested |
+| F-016 | Luau buffers are native-endian, so a multi-byte fixture is not bit-stable across architectures | open by design: this matches Luau; documented in the capability matrix |
+| F-017 | Flow-sensitive table folding folded a cell read in a `while` condition even though the body wrote that cell, so the loop became infinite | fixed: loop-written tables are dropped before the condition is folded |
+| F-018 | Dispatchers with string/boolean state, a literal transition map, a shared trailing update, a cell loop-exit test or one dispatch branch were not recovered | fixed: state is a generalized literal, transition maps and shared updates are traced, and cell tests are recognized |
+| F-020 | Handler-table dispatchers were linearised but the state chain survived because the dead handler closures kept their captures pinned | fixed: reachability-pruned capture lists and dead closure bodies |
+| F-021 | A pure library call only folded when an argument was a literal table | fixed: a whitelisted pure member folds over any literal arguments |
+| F-022 | Removing an unused local whose only value was a numeric expression printed an invalid statement | fixed: only call expressions become expression statements |
+| F-025 | A closed bytecode interpreter was never evaluated because its dispatch loop ended in `else error("bad opcode")`, and `error` was treated as an unknown global | fixed: `error` is an abort global; a run that actually reaches it never folds |
+| F-026 | A function containing a callback closure (the common `s:gsub(".", function(c) ... end)` decoder) could not be evaluated at all | fixed: a closure is allowed in immediate-call and synchronous library-callback position, its body is checked recursively, and a method receiver on a parameter must be a literal string at the fold site |
+| F-023 | A table-backed dispatcher was unflattened although its state table had escaped to a call or an alias before the loop, so the rewrite returned a different value | fixed: a value-use scan drops every tracked cell of an escaped table |
+| F-024 | `pcall(os.execute, ...)` was not reported as a process capability because only callee paths were classified | fixed: resolved paths in call argument position are classified too |
+| F-019 | A conditional cell update was still refused after the condition was provably constant | fixed by pass order: constant propagation simplifies the update first; a genuinely dynamic update stays refused |
+| F-027 | A prefix that leaves a closure or a table reachable from a second live local is not folded | open by design: closures and shared table identity are not serialisable |
+| F-030 | A prefix could not call a handler stored in a local closure table, so a dispatch-table VM stayed intact before a host dependency | fixed: a table whose single constructor and later writes only hold validated pure closures is a dispatch table; a non-closure write or a plain-value use demotes it |
+| F-031 | A prefix ended at the first goto or label, so a goto-driven dispatcher was never executed | fixed: jumps inside the prefix execute; a jump that crosses the replacement boundary refuses the rewrite |
+| F-032 | `assert(load(<literal source>))` was not recognised as a load candidate, so a decoder wrapped in assert kept its dynamic load | fixed: a one-argument global assert around a literal load/loadstring is unwrapped |
+| F-033 | A computed flat table result kept the whole program unfolded | fixed: whole-program replay serialises literal tables recursively; shared, cyclic, holed and metatable-bearing tables stay refused |
+| F-034 | A whole program was refused because one `pairs` loop accumulated a scalar, even though the result is the same in every iteration order | fixed: a fresh local table folded into one integer accumulator with `+`, `*`, `&`, `\|`, `~` is proven order-independent and sanctioned for whole-program evaluation, certified by the runtime `Int` type; every other `pairs`/`next` use stays banned |
+| F-035 | A loop whose induction variable lived in a table field (`while state.i < 4 do state.i = state.i + 1 ...`) never unrolled, so a VM with table-held registers kept its interpreter | fixed: `unroll` tracks integer fields of a confined local constructor, proves the field's initial value and literal increment, substitutes reads and preserves the final field value; capture, escape, computed keys and whole-table replacement refuse the rewrite |
+| F-036 | A loop written as `::top:: ... if x < n then goto top end` survived every pass because the exit test is the trailing statement, not a leading guard | fixed: `unroll` recognises a uniquely defined and uniquely targeted backward-goto loop, proves its literal counter and increment, and emits the body once per iteration with the final counter value preserved; a duplicate reference, nested control flow or `return`/`break`/`continue` inside the region refuses the rewrite |
+| F-037 | A closed decoder that calls `tostring` or `string.format` on a number was refused by whole-program evaluation because both calls were banned outright | fixed: both run under a stable-string certificate that aborts on any table, function, thread, userdata or buffer rendering, so only deterministic primitive text can be replayed; a value derived indirectly from an object rendering is covered too |
+| F-038 | A Luau script whose only dialect marker was `\|=`, `&=`, `<<=` or `>>=` was executed with Lua iterator-call semantics | fixed: the bitwise and shift compound assignments are Luau-only markers, so the runtime selects generalized iteration and Luau number handling |
+| F-039 | A lazy capture in front of a failing pattern element stayed closed while the matcher backtracked, so `(.-)` inside `^%s*(.-)%s*$` raised `invalid pattern capture` | fixed: the capture is reopened when the continuation fails, mirroring Lua's `end_capture`; runtime tests and the Lua 5.4 oracle cover lazy, nested and backtracked captures |
+| F-040 | `<=` and `>=` negated the `__lt` result and ignored `__le` unless `__lt` was absent, which is the opposite of Lua's rule | fixed: `__le` is preferred, the `__lt` fallback negates the swapped comparison, and the reversed operators swap operands first |
+| F-041 | Strings had no metatable value: `getmetatable("abc")` was nil, a missing field indexed the library directly, and `getmetatable("").__index` edits were invisible | fixed: one shared live string metatable with `__index = string`, exposed by `getmetatable`, used by every string index and honouring `__metatable` |
+| F-029 | A folded infinity printed as `1/0`, which re-parses as an expression, so the printer fixed point failed and `math.huge` stayed unverified | fixed: infinity prints as `1e9999`, and NaN is never folded because it has no literal spelling |
+| F-045 | `%a` printed a denormalised subnormal and accepted modifiers; `%#.0e`/`%#.0g` dropped the radix point | fixed: Lua's own hex normalisation, modifier refusal and alternate-point rule, covered by the Lua 5.4 oracle |
+| F-046 | Compile-time `string.format` used a partial duplicate of the runtime builtin, so correct folds with precision or alternate forms were computed differently and rejected by verification | fixed: both paths share `format_values`; previously rejected conversions now fold and verify |
+| F-044 | `%.d` and `%.f` treated a bare precision as absent, so zero integers kept a digit and floats used six decimals; an unknown conversion dropped its flags from the error text | fixed: a precision with no digits is explicit zero, and the invalid-conversion message prints the whole specification; the Lua 5.4 oracle covers both |
+| F-042 | A closure binding that was defined twice folded every call through the last definition, so a call before the reassignment ran the later body | fixed: `closure_of_var` only keeps bindings with exactly one definition; the call graph and call folding see no target for a reassigned variable |
+| F-043 | A closure stored in a local constructor table (`local f = t.f`) was not resolved, so the call stayed unfurled although the field is immutable | fixed: a table that is never captured, replaced or used as a value contributes its literal-key closure fields as bindings; a field write, escape or computed key refuses the analysis |
+| F-028 | A prefix ended at the first `pairs` loop, so a decoder that iterated a literal map kept its interpreter | partially fixed: unspecified order still refuses `pairs`, but `ipairs` (including an alias) over a literal array, `string.gmatch` over a provably string subject and local `table.insert`/`remove`/`move`/`sort` builders now fold |
+
+## How to use this file
+
+When starting a session, read the current state and the failure backlog, pick the
+highest-impact open item, add a failing test, implement the general fix, run the
+full suite and benchmark, then update this table and `CHANGELOG.md`.

@@ -1,0 +1,1678 @@
+use baka_runtime::{execute, ExecResult, RunStatus, RuntimeConfig, Value};
+
+fn run(source: &str) -> ExecResult {
+    let config = RuntimeConfig::default();
+    execute(source, &config).expect("parse").clone()
+}
+
+fn returns(source: &str) -> Vec<serde_json::Value> {
+    let result = run(source);
+    assert!(
+        result.error.is_none(),
+        "unexpected error: {:?} (output: {:?}, unsupported: {:?})",
+        result.error,
+        result.output,
+        result.unsupported
+    );
+    result.returned_json()
+}
+
+#[test]
+fn arithmetic_and_strings() {
+    let r = returns(r#"local a = 1 + 2 * 3; local s = "x" .. a; return s, a, 7 // 2, 7 % 2"#);
+    assert_eq!(r[0], "x7");
+    assert_eq!(r[1], 7);
+    assert_eq!(r[2], 3);
+    assert_eq!(r[3], 1);
+}
+
+#[test]
+fn closures_and_upvalues() {
+    let r = returns(
+        r#"local function counter()
+             local n = 0
+             return function() n = n + 1; return n end
+           end
+           local c = counter()
+           c(); c()
+           return c()"#,
+    );
+    assert_eq!(r[0], 3);
+}
+
+#[test]
+fn assignment_target_prefixes_run_before_the_values() {
+    let r = returns(
+        r#"local log = {}
+           local function key() log[#log + 1] = "key" return 1 end
+           local function value() log[#log + 1] = "value" return 9 end
+           local t = {}
+           t[key()] = value()
+           return table.concat(log, ","), t[1]"#,
+    );
+    assert_eq!(r[0], "key,value");
+    assert_eq!(r[1], 9);
+}
+
+#[test]
+fn multiple_assignment_targets_evaluate_left_to_right() {
+    let r = returns(
+        r#"local log = {}
+           local function a() log[#log + 1] = "a" return 1 end
+           local function b() log[#log + 1] = "b" return 2 end
+           local function x() log[#log + 1] = "x" return 10 end
+           local function y() log[#log + 1] = "y" return 20 end
+           local t, u = {}, {}
+           t[a()], u[b()] = x(), y()
+           return table.concat(log, ","), t[1], u[2]"#,
+    );
+    assert_eq!(r[0], "a,b,x,y");
+    assert_eq!(r[1], 10);
+    assert_eq!(r[2], 20);
+}
+
+#[test]
+fn a_target_prefix_triggers_index_metamethods_before_the_value() {
+    let r = returns(
+        r#"local log = {}
+           local inner = { slot = 0 }
+           local outer = setmetatable({}, { __index = function(_, k) log[#log + 1] = "index:" .. k return inner end })
+           local function value() log[#log + 1] = "value" return 7 end
+           outer.inner.slot = value()
+           return table.concat(log, ","), inner.slot"#,
+    );
+    assert_eq!(r[0], "index:inner,value");
+    assert_eq!(r[1], 7);
+}
+
+#[test]
+fn string_pack_round_trips_integers_and_floats() {
+    let r = returns(
+        r#"local s = string.pack("<i4i4f>d", 1, 256, 1.5, 2.25)
+           local a, b, c, d, pos = string.unpack("<i4i4f>d", s)
+           return #s, a, b, c, d, pos"#,
+    );
+    assert_eq!(r[0], 20);
+    assert_eq!(r[1], 1);
+    assert_eq!(r[2], 256);
+    assert_eq!(r[3], 1.5);
+    assert_eq!(r[4], 2.25);
+    assert_eq!(r[5], 21);
+}
+
+#[test]
+fn string_pack_respects_endianness() {
+    let r = returns(
+        r#"local a = string.pack(">I2", 0x0102)
+           local b = string.pack("<I2", 0x0102)
+           return #a, a == "\1\2", #b, b == "\2\1""#,
+    );
+    assert_eq!(r[0], 2);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], 2);
+    assert_eq!(r[3], true);
+}
+
+#[test]
+fn string_pack_signs_and_widths() {
+    let r = returns(
+        r#"local small = string.pack("<i1", -1)
+           local wide = string.pack("<i16", -1)
+           local a = string.unpack("<i1", small)
+           local b = string.unpack("<i16", wide)
+           local c = string.unpack("<I1", "\255")
+           return #wide, a, b, c"#,
+    );
+    assert_eq!(r[0], 16);
+    assert_eq!(r[1], -1);
+    assert_eq!(r[2], -1);
+    assert_eq!(r[3], 255);
+}
+
+#[test]
+fn string_pack_builds_length_prefixed_and_terminated_strings() {
+    let r = returns(
+        r#"local s = string.pack("<s2z", "abc", "de")
+           local a, b, pos = string.unpack("<s2z", s)
+           return s == "\3\0abcde\0", a, b, pos, #s"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], "abc");
+    assert_eq!(r[2], "de");
+    assert_eq!(r[3], 9);
+    assert_eq!(r[4], 8);
+}
+
+#[test]
+fn string_pack_pads_fixed_strings_and_supports_alignment() {
+    let r = returns(
+        r#"local c = string.pack("c5", "ab")
+           local size = string.packsize("!4bi4")
+           local s = string.pack("!4bi4", 1, 2)
+           local a, b, pos = string.unpack("!4bi4", s)
+           return c == "ab\0\0\0", size, #s, a, b, pos"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], 8);
+    assert_eq!(r[2], 8);
+    assert_eq!(r[3], 1);
+    assert_eq!(r[4], 2);
+    assert_eq!(r[5], 9);
+}
+
+#[test]
+fn string_unpack_starts_at_the_requested_position() {
+    let r = returns(r#"local v, pos = string.unpack("B", "\1\2\3", 2) return v, pos"#);
+    assert_eq!(r[0], 2);
+    assert_eq!(r[1], 3);
+}
+
+#[test]
+fn string_pack_reports_out_of_range_values() {
+    let r = returns(
+        r#"local ok1 = pcall(string.pack, "B", 256)
+           local ok2 = pcall(string.pack, "i1", 128)
+           local ok3 = pcall(string.pack, "c2", "abc")
+           local ok4 = pcall(string.pack, "z", "a\0b")
+           return ok1, ok2, ok3, ok4"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], false);
+}
+
+#[test]
+fn string_unpack_reports_bad_data() {
+    let r = returns(
+        r#"local ok1 = pcall(string.unpack, "i4", "ab")
+           local ok2 = pcall(string.unpack, "z", "abc")
+           local ok3 = pcall(string.unpack, "s2", "\5\0ab")
+           local ok4 = pcall(string.unpack, "i16", "\0\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0")
+           return ok1, ok2, ok3, ok4"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], false);
+}
+
+#[test]
+fn string_packsize_refuses_variable_length_formats() {
+    let r = returns(
+        r#"local okz = pcall(string.packsize, "z")
+           local oks = pcall(string.packsize, "s4")
+           local okb = pcall(string.packsize, "q")
+           return okz, oks, okb"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], false);
+}
+
+#[test]
+fn luau_buffers_read_and_write_scalars() {
+    let r = returns(
+        r#"local b = buffer.create(24)
+           buffer.writeu8(b, 0, 255)
+           buffer.writei8(b, 1, -1)
+           buffer.writeu16(b, 2, 0x1234)
+           buffer.writei32(b, 4, -123456)
+           buffer.writef32(b, 8, 1.5)
+           buffer.writef64(b, 12, 2.25)
+           return type(b), buffer.len(b), buffer.readu8(b, 0), buffer.readi8(b, 1),
+                  buffer.readu16(b, 2), buffer.readi32(b, 4), buffer.readf32(b, 8),
+                  buffer.readf64(b, 12)"#,
+    );
+    assert_eq!(r[0], "buffer");
+    assert_eq!(r[1], 24);
+    assert_eq!(r[2], 255);
+    assert_eq!(r[3], -1);
+    assert_eq!(r[4], 0x1234);
+    assert_eq!(r[5], -123456);
+    assert_eq!(r[6], 1.5);
+    assert_eq!(r[7], 2.25);
+}
+
+#[test]
+fn luau_buffer_writes_truncate_to_the_target_width() {
+    let r = returns(
+        r#"local b = buffer.create(4)
+           buffer.writeu8(b, 0, 300)
+           buffer.writei16(b, 1, 0x12345)
+           buffer.writeu8(b, 3, -1)
+           return buffer.readu8(b, 0), buffer.readi16(b, 1), buffer.readu8(b, 3)"#,
+    );
+    assert_eq!(r[0], 44);
+    assert_eq!(r[1], 0x2345);
+    assert_eq!(r[2], 255);
+}
+
+#[test]
+fn luau_buffers_support_strings_copy_and_fill() {
+    let r = returns(
+        r#"local a = buffer.create(6)
+           buffer.fill(a, 0, 65)
+           buffer.fill(a, 1, 66, 2)
+           local c = buffer.create(6)
+           buffer.copy(c, 0, a)
+           buffer.copy(c, 2, c, 0, 2)
+           local text = buffer.create(8)
+           buffer.writestring(text, 1, "hello")
+           local from = buffer.fromstring("xyz")
+           return buffer.tostring(a), buffer.tostring(c), buffer.tostring(text),
+                  buffer.readstring(text, 1, 5), buffer.len(from), buffer.tostring(from)"#,
+    );
+    assert_eq!(r[0], "ABBAAA");
+    assert_eq!(r[1], "ABABAA");
+    assert_eq!(r[2], "\u{0}hello\u{0}\u{0}");
+    assert_eq!(r[3], "hello");
+    assert_eq!(r[4], 3);
+    assert_eq!(r[5], "xyz");
+}
+
+#[test]
+fn luau_buffers_support_bit_fields() {
+    let r = returns(
+        r#"local b = buffer.create(4)
+           buffer.writebits(b, 1, 3, 5)
+           local first = buffer.readbits(b, 1, 3)
+           local byte = buffer.readu8(b, 0)
+           buffer.writebits(b, 1, 3, 0)
+           return first, byte, buffer.readu8(b, 0)"#,
+    );
+    assert_eq!(r[0], 5);
+    assert_eq!(r[1], 10);
+    assert_eq!(r[2], 0);
+}
+
+#[test]
+fn luau_buffers_are_reference_values_with_bounds_errors() {
+    let r = returns(
+        r#"local a = buffer.create(4)
+           local b = buffer.create(4)
+           local ok1 = pcall(buffer.readu32, a, 1)
+           local ok2 = pcall(buffer.readstring, a, 0, 5)
+           local ok3 = pcall(buffer.writeu8, a, 4, 1)
+           local ok4 = pcall(buffer.readbits, a, 30, 4)
+           local ok5 = pcall(buffer.create, -1)
+           local ok6 = pcall(buffer.copy, a, 3, b)
+           local ok7 = pcall(function() return a[0] end)
+           local ok8 = pcall(function() return #a end)
+           return a == a, a == b, rawequal(a, a), rawequal(a, b),
+                  string.sub(tostring(a), 1, 6), ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], "buffer");
+    for value in &r[5..] {
+        assert_eq!(value, false);
+    }
+}
+
+#[test]
+fn varargs_and_multiple_returns() {
+    let r = returns(
+        r#"local function f(a, ...)
+             return select('#', ...), a, ...
+           end
+           local n, a, b, c = f(10, 20, 30, 40)
+           return n, a, b, c"#,
+    );
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], 10);
+    assert_eq!(r[2], 20);
+    assert_eq!(r[3], 30);
+}
+
+#[test]
+fn tables_pairs_and_ipairs() {
+    let r = returns(
+        r#"local t = {10, 20, 30, x = 5}
+           local sum = 0
+           for i, v in ipairs(t) do sum = sum + v * i end
+           local keys = 0
+           for k, v in pairs(t) do keys = keys + 1 end
+           return sum, keys, #t"#,
+    );
+    assert_eq!(r[0], 140);
+    assert_eq!(r[1], 4);
+    assert_eq!(r[2], 3);
+}
+
+#[test]
+fn pcall_and_error() {
+    let r = returns(
+        r#"local ok, err = pcall(function() error("boom") end)
+           local ok2 = pcall(function() return 1 end)
+           return ok, string.find(err, "boom") ~= nil, ok2"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], true);
+}
+
+#[test]
+fn strings_share_a_mutable_metatable() {
+    let r = returns(
+        r#"local mt = getmetatable("abc")
+           local same = mt == getmetatable("def")
+           local lib = mt.__index == string
+           local missing = ("abc").missing
+           local number_mt = getmetatable(1) == nil
+           string.custom = function(self) return self .. "!" end
+           local custom = ("hi"):custom()
+           mt.__metatable = "locked"
+           local protected = getmetatable("xyz")
+           return same, lib, missing, number_mt, custom, protected"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], serde_json::Value::Null);
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], "hi!");
+    assert_eq!(r[5], "locked");
+}
+
+#[test]
+fn comparison_metamethods_prefer_le_and_support_the_lt_fallback() {
+    let r = returns(
+        r#"local calls = {}
+           local both = { __lt = function(a, b) calls[#calls + 1] = "lt" return a.v < b.v end,
+                          __le = function(a, b) calls[#calls + 1] = "le" return a.v <= b.v end }
+           local a = setmetatable({ v = 1 }, both)
+           local b = setmetatable({ v = 2 }, both)
+           local le = a <= b
+           local ge = b >= a
+           local gt = b > a
+           local lt = a < b
+           local only_lt = { __lt = function(x, y) calls[#calls + 1] = "fallback" return x.v < y.v end }
+           local c = setmetatable({ v = 1 }, only_lt)
+           local d = setmetatable({ v = 2 }, only_lt)
+           local fallback = pcall(function() return c <= d end)
+           return le, ge, gt, lt, fallback, table.concat(calls, ",")"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], true);
+    // Lua 5.4 refuses `<=` when only __lt exists; no fallback call happens.
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "le,le,lt,lt");
+}
+
+#[test]
+fn luau_uses_the_lt_fallback_for_le() {
+    // `+=` marks the chunk as Luau, which keeps Lua 5.1's `not (b < a)`
+    // fallback for `<=` when __le is absent.
+    let r = returns(
+        r#"local counter = 0
+           counter += 1
+           local only_lt = { __lt = function(a, b) return a.v < b.v end }
+           local c = setmetatable({ v = 1 }, only_lt)
+           local d = setmetatable({ v = 2 }, only_lt)
+           return counter, c <= d, d <= c"#,
+    );
+    assert_eq!(r[0], 1);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], false);
+}
+
+#[test]
+fn metatables() {
+    let r = returns(
+        r#"local mt = {__index = function(_, k) return k .. "!" end,
+                       __add = function(a, b) return a.v + b.v end}
+           local a = setmetatable({v = 2}, mt)
+           local b = setmetatable({v = 3}, mt)
+           return a.hello, a + b"#,
+    );
+    assert_eq!(r[0], "hello!");
+    assert_eq!(r[1], 5);
+}
+
+#[test]
+fn string_patterns() {
+    // A non-final call in a return list is truncated to one value; gsub is final and expands.
+    let r = returns(r#"return string.match("abc123", "(%a+)(%d+)"), string.gsub("a-b-c", "%-", "+")"#);
+    assert_eq!(r[0], "abc");
+    assert_eq!(r[1], "a+b+c");
+    assert_eq!(r[2], 2);
+}
+
+#[test]
+fn goto_loop() {
+    let r = returns(
+        r#"local i = 0
+           ::again::
+           i = i + 1
+           if i < 4 then goto again end
+           return i"#,
+    );
+    assert_eq!(r[0], 4);
+}
+
+#[test]
+fn luau_continue() {
+    let r = returns(
+        r#"local sum = 0
+           for i = 1, 6 do
+             if i % 2 == 0 then continue end
+             sum = sum + i
+           end
+           return sum"#,
+    );
+    assert_eq!(r[0], 9);
+}
+
+#[test]
+fn roblox_instances() {
+    let r = returns(
+        r#"local p = Instance.new("Part")
+           p.Name = "TestPart"
+           p.Parent = workspace
+           local found = workspace:FindFirstChild("TestPart")
+           return p:GetFullName(), found == p, typeof(p), p.Position.X, p.Anchored"#,
+    );
+    assert_eq!(r[0], "Workspace.TestPart");
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], "Part");
+    assert_eq!(r[3], 0.0);
+    assert_eq!(r[4], false);
+}
+
+#[test]
+fn roblox_signals() {
+    let r = returns(
+        r#"local ev = Instance.new("BindableEvent")
+           local got = 0
+           local conn = ev.Event:Connect(function(v) got = v end)
+           ev:Fire(42)
+           conn:Disconnect()
+           ev:Fire(7)
+           return got"#,
+    );
+    assert_eq!(r[0], 42);
+}
+
+#[test]
+fn roblox_tasks() {
+    let r = returns(
+        r#"local x = 0
+           task.spawn(function() x = 5 end)
+           task.wait()
+           local y = 0
+           task.delay(0.1, function() y = 9 end)
+           task.wait(0.2)
+           return x, y, math.floor(time() * 1000)"#,
+    );
+    assert_eq!(r[0], 5);
+    assert_eq!(r[1], 9);
+}
+
+#[test]
+fn roblox_json() {
+    let r = returns(
+        r#"local http = game:GetService("HttpService")
+           local text = http:JSONEncode({a = 1, b = {true, false}})
+           local back = http:JSONDecode(text)
+           return back.a, back.b[1], back.b[2], typeof(back)"#,
+    );
+    assert_eq!(r[0], 1);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "table");
+}
+
+#[test]
+fn vector_math() {
+    let r = returns(
+        r#"local a = Vector3.new(1, 0, 0)
+           local b = Vector3.new(0, 1, 0)
+           local c = a + b
+           return c.X, c.Y, (a * 3).X, a:Dot(b), (a:Cross(b)).Z"#,
+    );
+    assert_eq!(r[0], 1.0);
+    assert_eq!(r[1], 1.0);
+    assert_eq!(r[2], 3.0);
+    assert_eq!(r[3], 0.0);
+    assert_eq!(r[4], 1.0);
+}
+
+#[test]
+fn load_executes_text_chunks() {
+    let r = returns(r#"local f = load("return 1 + 2") return f()"#);
+    assert_eq!(r[0], 3);
+}
+
+#[test]
+fn load_passes_varargs_and_shares_globals() {
+    let r = returns(
+        r#"local f = load("x = (x or 0) + 1 return ...")
+           local a, b = f(10, 20)
+           f(0)
+           return a, b, x"#,
+    );
+    assert_eq!(r[0], 10);
+    assert_eq!(r[1], 20);
+    assert_eq!(r[2], 2);
+}
+
+#[test]
+fn load_reports_syntax_errors_without_raising() {
+    let r = returns(r#"local f, err = load("return )") return f == nil, type(err)"#);
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], "string");
+}
+
+#[test]
+fn load_allows_chunks_that_define_functions() {
+    let r = returns(
+        r#"local f = load("return function() return 1 end")
+           return f()()"#,
+    );
+    assert_eq!(r[0], 1);
+}
+
+#[test]
+fn load_closures_keep_their_chunk_and_upvalues_alive() {
+    let r = returns(
+        r#"local mk = load("local n = 0 return function() n = n + 1 return n end")
+           local counter = mk()
+           counter()
+           return counter()"#,
+    );
+    assert_eq!(r[0], 2);
+}
+
+#[test]
+fn load_callback_crosses_back_into_the_root_chunk() {
+    let r = returns(
+        r#"local f = load("local cb = ... return cb(41) + 1")
+           return f(function(x) return x * 2 end)"#,
+    );
+    assert_eq!(r[0], 83);
+}
+
+#[test]
+fn loaded_closure_calls_a_root_closure() {
+    let r = returns(
+        r#"local scale = 3
+           local make = load("local cb = ... return function(n) return cb(n) + 1 end")
+           local f = make(function(n) return n * scale end)
+           return f(9)"#,
+    );
+    assert_eq!(r[0], 28);
+}
+
+#[test]
+fn load_can_define_global_functions() {
+    let r = returns(
+        r#"load("function loaded(x) return x * 3 end")()
+           return loaded(7)"#,
+    );
+    assert_eq!(r[0], 21);
+}
+
+#[test]
+fn load_supports_recursive_local_functions() {
+    let r = returns(
+        r#"local f = load("local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end return fact(5)")
+           return f()"#,
+    );
+    assert_eq!(r[0], 120);
+}
+
+#[test]
+fn a_returned_loaded_function_owns_its_module_and_ops() {
+    // The interpreter is gone before the returned value is inspected. The
+    // chunk must own both its lowered module and the operations compiled
+    // against it; a leak or a dangling borrow would show up here.
+    let result = run(
+        r#"local mk = load("local n = 0 return function() n = n + 1 return n end")
+           local f = mk()
+           f()
+           return f"#,
+    );
+    assert!(result.error.is_none(), "unexpected error: {:?}", result.error);
+    match &result.returns[0] {
+        Value::Function(f) => {
+            let chunk = f.chunk.as_ref().expect("loaded chunk");
+            assert_eq!(chunk.cached_op_count(), 2, "cached operations are missing");
+            let text = format!("{chunk:?}");
+            assert!(text.contains("functions:"), "module was not kept alive: {text}");
+        }
+        other => panic!("expected a function, got {other:?}"),
+    }
+}
+
+#[test]
+fn load_uses_a_custom_environment() {
+    let r = returns(
+        r#"local env = {}
+           env.result = 41
+           local f = load("result = result + 1 return result", "custom", "t", env)
+           local v = f()
+           return v, env.result"#,
+    );
+    assert_eq!(r[0], 42);
+    assert_eq!(r[1], 42);
+}
+
+#[test]
+fn a_custom_environment_does_not_see_root_globals() {
+    let r = returns(
+        r#"MARKER = 7
+           local env = {}
+           local f = load("return MARKER", "custom", "t", env)
+           return f(), MARKER"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], 7);
+}
+
+#[test]
+fn a_root_closure_called_from_a_custom_environment_sees_root_globals() {
+    let r = returns(
+        r#"GLOBAL = 3
+           local env = { cb = function() return GLOBAL end }
+           local f = load("return cb()", "custom", "t", env)
+           return f()"#,
+    );
+    assert_eq!(r[0], 3);
+}
+
+#[test]
+fn a_nested_load_inherits_the_custom_environment() {
+    let r = returns(
+        r#"local env = { load = load }
+           local f = load("local g = load('return z') z = 7 return g()", "outer", "t", env)
+           return f(), env.z"#,
+    );
+    assert_eq!(r[0], 7);
+    assert_eq!(r[1], 7);
+}
+
+#[test]
+fn load_refuses_a_non_table_environment() {
+    let r = returns(r#"local f, err = load("return 1", "x", "t", 5) return f, err"#);
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert!(
+        r[1].as_str().unwrap_or_default().contains("table expected"),
+        "{:?}",
+        r[1]
+    );
+}
+
+#[test]
+fn a_custom_environment_controls_access_to_the_standard_library() {
+    let r = returns(
+        r#"local env = {}
+           local f = load("return string.rep('a', 2)", "x", "t", env)
+           local ok, err = pcall(f)
+           return ok, type(err)"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "string");
+}
+
+#[test]
+fn load_shares_the_step_budget() {
+    let config = RuntimeConfig { max_steps: 50_000, ..Default::default() };
+    let result = execute(
+        r#"local f = load("while true do end")
+           f()
+           return 1"#,
+        &config,
+    )
+    .expect("parse");
+    assert_eq!(result.status, RunStatus::BudgetExceeded, "steps={}", result.steps);
+}
+
+#[test]
+fn load_errors_propagate_through_pcall() {
+    let r = returns(
+        r#"local f = load("error('boom')")
+           local ok, err = pcall(f)
+           return ok, tostring(err):find("boom") ~= nil"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], true);
+}
+
+#[test]
+fn loadstring_second_argument_is_a_chunk_name() {
+    let r = returns(r#"local f = loadstring("return 5", "=chunkname") return f()"#);
+    assert_eq!(r[0], 5);
+}
+
+#[test]
+fn load_accepts_a_table_environment() {
+    let r = returns(
+        r#"local f = load("return x", "chunk", "t", { x = 1 })
+           return f()"#,
+    );
+    assert_eq!(r[0], 1);
+}
+
+#[test]
+fn luau_generalized_table_iteration() {
+    let r = returns(
+        r#"local t = { 10, 20, 30 }
+           local sum = 0
+           for i, v in t do
+             sum += i + v
+           end
+           return sum"#,
+    );
+    assert_eq!(r[0], 66);
+}
+
+#[test]
+fn luau_iter_metamethod_supplies_an_iterator() {
+    let r = returns(
+        r#"local t = setmetatable({}, {
+             __iter = function(self)
+               local i = 0
+               return function()
+                 i += 1
+                 if i <= 3 then return i, i * 2 end
+               end
+             end,
+           })
+           local sum = 0
+           for k, v in t do sum += k + v end
+           return sum"#,
+    );
+    assert_eq!(r[0], 18);
+}
+
+#[test]
+fn math_boundary_integers_wrap_like_lua_54() {
+    let r = returns(
+        r#"return math.type(math.maxinteger), math.maxinteger + 1 == math.mininteger,
+                 math.mininteger - 1 == math.maxinteger, math.maxinteger * 2"#,
+    );
+    assert_eq!(r[0], "integer");
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], -2);
+}
+
+#[test]
+fn table_remove_validates_the_position() {
+    let r = returns(
+        r#"local t = {1, 2, 3}
+           local ok0 = pcall(table.remove, t, 0)
+           local ok5 = pcall(table.remove, t, 5)
+           local ok4 = pcall(table.remove, t, 4)
+           return ok0, ok5, ok4, #t"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], 3);
+}
+
+#[test]
+fn collectgarbage_count_is_a_positive_estimate() {
+    let r = returns(r#"return collectgarbage("count") > 0"#);
+    assert_eq!(r[0], true);
+}
+
+#[test]
+fn bit32_rotations_and_arithmetic_shift_return_unsigned_values() {
+    let r = returns(
+        r#"return bit32.lrotate(1, 1), bit32.rrotate(2, 1),
+                 bit32.arshift(0x80000000, 4), bit32.arshift(0x80000000, 32),
+                 bit32.arshift(1, -2), bit32.extract(0xF0, 4, 4),
+                 bit32.replace(0, 0xF, 4, 4), bit32.countlz(1), bit32.countrz(8)"#,
+    );
+    assert_eq!(r[0], 2);
+    assert_eq!(r[1], 1);
+    assert_eq!(r[2], 4160749568u32 as i64);
+    assert_eq!(r[3], 4294967295u32 as i64);
+    assert_eq!(r[4], 4);
+    assert_eq!(r[5], 15);
+    assert_eq!(r[6], 240);
+    assert_eq!(r[7], 31);
+    assert_eq!(r[8], 3);
+}
+
+#[test]
+fn lua_floats_print_like_printf_g() {
+    let r = returns(
+        r#"return tostring(1.0), tostring(-0.0), tostring(1/3), tostring(1e14),
+                 tostring(1e-5), tostring(math.huge), tostring(2^63),
+                 tostring(0.1), 1.0 .. "x", tostring(100.0)"#,
+    );
+    assert_eq!(r[0], "1.0");
+    assert_eq!(r[1], "-0.0");
+    assert_eq!(r[2], "0.33333333333333");
+    assert_eq!(r[3], "1e+14");
+    assert_eq!(r[4], "1e-05");
+    assert_eq!(r[5], "inf");
+    assert_eq!(r[6], "9.2233720368548e+18");
+    assert_eq!(r[7], "0.1");
+    assert_eq!(r[8], "1.0x");
+    assert_eq!(r[9], "100.0");
+}
+
+#[test]
+fn luau_floats_print_without_the_float_suffix() {
+    let r = returns(
+        r#"local a: number = 1.0
+           local b: number = -0.0
+           return tostring(a), tostring(b), a .. "x", tostring(1/3)"#,
+    );
+    assert_eq!(r[0], "1");
+    assert_eq!(r[1], "-0");
+    assert_eq!(r[2], "1x");
+    assert_eq!(r[3], "0.33333333333333");
+}
+
+#[test]
+fn string_format_uses_c_printf_forms() {
+    let r = returns(
+        r#"return string.format("%.14g", 1/3), string.format("%e", 1.5),
+                 string.format("%.2e", 1234.5678), string.format("%#08x", 255),
+                 string.format("%#o", 8), string.format("%#.0f", 3.0),
+                 string.format("%q", "a\nb"), string.format("%q", "\0\1"),
+                 string.format("%q", 1.0), string.format("%q", -0.0),
+                 string.format("%q", nil), string.format("%q", true)"#,
+    );
+    assert_eq!(r[0], "0.33333333333333");
+    assert_eq!(r[1], "1.500000e+00");
+    assert_eq!(r[2], "1.23e+03");
+    assert_eq!(r[3], "0x0000ff");
+    assert_eq!(r[4], "010");
+    assert_eq!(r[5], "3.");
+    assert_eq!(r[6], "\"a\\\nb\"");
+    assert_eq!(r[7], "\"\\0\\1\"");
+    assert_eq!(r[8], "0x1p+0");
+    assert_eq!(r[9], "-0x0p+0");
+    assert_eq!(r[10], "nil");
+    assert_eq!(r[11], "true");
+}
+
+#[test]
+fn math_atan_fmod_tointeger_and_modf_follow_lua_54() {
+    let r = returns(
+        r#"local ip, frac = math.modf(1/0)
+           return math.atan(-21.77777777777778, 2), math.atan(1),
+                 math.fmod(17, 9), math.fmod(-7, 3), math.fmod(7.5, 2),
+                 math.tointeger("3"), math.tointeger("3.0"), math.tointeger(3.5),
+                 ip, frac"#,
+    );
+    assert!((r[0].as_f64().unwrap() - (-1.47921647665)).abs() < 1e-10);
+    assert!((r[1].as_f64().unwrap() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+    assert_eq!(r[2], 8);
+    assert_eq!(r[3], -1);
+    assert_eq!(r[4], 1.5);
+    assert_eq!(r[5], 3);
+    assert_eq!(r[6], 3);
+    assert_eq!(r[7], serde_json::Value::Null);
+    assert_eq!(r[8], "inf");
+    assert_eq!(r[9], 0.0);
+}
+
+#[test]
+fn utf8_offset_and_gsub_replacement_details() {
+    let r = returns(
+        r#"local ok, err = pcall(string.gsub, "abc", "b", "%1")
+           return utf8.offset("abc", 2), utf8.offset("abc", 4), utf8.offset("abc", -1),
+                 ok, err"#,
+    );
+    assert_eq!(r[0], 2);
+    assert_eq!(r[1], 4);
+    assert_eq!(r[2], 3);
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], "invalid capture index %1");
+}
+
+#[test]
+fn closures_bind_the_cells_of_their_iteration() {
+    let r = returns(
+        r#"local numeric = {}
+           for i = 1, 3 do numeric[i] = function() return i end end
+           local generic = {}
+           for _, v in ipairs({1, 2, 3}) do generic[#generic + 1] = function() return v end end
+           local locals = {}
+           for k = 1, 3 do local x = k * 10; locals[k] = function() return x end end
+           -- A while counter is one shared cell, not one cell per iteration.
+           local shared = {}
+           local n = 1
+           while n <= 3 do shared[n] = function() return n end; n = n + 1 end
+           local nested = {}
+           for k = 1, 3 do
+             local z = k * 100
+             nested[k] = function() return function() return z end end
+           end
+           return numeric[1]() + numeric[2]() + numeric[3](),
+                  generic[1]() + generic[2]() + generic[3](),
+                  locals[1]() + locals[2]() + locals[3](),
+                  shared[1]() + shared[2]() + shared[3](),
+                  nested[1]()() + nested[2]()() + nested[3]()()"#,
+    );
+    assert_eq!(r[0], 6);
+    assert_eq!(r[1], 6);
+    assert_eq!(r[2], 60);
+    assert_eq!(r[3], 12);
+    assert_eq!(r[4], 600);
+}
+
+#[test]
+fn a_closure_still_shares_a_mutable_upvalue_with_its_sibling() {
+    let r = returns(
+        r#"local api = {}
+           do
+             local count = 0
+             api.bump = function() count = count + 1; return count end
+             api.read = function() return count end
+           end
+           api.bump()
+           api.bump()
+           return api.read()"#,
+    );
+    assert_eq!(r[0], 2);
+}
+
+#[test]
+fn string_format_precision_zero_matches_c_printf() {
+    // C suppresses every digit of a zero value when the precision is explicit
+    // zero. The sign and width still apply, and the alternate octal form keeps
+    // one leading zero. Older code printed "0" for all of these.
+    let r = returns(
+        r#"return string.format("[%.0d]", 0),
+                  string.format("[%+.0d]", 0),
+                  string.format("[% .0d]", 0),
+                  string.format("[%5.0d]", 0),
+                  string.format("[%-5.0d]", 0),
+                  string.format("[%05.0d]", 0),
+                  string.format("[%.0u]", 0),
+                  string.format("[%.0o]", 0),
+                  string.format("[%#.0o]", 0),
+                  string.format("[%#.3o]", 0),
+                  string.format("[%#.0x]", 0),
+                  string.format("[%#.3x]", 0),
+                  string.format("[%.0d]", 5)"#,
+    );
+    assert_eq!(r[0], "[]");
+    assert_eq!(r[1], "[+]");
+    assert_eq!(r[2], "[ ]");
+    assert_eq!(r[3], "[     ]");
+    assert_eq!(r[4], "[     ]");
+    assert_eq!(r[5], "[     ]");
+    assert_eq!(r[6], "[]");
+    assert_eq!(r[7], "[]");
+    assert_eq!(r[8], "[0]");
+    assert_eq!(r[9], "[000]");
+    assert_eq!(r[10], "[]");
+    assert_eq!(r[11], "[000]");
+    assert_eq!(r[12], "[5]");
+}
+
+#[test]
+fn string_format_hex_float_matches_lua_normalisation() {
+    // Lua formats `%a` itself: the leading digit is always 1, including for
+    // subnormals, and only `%a`/`%A` without any modifier is accepted.
+    let r = returns(
+        r#"local sub = 5e-324
+           local maxsub = 2.2250738585072009e-308
+           local ok1, e1 = pcall(string.format, "%5a", 1)
+           local ok2, e2 = pcall(string.format, "%#a", 1)
+           return string.format("%a", sub),
+                  string.format("%A", sub),
+                  string.format("%a", maxsub),
+                  string.format("%a", 0x1.8p+0),
+                  string.format("%q", sub),
+                  string.format("%#.0e", 1),
+                  string.format("%#.0g", 1),
+                  string.format("%#.0g", 0),
+                  string.format("%#.3g", 1),
+                  ok1, e1, ok2, e2"#,
+    );
+    assert_eq!(r[0], "0x1p-1074");
+    assert_eq!(r[1], "0X1P-1074");
+    assert_eq!(r[2], "0x1.ffffffffffffep-1023");
+    assert_eq!(r[3], "0x1.8p+0");
+    assert_eq!(r[4], "0x1p-1074");
+    assert_eq!(r[5], "1.e+00");
+    assert_eq!(r[6], "1.");
+    assert_eq!(r[7], "0.");
+    assert_eq!(r[8], "1.00");
+    assert_eq!(r[9], false);
+    assert_eq!(r[10], "modifiers for format '%a'/'%A' not implemented");
+    assert_eq!(r[11], false);
+    assert_eq!(r[12], "modifiers for format '%a'/'%A' not implemented");
+}
+
+#[test]
+fn string_format_validation_and_error_order_match_lua() {
+    // Every expected message below is the one Lua 5.4.5 raises. The order in
+    // which the argument and the specification are checked is part of the
+    // observable behaviour: an integer conversion checks the value first,
+    // while `c` and `p` validate the specification first.
+    let r = returns(
+        r#"local function e(...)
+               local ok, m = pcall(string.format, ...)
+               return ok, m
+           end
+           local ok1, m1 = e("%5s", "a\0b")
+           local ok2, m2 = e("%#d", "x")
+           local ok3, m3 = e("%#d", 1)
+           local ok4, m4 = e("%#c", 65)
+           local ok5, m5 = e("%#s", {})
+           local ok6, m6 = e("%..d", 0)
+           local ok7, m7 = e("%.", 1)
+           local ok8, m8 = e("%5", 1)
+           local ok9, m9 = e("%.2q", 1)
+           local ok10, m10 = e("%q", {})
+           local ok11, m11 = e("%.0F", 1.5)
+           local ok12, m12 = e("%" .. string.rep("0", 40) .. "d", 1)
+           local ok13, m13 = e("%100a", 1)
+           local ok14, m14 = e("%#a", 1)
+           return ok1, m1, ok2, m2, ok3, m3, ok4, m4, ok5, m5,
+                  ok6, m6, ok7, m7, ok8, m8, ok9, m9, ok10, m10,
+                  ok11, m11, ok12, m12, ok13, m13, ok14, m14,
+                  string.format("% 05d", 0), string.format("% 05d", 42),
+                  string.format("%p", nil), string.format("%q", 1)"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "bad argument #2 to 'string.format' (string contains zeros)");
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "bad argument #2 to 'string.format' (number expected, got string)");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "invalid conversion specification: '%#d'");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "invalid conversion specification: '%#c'");
+    assert_eq!(r[8], false);
+    assert_eq!(r[9], "invalid conversion specification: '%#s'");
+    assert_eq!(r[10], false);
+    assert_eq!(r[11], "invalid conversion specification: '%..d'");
+    assert_eq!(r[12], false);
+    assert_eq!(r[13], "invalid conversion '%.' to 'format'");
+    assert_eq!(r[14], false);
+    assert_eq!(r[15], "invalid conversion '%5' to 'format'");
+    assert_eq!(r[16], false);
+    assert_eq!(r[17], "specifier '%q' cannot have modifiers");
+    assert_eq!(r[18], false);
+    assert_eq!(r[19], "bad argument #2 to 'string.format' (value has no literal form)");
+    assert_eq!(r[20], false);
+    assert_eq!(r[21], "invalid conversion '%.0F' to 'format'");
+    assert_eq!(r[22], false);
+    assert_eq!(r[23], "invalid format (too long)");
+    assert_eq!(r[24], false);
+    assert_eq!(r[25], "invalid conversion specification: '%100a'");
+    assert_eq!(r[26], false);
+    assert_eq!(r[27], "modifiers for format '%a'/'%A' not implemented");
+    assert_eq!(r[28], " 0000");
+    assert_eq!(r[29], " 0042");
+    assert_eq!(r[30], "(null)");
+    assert_eq!(r[31], "1");
+}
+
+#[test]
+fn string_format_treats_a_bare_precision_as_zero() {
+    // Lua's validator accepts a precision with no digits, and C's printf
+    // reads it as precision zero, not as "use the default".
+    let r = returns(
+        r#"return string.format("[%.d]", 0),
+                  string.format("[%5.d]", 0),
+                  string.format("[%.f]", 1.5),
+                  string.format("[%.e]", 1.5),
+                  string.format("[%.g]", 1.5),
+                  string.format("[%.s]", "abc"),
+                  string.format("[%.0d]", 0)"#,
+    );
+    assert_eq!(r[0], "[]");
+    assert_eq!(r[1], "[     ]");
+    assert_eq!(r[2], "[2]");
+    assert_eq!(r[3], "[2e+00]");
+    assert_eq!(r[4], "[2]");
+    assert_eq!(r[5], "[]");
+    assert_eq!(r[6], "[]");
+}
+
+#[test]
+fn string_format_reports_the_whole_invalid_conversion() {
+    let r = returns(
+        r#"local ok1, e1 = pcall(string.format, "% y", 1)
+           local ok2, e2 = pcall(string.format, "%#+z", 1)
+           local ok3, e3 = pcall(string.format, "%100d", 1)
+           return ok1, e1, ok2, e2, ok3, e3"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "invalid conversion '% y' to 'format'");
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "invalid conversion '%#+z' to 'format'");
+    // A three-digit width is rejected by Lua's format validator.
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "invalid conversion specification: '%100d'");
+}
+
+#[test]
+fn string_format_handles_integer_edges_and_raw_bytes() {
+    let r = returns(
+        r#"local c1 = string.format("%c", 300)
+           local c2 = string.format("%c", 200)
+           local s1 = string.format("%s", "\255")
+           return string.format("%d", math.mininteger),
+                  string.format("%08.3d", 5),
+                  string.format("%#x", 0),
+                  string.format("%u", -1),
+                  string.format("%.4x", 255),
+                  c1:byte(), c2:byte(), s1:byte()"#,
+    );
+    assert_eq!(r[0], "-9223372036854775808");
+    assert_eq!(r[1], "     005");
+    assert_eq!(r[2], "0");
+    assert_eq!(r[3], "18446744073709551615");
+    assert_eq!(r[4], "00ff");
+    assert_eq!(r[5], 44);
+    assert_eq!(r[6], 200);
+    assert_eq!(r[7], 255);
+}
+
+#[test]
+fn string_format_reports_lua_conversion_errors() {
+    let r = returns(
+        r#"local ok1, e1 = pcall(string.format, "%d", 3.5)
+           local ok2, e2 = pcall(string.format, "%d")
+           local ok3, e3 = pcall(string.format, "%05c", 65)
+           local ok4, e4 = pcall(string.format, "%+u", 1)
+           local ok5, e5 = pcall(string.format, "%5s", "a\0b")
+           return ok1, e1, ok2, e2, ok3, e3, ok4, e4, ok5, e5"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(
+        r[1],
+        "bad argument #2 to 'string.format' (number has no integer representation)"
+    );
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "bad argument #2 to 'string.format' (no value)");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "invalid conversion specification: '%05c'");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "invalid conversion specification: '%+u'");
+    assert_eq!(r[8], false);
+    assert_eq!(
+        r[9],
+        "bad argument #2 to 'string.format' (string contains zeros)"
+    );
+}
+
+#[test]
+fn lazy_captures_reopen_on_backtracking() {
+    // Lua's `end_capture` restores a capture to "unfinished" when the rest of
+    // the pattern fails, which is what makes a lazy capture work in front of
+    // any following element. Closing it permanently produced
+    // "invalid pattern capture" instead.
+    let r = returns(
+        r#"local a = string.match("  trim  ", "^%s*(.-)%s*$")
+           local b = string.match("abc", "(.-)$")
+           local c = string.match("aXbXc", "(.-)X")
+           local d, e = string.match("abc", "(.-)b(.-)")
+           local f, g, h = string.match("abc", "(a)(.-)(c)")
+           local i, n = string.gsub("abc", "(.-)b", "[%1]")
+           local missing = string.match("abc", "(.-)z")
+           local literal = string.match("abc", "((.-)$)")
+           return a, b, c, d, e, f, g, h, i, n, missing, literal"#,
+    );
+    assert_eq!(r[0], "trim");
+    assert_eq!(r[1], "abc");
+    assert_eq!(r[2], "a");
+    assert_eq!(r[3], "a");
+    assert_eq!(r[4], "");
+    assert_eq!(r[5], "a");
+    assert_eq!(r[6], "b");
+    assert_eq!(r[7], "c");
+    assert_eq!(r[8], "[a]c");
+    assert_eq!(r[9], 1);
+    assert_eq!(r[10], serde_json::Value::Null);
+    assert_eq!(r[11], serde_json::Value::Null);
+}
+
+#[test]
+fn string_patterns_match_lua_edge_cases() {
+    let r = returns(
+        r#"local text, count = string.gsub("abc", "(", "x")
+           local empty, ecount = string.gsub("abc", "b*", "-")
+           local ok, err = pcall(string.gsub, "abc", "%1", "x")
+           local ok2, err2 = pcall(string.match, "abc", "(()")
+           local matches = {}
+           for m in string.gmatch("abc", "b*") do matches[#matches + 1] = m end
+           local start, finish = string.find("abc", "%f[%z]")
+           local zstart = string.find("a\0b", "%z")
+           return text, count, empty, ecount, ok, err, ok2, err2,
+                  start, finish, zstart, #matches,
+                  matches[1], matches[2], matches[3]"#,
+    );
+    assert_eq!(r[0], "xaxbxcx");
+    assert_eq!(r[1], 4);
+    assert_eq!(r[2], "-a-c-");
+    assert_eq!(r[3], 3);
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "invalid capture index %1");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "unfinished capture");
+    assert_eq!(r[8], 4);
+    assert_eq!(r[9], 3);
+    assert_eq!(r[10], 2);
+    assert_eq!(r[11], 3);
+    assert_eq!(r[12], "");
+    assert_eq!(r[13], "b");
+    assert_eq!(r[14], "");
+}
+
+#[test]
+fn table_unpack_reports_a_catchable_budget_error() {
+    let r = returns(
+        r#"local ok, err = pcall(table.unpack, {1}, 1, math.maxinteger)
+           return ok, err"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "too many results to unpack");
+}
+
+#[test]
+fn tonumber_rejects_rust_names_and_wraps_hex_integers() {
+    let r = returns(
+        r#"return tostring(tonumber("inf")), tostring(tonumber("nan")),
+                 tonumber("0xFFFFFFFFFFFFFFFF"),
+                 tonumber("-9223372036854775808"),
+                 tostring(tonumber("0xp4")),
+                 tonumber(" ff ", 16),
+                 tostring(math.tointeger(2^63))"#,
+    );
+    assert_eq!(r[0], "nil");
+    assert_eq!(r[1], "nil");
+    assert_eq!(r[2], -1);
+    assert_eq!(r[3], i64::MIN);
+    assert_eq!(r[4], "nil");
+    assert_eq!(r[5], 255);
+    assert_eq!(r[6], "nil");
+}
+
+#[test]
+fn numeric_strings_are_accepted_where_lua_accepts_them() {
+    let r = returns(
+        r#"local a, b = string.byte("abc", 2, "3")
+           return a, b, string.sub("abcdef", "2", "4"),
+                  string.rep("ab", "3"), utf8.offset("abc", "2"),
+                  string.char("65")"#,
+    );
+    assert_eq!(r[0], 98);
+    assert_eq!(r[1], 99);
+    assert_eq!(r[2], "bcd");
+    assert_eq!(r[3], "ababab");
+    assert_eq!(r[4], 2);
+    assert_eq!(r[5], "A");
+}
+
+#[test]
+fn a_non_numeric_string_argument_gets_the_type_error() {
+    let r = returns(
+        r#"local ok, err = pcall(string.byte, "abc", "x")
+           return ok, err"#,
+    );
+    assert_eq!(r[0], false);
+    assert!(
+        r[1].as_str().unwrap_or_default().contains("number expected, got string"),
+        "{:?}",
+        r[1]
+    );
+}
+
+#[test]
+fn utf8_char_encodes_lua_54_values_and_codepoint_is_bounds_checked() {
+    let r = returns(
+        r#"local a = utf8.char(0x110000)
+           local b = utf8.char(0xD800)
+           local c = utf8.char(0x7FFFFFFF)
+           local ok1, e1 = pcall(utf8.codepoint, "a", 2)
+           local ok2, e2 = pcall(utf8.codepoint, "a", 1, 2)
+           local ok3, e3 = pcall(utf8.len, "abc", 1, 4)
+           local n, pos = utf8.len("\255")
+           return #a, a:byte(1), a:byte(2), a:byte(3), a:byte(4),
+                  #b, b:byte(1), b:byte(3),
+                  #c, c:byte(1), c:byte(6),
+                  utf8.len("héllo"), ok1, e1, ok2, e2, ok3, e3, n, pos"#,
+    );
+    assert_eq!(r[0], 4);
+    assert_eq!(r[1], 244);
+    assert_eq!(r[2], 144);
+    assert_eq!(r[3], 128);
+    assert_eq!(r[4], 128);
+    assert_eq!(r[5], 3);
+    assert_eq!(r[6], 237);
+    assert_eq!(r[7], 128);
+    assert_eq!(r[8], 6);
+    assert_eq!(r[9], 253);
+    assert_eq!(r[10], 191);
+    assert_eq!(r[11], 5);
+    assert_eq!(r[12], false);
+    assert_eq!(
+        r[13],
+        "bad argument #3 to 'utf8.codepoint' (out of bounds)"
+    );
+    assert_eq!(r[14], false);
+    assert_eq!(
+        r[15],
+        "bad argument #3 to 'utf8.codepoint' (out of bounds)"
+    );
+    assert_eq!(r[16], false);
+    assert_eq!(
+        r[17],
+        "bad argument #3 to 'utf8.len' (final position out of bounds)"
+    );
+    assert_eq!(r[18], serde_json::Value::Null);
+    assert_eq!(r[19], 1);
+}
+
+#[test]
+fn string_pack_errors_match_lua_54() {
+    let r = returns(
+        r#"local ok1, e1 = pcall(string.pack, "q")
+           local ok2, e2 = pcall(string.pack, "c", "x")
+           local ok3, e3 = pcall(string.pack, "i1", 128)
+           local ok4, e4 = pcall(string.pack, "I1", 256)
+           local ok5, e5 = pcall(string.packsize, "s")
+           local ok6, e6 = pcall(string.unpack, "i4", "ab")
+           local ok7, e7 = pcall(string.unpack, "z", "abc")
+           return ok1, e1, ok2, e2, ok3, e3, ok4, e4,
+                  ok5, e5, ok6, e6, ok7, e7"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "invalid format option 'q'");
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "missing size for format option 'c'");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "bad argument #2 to 'string.pack' (integer overflow)");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "bad argument #2 to 'string.pack' (unsigned overflow)");
+    assert_eq!(r[8], false);
+    assert_eq!(
+        r[9],
+        "bad argument #1 to 'string.packsize' (variable-length format)"
+    );
+    assert_eq!(r[10], false);
+    assert_eq!(
+        r[11],
+        "bad argument #2 to 'string.unpack' (data string too short)"
+    );
+    assert_eq!(r[12], false);
+    assert_eq!(
+        r[13],
+        "bad argument #2 to 'string.unpack' (unfinished string for format 'z')"
+    );
+}
+
+#[test]
+fn table_pack_sizes_its_array_like_lua() {
+    let r = returns(r#"local p = table.pack(1, nil, 3) return p.n, #p, p[1], p[2], p[3]"#);
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], 3);
+    assert_eq!(r[2], 1);
+    assert_eq!(r[3], serde_json::Value::Null);
+    assert_eq!(r[4], 3);
+}
+
+#[test]
+fn load_mode_returns_luas_syntax_error_text() {
+    let r = returns(
+        r#"local f, err = load("return 1", "chunk", "b")
+           return f, err"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], "attempt to load a text chunk (mode is 'b')");
+}
+
+#[test]
+fn next_rejects_an_invalid_key_and_select_rejects_a_non_number() {
+    let r = returns(
+        r#"local ok1, e1 = pcall(next, {}, "bad")
+           local ok2, e2 = pcall(select, "x", 1)
+           return ok1, e1, ok2, e2"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "invalid key to 'next'");
+    assert_eq!(r[2], false);
+    assert!(
+        r[3].as_str().unwrap_or_default().contains("number expected, got string"),
+        "{:?}",
+        r[3]
+    );
+}
+
+#[test]
+fn table_constructors_keep_nil_holes_in_the_array_part() {
+    let r = returns(
+        r#"local a = {1, nil, 3}
+           local b = {1, nil}
+           local c = {nil, nil, 3}
+           local d = {nil}
+           local ok, err = pcall(table.concat, a, ",")
+           return #a, #b, #c, #d, ok, err"#,
+    );
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], 1);
+    assert_eq!(r[2], 3);
+    assert_eq!(r[3], 0);
+    assert_eq!(r[4], false);
+    assert_eq!(
+        r[5],
+        "invalid value (nil) at index 2 in table for 'concat'"
+    );
+}
+
+#[test]
+fn table_insert_checks_its_argument_count_and_position() {
+    let r = returns(
+        r#"local t = {1, 2}
+           local ok1, e1 = pcall(table.insert, t, 1, 9, 8)
+           local ok2, e2 = pcall(table.insert, t, 5, 9)
+           local ok3 = pcall(table.insert, t, 2, 7)
+           return ok1, e1, ok2, e2, ok3, #t, t[2], t[3]"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "wrong number of arguments to 'insert'");
+    assert_eq!(r[2], false);
+    assert_eq!(
+        r[3],
+        "bad argument #2 to 'table.insert' (position out of bounds)"
+    );
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], 3);
+    assert_eq!(r[6], 7);
+    assert_eq!(r[7], 2);
+}
+
+#[test]
+fn table_move_and_sort_report_luas_errors() {
+    let r = returns(
+        r#"local t = {1, 2, 3}
+           local ok1, e1 = pcall(table.move, t, 1, 3, math.maxinteger)
+           local ok2, e2 = pcall(table.sort, {3, 2, 1, 5, 4, 8, 7, 6},
+                                   function() return true end)
+           return ok1, e1, ok2, e2"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(
+        r[1],
+        "bad argument #4 to 'table.move' (destination wrap around)"
+    );
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "invalid order function for sorting");
+}
+
+#[test]
+fn gmatch_treats_a_caret_as_a_literal_and_ignores_it_as_an_anchor() {
+    let r = returns(
+        r#"local n = 0
+           for _ in string.gmatch("a^b", "^") do n = n + 1 end
+           return n"#,
+    );
+    assert_eq!(r[0], 1);
+}
+
+#[test]
+fn mixed_integer_float_comparisons_are_exact_above_two_pow_53() {
+    let r = returns(
+        r#"local x = 9007199254740993
+           return x > 9007199254740992.0,
+                  x == 9007199254740992.0,
+                  x < 9007199254740992.0,
+                  9007199254740993 == 9007199254740992,
+                  math.max(x, 9007199254740992.0)"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], 9_007_199_254_740_993i64);
+}
+
+#[test]
+fn float_modulus_matches_lua_for_infinity() {
+    let r = returns(
+        r#"return string.format("%.1f", 5 % (1/0)),
+                  string.format("%.1f", 5 % math.huge),
+                  math.type(math.floor(2^63)),
+                  math.fmod(17, 9),
+                  math.type(math.fmod(17, 9))"#,
+    );
+    assert_eq!(r[0], "5.0");
+    assert_eq!(r[1], "5.0");
+    assert_eq!(r[2], "float");
+    assert_eq!(r[3], 8);
+    assert_eq!(r[4], "integer");
+}
+
+#[test]
+fn a_float_key_of_two_pow_63_does_not_alias_max_integer() {
+    let r = returns(
+        r#"local t = {}
+           t[2^63] = "big"
+           return t[0x7FFFFFFFFFFFFFFF], t[2^63]"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], "big");
+}
+
+#[test]
+fn table_concat_preserves_non_utf8_bytes() {
+    // Lua strings are byte strings. A lossy UTF-8 conversion here would turn
+    // every byte above 0x7F into the three bytes of U+FFFD, so a decoded chunk
+    // built with table.concat would no longer match the interpreter.
+    let r = returns(
+        r#"local parts = { string.char(0x80), string.char(0xFF) }
+           local joined = table.concat(parts, string.char(0x00))
+           return #joined, joined:byte(1), joined:byte(2), joined:byte(3)"#,
+    );
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], 128);
+    assert_eq!(r[2], 0);
+    assert_eq!(r[3], 255);
+}
+
+#[test]
+fn host_dependent_observations_are_marked_simulated() {
+    // A fold that bakes any of these strings or numbers into source would not
+    // be portable: the spellings and the border chosen by '#' are host
+    // properties, not language guarantees.
+    let nan = run("return tostring(0/0)");
+    assert!(nan.simulated.iter().any(|s| s.contains("NaN")), "{:?}", nan.simulated);
+    let hole = run("local t = { 1, 2, 3 } t[2] = nil return #t");
+    assert!(hole.simulated.iter().any(|s| s.contains("holes")), "{:?}", hole.simulated);
+    let err = run("local ok, msg = pcall(function() error('x') end) return ok, msg");
+    assert!(err.simulated.iter().any(|s| s.contains("error")), "{:?}", err.simulated);
+    let load = run("local f, msg = load('return )') return f, msg");
+    assert!(load.simulated.iter().any(|s| s.contains("load")), "{:?}", load.simulated);
+}
+
+#[test]
+fn format_uppercase_hex_float_and_rejects_capital_f() {
+    let r = returns(r#"return string.format("%A", 1.5), string.format("%a", 1.5)"#);
+    assert_eq!(r[0], "0X1.8P+0");
+    assert_eq!(r[1], "0x1.8p+0");
+    // Lua 5.4 does not accept %F even though C printf does.
+    let err = run(r#"return string.format("%F", 1.5)"#);
+    assert!(err.error.is_some(), "%%F was accepted: {:?}", err.returns);
+}
+
+#[test]
+fn string_split_returns_one_table() {
+    let r = returns(
+        r#"local parts = string.split("a,b,c", ",")
+           return type(parts), #parts, parts[1], parts[3], table.concat(parts, "|")"#,
+    );
+    assert_eq!(r[0], "table");
+    assert_eq!(r[1], 3);
+    assert_eq!(r[2], "a");
+    assert_eq!(r[3], "c");
+    assert_eq!(r[4], "a|b|c");
+}
+
+#[test]
+fn string_split_keeps_empty_parts_and_honours_a_cap() {
+    let r = returns(
+        r#"local a = string.split("a,,b", ",")
+           local b = string.split("a,b,c", ",", 2)
+           local c = string.split("abc", "")
+           return #a, a[2], #b, table.concat(b, "/"), #c, c[2]"#,
+    );
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], "");
+    assert_eq!(r[2], 2);
+    assert_eq!(r[3], "a/b,c");
+    assert_eq!(r[4], 3);
+    assert_eq!(r[5], "b");
+}
+
+#[test]
+fn string_split_returns_no_extra_values() {
+    // The old implementation returned the parts as multiple return values,
+    // so a call in a final position expanded into several results.
+    let r = returns(r##"local function count(...) return select("#", ...) end
+                       return count(string.split("a,b", ","))"##);
+    assert_eq!(r[0], 1);
+}
+
+#[test]
+fn stable_strings_refuses_object_renderings() {
+    let mut config = RuntimeConfig::default();
+    config.stable_strings = true;
+    let primitives = execute(
+        r#"return tostring(12), tostring("x"), tostring(true), tostring(nil), string.format("%d:%s", 7, "y")"#,
+        &config,
+    )
+    .expect("parse")
+    .clone();
+    assert_eq!(primitives.status, RunStatus::Completed, "{:?}", primitives.error);
+    assert_eq!(primitives.returned_json()[0], "12");
+    assert_eq!(primitives.returned_json()[4], "7:y");
+
+    // A default rendering embeds an address, so the certificate run aborts
+    // instead of capturing text that differs on every host.
+    for source in [
+        r#"return tostring({})"#,
+        r#"return string.format("%s", {})"#,
+        r#"local s = tostring({}) return #s"#,
+        r#"local f = function() end return tostring(f)"#,
+    ] {
+        let result = execute(source, &config).expect("parse").clone();
+        assert!(
+            result.error.is_some(),
+            "an object rendering was accepted: {source}"
+        );
+    }
+
+    // The default configuration still renders objects for the terminal and UI.
+    let default = execute(r#"return tostring({})"#, &RuntimeConfig::default())
+        .expect("parse")
+        .clone();
+    assert!(default.error.is_none(), "{:?}", default.error);
+}

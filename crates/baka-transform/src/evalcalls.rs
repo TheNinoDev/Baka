@@ -1,0 +1,1967 @@
+//! Evaluation of pure helper closures on literal arguments.
+//!
+//! Obfuscated scripts very often wrap their payload in a decoder such as
+//!
+//! ~~~text
+//! local function d(s, k) ... end
+//! local payload = d("\23...", 66)
+//! ~~~
+//!
+//! The decoder is ordinary Lua. BAKA does not pattern-match the decoder; it
+//! proves the closure is independent of program state (no upvalues, no global
+//! writes, only a whitelist of deterministic library functions), runs it in the
+//! sandbox with the concrete literal arguments, and folds the resulting
+//! primitive value. When any part of that proof fails the call is left alone.
+//!
+//! Table iteration order is deliberately not whitelisted: pairs order is
+//! unspecified across Lua implementations, so a value derived from it cannot be
+//! trusted as a compile-time constant.
+
+use baka_analysis::collect;
+use baka_ir::*;
+use crate::library::LibraryKnowledge;
+use baka_runtime::{LuaKey, Table, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+pub(crate) const ALLOWED_GLOBALS: &[&str] = &[
+    "string", "table", "math", "bit32", "utf8", "buffer", "bit", "select", "type", "tonumber",
+    "ipairs", "rawget", "rawset", "rawequal", "rawlen", "getmetatable", "setmetatable", "assert",
+    "pcall", "unpack",
+];
+
+/// Globals that abort the running program instead of reading host state.
+///
+/// A program that actually reaches one of these produces a sandbox error, and a
+/// failing run is never folded, so their mere presence is not a purity problem.
+/// Excluding them rejected every bytecode interpreter that guards its dispatch
+/// with `else error("bad opcode")`, which is the shape real VMs are written in.
+/// They are deliberately not part of ALLOWED_GLOBALS: `error` is not an
+/// indexable library, so `local e = error` must not become a library alias.
+pub(crate) const ABORT_GLOBALS: &[&str] = &["error"];
+
+/// Globals whose results depend on time, randomness, iteration order or the
+/// execution environment and therefore must not be folded.
+const BANNED_CALLS: &[&str] = &[
+    "math.random", "math.randomseed", "os.time", "os.clock", "os.date", "print", "warn",
+    "tostring", "string.format", "string.dump", "pairs", "next", "collectgarbage", "_VERSION",
+];
+
+const MAX_EVALUATIONS: usize = 512;
+const STEPS_PER_EVALUATION: u64 = 2_000_000;
+const MAX_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// What a call expression refers to: a local variable whose single definition
+/// is a closure, or a closure expression called in place.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CallKey {
+    Var(VarId),
+    Closure(FuncId),
+}
+
+/// A compile-time argument. Primitive literals are passed directly; a table
+/// constructor whose keys and values are all literals is materialised as a
+/// fresh table per evaluation, exactly as the call site would create it.
+#[derive(Clone)]
+enum ArgValue {
+    Lit(Literal),
+    Table(Vec<(Literal, Literal)>),
+}
+
+#[derive(Clone)]
+enum CandidateKind {
+    Closure { fid: FuncId, captures: Vec<Capture> },
+    /// A function created by load/loadstring with a literal source, proven pure.
+    Chunk { source: Vec<u8> },
+}
+
+/// A proven upvalue of an evaluable closure.
+#[derive(Clone)]
+enum Capture {
+    /// A local whose single definition is a literal.
+    Literal(VarId, Literal),
+    /// A local whose single definition is a literal table that the whole
+    /// program only ever reads (index, length). The sandbox gets its own copy
+    /// because the original is provably immutable after construction.
+    Table(VarId, Vec<(Literal, Literal)>),
+    /// A local aliasing a pristine standard library path, such as
+    /// `local S = string` captured by a decoder closure.
+    Library(VarId, Vec<String>),
+}
+
+#[derive(Clone)]
+struct Candidate {
+    kind: CandidateKind,
+    /// Parameter indices that the callee uses as a string method receiver.
+    /// A call is folded only when those arguments are literal strings, so
+    /// `s:gsub(...)` is known to be `string.gsub` and not a table method
+    /// that could retain the callback.
+    string_params: BTreeSet<usize>,
+    /// The closure returns a certified integer reduction accumulator. The
+    /// evaluated result must be an `Int`; any other type means an entry was
+    /// not an exact integer and the fold is refused.
+    int_certificate: bool,
+}
+
+#[derive(Default)]
+pub struct EvalStats {
+    pub evaluated: u64,
+    pub candidates: u64,
+    pub failures: u64,
+}
+
+/// Everything the evaluator needs beyond the expression itself: which calls are
+/// evaluable closures, which library members are pristine, and which locals
+/// hold a provably constant literal table.
+struct Fold<'a> {
+    candidates: &'a BTreeMap<CallKey, Candidate>,
+    libs: &'a LibraryKnowledge,
+    tables: &'a BTreeMap<VarId, Vec<(Literal, Literal)>>,
+}
+
+pub fn run(module: &mut Module) -> EvalStats {
+    let facts = collect(module);
+    let mut stats = EvalStats::default();
+    // A program that mutates a standard library table or its metatable changes
+    // the meaning of every later library call. In that case no library-based
+    // evaluation is valid, because the sandbox starts from pristine libraries.
+    if module_mutates_library(module) {
+        return stats;
+    }
+    let bindings = constant_bindings(module);
+    // Library aliases are stable because module_mutates_library refused every
+    // program that writes a library table or member.
+    let libs = LibraryKnowledge::analyze(module);
+    // A method call resolves to `string.gsub` only when the receiver is a
+    // string and nothing could have replaced the shared string metatable. The
+    // global environment and `debug` can both reach it, so any use of them
+    // rules out method-form callback folding.
+    let metatables_reachable = module.functions.iter().any(|function| {
+        let mut found = false;
+        baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
+            if let Expr::Global(name) = e {
+                if matches!(name.as_str(), "getmetatable" | "debug" | "_G") {
+                    found = true;
+                }
+            }
+        });
+        found
+    });
+    // A literal table is usable as a compile-time value when nothing in the
+    // program writes it. Passing it to a read-only library call is a read.
+    let tables = constant_tables(module, &libs);
+    let libraries = &libs.aliases;
+    let defs = crate::library::collect_definitions(module);
+    let captured = crate::reduction::captured(module);
+    let mut candidates: BTreeMap<CallKey, Candidate> = facts
+        .closure_of_var
+        .iter()
+        .filter_map(|(v, fid)| {
+            let helper = crate::reduction::helper_reduction(module, *fid, &defs, &captured);
+            candidate_captures(
+                module,
+                *fid,
+                &bindings,
+                &tables,
+                &libraries,
+                helper.as_ref().map(|helper| &helper.sanitized),
+            )
+                .and_then(|captures| {
+                    let string_params = callback_safety(
+                        module,
+                        &module.functions[*fid as usize],
+                        &bindings,
+                        &libs,
+                        metatables_reachable,
+                        0,
+                        helper.as_ref().map(|helper| &helper.sanitized),
+                    )?;
+                    Some((
+                        CallKey::Var(*v),
+                        Candidate {
+                            kind: CandidateKind::Closure { fid: *fid, captures },
+                            string_params,
+                            int_certificate: helper.is_some(),
+                        },
+                    ))
+                })
+        })
+        .collect();
+    for (v, source) in load_candidates(module) {
+        candidates.insert(
+            CallKey::Var(v),
+            Candidate {
+                kind: CandidateKind::Chunk { source },
+                string_params: BTreeSet::new(),
+                int_certificate: false,
+            },
+        );
+    }
+    // Immediately invoked function expressions are calls through a closure
+    // expression rather than a variable. The same purity proof applies, and an
+    // IIFE with literal captures is just as safe to evaluate as a named
+    // decoder, so collect every closure that appears directly as a callee.
+    let mut iife = BTreeSet::new();
+    for f in &module.functions {
+        baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
+            match e {
+                Expr::Call { func, args } | Expr::MethodCall { obj: func, args, .. } => {
+                    // A function called in place, and a closure supplied as an
+                    // argument to a pure library call such as string.gsub.
+                    if let Expr::Closure(fid) = func.as_ref() {
+                        iife.insert(*fid);
+                    }
+                    for arg in args {
+                        if let Expr::Closure(fid) = arg {
+                            iife.insert(*fid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    for fid in iife {
+        let helper = crate::reduction::helper_reduction(module, fid, &defs, &captured);
+        if let Some(captures) = candidate_captures(
+            module,
+            fid,
+            &bindings,
+            &tables,
+            &libraries,
+            helper.as_ref().map(|helper| &helper.sanitized),
+        ) {
+            if let Some(string_params) = callback_safety(
+                module,
+                &module.functions[fid as usize],
+                &bindings,
+                &libs,
+                metatables_reachable,
+                0,
+                helper.as_ref().map(|helper| &helper.sanitized),
+            ) {
+                candidates.insert(
+                    CallKey::Closure(fid),
+                    Candidate {
+                        kind: CandidateKind::Closure { fid, captures },
+                        string_params,
+                        int_certificate: helper.is_some(),
+                    },
+                );
+            }
+        }
+    }
+    stats.candidates = candidates.len() as u64;
+    let cfg = baka_codegen::CodegenConfig::default();
+    let mut cache: BTreeMap<String, Option<Vec<Literal>>> = BTreeMap::new();
+    let fold = Fold { candidates: &candidates, libs: &libs, tables: &tables };
+    for f in 0..module.functions.len() {
+        let mut body = module.functions[f].body.clone();
+        eval_block(module, &mut body, &fold, &cfg, &mut cache, &mut stats);
+        module.functions[f].body = body;
+    }
+    stats
+}
+
+fn eval_block(
+    module: &Module,
+    block: &mut Block,
+    fold: &Fold<'_>,
+    cfg: &baka_codegen::CodegenConfig,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) {
+    for st in &mut block.stmts {
+        match &mut st.kind {
+            StmtKind::Local { vars, values } => {
+                eval_values(module, values, fold, cfg, cache, stats, Some(vars.len()));
+            }
+            StmtKind::Assign { targets, values } => {
+                // Target prefixes are evaluated before the value list, as in
+                // Lua; a pure folded value makes the order unobservable.
+                for t in targets.iter_mut() {
+                    if let Place::Index { obj, key } = t {
+                        eval_expr(module, obj, fold, cfg, cache, stats);
+                        eval_expr(module, key, fold, cfg, cache, stats);
+                    }
+                }
+                eval_values(module, values, fold, cfg, cache, stats, Some(targets.len()));
+            }
+            StmtKind::Expr(e) => match e {
+                // An expression statement must stay a call. Folding the outer
+                // call to a primitive would print an invalid statement, so
+                // only its operands are evaluated.
+                Expr::Call { func, args } => {
+                    eval_expr(module, func, fold, cfg, cache, stats);
+                    eval_values(module, args, fold, cfg, cache, stats, None);
+                }
+                Expr::MethodCall { obj, args, .. } => {
+                    eval_expr(module, obj, fold, cfg, cache, stats);
+                    eval_values(module, args, fold, cfg, cache, stats, None);
+                }
+                _ => eval_expr(module, e, fold, cfg, cache, stats),
+            },
+            StmtKind::Do(b) => eval_block(module, b, fold, cfg, cache, stats),
+            StmtKind::If { branches, else_block } => {
+                for (c, b) in branches.iter_mut() {
+                    eval_expr(module, c, fold, cfg, cache, stats);
+                    eval_block(module, b, fold, cfg, cache, stats);
+                }
+                if let Some(b) = else_block {
+                    eval_block(module, b, fold, cfg, cache, stats);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                eval_expr(module, cond, fold, cfg, cache, stats);
+                eval_block(module, body, fold, cfg, cache, stats);
+            }
+            StmtKind::Repeat { body, cond } => {
+                eval_block(module, body, fold, cfg, cache, stats);
+                eval_expr(module, cond, fold, cfg, cache, stats);
+            }
+            StmtKind::NumericFor { start, limit, step, body, .. } => {
+                eval_expr(module, start, fold, cfg, cache, stats);
+                eval_expr(module, limit, fold, cfg, cache, stats);
+                if let Some(s) = step {
+                    eval_expr(module, s, fold, cfg, cache, stats);
+                }
+                eval_block(module, body, fold, cfg, cache, stats);
+            }
+            StmtKind::GenericFor { exprs, body, .. } => {
+                // Lua adjusts the expression list of a for-in to three values;
+                // a trailing call keeps all of its returns.
+                eval_values(module, exprs, fold, cfg, cache, stats, None);
+                eval_block(module, body, fold, cfg, cache, stats);
+            }
+            StmtKind::Return { values } => {
+                eval_values(module, values, fold, cfg, cache, stats, None);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn eval_expr(
+    module: &Module,
+    e: &mut Expr,
+    fold: &Fold<'_>,
+    cfg: &baka_codegen::CodegenConfig,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) {
+    match e {
+        Expr::Call { func, args } => {
+            if let Some(lit) = fold_call(module, func, args, fold, cfg, cache, stats) {
+                *e = Expr::Const(lit);
+            } else if let Some(lit) = fold_library_value(module, func, args, fold, cache) {
+                stats.evaluated += 1;
+                *e = Expr::Const(lit);
+            }
+        }
+        Expr::MethodCall { obj, method, args } => {
+            eval_expr(module, obj, fold, cfg, cache, stats);
+            eval_values(module, args, fold, cfg, cache, stats, None);
+            if let Some(lit) = fold_library_method_value(module, obj, method, args, fold, cache) {
+                stats.evaluated += 1;
+                *e = Expr::Const(lit);
+            }
+        }
+        Expr::Index(a, b) => {
+            eval_expr(module, a, fold, cfg, cache, stats);
+            eval_expr(module, b, fold, cfg, cache, stats);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            eval_expr(module, lhs, fold, cfg, cache, stats);
+            eval_expr(module, rhs, fold, cfg, cache, stats);
+        }
+        Expr::Unary { operand, .. } => eval_expr(module, operand, fold, cfg, cache, stats),
+        Expr::Truncate(inner) => {
+            if let Expr::Call { func, args } = inner.as_mut() {
+                if let Some(lit) = fold_call(module, func, args, fold, cfg, cache, stats) {
+                    *e = Expr::Const(lit);
+                } else if let Some(lit) = fold_library_first(module, func, args, fold, cache) {
+                    stats.evaluated += 1;
+                    *e = Expr::Const(lit);
+                }
+            } else if let Expr::MethodCall { obj, method, args } = inner.as_mut() {
+                eval_expr(module, obj, fold, cfg, cache, stats);
+                eval_values(module, args, fold, cfg, cache, stats, None);
+                if let Some(lit) = fold_library_method_first(module, obj, method, args, fold, cache) {
+                    stats.evaluated += 1;
+                    *e = Expr::Const(lit);
+                }
+            } else {
+                eval_expr(module, inner, fold, cfg, cache, stats);
+            }
+        }
+        Expr::TypeAssert(inner, _) => eval_expr(module, inner, fold, cfg, cache, stats),
+        Expr::Table(entries) => {
+            let Some((last, head)) = entries.split_last_mut() else {
+                return;
+            };
+            for entry in head {
+                eval_table_entry(module, entry, fold, cfg, cache, stats);
+            }
+            let mut expansion = None;
+            match last {
+                TableEntry::Value(v) => {
+                    if let Expr::Call { func, args } = v {
+                        expansion = fold_call_values(module, func, args, fold, cfg, cache, stats);
+                    } else {
+                        eval_expr(module, v, fold, cfg, cache, stats);
+                    }
+                }
+                TableEntry::Named { value, .. } => {
+                    eval_expr(module, value, fold, cfg, cache, stats)
+                }
+                TableEntry::Indexed { key, value } => {
+                    eval_expr(module, key, fold, cfg, cache, stats);
+                    eval_expr(module, value, fold, cfg, cache, stats);
+                }
+            }
+            if let Some(lits) = expansion {
+                // Only the final array field of a table constructor keeps all
+                // returns, so the replacement stays at the end.
+                stats.evaluated += 1;
+                entries.pop();
+                entries.extend(lits.into_iter().map(|l| TableEntry::Value(Expr::Const(l))));
+            }
+        }
+        Expr::IfExpr { cond, then_body, else_body } => {
+            eval_expr(module, cond, fold, cfg, cache, stats);
+            eval_expr(module, then_body, fold, cfg, cache, stats);
+            eval_expr(module, else_body, fold, cfg, cache, stats);
+        }
+        Expr::Interp(parts) => {
+            for p in parts.iter_mut() {
+                if let InterpPartIr::Expr(x) = p {
+                    eval_expr(module, x, fold, cfg, cache, stats);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fold_call_values(
+    module: &Module,
+    func: &mut Expr,
+    args: &mut Vec<Expr>,
+    fold: &Fold<'_>,
+    cfg: &baka_codegen::CodegenConfig,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) -> Option<Vec<Literal>> {
+    eval_expr(module, func, fold, cfg, cache, stats);
+    eval_values(module, args, fold, cfg, cache, stats, None);
+    let candidate = match func {
+        Expr::Var(v) => match fold.candidates.get(&CallKey::Var(*v)) {
+            Some(c) => c,
+            None => return None,
+        },
+        Expr::Closure(fid) => match fold.candidates.get(&CallKey::Closure(*fid)) {
+            Some(c) => c,
+            None => return None,
+        },
+        _ => return None,
+    };
+    let mut literals = Vec::with_capacity(args.len());
+    let mut bytes = 0usize;
+    for a in args.iter() {
+        let value = constant_argument(a)?;
+        bytes += arg_size(&value);
+        literals.push(value);
+    }
+    if bytes > MAX_ARGUMENT_BYTES {
+        return None;
+    }
+    // A method receiver on a parameter was only proven to be a string library
+    // call when that argument is a string. Folding a call with a table in that
+    // position could invoke a user method that outlives the rewrite.
+    if !candidate
+        .string_params
+        .iter()
+        .all(|index| matches!(literals.get(*index), Some(ArgValue::Lit(Literal::Str(_)))))
+    {
+        return None;
+    }
+    let key = cache_key(&candidate.kind, &literals);
+    let result = if let Some(hit) = cache.get(&key) {
+        hit.clone()
+    } else {
+        let v = if cache.len() >= MAX_EVALUATIONS {
+            None
+        } else {
+            match &candidate.kind {
+                CandidateKind::Closure { fid, captures } => {
+                    evaluate(module, *fid, &literals, captures, cfg)
+                }
+                CandidateKind::Chunk { source } => evaluate_chunk(source, &literals),
+            }
+        }
+        .filter(|values| {
+            !candidate.int_certificate
+                || matches!(values.as_slice(), [Literal::Int(_)])
+        });
+        if cache.len() < MAX_EVALUATIONS {
+            cache.insert(key, v.clone());
+        }
+        v
+    };
+    if result.is_none() {
+        stats.failures += 1;
+    }
+    result
+}
+
+/// Fold a call in a context that observes one value. A multi-return helper is
+/// foldable only when the context truncates it.
+fn fold_call(
+    module: &Module,
+    func: &mut Expr,
+    args: &mut Vec<Expr>,
+    fold: &Fold<'_>,
+    cfg: &baka_codegen::CodegenConfig,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) -> Option<Literal> {
+    let values = fold_call_values(module, func, args, fold, cfg, cache, stats)?;
+    // The call is an operand, condition or index key here, so only its first
+    // value is observed. Multi-value contexts go through eval_values, which
+    // expands the returns instead.
+    let first = values.into_iter().next()?;
+    stats.evaluated += 1;
+    Some(first)
+}
+
+/// Evaluate an expression list, allowing a trailing multi-return call to
+/// expand in place. Only the final expression of a list keeps all returns in
+/// Lua, so every earlier call goes through the truncating path.
+fn eval_values(
+    module: &Module,
+    values: &mut Vec<Expr>,
+    fold: &Fold<'_>,
+    cfg: &baka_codegen::CodegenConfig,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+    targets: Option<usize>,
+) {
+    let Some((last, head)) = values.split_last_mut() else {
+        return;
+    };
+    for e in head {
+        eval_expr(module, e, fold, cfg, cache, stats);
+    }
+    let mut expansion = None;
+    let mut is_call = false;
+    match last {
+        Expr::Call { func, args } => {
+            is_call = true;
+            // A decoder call is expanded in a trailing position; a library call
+            // on constant arguments follows the same rule so a multi-return
+            // member such as string.gsub keeps every value it produces.
+            expansion = fold_call_values(module, func, args, fold, cfg, cache, stats)
+                .or_else(|| fold_library_values(module, func, args, fold, cache));
+        }
+        Expr::MethodCall { obj, method, args } => {
+            is_call = true;
+            eval_expr(module, obj, fold, cfg, cache, stats);
+            eval_values(module, args, fold, cfg, cache, stats, None);
+            expansion = fold_library_method(module, obj, method, args, fold, cache);
+        }
+        _ => {}
+    }
+    if let Some(lits) = expansion {
+        stats.evaluated += 1;
+        values.pop();
+        values.extend(lits.into_iter().map(Expr::Const));
+    } else if !is_call {
+        if let Some(last) = values.last_mut() {
+            eval_expr(module, last, fold, cfg, cache, stats);
+        }
+    }
+    // Values beyond the target count are discarded by Lua, and dropping them
+    // keeps the printed declaration free of a stray expression.
+    if let Some(n) = targets {
+        if values.len() > n {
+            values.truncate(n);
+        }
+    }
+}
+
+fn eval_table_entry(
+    module: &Module,
+    entry: &mut TableEntry,
+    fold: &Fold<'_>,
+    cfg: &baka_codegen::CodegenConfig,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) {
+    match entry {
+        TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+            eval_expr(module, value, fold, cfg, cache, stats);
+        }
+        TableEntry::Indexed { key, value } => {
+            eval_expr(module, key, fold, cfg, cache, stats);
+            eval_expr(module, value, fold, cfg, cache, stats);
+        }
+    }
+}
+
+/// A constant argument that may be a literal or a proven literal table.
+fn constant_table_argument(
+    e: &Expr,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+) -> Option<ArgValue> {
+    if let Some(lit) = e.as_literal() {
+        return Some(ArgValue::Lit(lit));
+    }
+    if let Some(pairs) = literal_pairs(e) {
+        return Some(ArgValue::Table(pairs));
+    }
+    if let Expr::Var(v) = e {
+        if let Some(pairs) = tables.get(v) {
+            return Some(ArgValue::Table(pairs.clone()));
+        }
+    }
+    None
+}
+
+/// Fold a pristine read-only library call whose arguments are literals and
+/// proven constant tables. Calls with only primitive arguments are handled by
+/// constant propagation; this path exists for table arguments such as
+/// `("abc"):gsub(".", map)`, and it executes the call in the same sandbox the
+/// verifier uses instead of reimplementing library semantics here.
+fn fold_library_values(
+    module: &Module,
+    func: &Expr,
+    args: &[Expr],
+    fold: &Fold<'_>,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+) -> Option<Vec<Literal>> {
+    if !fold.libs.pristine {
+        return None;
+    }
+    let path = fold.libs.path_of(func)?;
+    fold_library_path(module, &path, args, fold, cache)
+}
+
+fn fold_library_method(
+    module: &Module,
+    obj: &Expr,
+    method: &[u8],
+    args: &[Expr],
+    fold: &Fold<'_>,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+) -> Option<Vec<Literal>> {
+    if !fold.libs.pristine {
+        return None;
+    }
+    // A method call on a literal string is the string library; any other
+    // receiver has user-defined semantics.
+    let Expr::Const(Literal::Str(_)) = obj else {
+        return None;
+    };
+    let name = std::str::from_utf8(method).ok()?;
+    let path = vec!["string".to_string(), name.to_string()];
+    let mut all: Vec<Expr> = Vec::with_capacity(args.len() + 1);
+    all.push(obj.clone());
+    all.extend(args.iter().cloned());
+    fold_library_path(module, &path, &all, fold, cache)
+}
+
+fn fold_library_path(
+    module: &Module,
+    path: &[String],
+    args: &[Expr],
+    fold: &Fold<'_>,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+) -> Option<Vec<Literal>> {
+    if !LibraryKnowledge::call_is_foldable(path) {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(args.len());
+    let mut values = Vec::with_capacity(args.len());
+    let mut callbacks = Vec::new();
+    let mut bytes = 0usize;
+    for (index, a) in args.iter().enumerate() {
+        if let Some((fid, captures)) = callback_argument(a, fold) {
+            bytes += captures.iter().map(capture_size).sum::<usize>();
+            if bytes > MAX_ARGUMENT_BYTES {
+                return None;
+            }
+            let mut specs = Vec::with_capacity(captures.len());
+            for capture in captures {
+                specs.push(match capture {
+                    Capture::Literal(v, lit) => {
+                        baka_runtime::CallbackCapture::Literal(*v, lit.clone())
+                    }
+                    Capture::Table(v, pairs) => {
+                        baka_runtime::CallbackCapture::Table(*v, pairs.clone())
+                    }
+                    Capture::Library(v, path) => {
+                        baka_runtime::CallbackCapture::Library(*v, path.clone())
+                    }
+                });
+            }
+            callbacks.push(baka_runtime::CallbackArg {
+                index,
+                fid,
+                captures: specs,
+            });
+            values.push(Value::Nil);
+            continue;
+        }
+        let arg = constant_table_argument(a, fold.tables)?;
+        bytes += arg_size(&arg);
+        if bytes > MAX_ARGUMENT_BYTES {
+            return None;
+        }
+        values.push(arg_value(&arg)?);
+        parsed.push(arg);
+    }
+    if callbacks.is_empty() {
+        let key = library_cache_key(path, &parsed);
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+        let result = (|| {
+            let returns = baka_runtime::call_library_function(path, values, fold.libs.luau)?;
+            literal_returns(&returns)
+        })();
+        if cache.len() < MAX_EVALUATIONS {
+            cache.insert(key, result.clone());
+        }
+        result
+    } else {
+        let returns = baka_runtime::call_library_function_with_callbacks(
+            module, path, values, &callbacks,
+        )?;
+        literal_returns(&returns)
+    }
+}
+
+fn literal_returns(returns: &[Value]) -> Option<Vec<Literal>> {
+    if returns.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(returns.len());
+    for v in returns {
+        out.push(primitive_literal(v)?);
+    }
+    Some(out)
+}
+
+/// A closure accepted as a callback by a pure library function. It must have
+/// passed the same purity proof as a decoder: literal or pristine-library
+/// captures, no global writes and only deterministic library calls.
+fn callback_argument<'a>(e: &'a Expr, fold: &'a Fold<'_>) -> Option<(FuncId, &'a [Capture])> {
+    let candidate = match e {
+        Expr::Closure(fid) => fold.candidates.get(&CallKey::Closure(*fid)),
+        Expr::Var(v) => fold.candidates.get(&CallKey::Var(*v)),
+        _ => None,
+    }?;
+    match &candidate.kind {
+        CandidateKind::Closure { fid, captures } => Some((*fid, captures.as_slice())),
+        CandidateKind::Chunk { .. } => None,
+    }
+}
+
+fn capture_size(capture: &Capture) -> usize {
+    match capture {
+        Capture::Literal(_, lit) => literal_size(lit),
+        Capture::Table(_, pairs) => {
+            32 + pairs
+                .iter()
+                .map(|(k, v)| literal_size(k) + literal_size(v) + 16)
+                .sum::<usize>()
+        }
+        Capture::Library(_, path) => path.iter().map(|p| p.len() + 1).sum(),
+    }
+}
+
+/// Cache key for a library fold. Every component is length-prefixed through
+/// `key_bits`, so distinct argument lists cannot collide.
+fn library_cache_key(path: &[String], args: &[ArgValue]) -> String {
+    let mut key = String::from("lib");
+    for part in path {
+        key.push('/');
+        key.push_str(part);
+    }
+    for arg in args {
+        key.push('|');
+        match arg {
+            ArgValue::Lit(l) => key.push_str(&l.key_bits()),
+            ArgValue::Table(pairs) => {
+                key.push('t');
+                for (k, v) in pairs {
+                    key.push('<');
+                    key.push_str(&k.key_bits());
+                    key.push('=');
+                    key.push_str(&v.key_bits());
+                }
+            }
+        }
+    }
+    key
+}
+
+/// A call observed in a single-value context: parenthesised, an operator
+/// operand, a condition or a non-final argument. Exactly one value must come
+/// out, otherwise the call is left untouched.
+fn fold_library_value(module: &Module, func: &Expr, args: &[Expr], fold: &Fold<'_>, cache: &mut BTreeMap<String, Option<Vec<Literal>>>) -> Option<Literal> {
+    let mut lits = fold_library_values(module, func, args, fold, cache)?;
+    if lits.is_empty() {
+        return None;
+    }
+    Some(lits.remove(0))
+}
+
+fn fold_library_method_value(
+    module: &Module,
+    obj: &Expr,
+    method: &[u8],
+    args: &[Expr],
+    fold: &Fold<'_>,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+) -> Option<Literal> {
+    let mut lits = fold_library_method(module, obj, method, args, fold, cache)?;
+    if lits.is_empty() {
+        return None;
+    }
+    Some(lits.remove(0))
+}
+
+/// A truncated call keeps only its first return, exactly like Lua's
+/// parenthesised call, so a multi-return member is foldable here.
+fn fold_library_first(module: &Module, func: &Expr, args: &[Expr], fold: &Fold<'_>, cache: &mut BTreeMap<String, Option<Vec<Literal>>>) -> Option<Literal> {
+    let mut lits = fold_library_values(module, func, args, fold, cache)?;
+    if lits.is_empty() {
+        return None;
+    }
+    Some(lits.remove(0))
+}
+
+fn fold_library_method_first(
+    module: &Module,
+    obj: &Expr,
+    method: &[u8],
+    args: &[Expr],
+    fold: &Fold<'_>,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+) -> Option<Literal> {
+    let mut lits = fold_library_method(module, obj, method, args, fold, cache)?;
+    if lits.is_empty() {
+        return None;
+    }
+    Some(lits.remove(0))
+}
+
+fn cache_key(kind: &CandidateKind, args: &[ArgValue]) -> String {
+    let mut key = match kind {
+        CandidateKind::Closure { fid, .. } => format!("f{fid}"),
+        CandidateKind::Chunk { source } => {
+            // Length-prefix the source so it cannot collide with argument text.
+            let text = String::from_utf8_lossy(source);
+            format!("l{}:{}", text.len(), text)
+        }
+    };
+    for a in args {
+        key.push('|');
+        match a {
+            ArgValue::Lit(l) => key.push_str(&l.key_bits()),
+            ArgValue::Table(pairs) => {
+                key.push_str("t{");
+                for (k, v) in pairs {
+                    key.push_str(&k.key_bits());
+                    key.push(':');
+                    key.push_str(&v.key_bits());
+                    key.push(',');
+                }
+                key.push('}');
+            }
+        }
+    }
+    key
+}
+
+fn arg_size(a: &ArgValue) -> usize {
+    match a {
+        ArgValue::Lit(l) => literal_size(l),
+        ArgValue::Table(pairs) => 32 + pairs.iter().map(|(k, v)| literal_size(k) + literal_size(v) + 16).sum::<usize>(),
+    }
+}
+
+fn literal_size(l: &Literal) -> usize {
+    match l {
+        Literal::Str(s) => s.len(),
+        _ => 8,
+    }
+}
+
+/// Turn an expression into a compile-time argument. Only primitives and fully
+/// literal table constructors qualify; anything with an observable evaluation
+/// or identity is refused.
+fn constant_argument(e: &Expr) -> Option<ArgValue> {
+    if let Some(l) = e.as_literal() {
+        return Some(ArgValue::Lit(l));
+    }
+    Some(ArgValue::Table(literal_pairs(e)?))
+}
+
+/// Flatten a fully literal table constructor into key/value pairs, applying
+/// Lua's implicit array-part numbering. Anything with an observable evaluation
+/// or identity is refused.
+fn literal_pairs(e: &Expr) -> Option<Vec<(Literal, Literal)>> {
+    let entries = match e {
+        Expr::Table(entries) => entries,
+        _ => return None,
+    };
+    let mut pairs = Vec::with_capacity(entries.len());
+    let mut index = 0i64;
+    for entry in entries {
+        match entry {
+            TableEntry::Value(v) => {
+                index += 1;
+                pairs.push((Literal::Int(index), v.as_literal()?));
+            }
+            TableEntry::Named { name, value } => {
+                pairs.push((Literal::Str(name.clone()), value.as_literal()?));
+            }
+            TableEntry::Indexed { key, value } => {
+                let key = key.as_literal()?;
+                if matches!(key, Literal::Nil) {
+                    return None;
+                }
+                pairs.push((key, value.as_literal()?));
+            }
+        }
+    }
+    Some(pairs)
+}
+
+/// Build the runtime value for a fully literal table.
+fn table_value(pairs: &[(Literal, Literal)]) -> Option<Value> {
+    let mut table = Table::new();
+    for (k, v) in pairs {
+        let key = LuaKey::from_value(&literal_value(k))?;
+        table.set(key, literal_value(v));
+    }
+    Some(Value::Table(Rc::new(RefCell::new(table))))
+}
+
+/// Build the runtime value for a compile-time argument.
+fn arg_value(a: &ArgValue) -> Option<Value> {
+    match a {
+        ArgValue::Lit(l) => Some(literal_value(l)),
+        ArgValue::Table(pairs) => table_value(pairs),
+    }
+}
+
+fn evaluate(
+    module: &Module,
+    fid: FuncId,
+    args: &[ArgValue],
+    captures: &[Capture],
+    _cfg: &baka_codegen::CodegenConfig,
+) -> Option<Vec<Literal>> {
+    let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
+    let mut captured: Vec<(VarId, Value)> = Vec::new();
+    let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
+    for capture in captures {
+        match capture {
+            Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
+            Capture::Table(v, pairs) => captured.push((*v, table_value(pairs)?)),
+            Capture::Library(v, path) => libraries.push((*v, path.clone())),
+        }
+    }
+    let config = baka_runtime::RuntimeConfig {
+        max_steps: STEPS_PER_EVALUATION,
+        trace: baka_runtime::TraceLevel::Off,
+        capture_output: false,
+        roblox: false,
+        ..Default::default()
+    };
+    let result = baka_runtime::call_module_function_with_captures(
+        module,
+        fid,
+        values,
+        &captured,
+        &libraries,
+        &config,
+    );
+    all_literals(&result)
+}
+
+/// Evaluate a proven-pure loaded chunk with literal call arguments.
+///
+/// The chunk runs as a main chunk with the arguments as varargs, which is what
+/// calling the function returned by load does. Only a single primitive return
+/// is folded: a multi-value chunk could be observed through the call position.
+fn evaluate_chunk(source: &[u8], args: &[ArgValue]) -> Option<Vec<Literal>> {
+    let text = std::str::from_utf8(source).ok()?;
+    let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
+    let result = baka_runtime::call_chunk_with_args(text, values, &runtime_config())?;
+    all_literals(&result)
+}
+
+fn runtime_config() -> baka_runtime::RuntimeConfig {
+    baka_runtime::RuntimeConfig {
+        max_steps: STEPS_PER_EVALUATION,
+        trace: baka_runtime::TraceLevel::Off,
+        capture_output: false,
+        roblox: false,
+        ..Default::default()
+    }
+}
+
+/// All primitive return values of a completed call. Any non-primitive return
+/// makes the whole result unfoldable: a later value could be observed by a
+/// multi-value context.
+fn all_literals(result: &baka_runtime::ExecResult) -> Option<Vec<Literal>> {
+    if result.status != baka_runtime::RunStatus::Completed || result.returns.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(result.returns.len());
+    for value in &result.returns {
+        out.push(primitive_literal(value)?);
+    }
+    Some(out)
+}
+
+fn primitive_literal(value: &baka_runtime::Value) -> Option<Literal> {
+    match value {
+        Value::Nil => Some(Literal::Nil),
+        Value::Bool(b) => Some(Literal::Bool(*b)),
+        Value::Int(i) => Some(Literal::Int(*i)),
+        // A NaN result has no literal spelling (see const_eval::num).
+        Value::Num(n) if n.is_nan() => None,
+        Value::Num(n) => Some(Literal::Num(*n)),
+        Value::Str(s) => {
+            // A stringified table or function carries an identity-dependent
+            // address; it is not a stable constant.
+            let text = String::from_utf8_lossy(s);
+            if text.contains(": 0x") {
+                return None;
+            }
+            Some(Literal::Str(s.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+fn literal_value(l: &Literal) -> Value {
+    match l {
+        Literal::Nil => Value::Nil,
+        Literal::Bool(b) => Value::Bool(*b),
+        Literal::Int(i) => Value::Int(*i),
+        Literal::Num(n) => Value::Num(*n),
+        Literal::Str(bytes) => Value::Str(std::rc::Rc::from(bytes.as_slice())),
+    }
+}
+
+/// Prove that a closure with captures may be evaluated out of context.
+///
+/// Captures are only accepted when they name a local with exactly one write and
+/// that write is a literal. Because the binding is never written again, the
+/// captured value is the same at every point after the declaration. Anything
+/// else (parameters, tables, closures, loop variables) is refused.
+///
+/// Closures created inside the candidate body are checked separately by
+/// [`callback_safety`]: they are only allowed when a library function calls
+/// them during the same call and never retains them.
+fn candidate_captures(
+    module: &Module,
+    fid: FuncId,
+    bindings: &BTreeMap<VarId, Literal>,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    libraries: &BTreeMap<VarId, Vec<String>>,
+    sanitized: Option<&Block>,
+) -> Option<Vec<Capture>> {
+    let func = match module.functions.get(fid as usize) {
+        Some(f) => f,
+        None => return None,
+    };
+    if func.vararg {
+        return None;
+    }
+    // For a certified helper the iterator expression is cleared on this copy,
+    // so `pairs` itself stays banned everywhere else in the body. The executed
+    // module keeps the real loop and the returned Int is the certificate.
+    let body = sanitized.unwrap_or(&func.body);
+    // An upvalue that no longer occurs in the body has no effect on the call.
+    // This happens after the table pass folds every read through a captured
+    // literal table: the capture entry survives in the MIR, the use does not.
+    let used = referenced_vars(func);
+    let mut captures = Vec::with_capacity(func.upvalues.len());
+    for v in &func.upvalues {
+        if !used.contains(v) {
+            continue;
+        }
+        if let Some(lit) = bindings.get(v) {
+            captures.push(Capture::Literal(*v, lit.clone()));
+        } else if let Some(pairs) = tables.get(v) {
+            captures.push(Capture::Table(*v, pairs.clone()));
+        } else if let Some(path) = libraries.get(v) {
+            captures.push(Capture::Library(*v, path.clone()));
+        } else {
+            return None;
+        }
+    }
+    let mut ok = true;
+    let mut scan = |e: &Expr| {
+        if let Expr::Global(g) = e {
+            if !ALLOWED_GLOBALS.contains(&g.as_str()) && !ABORT_GLOBALS.contains(&g.as_str()) {
+                ok = false;
+            }
+        }
+    };
+    baka_analysis::walk::each_block_expr(body, &mut scan);
+    if !ok {
+        return None;
+    }
+    let mut aliases = library_aliases(&[func]);
+    aliases.extend(captures.iter().filter_map(|c| match c {
+        Capture::Library(v, _) => Some(*v),
+        Capture::Literal(_, _) | Capture::Table(_, _) => None,
+    }));
+    if has_unsafe_write(body, &aliases) {
+        return None;
+    }
+    if has_banned_call(body, libraries) || has_global_argument(body) {
+        return None;
+    }
+    Some(captures)
+}
+
+/// Standard-library functions that invoke a function argument during the call
+/// and never retain it.
+const SYNCHRONOUS_CALLBACKS: &[&str] = &["string.gsub", "pcall", "xpcall", "table.sort"];
+
+/// Prove that every closure in a candidate body is used only as a synchronous
+/// callback, and that each callback body is deterministic and free of writes
+/// that outlive the call.
+///
+/// A closure created by a folded call must not escape: it could capture a value
+/// or a table and be invoked later, after the rewrite removed its creation.
+/// Immediate invocation and an argument to one of SYNCHRONOUS_CALLBACKS are the
+/// only positions where the callee observes the closure and drops it before
+/// returning. The returned set names parameters of this function that are used
+/// as a string method receiver, so the fold site can require them to be literal
+/// strings.
+fn callback_safety(
+    module: &Module,
+    func: &Function,
+    bindings: &BTreeMap<VarId, Literal>,
+    libs: &LibraryKnowledge,
+    metatables_reachable: bool,
+    depth: u32,
+    sanitized: Option<&Block>,
+) -> Option<BTreeSet<usize>> {
+    if depth > 8 {
+        return None;
+    }
+    // A certified reduction helper clears its sanctioned iterator expression
+    // on this copy, so `pairs` is not counted as a banned call for that loop.
+    let body = sanitized.unwrap_or(&func.body);
+    let mut seen = BTreeSet::new();
+    let mut allowed = BTreeSet::new();
+    let mut string_params = BTreeSet::new();
+    let mut ok = true;
+    baka_analysis::walk::each_block_expr(body, &mut |e| match e {
+        Expr::Closure(fid) => {
+            seen.insert(*fid);
+        }
+        Expr::Call { func: callee, args } => {
+            let synchronous = callback_callee(libs, callee);
+            if let Expr::Closure(fid) = callee.as_ref() {
+                allowed.insert(*fid);
+            }
+            for arg in args {
+                if let Expr::Closure(fid) = arg {
+                    if synchronous {
+                        allowed.insert(*fid);
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        Expr::MethodCall { obj, method, args } => {
+            let method = String::from_utf8_lossy(method);
+            for arg in args {
+                let Expr::Closure(fid) = arg else {
+                    continue;
+                };
+                // A method is only known to be the string library member when
+                // the receiver is provably a string and the shared string
+                // metatable cannot have been reached by the module.
+                if metatables_reachable || method != "gsub" {
+                    ok = false;
+                    continue;
+                }
+                match receiver_proof(obj, func, bindings) {
+                    Some(None) => {
+                        allowed.insert(*fid);
+                    }
+                    Some(Some(index)) => {
+                        string_params.insert(index);
+                        allowed.insert(*fid);
+                    }
+                    None => ok = false,
+                }
+            }
+        }
+        _ => {}
+    });
+    if !ok || !seen.is_subset(&allowed) {
+        return None;
+    }
+    let mut globals_ok = true;
+    baka_analysis::walk::each_block_expr(body, &mut |e| {
+        if let Expr::Global(g) = e {
+            if !ALLOWED_GLOBALS.contains(&g.as_str()) && !ABORT_GLOBALS.contains(&g.as_str()) {
+                globals_ok = false;
+            }
+        }
+    });
+    if !globals_ok
+        || has_banned_call(body, &libs.aliases)
+        || has_unsafe_write(body, &BTreeSet::new())
+    {
+        return None;
+    }
+    for fid in allowed {
+        let nested = module.functions.get(fid as usize)?;
+        callback_safety(
+            module,
+            nested,
+            bindings,
+            libs,
+            metatables_reachable,
+            depth + 1,
+            None,
+        )?;
+    }
+    Some(string_params)
+}
+
+fn callback_callee(libs: &LibraryKnowledge, callee: &Expr) -> bool {
+    let path = crate::library::path_with(&libs.aliases, callee)
+        .or_else(|| call_name(callee).map(|name| vec![name]));
+    path.map(|path| SYNCHRONOUS_CALLBACKS.contains(&path.join(".").as_str()))
+        .unwrap_or(false)
+}
+
+/// Whether a method receiver is provably a string.
+///
+/// Some(None) proves the value is a string from a literal or a string library
+/// result. Some(Some(index)) proves it only if the caller supplies a string at
+/// that parameter position, which Candidate::string_params enforces at the fold
+/// site. None means the receiver type is unknown.
+fn receiver_proof(
+    receiver: &Expr,
+    func: &Function,
+    bindings: &BTreeMap<VarId, Literal>,
+) -> Option<Option<usize>> {
+    if is_provably_string(receiver, bindings) {
+        return Some(None);
+    }
+    if let Expr::Var(v) = receiver {
+        if let Some(index) = func.params.iter().position(|p| p == v) {
+            return Some(Some(index));
+        }
+    }
+    None
+}
+
+fn is_provably_string(e: &Expr, bindings: &BTreeMap<VarId, Literal>) -> bool {
+    match e {
+        Expr::Const(Literal::Str(_)) | Expr::Interp(_) => true,
+        Expr::Var(v) => matches!(bindings.get(v), Some(Literal::Str(_))),
+        Expr::Binary { op: baka_parser::BinOp::Concat, lhs, rhs } => {
+            is_provably_string(lhs, bindings) && is_provably_string(rhs, bindings)
+        }
+        Expr::Call { func, .. } => string_library_member(func),
+        Expr::MethodCall { obj, method, .. } => {
+            let method = String::from_utf8_lossy(method);
+            is_provably_string(obj, bindings)
+                && matches!(&*method, "sub" | "rep" | "gsub" | "lower" | "upper" | "reverse")
+        }
+        Expr::TypeAssert(inner, _) | Expr::Truncate(inner) => is_provably_string(inner, bindings),
+        _ => false,
+    }
+}
+
+fn string_library_member(func: &Expr) -> bool {
+    match func {
+        Expr::Index(obj, key) => {
+            matches!(obj.as_ref(), Expr::Global(name) if name == "string")
+                && matches!(
+                    key.as_ref(),
+                    Expr::Const(Literal::Str(name))
+                        if matches!(name.as_slice(), b"sub" | b"rep" | b"gsub" | b"char" | b"lower" | b"upper" | b"reverse")
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Every variable that occurs as a read or a write inside a function body.
+/// Upvalues absent from this set are dead and need no binding.
+fn referenced_vars(func: &Function) -> BTreeSet<VarId> {
+    let mut used = BTreeSet::new();
+    baka_analysis::walk::each_block_expr(&func.body, &mut |e| {
+        if let Expr::Var(v) = e {
+            used.insert(*v);
+        }
+    });
+    baka_analysis::walk::each_block(&func.body, &mut |b| {
+        for st in &b.stmts {
+            if let StmtKind::Assign { targets, .. } = &st.kind {
+                for t in targets {
+                    if let Place::Var(v) = t {
+                        used.insert(*v);
+                    }
+                }
+            }
+        }
+    });
+    used
+}
+
+/// Locals with exactly one literal definition. Shared with the table pass in
+/// spirit: a binding that is written once to a literal is constant everywhere
+/// it is in scope.
+fn constant_bindings(module: &Module) -> BTreeMap<VarId, Literal> {
+    let defs = crate::library::collect_definitions(module);
+    let mut out = BTreeMap::new();
+    for (v, writes) in defs {
+        if writes.len() != 1 {
+            continue;
+        }
+        if let Some(Some(Expr::Const(lit))) = writes.first() {
+            out.insert(v, lit.clone());
+        }
+    }
+    out
+}
+
+/// Locals with exactly one literal-table definition that the whole program
+/// only reads. Such a table has the same contents at every call site after its
+/// declaration, so a decoder closure may receive a private copy in the sandbox.
+fn constant_tables(
+    module: &Module,
+    libs: &LibraryKnowledge,
+) -> BTreeMap<VarId, Vec<(Literal, Literal)>> {
+    let defs = crate::library::collect_definitions(module);
+    let mut tables = BTreeMap::new();
+    for (v, writes) in defs {
+        if writes.len() != 1 {
+            continue;
+        }
+        let Some(Some(expr)) = writes.first() else {
+            continue;
+        };
+        if let Some(pairs) = literal_pairs(expr) {
+            tables.insert(v, pairs);
+        }
+    }
+    if tables.is_empty() {
+        return tables;
+    }
+    // Everything that is not a plain read is an escape: a store through the
+    // table, an alias, an unknown call argument, a method receiver, a capture
+    // used in any other way. A bare table passed to a proven read-only library
+    // member (string.gsub's replacement map, table.concat's source) stays a
+    // read because that member cannot write it. Only a bare index chain and a
+    // length read keep the table provably unchanged.
+    let mut escaped = BTreeSet::new();
+    for f in &module.functions {
+        scan_table_escapes_block(&f.body, &tables, libs, &mut escaped);
+    }
+    for v in escaped {
+        tables.remove(&v);
+    }
+    tables
+}
+
+fn scan_table_escapes_block(
+    block: &Block,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    for st in &block.stmts {
+        scan_table_stmt(st, tables, libs, escaped);
+    }
+}
+
+fn scan_table_stmt(
+    st: &Statement,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    match &st.kind {
+        StmtKind::Local { values, .. } => {
+            for value in values {
+                scan_table_use(value, tables, libs, escaped);
+            }
+        }
+        StmtKind::Assign { targets, values } => {
+            for target in targets {
+                match target {
+                    Place::Index { obj, key } => {
+                        if let Some(v) = index_root_var(obj) {
+                            if tables.contains_key(&v) {
+                                escaped.insert(v);
+                            }
+                        }
+                        scan_table_read_root(obj, tables, libs, escaped);
+                        scan_table_use(key, tables, libs, escaped);
+                    }
+                    Place::Var(_) | Place::Global(_) => {}
+                }
+            }
+            for value in values {
+                scan_table_use(value, tables, libs, escaped);
+            }
+        }
+        StmtKind::Expr(e) => scan_table_use(e, tables, libs, escaped),
+        StmtKind::Do(b) => scan_table_escapes_block(b, tables, libs, escaped),
+        StmtKind::If { branches, else_block } => {
+            for (cond, body) in branches {
+                scan_table_use(cond, tables, libs, escaped);
+                scan_table_escapes_block(body, tables, libs, escaped);
+            }
+            if let Some(body) = else_block {
+                scan_table_escapes_block(body, tables, libs, escaped);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            scan_table_use(cond, tables, libs, escaped);
+            scan_table_escapes_block(body, tables, libs, escaped);
+        }
+        StmtKind::Repeat { body, cond } => {
+            scan_table_escapes_block(body, tables, libs, escaped);
+            scan_table_use(cond, tables, libs, escaped);
+        }
+        StmtKind::NumericFor { start, limit, step, body, .. } => {
+            scan_table_use(start, tables, libs, escaped);
+            scan_table_use(limit, tables, libs, escaped);
+            if let Some(step) = step {
+                scan_table_use(step, tables, libs, escaped);
+            }
+            scan_table_escapes_block(body, tables, libs, escaped);
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            for e in exprs {
+                scan_table_use(e, tables, libs, escaped);
+            }
+            scan_table_escapes_block(body, tables, libs, escaped);
+        }
+        StmtKind::Return { values } => {
+            for value in values {
+                scan_table_use(value, tables, libs, escaped);
+            }
+        }
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto(_)
+        | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => {}
+    }
+}
+
+/// The variable at the root of an index chain (`t.a.b` roots at `t`).
+fn index_root_var(e: &Expr) -> Option<VarId> {
+    match e {
+        Expr::Var(v) => Some(*v),
+        Expr::Index(obj, _) => index_root_var(obj),
+        _ => None,
+    }
+}
+
+fn scan_table_use(
+    e: &Expr,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    match e {
+        Expr::Var(v) => {
+            if tables.contains_key(v) {
+                // A bare occurrence is a value use unless a parent context
+                // consumed it as an index root or length operand.
+                escaped.insert(*v);
+            }
+        }
+        Expr::Index(obj, key) => {
+            scan_table_read_root(obj, tables, libs, escaped);
+            scan_table_use(key, tables, libs, escaped);
+        }
+        Expr::Unary { op: baka_parser::UnOp::Len, operand } => {
+            scan_table_read_root(operand, tables, libs, escaped);
+        }
+        Expr::Unary { operand, .. } => scan_table_use(operand, tables, libs, escaped),
+        Expr::Call { func, args } => {
+            scan_table_use(func, tables, libs, escaped);
+            let reads_only = libs.pristine
+                && libs
+                    .path_of(func)
+                    .map(|p| LibraryKnowledge::call_reads_only(&p))
+                    .unwrap_or(false);
+            for a in args {
+                if reads_only {
+                    scan_table_argument(a, tables, libs, escaped);
+                } else {
+                    scan_table_use(a, tables, libs, escaped);
+                }
+            }
+        }
+        Expr::MethodCall { obj, method, args } => {
+            scan_table_use(obj, tables, libs, escaped);
+            // `("abc"):gsub(".", map)` is a string library call whose table
+            // argument is only read. A method on any other receiver may mutate
+            // its argument, so it remains an escape.
+            let reads_only = libs.pristine
+                && matches!(obj.as_ref(), Expr::Const(Literal::Str(_)))
+                && std::str::from_utf8(method)
+                    .map(|name| {
+                        matches!(
+                            name,
+                            "gsub"
+                                | "find"
+                                | "match"
+                                | "len"
+                                | "sub"
+                                | "byte"
+                                | "rep"
+                                | "upper"
+                                | "lower"
+                                | "reverse"
+                                | "format"
+                                | "char"
+                        )
+                    })
+                    .unwrap_or(false);
+            for a in args {
+                if reads_only {
+                    scan_table_argument(a, tables, libs, escaped);
+                } else {
+                    scan_table_use(a, tables, libs, escaped);
+                }
+            }
+        }
+        Expr::Table(entries) => {
+            for entry in entries {
+                match entry {
+                    TableEntry::Value(v) => scan_table_use(v, tables, libs, escaped),
+                    TableEntry::Named { value, .. } => scan_table_use(value, tables, libs, escaped),
+                    TableEntry::Indexed { key, value } => {
+                        scan_table_use(key, tables, libs, escaped);
+                        scan_table_use(value, tables, libs, escaped);
+                    }
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            scan_table_use(lhs, tables, libs, escaped);
+            scan_table_use(rhs, tables, libs, escaped);
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            scan_table_use(inner, tables, libs, escaped)
+        }
+        Expr::IfExpr { cond, then_body, else_body } => {
+            scan_table_use(cond, tables, libs, escaped);
+            scan_table_use(then_body, tables, libs, escaped);
+            scan_table_use(else_body, tables, libs, escaped);
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPartIr::Expr(inner) = part {
+                    scan_table_use(inner, tables, libs, escaped);
+                }
+            }
+        }
+        Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => {}
+    }
+}
+
+/// A bare table variable in a read-only call argument position is a read; any
+/// other expression keeps the ordinary escape rules.
+fn scan_table_argument(
+    e: &Expr,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    match e {
+        Expr::Var(v) if tables.contains_key(v) => {}
+        _ => scan_table_use(e, tables, libs, escaped),
+    }
+}
+
+/// A table read root: `t` or a nested index chain rooted at `t`. Any other
+/// expression is an ordinary value use.
+fn scan_table_read_root(
+    e: &Expr,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    match e {
+        Expr::Var(v) if tables.contains_key(v) => {}
+        Expr::Index(obj, key) => {
+            scan_table_read_root(obj, tables, libs, escaped);
+            scan_table_use(key, tables, libs, escaped);
+        }
+        other => scan_table_use(other, tables, libs, escaped),
+    }
+}
+
+/// Locals that hold a whitelisted library table, either directly or through a
+/// copy. Two propagation rounds catch aliasing chains.
+fn library_aliases(functions: &[&Function]) -> BTreeSet<VarId> {
+    let mut aliases: BTreeSet<VarId> = BTreeSet::new();
+    for _ in 0..2 {
+        for func in functions {
+            collect_aliases_block(&func.body, &mut aliases);
+        }
+    }
+    aliases
+}
+
+fn collect_aliases_block(block: &Block, aliases: &mut BTreeSet<VarId>) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Local { vars, values } => {
+                for (i, v) in vars.iter().enumerate() {
+                    if let Some(val) = values.get(i) {
+                        if is_library_value(val, aliases) {
+                            aliases.insert(*v);
+                        }
+                    }
+                }
+            }
+            StmtKind::Assign { targets, values } => {
+                for (i, t) in targets.iter().enumerate() {
+                    if let Place::Var(v) = t {
+                        if let Some(val) = values.get(i) {
+                            if is_library_value(val, aliases) {
+                                aliases.insert(*v);
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::Do(b) => collect_aliases_block(b, aliases),
+            StmtKind::If { branches, else_block } => {
+                for (_, b) in branches {
+                    collect_aliases_block(b, aliases);
+                }
+                if let Some(b) = else_block {
+                    collect_aliases_block(b, aliases);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                collect_aliases_block(body, aliases)
+            }
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                collect_aliases_block(body, aliases)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_library_value(e: &Expr, aliases: &BTreeSet<VarId>) -> bool {
+    match e {
+        Expr::Global(g) => ALLOWED_GLOBALS.contains(&g.as_str()),
+        Expr::Var(v) => aliases.contains(v),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => is_library_value(inner, aliases),
+        _ => false,
+    }
+}
+
+fn has_unsafe_write(block: &Block, aliases: &BTreeSet<VarId>) -> bool {
+    let mut unsafe_write = false;
+    baka_analysis::walk::each_block(block, &mut |b| {
+        for st in &b.stmts {
+            if let StmtKind::Assign { targets, .. } = &st.kind {
+                for t in targets {
+                    match t {
+                        Place::Global(_) => unsafe_write = true,
+                        Place::Index { obj, .. } => {
+                            if library_root(obj, aliases).is_some() {
+                                unsafe_write = true;
+                            }
+                        }
+                        Place::Var(_) => {}
+                    }
+                }
+            }
+        }
+    });
+    unsafe_write
+}
+
+/// The root library of an indexable expression, taking aliases and _G field
+/// access into account.
+fn library_root(e: &Expr, aliases: &BTreeSet<VarId>) -> Option<String> {
+    match e {
+        Expr::Global(g) if ALLOWED_GLOBALS.contains(&g.as_str()) => Some(g.clone()),
+        Expr::Global(g) if g == "_G" => Some("_G".into()),
+        Expr::Var(v) if aliases.contains(v) => Some("alias".into()),
+        Expr::Index(obj, key) => {
+            if let Some(root) = library_root(obj, aliases) {
+                if root == "_G" {
+                    if let Expr::Const(Literal::Str(s)) = key.as_ref() {
+                        let name = String::from_utf8_lossy(s).into_owned();
+                        if ALLOWED_GLOBALS.contains(&name.as_str()) {
+                            return Some(name);
+                        }
+                    }
+                }
+                return Some(root);
+            }
+            None
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => library_root(inner, aliases),
+        _ => None,
+    }
+}
+
+pub(crate) fn module_mutates_library(module: &Module) -> bool {
+    // Only a write that can reach a standard library table or the global
+    // environment invalidates compile-time library evaluation. An ordinary
+    // user global (`result = 1`) is unrelated and must not disable it.
+    if !crate::library::LibraryKnowledge::analyze(module).pristine {
+        return true;
+    }
+    let functions: Vec<&Function> = module.functions.iter().collect();
+    let aliases = library_aliases(&functions);
+    for func in &module.functions {
+        let mut mutating_call = false;
+        baka_analysis::walk::each_block_expr(&func.body, &mut |e| {
+            if let Expr::Call { func: callee, args } = e {
+                if let Some(name) = call_name(callee) {
+                    let lower = name.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "setmetatable" | "rawset" | "table.insert" | "table.remove" | "table.sort"
+                    ) {
+                        if let Some(first) = args.first() {
+                            if library_root(first, &aliases).is_some() {
+                                mutating_call = true;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if mutating_call {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn has_banned_call(
+    block: &Block,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+) -> bool {
+    has_banned_call_with(block, aliases, false, false)
+}
+
+/// The allow_print flag is used by whole-program replay, where a direct print
+/// call is a captured observation rather than a reason to refuse the program.
+/// The allow_stable_strings flag is used by passes that execute the program
+/// with `RuntimeConfig::stable_strings`, which turns a completed run into a
+/// proof that every string conversion saw a primitive value.
+pub(crate) fn has_banned_call_with(
+    block: &Block,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+    allow_print: bool,
+    allow_stable_strings: bool,
+) -> bool {
+    let mut banned = false;
+    baka_analysis::walk::each_block_expr(block, &mut |e| {
+        if let Expr::Call { func, .. } = e {
+            let path = crate::library::path_with(aliases, func);
+            // A dynamic member of math, os or string could select a
+            // nondeterministic or environment-dependent function, so it cannot
+            // be proven pure even when the literal name is not visible.
+            if let (Expr::Index(obj, _), Some(base)) = (func.as_ref(), path.as_ref()) {
+                let _ = obj;
+                if base.len() == 1 && matches!(base[0].as_str(), "math" | "os" | "string") {
+                    banned = true;
+                }
+            }
+            let name = match path {
+                Some(path) => path.join("."),
+                None => match call_name(func) {
+                    Some(name) => name,
+                    None => return,
+                },
+            };
+            let lower = name.to_ascii_lowercase();
+            if allow_stable_strings && matches!(lower.as_str(), "tostring" | "string.format") {
+                // Strings are still deterministic: the execution certificate
+                // refuses every object rendering. `%q` refuses non-primitives
+                // and `%p` is unsupported, so format is covered as well.
+                return;
+            }
+            if !(allow_print && lower == "print")
+                && BANNED_CALLS.iter().any(|b| *b == lower)
+            {
+                banned = true;
+            }
+            if lower.starts_with("math.random") || lower.starts_with("os.") {
+                banned = true;
+            }
+        }
+    });
+    banned
+}
+
+fn call_name(func: &Expr) -> Option<String> {
+    match func {
+        Expr::Global(g) => Some(g.clone()),
+        Expr::Index(obj, key) => {
+            let base = match obj.as_ref() {
+                Expr::Global(g) => g.clone(),
+                _ => return None,
+            };
+            let k = match key.as_ref() {
+                Expr::Const(Literal::Str(s)) => String::from_utf8_lossy(s).into_owned(),
+                _ => return None,
+            };
+            Some(format!("{base}.{k}"))
+        }
+        _ => None,
+    }
+}
+
+fn has_global_argument(block: &Block) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_block_expr(block, &mut |e| {
+        if let Expr::Call { args, .. } = e {
+            if args.iter().any(|a| matches!(a, Expr::Global(_))) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+/// Locals bound once to load/loadstring of a literal source that is itself
+/// proven pure. The source is parsed and lowered now, so a malformed chunk or
+/// one that reads unknown globals never becomes a candidate.
+fn load_candidates(module: &Module) -> BTreeMap<VarId, Vec<u8>> {
+    let defs = crate::library::collect_definitions(module);
+    let mut out = BTreeMap::new();
+    for (v, writes) in defs {
+        if writes.len() != 1 {
+            continue;
+        }
+        let call = match writes.first() {
+            Some(Some(e)) => e,
+            _ => continue,
+        };
+        let (mut func, mut args) = match call {
+            Expr::Call { func, args } => (func.as_ref(), args.as_slice()),
+            _ => continue,
+        };
+        // `assert(load(literal))` is the common form. The load of a literal,
+        // parseable source is never nil, so assert returns the chunk itself;
+        // unwrapping is only valid for the pristine one-argument global with
+        // a literal source that the checks below prove pure.
+        if matches!(func, Expr::Global(name) if name == "assert") {
+            if args.len() != 1 {
+                continue;
+            }
+            let Expr::Call { func: inner, args: inner_args } = &args[0] else {
+                continue;
+            };
+            func = inner.as_ref();
+            args = inner_args.as_slice();
+        }
+        let is_load = match func {
+            Expr::Global(g) => g == "load" || g == "loadstring",
+            _ => false,
+        };
+        if !is_load || args.is_empty() || args.len() > 2 {
+            continue;
+        }
+        let source = match args[0].as_literal() {
+            Some(Literal::Str(s)) => s,
+            _ => continue,
+        };
+        // A second argument is only a chunk name. Modes and environments are
+        // refused because they change how the chunk runs.
+        if args.len() == 2 && !matches!(args[1].as_literal(), Some(Literal::Str(_))) {
+            continue;
+        }
+        let text = match std::str::from_utf8(&source) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let chunk = match baka_parser::parse(text) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let loaded = match baka_ir::lower_chunk(&chunk) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !pure_loaded_module(&loaded) {
+            continue;
+        }
+        out.insert(v, source);
+    }
+    out
+}
+
+/// Whether a literal load source is proven pure and can therefore be treated
+/// as a read-only expression when its resulting function is unused.
+pub(crate) fn pure_load_source(source: &[u8]) -> bool {
+    let text = match std::str::from_utf8(source) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    let chunk = match baka_parser::parse(text) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let loaded = match baka_ir::lower_chunk(&chunk) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    pure_loaded_module(&loaded)
+}
+
+/// A loaded chunk may only use the same deterministic library surface as a
+/// decode closure, may not write any global or library, and may not observe
+/// the program environment. Otherwise its result at compile time would not be
+/// the result at run time.
+fn pure_loaded_module(module: &Module) -> bool {
+    let libs = crate::library::LibraryKnowledge::analyze(module);
+    let aliases: BTreeSet<VarId> = libs.aliases.keys().copied().collect();
+    for f in &module.functions {
+        let mut bad_global = false;
+        baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
+            if let Expr::Global(g) = e {
+                if !ALLOWED_GLOBALS.contains(&g.as_str()) && !ABORT_GLOBALS.contains(&g.as_str()) {
+                    bad_global = true;
+                }
+            }
+        });
+        if bad_global || has_unsafe_write(&f.body, &aliases) || has_banned_call(&f.body, &libs.aliases) {
+            return false;
+        }
+    }
+    !module_mutates_library(module)
+}

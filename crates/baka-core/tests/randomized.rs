@@ -1,0 +1,1566 @@
+//! Randomized obfuscation experiments.
+//!
+//! Every case is generated from a seed and is semantics-preserving by
+//! construction, so the engine has to recover the same observable result. The
+//! generator combines the transformations that matter in practice: constant
+//! splitting, junk code, a string decoder closure and a literal dispatcher.
+//!
+//! The test fails loudly with the seed, the source and the diagnostics, which
+//! makes every discovered weakness reproducible without storing fixtures.
+
+use baka_core::{EngineOptions, Status};
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n.max(1)
+    }
+
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.below((hi - lo + 1) as u64) as i64)
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below((i + 1) as u64) as usize;
+            items.swap(i, j);
+        }
+    }
+}
+
+fn word(rng: &mut Rng) -> String {
+    let len = 3 + rng.below(6) as usize;
+    (0..len)
+        .map(|_| (b'a' + rng.below(26) as u8) as char)
+        .collect()
+}
+
+fn encode(text: &str, shift: u8) -> String {
+    text.chars()
+        .map(|c| char::from_u32(c as u32 + shift as u32).expect("ascii"))
+        .collect()
+}
+
+/// Rewrite an integer as a random equivalent arithmetic expression.
+fn obf_int(rng: &mut Rng, value: i64) -> String {
+    let a = rng.range(-40, 40);
+    let b = rng.range(-40, 40);
+    let c = a + b - value;
+    match rng.below(3) {
+        0 => format!("(({a} + {b}) - {c})"),
+        1 => format!("(({a} - {c}) + {b})"),
+        _ => format!("(({b} + {a}) - {c})"),
+    }
+}
+
+struct Program {
+    source: String,
+    expected: String,
+}
+
+fn build(rng: &mut Rng, shape: usize) -> Program {
+    let shift = 1 + rng.below(4) as u8;
+    let mut states: Vec<usize> = (1..=3 + rng.below(4) as usize).collect();
+    rng.shuffle(&mut states);
+    // The dispatcher always starts at state 1.
+    let entry = states.iter().position(|s| *s == 1).expect("state 1 exists");
+    states.swap(0, entry);
+
+    let mut source = String::new();
+    source.push_str(&format!(
+        "local function dec(s)\n  local out = {{}}\n  for i = 1, #s do\n    out[i] = string.char(string.byte(s, i) - {shift})\n  end\n  return table.concat(out)\nend\n\n"
+    ));
+    // Shapes 3 and 4 keep the dispatcher state in a fresh literal table; shape
+    // 4 tests it directly in the conditions, shape 3 through a snapshot local.
+    let table_state = shape == 3 || shape == 4;
+    let direct_cell = shape == 4;
+    if table_state {
+        source.push_str("local state = { 1 }\n");
+    } else {
+        source.push_str("local state = 1\n");
+    }
+    source.push_str("local acc = 0\nlocal text = \"\"\n");
+    source.push_str("if false then acc = acc + 999 end\nlocal unused = 321\n\n");
+    if shape == 2 {
+        source.push_str("do\n");
+    }
+    source.push_str("while true do\n");
+    if table_state && !direct_cell {
+        source.push_str("  local s = state[1]\n");
+    }
+    let state_read = if direct_cell {
+        "state[1]"
+    } else if table_state {
+        "s"
+    } else {
+        "state"
+    };
+    let state_write = if table_state { "state[1]" } else { "state" };
+
+    let mut expected_acc = 0i64;
+    let mut expected_text = String::new();
+    for (index, state) in states.iter().enumerate() {
+        let keyword = if index == 0 { "if" } else { "elseif" };
+        let add = rng.range(1, 50);
+        expected_acc += add;
+        source.push_str(&format!(
+            "  {keyword} {state_read} == {state} then\n    acc = acc + {}\n",
+            obf_int(rng, add)
+        ));
+        if rng.below(2) == 0 {
+            let w = word(rng);
+            source.push_str(&format!(
+                "    text = text .. dec(\"{}\")\n",
+                encode(&w, shift)
+            ));
+            expected_text.push_str(&w);
+        }
+        let last = index + 1 == states.len();
+        if last && shape == 1 {
+            // Termination through a break branch instead of the default.
+            source.push_str("    break\n");
+        } else {
+            let next = states.get(index + 1).copied().unwrap_or(0);
+            source.push_str(&format!("    {state_write} = {next}\n"));
+        }
+    }
+    if shape == 2 {
+        source.push_str("  else\n    break\n  end\nend\nend\n");
+    } else {
+        source.push_str("  else\n    break\n  end\nend\n");
+    }
+    source.push_str("return tostring(acc) .. \"|\" .. text\n");
+
+    Program {
+        source,
+        expected: format!("{expected_acc}|{expected_text}"),
+    }
+}
+
+/// A payload-shaped program: library aliases, a literal byte table, a decoder
+/// with a constant key, and a load/loadstring wrapper around the result.
+fn build_combined(rng: &mut Rng, variant: usize) -> Program {
+    let text = word(rng);
+    let key = 1 + rng.below(90) as i64;
+    let suffix = ["!", "?", "#", "."][rng.below(4) as usize];
+    let encoded: Vec<i64> = text.bytes().map(|b| (b as i64) ^ key).collect();
+
+    let mut source = String::new();
+    source.push_str("local S = string\nlocal T = table\nlocal chars = {\n");
+    for (index, value) in encoded.iter().enumerate() {
+        source.push_str(&format!("  [{}] = {},\n", index + 1, value));
+    }
+    source.push_str("}\n");
+    if variant == 1 {
+        let offset = rng.range(1, 40);
+        source.push_str(&format!("local key = {} - {}\n", key + offset, offset));
+    } else {
+        source.push_str(&format!("local key = {key}\n"));
+    }
+    source.push_str(
+        "local function dec()\n  local out = {}\n  for i = 1, #chars do\n    out[i] = S.char(bit32.bxor(chars[i], key))\n  end\n  return T.concat(out)\nend\n",
+    );
+    let loader = if variant == 2 { "loadstring" } else { "load" };
+    source.push_str(&format!(
+        "local f = {loader}(\"return ... .. '{suffix}'\")\nreturn f(dec())\n"
+    ));
+
+    Program {
+        source,
+        expected: format!("{text}{suffix}"),
+    }
+}
+
+/// A buffer-backed payload: a captured Luau library alias decodes bytes that
+/// live in a buffer created inside the decoder. The three variants exercise
+/// `fromstring`, `create` + `writeu8`, and `readbits`.
+fn build_buffer_payload(rng: &mut Rng, variant: usize) -> Program {
+    let text = word(rng);
+    let key = 1 + rng.below(90) as u8;
+    let encoded: Vec<u8> = text.bytes().map(|b| b ^ key).collect();
+    let escaped: String = encoded.iter().map(|b| format!("\\{:03}", b)).collect();
+
+    let mut source = String::new();
+    source.push_str("local B = buffer\nlocal S = string\nlocal T = table\n");
+    source.push_str(&format!("local key = {key}\n"));
+    source.push_str("local function dec()\n");
+    match variant {
+        0 | 2 => source.push_str(&format!("  local raw = B.fromstring(\"{escaped}\")\n")),
+        _ => {
+            source.push_str(&format!("  local raw = B.create({})\n", encoded.len()));
+            for (index, byte) in encoded.iter().enumerate() {
+                source.push_str(&format!("  B.writeu8(raw, {index}, {byte})\n"));
+            }
+        }
+    }
+    source.push_str("  local out = {}\n");
+    source.push_str("  for i = 0, B.len(raw) - 1 do\n");
+    let read = if variant == 2 {
+        "B.readbits(raw, i * 8, 8)"
+    } else {
+        "B.readu8(raw, i)"
+    };
+    source.push_str(&format!(
+        "    out[i + 1] = S.char(bit32.bxor({read}, key))\n"
+    ));
+    source.push_str("  end\n  return T.concat(out)\nend\nreturn dec()\n");
+
+    Program {
+        source,
+        expected: text,
+    }
+}
+
+/// Dispatchers whose state is a string, a boolean, or a table cell tested by
+/// the loop condition itself. These shapes appear in real flattened scripts
+/// and exercise the generalized state machine recovery.
+fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
+    let shift = 1 + rng.below(4) as u8;
+    let count = 2 + rng.below(4) as usize;
+    let mut source = String::new();
+    source.push_str(&format!(
+        "local function dec(s)\n  local out = {{}}\n  for i = 1, #s do\n    out[i] = string.char(string.byte(s, i) - {shift})\n  end\n  return table.concat(out)\nend\n\n"
+    ));
+    let mut expected_acc = 0i64;
+    let mut expected_text = String::new();
+
+    let mut payload = |source: &mut String, rng: &mut Rng, indent: &str| {
+        let add = rng.range(1, 50);
+        expected_acc += add;
+        source.push_str(&format!("{indent}acc = acc + {}\n", obf_int(rng, add)));
+        if rng.below(2) == 0 {
+            let w = word(rng);
+            source.push_str(&format!(
+                "{indent}text = text .. dec(\"{}\")\n",
+                encode(&w, shift)
+            ));
+            expected_text.push_str(&w);
+        }
+    };
+
+    match variant {
+        0 => {
+            // String states routed through a literal transition map with the
+            // update kept after the branch chain.
+            source.push_str("local next_state = {");
+            for i in 0..count {
+                let from = format!("s{}", i + 1);
+                let to = if i + 1 == count {
+                    "done".to_string()
+                } else {
+                    format!("s{}", i + 2)
+                };
+                source.push_str(&format!(" {from} = \"{to}\","));
+            }
+            source.push_str(" }\nlocal state = \"s1\"\nlocal acc = 0\nlocal text = \"\"\n");
+            source.push_str("while state ~= \"done\" do\n");
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == \"s{}\" then\n", i + 1));
+                payload(&mut source, rng, "    ");
+            }
+            source.push_str("  end\n  state = next_state[state]\nend\n");
+        }
+        1 => {
+            // A boolean state with a single dispatch branch and a default stop.
+            source.push_str("local state = true\nlocal acc = 0\nlocal text = \"\"\n");
+            source.push_str("while state ~= false do\n  if state == true then\n");
+            payload(&mut source, rng, "    ");
+            source.push_str("    state = false\n  else\n    break\n  end\nend\n");
+        }
+        _ => {
+            // A fresh literal table holds the state; the loop condition reads
+            // the cell directly (or the repeat condition does).
+            let mut states: Vec<usize> = (1..=count).collect();
+            rng.shuffle(&mut states);
+            let entry = states.iter().position(|s| *s == 1).expect("state 1");
+            states.swap(0, entry);
+            let direct = variant == 2;
+            source.push_str("local state = { 1 }\nlocal acc = 0\nlocal text = \"\"\n");
+            if direct {
+                source.push_str("while state[1] ~= 0 do\n");
+            } else {
+                source.push_str("repeat\n");
+            }
+            for (index, state) in states.iter().enumerate() {
+                let keyword = if index == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state[1] == {state} then\n"));
+                payload(&mut source, rng, "    ");
+                let next = states.get(index + 1).copied().unwrap_or(0);
+                source.push_str(&format!("    state[1] = {next}\n"));
+            }
+            if direct {
+                source.push_str("end\nend\n");
+            } else {
+                source.push_str("end\nuntil state[1] == 0\n");
+            }
+        }
+    }
+
+    source.push_str("return tostring(acc) .. \"|\" .. text\n");
+    Program {
+        source,
+        expected: format!("{expected_acc}|{expected_text}"),
+    }
+}
+
+/// Structural obfuscation shapes: goto loops, guard dispatchers, nested
+/// guards, handler tables, dead tables and library calls with literal tables.
+/// These exercise the recovery passes directly, so whole-program evaluation is
+/// disabled by the caller and the output has to be structurally folded.
+fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
+    let mut source = String::new();
+    let expected;
+    match variant {
+        0 => {
+            // A backward goto with a conditional edge at the end of the body.
+            let limit = 2 + rng.below(4) as i64;
+            let step = rng.range(1, 40);
+            source.push_str("local x = 0\nlocal acc = 0\n::again::\nx = x + 1\n");
+            source.push_str(&format!("acc = acc + {}\n", obf_int(rng, step)));
+            source.push_str(&format!("if x < {limit} then goto again end\n"));
+            source.push_str("return tostring(acc)\n");
+            expected = (step * limit).to_string();
+        }
+        1 => {
+            // A while-true dispatcher whose exit test trails the branch chain.
+            let count = 2 + rng.below(4) as usize;
+            let suffix = word(rng);
+            source.push_str("local state = 1\nlocal out = \"\"\nwhile true do\n");
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == {} then\n", i + 1));
+                if i == 0 {
+                    source.push_str(&format!("    out = out .. \"{suffix}\"\n"));
+                } else {
+                    source.push_str(&format!("    out = out .. \"{}\"\n", i));
+                }
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!("    state = {next}\n"));
+            }
+            source.push_str("  end\n  if state == 0 then break end\nend\nreturn out\n");
+            let mut text = String::from(&suffix);
+            for i in 1..count {
+                text.push_str(&i.to_string());
+            }
+            expected = text;
+        }
+        2 => {
+            // Every branch is wrapped in a redundant state guard.
+            let count = 2 + rng.below(3) as usize;
+            let mut text = String::new();
+            source.push_str("local state = 1\nlocal out = \"\"\nwhile state ~= 0 do\n");
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == {} then\n", i + 1));
+                source.push_str(&format!("    do\n      if state == {} then\n", i + 1));
+                let piece = word(rng);
+                text.push_str(&piece);
+                source.push_str(&format!("        out = out .. \"{piece}\"\n"));
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!("        state = {next}\n      end\n    end\n"));
+            }
+            source.push_str("  end\nend\nreturn out\n");
+            expected = text;
+        }
+        3 => {
+            // A dispatch table of closures, each advancing the shared state.
+            let count = 2 + rng.below(4) as usize;
+            let mut acc = 0i64;
+            source.push_str("local acc = 0\nlocal state = 1\nlocal handlers = {\n");
+            for i in 0..count {
+                let add = rng.range(1, 50);
+                acc += add;
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!(
+                    "  [{}] = function() acc = acc + {} state = {next} end,\n",
+                    i + 1,
+                    obf_int(rng, add)
+                ));
+            }
+            source.push_str("}\nwhile state ~= 0 do handlers[state]() end\nreturn tostring(acc)\n");
+            expected = acc.to_string();
+        }
+        4 => {
+            // A literal table that is filled but never read must disappear.
+            let value = rng.range(-90, 90);
+            let acc = rng.range(1, 90);
+            source.push_str("local junk = {}\n");
+            source.push_str(&format!("junk[1] = {}\n", obf_int(rng, value)));
+            source.push_str(&format!("junk.key = {value}\n"));
+            source.push_str("local acc = 0\n");
+            source.push_str(&format!("acc = acc + {}\n", obf_int(rng, acc)));
+            source.push_str("return tostring(acc)\n");
+            expected = acc.to_string();
+        }
+        5 => {
+            // A gsub map held in a literal table is a pure read-only call.
+            let alphabet = ["a", "b", "c", "d"];
+            let mut map = String::new();
+            let mut text = String::new();
+            let mut encoded = String::new();
+            for c in alphabet {
+                if rng.below(2) == 0 {
+                    continue;
+                }
+                let to = (b'A' + rng.below(26) as u8) as char;
+                map.push_str(&format!(" {c} = \"{to}\","));
+                encoded.push_str(c);
+                text.push(to);
+            }
+            // Keep at least one mapping so the call is not a no-op.
+            if map.is_empty() {
+                map.push_str(" a = \"Z\",");
+                encoded.push('a');
+                text.push('Z');
+            }
+            let n = encoded.len();
+            source.push_str(&format!("local map = {{{map} }}\n"));
+            source.push_str(&format!("local out, count = (\"{encoded}\"):gsub(\".\", map)\n"));
+            source.push_str("return out .. \"|\" .. count\n");
+            expected = format!("{text}|{n}");
+        }
+        6 => {
+            // table.concat over a literal array is a pure read-only call.
+            let parts = [word(rng), word(rng), word(rng)];
+            source.push_str("local parts = {\n");
+            for part in &parts {
+                source.push_str(&format!("  \"{part}\",\n"));
+            }
+            source.push_str("}\nlocal out = table.concat(parts, \"-\")\nreturn out\n");
+            expected = parts.join("-");
+        }
+        7 => {
+            // A tiny literal bytecode interpreter: a while loop over an op
+            // table with a literal counter. Bounded while unrolling exposes
+            // each iteration, then the table and branch chain fold away.
+            let count = 3 + rng.below(3) as usize;
+            let mut ops: Vec<usize> = (1..=4).collect();
+            rng.shuffle(&mut ops);
+            ops.truncate(count);
+            let add = rng.range(1, 30);
+            let mul = rng.range(2, 4);
+            let sub = rng.range(1, 10);
+            let mut acc = 0i64;
+            source.push_str("local ops = {");
+            for op in &ops {
+                source.push_str(&format!(" {op},"));
+            }
+            source.push_str(" }\nlocal pc = 1\nlocal acc = 0\n");
+            source.push_str(&format!("while pc <= {count} do\n  local op = ops[pc]\n"));
+            for op in 1..=4 {
+                let keyword = if op == 1 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} op == {op} then\n"));
+                let effect = match op {
+                    1 => "acc = acc + ".to_string() + &add.to_string(),
+                    2 => "acc = acc * ".to_string() + &mul.to_string(),
+                    3 => "acc = acc - ".to_string() + &sub.to_string(),
+                    _ => "acc = acc + 2".to_string(),
+                };
+                source.push_str(&format!("    {effect}\n"));
+            }
+            source.push_str("  end\n  pc = pc + 1\nend\nreturn tostring(acc)\n");
+            for op in &ops {
+                match op {
+                    1 => acc += add,
+                    2 => acc *= mul,
+                    3 => acc -= sub,
+                    _ => acc += 2,
+                }
+            }
+            expected = acc.to_string();
+        }
+        8 => {
+            // A pure function callback passed to string.gsub. The callback
+            // closes over one literal shift and must be evaluated in the
+            // sandbox by the library itself.
+            let text = word(rng);
+            let shift = 1 + rng.below(4) as u8;
+            let encoded = encode(&text, shift);
+            source.push_str(&format!("local shift = {shift}\n"));
+            source.push_str(
+                "local function dec(c)\n  return string.char(string.byte(c) - shift)\nend\n",
+            );
+            source.push_str(&format!(
+                "local out, count = (\"{encoded}\"):gsub(\".\", dec)\n"
+            ));
+            source.push_str("return out .. \"|\" .. count\n");
+            expected = format!("{}|{}", text, text.len());
+        }
+        10 => {
+            // A repeat/until loop whose post-body condition tests a proven
+            // literal counter. The body must run once even when the condition
+            // would already be true before it.
+            let count = 2 + rng.below(9) as usize;
+            let step = rng.range(1, 5) as i64;
+            let base = rng.range(0, 20) as i64;
+            let bound = base + count as i64 * step;
+            let mut acc = 0i64;
+            for k in 0..count {
+                acc += base + (k as i64 + 1) * step;
+            }
+            source.push_str(&format!("local i = {base}\nlocal acc = 0\nrepeat\n"));
+            source.push_str(&format!("  i = i + {step}\n  acc = acc + i\n"));
+            source.push_str(&format!("until i >= {bound}\nreturn tostring(acc)\n"));
+            expected = acc.to_string();
+        }
+        12 => {
+            // An ordered ipairs walk over a frozen literal array. The loop is
+            // expanded and each element concatenated into one literal.
+            let count = 3 + rng.below(6) as usize;
+            let parts: Vec<String> = (0..count).map(|_| word(rng)).collect();
+            let expected_text = parts.concat();
+            source.push_str("local parts = {");
+            for part in &parts {
+                source.push_str(&format!(" \"{part}\","));
+            }
+            source.push_str(" }\nlocal out = \"\"\nfor _, part in ipairs(parts) do\n");
+            source.push_str("  out = out .. part\nend\nreturn out\n");
+            expected = expected_text;
+        }
+        11 => {
+            // A payload builder longer than the plain 16-iteration budget.
+            // Its only call is a pure library member, so the extended budget
+            // applies and every byte folds into an index write.
+            let count = 20 + rng.below(11) as usize;
+            let bytes: Vec<u8> = (0..count).map(|_| rng.range(65, 90) as u8).collect();
+            let expected_text: String = bytes.iter().map(|b| *b as char).collect();
+            source.push_str("local data = {");
+            for b in &bytes {
+                source.push_str(&format!(" {b},"));
+            }
+            source.push_str(" }\nlocal out = {}\nfor i = 1, #data do\n");
+            source.push_str("  out[i] = string.char(data[i])\nend\n");
+            source.push_str("return table.concat(out)\n");
+            expected = expected_text;
+        }
+        _ => {
+            // A literal bytecode interpreter longer than the 16-iteration
+            // budget: its body is pure local computation, so the extended
+            // budget applies and every iteration folds.
+            let count = 20 + rng.below(9) as usize;
+            let mut ops: Vec<usize> = (0..count).map(|i| i % 4 + 1).collect();
+            rng.shuffle(&mut ops);
+            let add = rng.range(1, 30);
+            let mul = rng.range(2, 4);
+            let sub = rng.range(1, 10);
+            let mut acc = 0i64;
+            source.push_str("local ops = {");
+            for op in &ops {
+                source.push_str(&format!(" {op},"));
+            }
+            source.push_str(" }\nlocal pc = 1\nlocal acc = 0\n");
+            source.push_str("while pc <= #ops do\n  local op = ops[pc]\n  pc = pc + 1\n");
+            for op in 1..=4 {
+                let keyword = if op == 1 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} op == {op} then\n"));
+                let effect = match op {
+                    1 => "acc = acc + ".to_string() + &add.to_string(),
+                    2 => "acc = acc * ".to_string() + &mul.to_string(),
+                    3 => "acc = acc - ".to_string() + &sub.to_string(),
+                    _ => "acc = acc + 2".to_string(),
+                };
+                source.push_str(&format!("    {effect}\n"));
+            }
+            source.push_str("  end\nend\nreturn tostring(acc)\n");
+            for op in &ops {
+                match op {
+                    1 => acc += add,
+                    2 => acc *= mul,
+                    3 => acc -= sub,
+                    _ => acc += 2,
+                }
+            }
+            expected = acc.to_string();
+        }
+    }
+    Program { source, expected }
+}
+
+/// A loop written as a label plus a trailing conditional back edge. Only the
+/// unroll pass can turn it into straight-line code, so each shape pins the
+/// goto-specific counter proof: a mid-body effect, a table-field cell, two
+/// sequential loops, an inclusive bound, a body-declared local, a negative
+/// step and a suffix after the back edge.
+fn build_goto_family(rng: &mut Rng, variant: usize) -> Program {
+    let start = rng.range(0, 3);
+    let step = 1 + rng.below(3) as i64;
+    let iterations = 2 + rng.below(4) as i64;
+    let bound = start + step * iterations;
+    let mut source = String::new();
+    let expected;
+    match variant {
+        0 => {
+            source.push_str(&format!(
+                "local x = {start}\nlocal acc = 0\n::top::\nx = x + {step}\nacc = acc + x\nif x < {bound} then\n  goto top\nend\nreturn acc\n"
+            ));
+            let mut x = start;
+            let mut acc = 0i64;
+            loop {
+                x += step;
+                acc += x;
+                if x < bound {
+                    continue;
+                }
+                break;
+            }
+            expected = acc.to_string();
+        }
+        1 => {
+            source.push_str(&format!(
+                "local x = {start}\nlocal out = \"\"\n::top::\nx = x + {step}\nout = out .. x .. \",\"\nif x < {bound} then\n  goto top\nend\nreturn out\n"
+            ));
+            let mut x = start;
+            let mut out = String::new();
+            loop {
+                x += step;
+                out.push_str(&format!("{x},"));
+                if x < bound {
+                    continue;
+                }
+                break;
+            }
+            expected = out;
+        }
+        2 => {
+            source.push_str(&format!(
+                "local s = {{ i = {start}, total = 0 }}\n::top::\ns.i = s.i + {step}\ns.total = s.total + s.i\nif s.i < {bound} then\n  goto top\nend\nreturn s.total\n"
+            ));
+            let mut i = start;
+            let mut total = 0i64;
+            loop {
+                i += step;
+                total += i;
+                if i < bound {
+                    continue;
+                }
+                break;
+            }
+            expected = total.to_string();
+        }
+        3 => {
+            let second = bound + step * iterations;
+            source.push_str(&format!(
+                "local x = {start}\nlocal total = 0\n::first::\nx = x + {step}\ntotal = total + x\nif x < {bound} then\n  goto first\nend\n::second::\nx = x + {step}\ntotal = total + x\nif x < {second} then\n  goto second\nend\nreturn total\n"
+            ));
+            let mut x = start;
+            let mut total = 0i64;
+            loop {
+                x += step;
+                total += x;
+                if x < bound {
+                    continue;
+                }
+                break;
+            }
+            loop {
+                x += step;
+                total += x;
+                if x < second {
+                    continue;
+                }
+                break;
+            }
+            expected = total.to_string();
+        }
+        4 => {
+            source.push_str(&format!(
+                "local x = {start}\nlocal acc = 0\n::top::\nx = x + {step}\nacc = acc + x\nif x <= {bound} then\n  goto top\nend\nreturn acc\n"
+            ));
+            let mut x = start;
+            let mut acc = 0i64;
+            loop {
+                x += step;
+                acc += x;
+                if x <= bound {
+                    continue;
+                }
+                break;
+            }
+            expected = acc.to_string();
+        }
+        5 => {
+            source.push_str(&format!(
+                "local x = {start}\nlocal out = \"\"\n::top::\nx = x + {step}\ndo\n  local y = x * 2\n  out = out .. y\nend\nif x < {bound} then\n  goto top\nend\nreturn out\n"
+            ));
+            let mut x = start;
+            let mut out = String::new();
+            loop {
+                x += step;
+                out.push_str(&(x * 2).to_string());
+                if x < bound {
+                    continue;
+                }
+                break;
+            }
+            expected = out;
+        }
+        6 => {
+            source.push_str(&format!(
+                "local x = {bound}\nlocal acc = 0\n::top::\nx = x - {step}\nacc = acc + x\nif x > {start} then\n  goto top\nend\nreturn acc\n"
+            ));
+            let mut x = bound;
+            let mut acc = 0i64;
+            loop {
+                x -= step;
+                acc += x;
+                if x > start {
+                    continue;
+                }
+                break;
+            }
+            expected = acc.to_string();
+        }
+        _ => {
+            source.push_str(&format!(
+                "local x = {start}\nlocal out = \"\"\n::top::\nx = x + {step}\nout = out .. x .. \";\"\nif x < {bound} then\n  goto top\nend\nout = out .. \"=\" .. x\nreturn out\n"
+            ));
+            let mut x = start;
+            let mut out = String::new();
+            loop {
+                x += step;
+                out.push_str(&format!("{x};"));
+                if x < bound {
+                    continue;
+                }
+                break;
+            }
+            out.push('=');
+            out.push_str(&x.to_string());
+            expected = out;
+        }
+    }
+    Program { source, expected }
+}
+
+/// Direct-table (Luau generalized) iteration whose fold is certified by an
+/// integer accumulator. The iteration order is still unspecified, so only an
+/// operation that is order-independent may fold; `+=` and `|=` also mark the
+/// dialect as Luau, where the loop iterates the table instead of calling it as
+/// an iterator function.
+fn build_iteration_family(rng: &mut Rng, variant: usize) -> Program {
+    let count = 2 + rng.below(4) as usize;
+    let values: Vec<i64> = (0..count).map(|_| rng.range(0, 15)).collect();
+    let mut table = String::from("local t = {");
+    for (i, value) in values.iter().enumerate() {
+        table.push_str(&format!(" k{i} = {value},"));
+    }
+    table.push_str(" }\n");
+    let sum: i64 = values.iter().sum();
+    let mut source = String::new();
+    let expected;
+    match variant {
+        0 => {
+            source.push_str(&format!(
+                "{table}local total = 0\nfor k, v in t do\n  total += v\nend\nreturn total\n"
+            ));
+            expected = sum.to_string();
+        }
+        1 => {
+            let scale = rng.range(2, 5);
+            source.push_str(&format!(
+                "{table}local total = 0\nfor k, v in t do\n  total += v * {scale}\nend\nreturn total\n"
+            ));
+            expected = (sum * scale).to_string();
+        }
+        2 => {
+            source.push_str(&format!(
+                "{table}local n = 0\nfor k, v in t do\n  n += 1\nend\nreturn n\n"
+            ));
+            expected = count.to_string();
+        }
+        3 => {
+            let bits = values.iter().fold(0i64, |acc, value| acc | value);
+            source.push_str(&format!(
+                "{table}local bits = 0\nfor k, v in t do\n  bits |= v\nend\nreturn bits\n"
+            ));
+            expected = bits.to_string();
+        }
+        4 => {
+            // A certified helper called twice; the call evaluator passes a
+            // private copy of each literal table and reads the Int result. The
+            // constructors stay inline because a local table passed to a user
+            // function is an escape and would not be a constant table.
+            let more: Vec<i64> = (0..2 + rng.below(3) as usize)
+                .map(|_| rng.range(0, 15))
+                .collect();
+            let mut first = String::from("{");
+            for (i, value) in values.iter().enumerate() {
+                first.push_str(&format!(" k{i} = {value},"));
+            }
+            first.push_str(" }");
+            let mut second = String::from("{");
+            for (i, value) in more.iter().enumerate() {
+                second.push_str(&format!(" j{i} = {value},"));
+            }
+            second.push_str(" }");
+            source.push_str(
+                "local function total(t)\n  local s = 0\n  for k, v in t do\n    s += v\n  end\n  return s\nend\n",
+            );
+            source.push_str(&format!("return total({first}) + total({second})\n"));
+            expected = (sum + more.iter().sum::<i64>()).to_string();
+        }
+        5 => {
+            // The loop is a deterministic prefix followed by a host read.
+            source.push_str(&format!(
+                "{table}local total = 0\nfor k, v in t do\n  total += v\nend\nlocal z = game\nreturn total\n"
+            ));
+            expected = sum.to_string();
+        }
+        _ => {
+            // The sanctioned loop is nested inside a do block.
+            source.push_str(&format!(
+                "{table}local total = 0\ndo\n  for k, v in t do\n    total += v\n  end\nend\nreturn total\n"
+            ));
+            expected = sum.to_string();
+        }
+    }
+    Program { source, expected }
+}
+
+/// A numeric loop whose induction cell is a field of a confined literal table.
+/// No other pass may unroll it, so the test proves the table-field counter
+/// analysis itself rather than whole-program or prefix evaluation.
+fn build_table_loop_family(rng: &mut Rng, variant: usize) -> Program {
+    let n = 2 + rng.below(5) as i64;
+    let step = 1 + rng.below(2) as i64;
+    let scale = rng.range(1, 3);
+    let mut source = String::new();
+    let expected;
+    match variant {
+        0 => {
+            source.push_str(&format!(
+                "local s = {{ i = 0, total = 0 }}\nwhile s.i < {n} do\n  s.i = s.i + 1\n  s.total = s.total + s.i\nend\nreturn s.total\n"
+            ));
+            expected = (1..=n).sum::<i64>().to_string();
+        }
+        1 => {
+            source.push_str(&format!(
+                "local s = {{ i = 0, total = 0 }}\nwhile s.i < {n} do\n  s.i = s.i + {step}\n  s.total = s.total + s.i * {scale}\nend\nreturn s.total\n"
+            ));
+            let mut i = 0;
+            let mut total = 0;
+            while i < n {
+                i += step;
+                total += i * scale;
+            }
+            expected = total.to_string();
+        }
+        2 => {
+            source.push_str(&format!(
+                "local s = {{ i = {n}, total = 0 }}\nwhile s.i > 0 do\n  s.i = s.i - 1\n  s.total = s.total + s.i * {scale}\nend\nreturn s.total\n"
+            ));
+            let mut i = n;
+            let mut total = 0;
+            while i > 0 {
+                i -= 1;
+                total += i * scale;
+            }
+            expected = total.to_string();
+        }
+        3 => {
+            let mut i = 0;
+            while i < n {
+                i += step;
+            }
+            source.push_str(&format!(
+                "local s = {{ i = 0 }}\nrepeat\n  s.i = s.i + {step}\nuntil s.i >= {n}\nreturn s.i\n"
+            ));
+            expected = i.to_string();
+        }
+        4 => {
+            source.push_str(&format!(
+                "local s = {{ i = 0 }}\nlocal total = 0\nwhile s.i < {n} do\n  s.i = s.i + 1\n  total = total + s.i\nend\nreturn total\n"
+            ));
+            expected = (1..=n).sum::<i64>().to_string();
+        }
+        _ => {
+            source.push_str(&format!(
+                "local s = {{ i = 0, total = 0 }}\ndo\n  while s.i < {n} do\n    s.i = s.i + 1\n    s.total = s.total + s.i\n  end\nend\nreturn s.total\n"
+            ));
+            expected = (1..=n).sum::<i64>().to_string();
+        }
+    }
+    Program { source, expected }
+}
+
+/// A payload builder that runs before the script touches a host dependency.
+/// Only the closed-prefix pass can fold it when whole-program evaluation is
+/// disabled, so every shape exercises prefix execution and serialisation.
+fn build_prefix_family(rng: &mut Rng, variant: usize) -> Program {
+    let mut source = String::new();
+    let expected;
+    match variant {
+        0 => {
+            // A gmatch decoder over a literal string, then a host read.
+            let text = word(rng);
+            let shift = 1 + rng.below(5) as u8;
+            let encoded = encode(&text, shift);
+            source.push_str(&format!("local encoded = \"{encoded}\"\n"));
+            source.push_str("local out = {}\nfor c in encoded:gmatch(\".\") do\n");
+            source.push_str(&format!(
+                "  out[#out + 1] = string.char(string.byte(c) - {shift})\n"
+            ));
+            source.push_str("end\nlocal z = game\nreturn table.concat(out)\n");
+            expected = text;
+        }
+        1 => {
+            // table.insert into an accumulator declared as a fresh table.
+            let count = 3 + rng.below(6) as usize;
+            let bytes: Vec<u8> = (0..count).map(|_| rng.range(65, 90) as u8).collect();
+            let bump = rng.range(0, 5) as u8;
+            source.push_str("local data = {");
+            for b in &bytes {
+                source.push_str(&format!(" {b},"));
+            }
+            source.push_str(" }\nlocal out = {}\nfor _, b in ipairs(data) do\n");
+            source.push_str(&format!("  table.insert(out, string.char(b + {bump}))\n"));
+            source.push_str("end\nlocal z = game\nreturn table.concat(out)\n");
+            expected = bytes.iter().map(|b| (*b + bump) as char).collect();
+        }
+        2 => {
+            // A live-out literal table with string keys, a library alias and
+            // a replayed print line.
+            let first = word(rng);
+            let second = word(rng);
+            let label = word(rng);
+            let upper = label.to_uppercase();
+            source.push_str("local s = string\n");
+            source.push_str(&format!(
+                "local parts = {{ first = \"{first}\", second = \"{second}\" }}\n"
+            ));
+            source.push_str(&format!("local label = s.upper(\"{label}\")\n"));
+            source.push_str("print(label .. \":\" .. parts.first)\n");
+            source.push_str("local z = game\nreturn parts.second .. \"|\" .. label\n");
+            expected = format!("{second}|{upper}");
+        }
+        3 => {
+            // Sorting a table the prefix built itself.
+            let count = 3 + rng.below(4) as usize;
+            let mut words: Vec<String> = (0..count).map(|_| word(rng)).collect();
+            source.push_str("local names = {");
+            for w in &words {
+                source.push_str(&format!(" \"{w}\","));
+            }
+            source.push_str(" }\ntable.sort(names)\n");
+            source.push_str("local out = table.concat(names, \",\")\n");
+            source.push_str("local z = game\nreturn out\n");
+            words.sort();
+            expected = words.join(",");
+        }
+        _ => {
+            // table.remove drains a literal stack; the loop bound is data.
+            let count = 3 + rng.below(4) as usize;
+            let values: Vec<i64> = (0..count).map(|_| rng.range(1, 99)).collect();
+            source.push_str("local stack = {");
+            for v in &values {
+                source.push_str(&format!(" {v},"));
+            }
+            source.push_str(" }\nlocal out = {}\nwhile #stack > 0 do\n");
+            source.push_str("  out[#out + 1] = tostring(table.remove(stack))\n");
+            source.push_str("end\nlocal z = game\nreturn table.concat(out, \",\")\n");
+            expected = values
+                .iter()
+                .rev()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
+    Program { source, expected }
+}
+
+fn run(source: &str) -> String {
+    let report = baka_core::run_sandboxed(source, &EngineOptions::default())
+        .unwrap_or_else(|bag| panic!("sandbox rejected the program: {}\n{source}", bag.summary()));
+    assert_eq!(
+        report.status, "completed",
+        "sandbox did not complete: {:?}\n{source}",
+        report.error
+    );
+    report.returns.first().cloned().unwrap_or_default()
+}
+
+#[test]
+fn randomized_obfuscation_round_trips() {
+    let options = EngineOptions::default();
+    for case in 0..40u64 {
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul(case + 1)
+            .rotate_left(17)
+            ^ 0xBA5E_5EED;
+        let mut rng = Rng::new(seed);
+        let program = build(&mut rng, case as usize % 5);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("dec("),
+            "seed {seed}: the decoder was not evaluated\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("state ="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_combined_payloads_round_trip() {
+    let options = EngineOptions::default();
+    for case in 0..18u64 {
+        let seed = 0xD1B5_4A32_D192_ED03u64
+            .wrapping_mul(case + 1)
+            .rotate_left(29)
+            ^ 0x0BAD_F00D;
+        let mut rng = Rng::new(seed);
+        let program = build_combined(&mut rng, case as usize % 3);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("load"),
+            "seed {seed}: the payload loader survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&format!("\"{}\"", program.expected)),
+            "seed {seed}: the payload was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_buffer_payloads_round_trip() {
+    let options = EngineOptions::default();
+    for case in 0..12u64 {
+        let seed = 0x8C4B_2A17_5E9D_31F7u64
+            .wrapping_mul(case + 1)
+            .rotate_left(11)
+            ^ 0xB0FF_EE00;
+        let mut rng = Rng::new(seed);
+        let program = build_buffer_payload(&mut rng, case as usize % 3);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("dec("),
+            "seed {seed}: the buffer decoder was not evaluated\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("B.fromstring") && !report.code.contains("B.writeu8"),
+            "seed {seed}: the buffer construction survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&format!("\"{}\"", program.expected)),
+            "seed {seed}: the payload was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_state_families_round_trip() {
+    // The structural recovery is what is under test here, so the whole-program
+    // fold stays off and the dispatcher must be reconstructed explicitly.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    for case in 0..24u64 {
+        let seed = 0x51F2_9D3C_7A48_B6E1u64
+            .wrapping_mul(case + 1)
+            .rotate_left(23)
+            ^ 0x5EED_1234;
+        let mut rng = Rng::new(seed);
+        let program = build_state_family(&mut rng, case as usize % 4);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("while") && !report.code.contains("repeat"),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("dec("),
+            "seed {seed}: the decoder was not evaluated\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&format!("\"{}\"", program.expected)),
+            "seed {seed}: the state machine was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_structural_families_round_trip() {
+    // The structural recovery is what is under test here, so the whole-program
+    // fold stays off and every shape has to be folded by its own pass.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    for case in 0..60u64 {
+        let seed = 0xC2B2_AE35_3C6E_F372u64
+            .wrapping_mul(case + 1)
+            .rotate_left(19)
+            ^ 0x7A11_0C0D;
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 13;
+        let program = build_structural_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        match variant {
+            0 => {
+                assert!(!report.code.contains("goto"), "seed {seed}: goto survived\n{}", report.code);
+                assert!(!report.code.contains("::"), "seed {seed}: label survived\n{}", report.code);
+            }
+            10 => {
+                assert!(!report.code.contains("repeat"), "seed {seed}: repeat survived\n{}", report.code);
+            }
+            11 => {
+                assert!(!report.code.contains("for "), "seed {seed}: payload loop survived\n{}", report.code);
+            }
+            12 => {
+                assert!(!report.code.contains("ipairs"), "seed {seed}: ipairs survived\n{}", report.code);
+            }
+            1 | 2 | 3 | 7 | 9 => {
+                assert!(
+                    !report.code.contains("while") && !report.code.contains("repeat"),
+                    "seed {seed} variant {variant}: dispatcher survived\n{}",
+                    report.code
+                );
+            }
+            4 => {
+                assert!(!report.code.contains("junk"), "seed {seed}: dead table survived\n{}", report.code);
+            }
+            5 | 8 => {
+                assert!(!report.code.contains("gsub"), "seed {seed}: gsub call survived\n{}", report.code);
+            }
+            _ => {
+                assert!(
+                    !report.code.contains("table.concat"),
+                    "seed {seed}: table.concat survived\n{}",
+                    report.code
+                );
+            }
+        }
+        // A data-dependent loop count stays a loop by design; every other
+        // shape has to collapse to its primitive result.
+        assert!(
+            variant == 0
+                || report.code.contains(&format!("\"{}\"", program.expected))
+                || report.code.contains(&program.expected),
+            "seed {seed} variant {variant}: result was not folded\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_prefix_families_round_trip() {
+    // Prefix folding is what is under test here, so the whole-program fold
+    // stays off and the host read after the payload keeps the chunk open.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    for case in 0..25u64 {
+        let seed = 0xA24B_AED4_963E_E407u64
+            .wrapping_mul(case + 1)
+            .rotate_left(31)
+            ^ 0x0FF1_CE00;
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 5;
+        let program = build_prefix_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        match variant {
+            0 => assert!(
+                !report.code.contains("gmatch"),
+                "seed {seed}: the gmatch decoder survived\n{}",
+                report.code
+            ),
+            1 => assert!(
+                !report.code.contains("table.insert"),
+                "seed {seed}: the insert loop survived\n{}",
+                report.code
+            ),
+            2 => assert!(
+                !report.code.contains("upper"),
+                "seed {seed}: the library alias call survived\n{}",
+                report.code
+            ),
+            3 => assert!(
+                !report.code.contains("table.sort"),
+                "seed {seed}: the sort survived\n{}",
+                report.code
+            ),
+            _ => assert!(
+                !report.code.contains("table.remove"),
+                "seed {seed}: the drain loop survived\n{}",
+                report.code
+            ),
+        }
+        assert!(
+            report.code.contains(&program.expected),
+            "seed {seed} variant {variant}: the prefix was not folded\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_goto_families_round_trip() {
+    // The goto-specific counter proof is under test, so every closed program
+    // here must be folded by unroll before whole-program or prefix evaluation
+    // could hide whether the label and back edge were actually recovered.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_prefix = false;
+    for case in 0..48u64 {
+        let seed = 0x6D5A_3F41_B27C_E919u64
+            .wrapping_mul(case + 1)
+            .rotate_left(27)
+            ^ 0x0BAD_CAFE;
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 8;
+        let program = build_goto_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("goto") && !report.code.contains("::"),
+            "seed {seed} variant {variant}: the goto loop survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&program.expected),
+            "seed {seed} variant {variant}: the loop was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_iteration_families_round_trip() {
+    // Generalized iteration is order-unspecified, so the integer-accumulator
+    // certificate is what makes these folds sound. The whole-program pass
+    // handles the closed shapes, the helper evaluator handles the two calls and
+    // prefix evaluation handles the trailing host read.
+    let options = EngineOptions::default();
+    for case in 0..42u64 {
+        let seed = 0xC41B_7E20_5D93_A6F1u64
+            .wrapping_mul(case + 1)
+            .rotate_left(19)
+            ^ 0x1234_5678;
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 7;
+        let program = build_iteration_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("for "),
+            "seed {seed} variant {variant}: the iteration survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&program.expected),
+            "seed {seed} variant {variant}: the iteration was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_table_field_loop_families_round_trip() {
+    // Whole-program and prefix folds stay off, so only the unroll pass can
+    // remove these loops and the table-field counter proof is what is tested.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_prefix = false;
+    for case in 0..40u64 {
+        let seed = 0x7A19_C5E3_2B84_D06Fu64
+            .wrapping_mul(case + 1)
+            .rotate_left(37)
+            ^ 0x2468_ACE0;
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 6;
+        let program = build_table_loop_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("while") && !report.code.contains("repeat"),
+            "seed {seed} variant {variant}: the loop survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&program.expected),
+            "seed {seed} variant {variant}: the loop was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}

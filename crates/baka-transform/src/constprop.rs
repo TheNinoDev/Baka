@@ -1,0 +1,481 @@
+//! Flow-sensitive constant propagation for structured MIR.
+//!
+//! Locals that are captured by a closure are never propagated, because any
+//! call may mutate them. Everything else follows the standard abstract
+//! interpretation rules: branches are joined by keeping only constants that
+//! agree on every live path, and loops invalidate every binding assigned in
+//! the body.
+
+use crate::const_eval;
+use crate::library::LibraryKnowledge;
+use baka_ir::*;
+use baka_parser::BinOp;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Propagator<'a> {
+    module: &'a mut Module,
+    pinned: Vec<bool>,
+    libs: LibraryKnowledge,
+    pub substitutions: u64,
+}
+
+type Env = BTreeMap<VarId, Literal>;
+
+impl<'a> Propagator<'a> {
+    pub fn new(module: &'a mut Module) -> Self {
+        let mut pinned = vec![false; module.vars.len()];
+        // Upvalues are captured. The lowering records them per function, which
+        // is cheaper and more reliable than a second lexical scan here.
+        //
+        // Only functions reachable from the main chunk can run. A dispatcher
+        // that has been flattened leaves its handler closures behind as dead
+        // module entries; their capture lists must not freeze the locals they
+        // used to read, or the linearised copy of their body could never be
+        // constant folded.
+        let reachable = crate::reachable_functions(module);
+        for (index, f) in module.functions.iter().enumerate() {
+            if !reachable.get(index).copied().unwrap_or(true) {
+                continue;
+            }
+            for v in &f.upvalues {
+                if let Some(p) = pinned.get_mut(*v as usize) {
+                    *p = true;
+                }
+            }
+        }
+        let libs = LibraryKnowledge::analyze(module);
+        Self { module, pinned, libs, substitutions: 0 }
+    }
+
+    pub fn run(&mut self) -> u64 {
+        let main = self.module.main;
+        self.propagate_function(main);
+        for f in 0..self.module.functions.len() as FuncId {
+            if f != main {
+                self.propagate_function(f);
+            }
+        }
+        self.substitutions
+    }
+
+    fn propagate_function(&mut self, fid: FuncId) {
+        // The borrow checker cannot see that bodies are disjoint; split the
+        // module into a raw pointer for the duration of the walk. The body is
+        // never reallocated while a propagator is alive.
+        let body = self.module.functions[fid as usize].body.clone();
+        let mut body = body;
+        let mut env = Env::new();
+        self.block(&mut body, &mut env);
+        self.module.functions[fid as usize].body = body;
+    }
+
+    fn block(&mut self, b: &mut Block, env: &mut Env) {
+        for st in &mut b.stmts {
+            self.stmt(st, env);
+        }
+    }
+
+    fn stmt(&mut self, st: &mut Statement, env: &mut Env) {
+        match &mut st.kind {
+            StmtKind::Local { vars, values } => {
+                for v in values.iter_mut() {
+                    self.expr(v, env);
+                }
+                let bind: Vec<Option<Literal>> = (0..vars.len())
+                    .map(|i| values.get(i).and_then(|e| e.as_literal()))
+                    .collect();
+                for (i, var) in vars.iter().enumerate() {
+                    env.remove(var);
+                    if let Some(lit) = &bind[i] {
+                        if !self.pinned.get(*var as usize).copied().unwrap_or(true) {
+                            env.insert(*var, lit.clone());
+                        }
+                    }
+                }
+            }
+            StmtKind::Assign { targets, values } => {
+                for v in values.iter_mut() {
+                    self.expr(v, env);
+                }
+                for t in targets.iter_mut() {
+                    if let Place::Index { obj, key } = t {
+                        self.expr(obj, env);
+                        self.expr(key, env);
+                    }
+                }
+                let bind: Vec<Option<Literal>> = (0..targets.len())
+                    .map(|i| values.get(i).and_then(|e| e.as_literal()))
+                    .collect();
+                for (i, t) in targets.iter().enumerate() {
+                    if let Place::Var(v) = t {
+                        env.remove(v);
+                        if let Some(lit) = &bind[i] {
+                            if !self.pinned.get(*v as usize).copied().unwrap_or(true) {
+                                env.insert(*v, lit.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::Expr(e) => self.expr(e, env),
+            StmtKind::Do(inner) => self.block(inner, env),
+            StmtKind::If { branches, else_block } => {
+                self.if_stmt(branches, else_block, env);
+            }
+            StmtKind::While { cond, body } => {
+                // A while condition runs again after every iteration. A
+                // binding assigned in the body therefore has no single value
+                // at the condition, even though the value before the loop is
+                // known. Remove those bindings before touching the condition;
+                // otherwise a counter-based loop would be rewritten into an
+                // infinite loop over its initial value.
+                let assigned = assigned_vars(body);
+                let mut inner = env.clone();
+                for v in &assigned {
+                    inner.remove(v);
+                }
+                self.expr(cond, &mut inner);
+                if let Some(lit) = cond.as_literal() {
+                    if !lit.truthy() {
+                        // Leave removal to the simplification pass; there is no
+                        // state to propagate through a loop that never runs.
+                        return;
+                    }
+                }
+                self.block(body, &mut inner);
+                for v in assigned {
+                    env.remove(&v);
+                }
+            }
+            StmtKind::Repeat { body, cond } => {
+                let assigned = assigned_vars(body);
+                let mut inner = env.clone();
+                for v in &assigned {
+                    inner.remove(v);
+                }
+                self.block(body, &mut inner);
+                self.expr(cond, &mut inner);
+                for v in assigned {
+                    env.remove(&v);
+                }
+            }
+            StmtKind::NumericFor { var, start, limit, step, body } => {
+                self.expr(start, env);
+                self.expr(limit, env);
+                if let Some(s) = step {
+                    self.expr(s, env);
+                }
+                env.remove(var);
+                let assigned = assigned_vars(body);
+                let mut inner = env.clone();
+                for v in &assigned {
+                    inner.remove(v);
+                }
+                inner.remove(var);
+                self.block(body, &mut inner);
+                for v in assigned {
+                    env.remove(&v);
+                }
+            }
+            StmtKind::GenericFor { vars, exprs, body } => {
+                for e in exprs.iter_mut() {
+                    self.expr(e, env);
+                }
+                for v in vars.iter() {
+                    env.remove(v);
+                }
+                let assigned = assigned_vars(body);
+                let mut inner = env.clone();
+                for v in &assigned {
+                    inner.remove(v);
+                }
+                self.block(body, &mut inner);
+                for v in assigned {
+                    env.remove(&v);
+                }
+                for v in vars.iter() {
+                    env.remove(v);
+                }
+            }
+            StmtKind::Return { values } => {
+                for e in values.iter_mut() {
+                    self.expr(e, env);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) => {}
+            StmtKind::Label(_) => {
+                // Control can arrive from anywhere; no binding is trustworthy.
+                env.clear();
+            }
+            StmtKind::TypeAlias { .. } => {}
+        }
+    }
+
+    fn if_stmt(
+        &mut self,
+        branches: &mut Vec<(Expr, Block)>,
+        else_block: &mut Option<Block>,
+        env: &mut Env,
+    ) {
+        // Fold conditions and drop provably false branches.
+        let mut kept: Vec<(Expr, Block)> = Vec::new();
+        let mut taken: Option<Block> = None;
+        for (mut cond, block) in branches.drain(..) {
+            self.expr(&mut cond, env);
+            match cond.as_literal() {
+                Some(lit) if !lit.truthy() => continue,
+                Some(_) => {
+                    taken = Some(block);
+                    break;
+                }
+                None => kept.push((cond, block)),
+            }
+        }
+        if let Some(mut block) = taken {
+            *branches = Vec::new();
+            *else_block = None;
+            self.block(&mut block, env);
+            // Replace the whole statement with the taken block.
+            // The caller owns the Statement, so record it via a marker: an
+            // empty branch list plus else means "execute else".
+            *else_block = Some(block);
+            return;
+        }
+        *branches = kept;
+        if branches.is_empty() {
+            if let Some(mut b) = else_block.take() {
+                self.block(&mut b, env);
+                *else_block = Some(b);
+            }
+            return;
+        }
+        // Analyze each branch with its refinement, then join.
+        let mut joined: Option<Env> = None;
+        let mut saw_fallthrough = false;
+        for (cond, block) in branches.iter_mut() {
+            let mut inner = env.clone();
+            self.refine(cond, &mut inner);
+            self.block(block, &mut inner);
+            if terminates(block) {
+                continue;
+            }
+            saw_fallthrough = true;
+            joined = Some(match joined {
+                None => inner,
+                Some(prev) => intersect(prev, inner),
+            });
+        }
+        match else_block {
+            Some(b) => {
+                let mut inner = env.clone();
+                self.block(b, &mut inner);
+                if !terminates(b) {
+                    saw_fallthrough = true;
+                    joined = Some(match joined {
+                        None => inner,
+                        Some(prev) => intersect(prev, inner),
+                    });
+                }
+            }
+            None => {
+                saw_fallthrough = true;
+                joined = Some(match joined {
+                    None => env.clone(),
+                    Some(prev) => intersect(prev, env.clone()),
+                });
+            }
+        }
+        if saw_fallthrough {
+            *env = joined.unwrap_or_default();
+        }
+    }
+
+    fn expr(&mut self, e: &mut Expr, env: &Env) {
+        match e {
+            Expr::Var(v) => {
+                if let Some(lit) = env.get(v) {
+                    *e = Expr::Const(lit.clone());
+                    self.substitutions += 1;
+                    return;
+                }
+            }
+            Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => return,
+            Expr::Index(obj, key) => {
+                self.expr(obj, env);
+                self.expr(key, env);
+            }
+            Expr::Call { func, args } => {
+                self.expr(func, env);
+                for a in args.iter_mut() {
+                    self.expr(a, env);
+                }
+            }
+            Expr::MethodCall { obj, args, .. } => {
+                self.expr(obj, env);
+                for a in args.iter_mut() {
+                    self.expr(a, env);
+                }
+            }
+            Expr::Table(entries) => {
+                for entry in entries.iter_mut() {
+                    match entry {
+                        TableEntry::Value(v) => self.expr(v, env),
+                        TableEntry::Named { value, .. } => self.expr(value, env),
+                        TableEntry::Indexed { key, value } => {
+                            self.expr(key, env);
+                            self.expr(value, env);
+                        }
+                    }
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr(lhs, env);
+                self.expr(rhs, env);
+            }
+            Expr::Unary { operand, .. } => self.expr(operand, env),
+            Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => self.expr(inner, env),
+            Expr::IfExpr { cond, then_body, else_body } => {
+                self.expr(cond, env);
+                self.expr(then_body, env);
+                self.expr(else_body, env);
+            }
+            Expr::Interp(parts) => {
+                for part in parts.iter_mut() {
+                    if let InterpPartIr::Expr(x) = part {
+                        self.expr(x, env);
+                    }
+                }
+            }
+        }
+        if let Some(lit) = const_eval::eval_with(e, &self.libs) {
+            let same = e.as_literal().map(|l| l.key_bits() == lit.key_bits()).unwrap_or(false);
+            if !same {
+                *e = Expr::Const(lit);
+                self.substitutions += 1;
+            }
+        }
+    }
+}
+
+impl<'a> Propagator<'a> {
+    /// Refining a variable from an equality test is only sound for literals
+    /// that have no cross-type ambiguity and no metamethod involvement.
+    /// Numbers are excluded because a test like x == 1 does not reveal whether
+    /// x was an integer or a float in Lua 5.3+, and that difference is visible
+    /// through math.type.
+    fn refine(&self, cond: &Expr, env: &mut Env) {
+        if let Expr::Binary { op: BinOp::Eq, lhs, rhs } = cond {
+            let (var, lit) = match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Var(v), Expr::Const(l)) => (*v, l),
+                (Expr::Const(l), Expr::Var(v)) => (*v, l),
+                _ => return,
+            };
+            if matches!(lit, Literal::Str(_) | Literal::Bool(_) | Literal::Nil)
+                && !self.pinned.get(var as usize).copied().unwrap_or(true)
+            {
+                env.insert(var, lit.clone());
+            }
+        }
+    }
+}
+
+fn intersect(a: Env, b: Env) -> Env {
+    let mut out = Env::new();
+    for (k, v) in a {
+        if let Some(w) = b.get(&k) {
+            if v.key_bits() == w.key_bits() {
+                out.insert(k, v);
+            }
+        }
+    }
+    out
+}
+
+fn terminates(b: &Block) -> bool {
+    match b.stmts.last() {
+        None => false,
+        Some(st) => match &st.kind {
+            StmtKind::Return { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) => true,
+            StmtKind::Do(inner) => terminates(inner),
+            StmtKind::If { branches, else_block } => {
+                else_block.as_ref().map(|b| terminates(b)).unwrap_or(false)
+                    && branches.iter().all(|(_, b)| terminates(b))
+            }
+            _ => false,
+        },
+    }
+}
+
+pub fn assigned_vars(b: &Block) -> BTreeSet<VarId> {
+    let mut out = BTreeSet::new();
+    collect_assigned(b, &mut out);
+    out
+}
+
+/// Collect every local written by one statement, including writes in nested
+/// blocks. Used by the unflattening pass to invalidate state candidates.
+pub fn assigned_vars_in_stmt(st: &Statement, out: &mut BTreeSet<VarId>) {
+    match &st.kind {
+        StmtKind::Local { vars, .. } => out.extend(vars.iter().copied()),
+        StmtKind::Assign { targets, .. } => {
+            for t in targets {
+                if let Place::Var(v) = t {
+                    out.insert(*v);
+                }
+            }
+        }
+        StmtKind::Do(inner) => collect_assigned(inner, out),
+        StmtKind::If { branches, else_block } => {
+            for (_, b) in branches {
+                collect_assigned(b, out);
+            }
+            if let Some(b) = else_block {
+                collect_assigned(b, out);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => collect_assigned(body, out),
+        StmtKind::NumericFor { var, body, .. } => {
+            out.insert(*var);
+            collect_assigned(body, out);
+        }
+        StmtKind::GenericFor { vars, body, .. } => {
+            out.extend(vars.iter().copied());
+            collect_assigned(body, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_assigned(b: &Block, out: &mut BTreeSet<VarId>) {
+    for st in &b.stmts {
+        match &st.kind {
+            StmtKind::Local { vars, .. } => out.extend(vars.iter().copied()),
+            StmtKind::Assign { targets, .. } => {
+                for t in targets {
+                    if let Place::Var(v) = t {
+                        out.insert(*v);
+                    }
+                }
+            }
+            StmtKind::Do(inner) => collect_assigned(inner, out),
+            StmtKind::If { branches, else_block } => {
+                for (_, b) in branches {
+                    collect_assigned(b, out);
+                }
+                if let Some(b) = else_block {
+                    collect_assigned(b, out);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => collect_assigned(body, out),
+            StmtKind::NumericFor { var, body, .. } => {
+                out.insert(*var);
+                collect_assigned(body, out);
+            }
+            StmtKind::GenericFor { vars, body, .. } => {
+                out.extend(vars.iter().copied());
+                collect_assigned(body, out);
+            }
+            _ => {}
+        }
+    }
+}

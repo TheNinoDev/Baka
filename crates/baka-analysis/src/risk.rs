@@ -1,0 +1,1052 @@
+//! Behavioral risk assessment of a lowered program.
+//!
+//! The assessment answers one question: what can this script *do*? It resolves
+//! API reference paths on the MIR (os.execute, HttpService:PostAsync, ...) and
+//! classifies them into capability categories. It never looks at file names,
+//! hashes, identifiers or obfuscator signatures, so the result is a statement
+//! about the program's behaviour and not about its provenance.
+//!
+//! The numeric score describes capability breadth, not malicious intent. A
+//! script that touches the network is not automatically hostile, and a script
+//! that scores 0 can still be malicious through an API the analysis does not
+//! model.
+//!
+//! # Line numbers
+//!
+//! Module stores byte spans but not the source text. assess therefore reports
+//! line 0 for every reference; assess_with_source takes the original text and
+//! reports real 1-based lines. Both produce the same capabilities, endpoints,
+//! score, level, summary and notes apart from the line fields.
+
+use crate::detect::Severity;
+use crate::facts::{self, ModuleFacts};
+use baka_ir::*;
+use baka_parser::SourceMap;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskLevel {
+    None,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Network,
+    Filesystem,
+    Process,
+    DynamicCode,
+    Environment,
+    Roblox,
+    AntiAnalysis,
+}
+
+impl Category {
+    /// Categories in scoring order. Summary sentences use the same order.
+    const ORDER: [Category; 7] = [
+        Category::Process,
+        Category::Network,
+        Category::Filesystem,
+        Category::DynamicCode,
+        Category::Environment,
+        Category::Roblox,
+        Category::AntiAnalysis,
+    ];
+
+    fn weight(self) -> u32 {
+        match self {
+            Category::Process => 30,
+            Category::Network => 25,
+            Category::Filesystem => 15,
+            Category::DynamicCode => 15,
+            Category::Environment => 10,
+            Category::Roblox => 10,
+            Category::AntiAnalysis => 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilityUse {
+    pub category: Category,
+    /// Canonical resolved path, for example os.execute or HttpService:PostAsync.
+    pub api: String,
+    pub severity: Severity,
+    /// 1-based line of the first reference, or 0 without source text.
+    pub line: u32,
+    /// Number of references; identical (api, line) pairs count once.
+    pub count: u32,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Endpoint {
+    /// "url" or "webhook".
+    pub kind: String,
+    /// The literal value, truncated to 200 bytes on a character boundary.
+    pub value: String,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RiskReport {
+    /// 0..=100. Capability breadth, not a probability of malice.
+    pub score: u8,
+    pub level: RiskLevel,
+    /// Sorted by severity descending, then API path, then line.
+    pub capabilities: Vec<CapabilityUse>,
+    /// Sorted by line, then value, deduplicated by value.
+    pub endpoints: Vec<Endpoint>,
+    /// One sentence per present category plus the endpoint count.
+    pub summary: Vec<String>,
+    /// Honest limits of the assessment.
+    pub notes: Vec<String>,
+}
+
+/// Assess a module without source text. Line fields are 0 because the module
+/// does not retain newline positions; use assess_with_source for real lines.
+pub fn assess(module: &Module) -> RiskReport {
+    run(module, None)
+}
+
+/// Assess a module with its original source text, resolving 1-based lines.
+pub fn assess_with_source(module: &Module, source: &str) -> RiskReport {
+    run(module, Some(source))
+}
+
+fn run(module: &Module, source: Option<&str>) -> RiskReport {
+    let facts = facts::collect(module);
+    let aliases = resolve_aliases(module, &facts);
+    let map = source.map(SourceMap::new);
+    let mut scan = Scan {
+        lines: map.as_ref(),
+        hits: Vec::new(),
+        endpoints: Vec::new(),
+        uses_load: false,
+    };
+    for function in &module.functions {
+        scan.block(&function.body, &aliases);
+    }
+    build(scan, source.is_some())
+}
+
+#[derive(Clone)]
+struct Hit {
+    category: Category,
+    api: String,
+    severity: Severity,
+    line: Option<u32>,
+    detail: &'static str,
+}
+
+struct Scan<'a> {
+    lines: Option<&'a SourceMap>,
+    hits: Vec<Hit>,
+    endpoints: Vec<(String, String, u32)>,
+    uses_load: bool,
+}
+
+impl<'a> Scan<'a> {
+    fn line(&self, span: baka_parser::Span) -> Option<u32> {
+        self.lines.map(|map| map.line_col(span.start).0)
+    }
+
+    fn hit(
+        &mut self,
+        category: Category,
+        api: impl Into<String>,
+        severity: Severity,
+        line: Option<u32>,
+        detail: &'static str,
+    ) {
+        self.hits.push(Hit {
+            category,
+            api: api.into(),
+            severity,
+            line,
+            detail,
+        });
+    }
+
+    fn block(&mut self, block: &Block, aliases: &BTreeMap<VarId, String>) {
+        for st in &block.stmts {
+            let line = self.line(st.span);
+            match &st.kind {
+                StmtKind::Local { values, .. } => {
+                    for e in values {
+                        self.expr(e, line, aliases);
+                    }
+                }
+                StmtKind::Assign { targets, values } => {
+                    for t in targets {
+                        if let Place::Index { obj, key } = t {
+                            self.expr(obj, line, aliases);
+                            self.expr(key, line, aliases);
+                        }
+                    }
+                    for e in values {
+                        self.expr(e, line, aliases);
+                    }
+                }
+                StmtKind::Expr(e) => self.expr(e, line, aliases),
+                StmtKind::Do(b) => self.block(b, aliases),
+                StmtKind::If {
+                    branches,
+                    else_block,
+                } => {
+                    for (cond, b) in branches {
+                        self.expr(cond, line, aliases);
+                        self.block(b, aliases);
+                    }
+                    if let Some(b) = else_block {
+                        self.block(b, aliases);
+                    }
+                }
+                StmtKind::While { cond, body } => {
+                    self.expr(cond, line, aliases);
+                    self.block(body, aliases);
+                }
+                StmtKind::Repeat { body, cond } => {
+                    self.block(body, aliases);
+                    self.expr(cond, line, aliases);
+                }
+                StmtKind::NumericFor {
+                    start,
+                    limit,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.expr(start, line, aliases);
+                    self.expr(limit, line, aliases);
+                    if let Some(step) = step {
+                        self.expr(step, line, aliases);
+                    }
+                    self.block(body, aliases);
+                }
+                StmtKind::GenericFor { exprs, body, .. } => {
+                    for e in exprs {
+                        self.expr(e, line, aliases);
+                    }
+                    self.block(body, aliases);
+                }
+                StmtKind::Return { values } => {
+                    for e in values {
+                        self.expr(e, line, aliases);
+                    }
+                }
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Goto(_)
+                | StmtKind::Label(_)
+                | StmtKind::TypeAlias { .. } => {}
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, line: Option<u32>, aliases: &BTreeMap<VarId, String>) {
+        crate::walk::each_expr(e, &mut |x| self.visit(x, line, aliases));
+    }
+
+    fn visit(&mut self, e: &Expr, line: Option<u32>, aliases: &BTreeMap<VarId, String>) {
+        match e {
+            Expr::Global(g) if g == "_G" => {
+                self.hit(
+                    Category::Environment,
+                    "_G",
+                    Severity::Low,
+                    line,
+                    DETAIL_GLOBAL_TABLE,
+                );
+            }
+            Expr::Global(g) if g == "load" || g == "loadstring" => self.uses_load = true,
+            Expr::Const(Literal::Str(bytes)) => {
+                if let Some(found) = endpoint(bytes) {
+                    let (kind, value) = found;
+                    self.endpoints.push((kind, value, line.unwrap_or(0)));
+                }
+            }
+            Expr::Call { func, args } => {
+                if let Some(path) = resolve_path(func, aliases) {
+                    self.call(&path, args, line, aliases);
+                }
+                self.referenced_args(args, line, aliases);
+            }
+            Expr::MethodCall { obj, method, args } => {
+                let method = String::from_utf8_lossy(method).into_owned();
+                if let Some(service) = service_constructor(obj, &method, args, aliases) {
+                    self.service(&service, line);
+                } else if let Some(base) = resolve_path(obj, aliases) {
+                    self.call(&format!("{base}:{method}"), args, line, aliases);
+                }
+                self.referenced_args(args, line, aliases);
+            }
+            _ => {}
+        }
+    }
+}
+
+const DETAIL_GLOBAL_TABLE: &str = "Reads or writes the global table.";
+
+impl<'a> Scan<'a> {
+    /// A capability passed to another function is still a capability the
+    /// program can reach: `pcall(os.execute, ...)` runs the shell even though
+    /// the call site names `pcall`. Only a resolved path counts, so a plain
+    /// value or an unresolved expression is not reported.
+    fn referenced_args(
+        &mut self,
+        args: &[Expr],
+        line: Option<u32>,
+        aliases: &BTreeMap<VarId, String>,
+    ) {
+        for arg in args {
+            let Some(path) = resolve_path(arg, aliases) else {
+                continue;
+            };
+            self.call(&path, &[], line, aliases);
+        }
+    }
+
+    fn call(
+        &mut self,
+        path: &str,
+        args: &[Expr],
+        line: Option<u32>,
+        aliases: &BTreeMap<VarId, String>,
+    ) {
+        match path {
+            "os.execute" => {
+                self.hit(
+                    Category::Process,
+                    path,
+                    Severity::High,
+                    line,
+                    "Runs commands through the operating system shell.",
+                );
+                return;
+            }
+            "io.popen" => {
+                self.hit(
+                    Category::Process,
+                    path,
+                    Severity::High,
+                    line,
+                    "Starts a shell command and reads its output.",
+                );
+                return;
+            }
+            "io.open" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::High,
+                    line,
+                    "Opens a file for reading, writing or appending.",
+                );
+                return;
+            }
+            "io.lines" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Iterates over the lines of a file.",
+                );
+                return;
+            }
+            "io.input" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Redirects or reads the default input file.",
+                );
+                return;
+            }
+            "io.output" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::High,
+                    line,
+                    "Redirects the default output file.",
+                );
+                return;
+            }
+            "io.read" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::Low,
+                    line,
+                    "Reads from the default input file.",
+                );
+                return;
+            }
+            "io.write" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::High,
+                    line,
+                    "Writes to the default output file.",
+                );
+                return;
+            }
+            "io.tmpfile" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Creates or opens a temporary file.",
+                );
+                return;
+            }
+            "os.remove" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::High,
+                    line,
+                    "Deletes a file.",
+                );
+                return;
+            }
+            "os.rename" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::High,
+                    line,
+                    "Renames or moves a file.",
+                );
+                return;
+            }
+            "os.tmpname" => {
+                self.hit(
+                    Category::Filesystem,
+                    path,
+                    Severity::Low,
+                    line,
+                    "Generates a temporary file name.",
+                );
+                return;
+            }
+            "load" | "loadstring" => {
+                self.hit(
+                    Category::DynamicCode,
+                    path,
+                    Severity::High,
+                    line,
+                    "Compiles a string as a chunk at runtime.",
+                );
+                return;
+            }
+            "loadfile" => {
+                self.hit(
+                    Category::DynamicCode,
+                    path,
+                    Severity::High,
+                    line,
+                    "Loads a file as Lua code.",
+                );
+                return;
+            }
+            "dofile" => {
+                self.hit(
+                    Category::DynamicCode,
+                    path,
+                    Severity::High,
+                    line,
+                    "Executes a Lua file at runtime.",
+                );
+                return;
+            }
+            "require" => {
+                self.hit(
+                    Category::DynamicCode,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Loads a module at runtime.",
+                );
+                return;
+            }
+            "getfenv" => {
+                self.hit(
+                    Category::Environment,
+                    path,
+                    Severity::Low,
+                    line,
+                    "Reads a function's environment table.",
+                );
+                return;
+            }
+            "setfenv" => {
+                self.hit(
+                    Category::Environment,
+                    path,
+                    Severity::High,
+                    line,
+                    "Replaces a function's environment table.",
+                );
+                return;
+            }
+            "debug.setupvalue" => {
+                self.hit(
+                    Category::Environment,
+                    path,
+                    Severity::High,
+                    line,
+                    "Writes an upvalue of a function.",
+                );
+                return;
+            }
+            "debug.setlocal" => {
+                self.hit(
+                    Category::Environment,
+                    path,
+                    Severity::High,
+                    line,
+                    "Writes a local variable of a running function.",
+                );
+                return;
+            }
+            "debug.upvaluejoin" => {
+                self.hit(
+                    Category::Environment,
+                    path,
+                    Severity::High,
+                    line,
+                    "Makes one function share another function's upvalue.",
+                );
+                return;
+            }
+            "debug.setmetatable" => {
+                self.hit(
+                    Category::Environment,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Replaces a value's metatable.",
+                );
+                return;
+            }
+            "debug.setuservalue" => {
+                self.hit(
+                    Category::Environment,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Writes the user value of a userdata.",
+                );
+                return;
+            }
+            "debug.getinfo" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Reads call-stack or function metadata.",
+                );
+                return;
+            }
+            "debug.info" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Reads call-stack or function metadata.",
+                );
+                return;
+            }
+            "debug.sethook" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::High,
+                    line,
+                    "Installs a debug hook that observes execution.",
+                );
+                return;
+            }
+            "debug.gethook" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Reads the installed debug hook.",
+                );
+                return;
+            }
+            "debug.getupvalue" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Reads an upvalue of a function.",
+                );
+                return;
+            }
+            "debug.getregistry" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::Medium,
+                    line,
+                    "Reads the debug registry.",
+                );
+                return;
+            }
+            "debug.traceback" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::Low,
+                    line,
+                    "Builds a stack trace.",
+                );
+                return;
+            }
+            "debug.getmetatable" => {
+                self.hit(
+                    Category::AntiAnalysis,
+                    path,
+                    Severity::Low,
+                    line,
+                    "Reads a value's metatable.",
+                );
+                return;
+            }
+            "http.request" | "http.get" | "http.post" => {
+                self.hit(
+                    Category::Network,
+                    path,
+                    Severity::High,
+                    line,
+                    "Sends an HTTP request through a socket library.",
+                );
+                return;
+            }
+            "request" | "http_request" | "syn.request" | "performHttpRequest" => {
+                self.hit(
+                    Category::Network,
+                    path,
+                    Severity::High,
+                    line,
+                    "Executes an HTTP request through an injected executor.",
+                );
+                return;
+            }
+            "fetch" => {
+                self.hit(
+                    Category::Network,
+                    path,
+                    Severity::High,
+                    line,
+                    "Fetches a remote resource.",
+                );
+                return;
+            }
+            "WebSocket.connect" => {
+                self.hit(
+                    Category::Network,
+                    path,
+                    Severity::High,
+                    line,
+                    "Opens a WebSocket connection.",
+                );
+                return;
+            }
+            "rawset" => {
+                let target = args.first().and_then(|e| resolve_path(e, aliases));
+                if target.as_deref() == Some("_G") {
+                    self.hit(
+                        Category::Environment,
+                        path,
+                        Severity::High,
+                        line,
+                        "Writes a global, bypassing the global table's metatable.",
+                    );
+                }
+                return;
+            }
+            "Instance.new" => {
+                if let Some(class) = str_arg(args, 0) {
+                    if class == "RemoteEvent" || class == "RemoteFunction" {
+                        let api = format!("Instance.new(\"{class}\")");
+                        self.hit(Category::Roblox, api, Severity::Medium, line, "Creates a Roblox RemoteEvent or RemoteFunction for client-server messaging.");
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if path == "socket" || path.starts_with("socket.") {
+            self.hit(
+                Category::Network,
+                path,
+                Severity::High,
+                line,
+                "Opens or uses a raw network socket.",
+            );
+            return;
+        }
+        if path.starts_with("WebSocket.") {
+            self.hit(
+                Category::Network,
+                path,
+                Severity::High,
+                line,
+                "Uses a WebSocket connection.",
+            );
+            return;
+        }
+        if let Some((service, method)) = path.split_once(':') {
+            match service {
+                "HttpService" => {
+                    if matches!(method, "GetAsync" | "PostAsync" | "RequestAsync") {
+                        self.hit(
+                            Category::Network,
+                            path,
+                            Severity::High,
+                            line,
+                            "Sends an HTTP request through the Roblox HttpService.",
+                        );
+                    }
+                    self.hit(
+                        Category::Roblox,
+                        service,
+                        Severity::Medium,
+                        line,
+                        "Uses the Roblox HttpService.",
+                    );
+                    return;
+                }
+                "DataStoreService" => {
+                    self.hit(
+                        Category::Roblox,
+                        path,
+                        Severity::High,
+                        line,
+                        "Reads or writes Roblox persistent data storage.",
+                    );
+                    return;
+                }
+                "MarketplaceService" => {
+                    self.hit(
+                        Category::Roblox,
+                        path,
+                        Severity::High,
+                        line,
+                        "Uses Roblox commerce and purchase APIs.",
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn service(&mut self, service: &str, line: Option<u32>) {
+        let (severity, detail) = match service {
+            "HttpService" => (Severity::Medium, "Uses the Roblox HttpService."),
+            "DataStoreService" => (Severity::High, "Accesses Roblox persistent data storage."),
+            "MarketplaceService" => (
+                Severity::High,
+                "Accesses Roblox commerce and purchase APIs.",
+            ),
+            _ => (Severity::Low, "Acquires a Roblox service."),
+        };
+        self.hit(Category::Roblox, service, severity, line, detail);
+    }
+}
+
+fn resolve_aliases(module: &Module, facts: &ModuleFacts) -> BTreeMap<VarId, String> {
+    let mut defs: BTreeMap<VarId, u32> = BTreeMap::new();
+    let mut raw: BTreeMap<VarId, Expr> = BTreeMap::new();
+    for function in &module.functions {
+        crate::walk::each_block(&function.body, &mut |block| {
+            for st in &block.stmts {
+                match &st.kind {
+                    StmtKind::Local { vars, values } => {
+                        for var in vars {
+                            *defs.entry(*var).or_default() += 1;
+                        }
+                        if vars.len() == 1 && values.len() == 1 {
+                            raw.insert(vars[0], values[0].clone());
+                        }
+                    }
+                    StmtKind::Assign { targets, values } => {
+                        for target in targets {
+                            if let Place::Var(var) = target {
+                                *defs.entry(*var).or_default() += 1;
+                            }
+                        }
+                        if targets.len() == 1 && values.len() == 1 {
+                            if let Place::Var(var) = &targets[0] {
+                                raw.insert(*var, values[0].clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    let eligible: Vec<(VarId, Expr)> = raw
+        .into_iter()
+        .filter(|(var, _)| {
+            defs.get(var).copied() == Some(1)
+                && facts
+                    .vars
+                    .get(*var as usize)
+                    .is_some_and(|v| v.is_single_assignment())
+        })
+        .collect();
+    let mut resolved: BTreeMap<VarId, String> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for (var, expr) in &eligible {
+            if resolved.contains_key(var) {
+                continue;
+            }
+            if let Some(path) = resolve_path(expr, &resolved) {
+                resolved.insert(*var, path);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    resolved
+}
+
+/// Resolve an expression to a dotted API path. Only globals, single-assignment
+/// aliases and string-key indexing participate; everything else is unknown.
+fn resolve_path(expr: &Expr, aliases: &BTreeMap<VarId, String>) -> Option<String> {
+    match expr {
+        Expr::Global(name) => Some(name.clone()),
+        Expr::Var(id) => aliases.get(id).cloned(),
+        Expr::Index(obj, key) => {
+            let key = match key.as_ref() {
+                Expr::Const(Literal::Str(bytes)) => bytes,
+                _ => return None,
+            };
+            let base = resolve_path(obj, aliases)?;
+            Some(format!("{base}.{}", String::from_utf8_lossy(key)))
+        }
+        Expr::Truncate(inner) => resolve_path(inner, aliases),
+        Expr::TypeAssert(inner, _) => resolve_path(inner, aliases),
+        Expr::MethodCall { obj, method, args } => {
+            let method = String::from_utf8_lossy(method);
+            service_constructor(obj, &method, args, aliases)
+        }
+        _ => None,
+    }
+}
+
+/// Recognize game:GetService("X"), Game:GetService("X") and
+/// workspace:GetService("X") as a reference to the service X.
+fn service_constructor(
+    expr: &Expr,
+    method: &str,
+    args: &[Expr],
+    aliases: &BTreeMap<VarId, String>,
+) -> Option<String> {
+    if method != "GetService" {
+        return None;
+    }
+    let base = resolve_path(expr, aliases)?;
+    if !matches!(base.as_str(), "game" | "Game" | "workspace" | "Workspace") {
+        return None;
+    }
+    str_arg(args, 0)
+}
+
+fn str_arg(args: &[Expr], index: usize) -> Option<String> {
+    let bytes = args.get(index)?.as_const()?.as_str()?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn endpoint(bytes: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(bytes);
+    let lower = text.to_ascii_lowercase();
+    let kind = if lower.contains("discord.com/api/webhooks")
+        || lower.contains("discordapp.com/api/webhooks")
+    {
+        "webhook"
+    } else if lower.contains("http://") || lower.contains("https://") {
+        "url"
+    } else {
+        return None;
+    };
+    Some((kind.to_string(), truncate(&text, 200)))
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn build(scan: Scan, source: bool) -> RiskReport {
+    let Scan {
+        hits,
+        endpoints: raw_endpoints,
+        uses_load,
+        ..
+    } = scan;
+    let mut combined: BTreeMap<(Category, String), CapabilityUse> = BTreeMap::new();
+    let mut seen_lines: BTreeMap<(Category, String), BTreeSet<u32>> = BTreeMap::new();
+    for hit in hits {
+        let key = (hit.category, hit.api);
+        let seen = seen_lines.entry(key.clone()).or_default();
+        let entry = combined
+            .entry(key.clone())
+            .or_insert_with(|| CapabilityUse {
+                category: hit.category,
+                api: key.1.clone(),
+                severity: hit.severity,
+                line: hit.line.unwrap_or(0),
+                count: 0,
+                detail: hit.detail.to_string(),
+            });
+        if hit.severity > entry.severity {
+            entry.severity = hit.severity;
+            entry.detail = hit.detail.to_string();
+        }
+        match hit.line {
+            Some(line) => {
+                if entry.line == 0 || line < entry.line {
+                    entry.line = line;
+                }
+                if seen.insert(line) {
+                    entry.count = entry.count.saturating_add(1);
+                }
+            }
+            None => entry.count = entry.count.saturating_add(1),
+        }
+    }
+    let mut capabilities: Vec<CapabilityUse> = combined.into_values().collect();
+    capabilities.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.api.cmp(&b.api))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+
+    let mut by_value: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    for (kind, value, line) in raw_endpoints {
+        match by_value.get(&value) {
+            Some((existing, _)) if *existing <= line => {}
+            _ => {
+                by_value.insert(value, (line, kind));
+            }
+        }
+    }
+    let mut endpoints: Vec<Endpoint> = by_value
+        .into_iter()
+        .map(|(value, (line, kind))| Endpoint { kind, value, line })
+        .collect();
+    endpoints.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.value.cmp(&b.value)));
+
+    let present: BTreeSet<Category> = capabilities.iter().map(|c| c.category).collect();
+    let mut score: u32 = present.iter().map(|c| c.weight()).sum();
+    if present.contains(&Category::Network) && endpoints.iter().any(|e| e.kind == "webhook") {
+        score += 15;
+    }
+    let score = score.min(100) as u8;
+    let level = match score {
+        0 => RiskLevel::None,
+        1..=24 => RiskLevel::Low,
+        25..=49 => RiskLevel::Medium,
+        50..=74 => RiskLevel::High,
+        _ => RiskLevel::Critical,
+    };
+
+    let mut summary = Vec::new();
+    for category in Category::ORDER {
+        if !present.contains(&category) {
+            continue;
+        }
+        let api = capabilities
+            .iter()
+            .find(|c| c.category == category)
+            .map(|c| c.api.as_str())
+            .unwrap_or("");
+        summary.push(sentence(category, api));
+    }
+    if !endpoints.is_empty() {
+        summary.push(format!(
+            "References {} external endpoint(s).",
+            endpoints.len()
+        ));
+    }
+
+    let mut notes = vec![
+        "Capabilities are inferred from resolved API references in the input. A target computed at runtime, or code fetched at runtime, cannot be classified statically.".to_string(),
+        "A resolved API path counts as a capability both when it is called and when it is passed to another function, such as pcall(os.execute, ...).".to_string(),
+        "The score measures capability breadth, not malicious intent.".to_string(),
+        "Endpoints are read from individual string literals; a URL assembled by concatenation is reported as its literal fragments.".to_string(),
+        "Only single-assignment locals are followed; values passed through parameters, table fields or return values are not resolved.".to_string(),
+    ];
+    if uses_load {
+        notes.push(
+            "Code loaded with load or loadstring is not analyzed; its capabilities are unknown."
+                .to_string(),
+        );
+    }
+    if !source {
+        notes.push("Source text was not supplied, so line numbers are 0; use assess_with_source to resolve them.".to_string());
+    }
+
+    RiskReport {
+        score,
+        level,
+        capabilities,
+        endpoints,
+        summary,
+        notes,
+    }
+}
+
+fn sentence(category: Category, api: &str) -> String {
+    match category {
+        Category::Process => format!("Can execute shell commands ({api})."),
+        Category::Filesystem => format!("Can read or write files ({api})."),
+        Category::DynamicCode => format!("Can load and execute code at runtime ({api})."),
+        Category::Network => format!("Can contact the network ({api})."),
+        Category::Environment => format!("Can inspect or modify its environment ({api})."),
+        Category::Roblox => {
+            if api.starts_with("DataStoreService") {
+                format!("Uses Roblox persistence services ({api}).")
+            } else if api.starts_with("MarketplaceService") {
+                format!("Uses Roblox commerce APIs ({api}).")
+            } else {
+                format!("Uses Roblox services ({api}).")
+            }
+        }
+        Category::AntiAnalysis => format!("Probes the debug interface ({api})."),
+    }
+}

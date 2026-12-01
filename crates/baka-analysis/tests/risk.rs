@@ -1,0 +1,216 @@
+use baka_analysis::{
+    assess, assess_with_source, CapabilityUse, Category, RiskLevel, RiskReport, Severity,
+};
+use baka_ir::{lower_chunk, Module};
+use baka_parser::parse;
+
+fn lower(src: &str) -> Module {
+    let chunk = parse(src).expect("parse");
+    lower_chunk(&chunk).expect("lower")
+}
+
+fn report(src: &str) -> RiskReport {
+    assess_with_source(&lower(src), src)
+}
+
+fn capability<'a>(report: &'a RiskReport, api: &str) -> Option<&'a CapabilityUse> {
+    report.capabilities.iter().find(|c| c.api == api)
+}
+
+#[test]
+fn no_op_script_has_no_capabilities() {
+    let r = report("local x = 1\nreturn x\n");
+    assert_eq!(r.score, 0);
+    assert_eq!(r.level, RiskLevel::None);
+    assert!(r.capabilities.is_empty(), "{:#?}", r.capabilities);
+    assert!(r.endpoints.is_empty());
+    assert!(r.summary.is_empty(), "{:#?}", r.summary);
+}
+
+#[test]
+fn direct_os_execute_is_process() {
+    let r = report("os.execute(\"x\")\n");
+    let use_ = capability(&r, "os.execute").expect("os.execute");
+    assert_eq!(use_.category, Category::Process);
+    assert_eq!(use_.severity, Severity::High);
+    assert_eq!(use_.line, 1);
+    assert_eq!(use_.count, 1);
+    assert!(r.level >= RiskLevel::Medium, "{:?}", r.level);
+    assert_eq!(r.score, 30);
+}
+
+#[test]
+fn single_assignment_alias_resolves() {
+    let src = "local e = os.execute\ne(\"x\")\n";
+    let r = report(src);
+    let use_ = capability(&r, "os.execute").expect("resolved alias");
+    assert_eq!(use_.category, Category::Process);
+    assert_eq!(use_.line, 2);
+    assert_eq!(use_.count, 1);
+    assert_eq!(r.level, RiskLevel::Medium);
+}
+
+#[test]
+fn a_capability_passed_to_another_function_is_still_reported() {
+    // pcall(os.execute, ...) runs the shell through a higher-order call, so the
+    // capability must not disappear just because the call site names pcall.
+    let r = report("pcall(os.execute, \"calc\")\n");
+    let use_ = capability(&r, "os.execute").expect("os.execute through pcall");
+    assert_eq!(use_.category, Category::Process);
+    assert_eq!(r.score, 30);
+}
+
+#[test]
+fn a_capability_referenced_only_in_a_test_is_not_a_use() {
+    // Feature detection reads the field but never calls it. The argument rule
+    // deliberately does not turn every reference into a capability.
+    let r = report("if os.execute then\n  local x = 1\nend\n");
+    assert!(capability(&r, "os.execute").is_none(), "{:#?}", r.capabilities);
+    assert_eq!(r.score, 0);
+}
+
+#[test]
+fn reassigned_alias_is_not_resolved() {
+    let src = "local e = io.open\ne = print\ne(\"x\")\n";
+    let r = report(src);
+    assert!(!r
+        .capabilities
+        .iter()
+        .any(|c| c.category == Category::Filesystem));
+    assert!(capability(&r, "io.open").is_none());
+    assert_eq!(r.score, 0);
+}
+
+#[test]
+fn roblox_http_post_is_network_and_webhook_endpoint() {
+    let src = "local h = game:GetService(\"HttpService\")\nh:PostAsync(\"https://discord.com/api/webhooks/1/x\", \"{}\")\n";
+    let r = report(src);
+    let use_ = capability(&r, "HttpService:PostAsync").expect("network path");
+    assert_eq!(use_.category, Category::Network);
+    assert_eq!(use_.line, 2);
+    assert!(r
+        .capabilities
+        .iter()
+        .any(|c| c.category == Category::Roblox));
+    let endpoint = r
+        .endpoints
+        .iter()
+        .find(|e| e.kind == "webhook")
+        .expect("webhook");
+    assert_eq!(endpoint.value, "https://discord.com/api/webhooks/1/x");
+    assert_eq!(endpoint.line, 2);
+    assert!(r.score >= 50, "{}", r.score);
+    assert!(r.level >= RiskLevel::High, "{:?}", r.level);
+    assert!(r
+        .summary
+        .iter()
+        .any(|s| s == "References 1 external endpoint(s)."));
+}
+
+#[test]
+fn load_is_dynamic_code() {
+    let r = report("local f = load(\"return 1\")\nf()\n");
+    let use_ = capability(&r, "load").expect("load");
+    assert_eq!(use_.category, Category::DynamicCode);
+    assert_eq!(r.level, RiskLevel::Low);
+    assert!(r.notes.iter().any(|n| n.contains("load or loadstring")));
+}
+
+#[test]
+fn debug_getinfo_is_anti_analysis() {
+    let r = report("debug.getinfo(1)\n");
+    let use_ = capability(&r, "debug.getinfo").expect("debug.getinfo");
+    assert_eq!(use_.category, Category::AntiAnalysis);
+    assert_eq!(use_.severity, Severity::Medium);
+    assert_eq!(r.level, RiskLevel::Low);
+}
+
+#[test]
+fn unrelated_execute_field_is_not_process() {
+    let r = report("local t = {}\nt.execute()\n");
+    assert!(!r
+        .capabilities
+        .iter()
+        .any(|c| c.category == Category::Process));
+    assert!(capability(&r, "os.execute").is_none());
+    assert_eq!(r.score, 0);
+}
+
+#[test]
+fn capabilities_and_summary_are_deterministic() {
+    let src = "os.execute(\"x\")\nio.open(\"f\")\nload(\"return 1\")\nsetfenv(1, {})\ndebug.getinfo(1)\ngame:GetService(\"DataStoreService\"):GetAsync(\"k\")\nlocal h = game:GetService(\"HttpService\")\nh:PostAsync(\"https://example.com/x\", \"{}\")\n";
+    let first = report(src);
+    let second = report(src);
+
+    let keys = |r: &RiskReport| -> Vec<(Category, String, Severity, u32, u32)> {
+        r.capabilities
+            .iter()
+            .map(|c| (c.category, c.api.clone(), c.severity, c.line, c.count))
+            .collect()
+    };
+    assert_eq!(keys(&first), keys(&second));
+    assert_eq!(first.summary, second.summary);
+    let endpoint_keys = |r: &RiskReport| -> Vec<(String, String, u32)> {
+        r.endpoints
+            .iter()
+            .map(|e| (e.kind.clone(), e.value.clone(), e.line))
+            .collect()
+    };
+    assert_eq!(endpoint_keys(&first), endpoint_keys(&second));
+    assert_eq!(first.score, second.score);
+    assert_eq!(first.level, second.level);
+
+    for pair in first.capabilities.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        assert!(
+            a.severity > b.severity || (a.severity == b.severity && a.api <= b.api),
+            "capabilities are not sorted: {a:?} then {b:?}"
+        );
+    }
+
+    // Verify the category order through the representative sentences.
+    let expected = [
+        "Can execute shell commands (os.execute).",
+        "Can contact the network (HttpService:PostAsync).",
+        "Can read or write files (io.open).",
+        "Can load and execute code at runtime (load).",
+        "Can inspect or modify its environment (setfenv).",
+        "Uses Roblox persistence services (DataStoreService).",
+        "Probes the debug interface (debug.getinfo).",
+    ];
+    let mut cursor = 0usize;
+    for sentence in &expected {
+        let at = first.summary[cursor..]
+            .iter()
+            .position(|s| s == sentence)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing summary sentence {sentence:?} in {:#?}",
+                    first.summary
+                )
+            });
+        cursor += at + 1;
+    }
+}
+
+#[test]
+fn assess_without_source_reports_zero_lines() {
+    let m = lower("os.execute(\"x\")\n");
+    let r = assess(&m);
+    assert_eq!(r.score, 30);
+    assert_eq!(r.capabilities[0].line, 0);
+    assert!(r.notes.iter().any(|n| n.contains("line numbers are 0")));
+}
+
+#[test]
+fn url_without_network_call_keeps_score_zero() {
+    let r = report("local u = \"https://example.com/x\"\nreturn u\n");
+    assert_eq!(r.score, 0);
+    assert_eq!(r.level, RiskLevel::None);
+    assert_eq!(r.endpoints.len(), 1);
+    assert_eq!(r.endpoints[0].kind, "url");
+    assert!(r
+        .summary
+        .iter()
+        .any(|s| s == "References 1 external endpoint(s)."));
+}

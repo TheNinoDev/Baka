@@ -1,0 +1,172 @@
+use baka_parser::{ast_stats, parse, Language};
+
+#[test]
+fn parses_lua_core() {
+    let src = r#"
+-- basic Lua 5.4
+local x, y = 1, 2.5
+local t = { a = 1, ["b"] = 2, 3, [4] = 5; }
+function m.f(a, b, ...)
+    local sum = a + b
+    if sum > 10 and not (a == b) then
+        return sum, "big", ...
+    elseif sum < 0 then
+        return -sum
+    else
+        for i = 1, 10, 2 do
+            sum = sum + i
+        end
+    end
+    for k, v in pairs(t), nil do
+        x = x .. tostring(k) .. v
+    end
+    while x < 10 do x = x + 1 end
+    repeat x = x - 1 until x <= 0
+    t.a = t["b"]:sub(1, 2)
+    return nil
+end
+::label:: goto label
+return m
+"#;
+    let chunk = parse(src).expect("parse");
+    let stats = ast_stats(&chunk);
+    assert!(stats.functions >= 1);
+    assert!(stats.tables >= 1);
+    assert!(stats.loops >= 4);
+    assert!(stats.branches >= 1);
+}
+
+#[test]
+fn parses_luau() {
+    let src = r#"
+--!strict
+type Callback<T> = (value: T) -> ()
+export type Vec = { x: number, y: number }
+
+local health: number = 100
+local function damage(amount: number, crit: boolean?): number
+    health -= amount
+    if crit then health -= amount // 2 end
+    for i = 1, 3 do
+        if i == 2 then continue end
+    end
+    return health
+end
+
+local label = if health > 50 then "ok" else "low"
+local v = Vector3.new(1, 2, 3) :: any
+local s = `health = {health + 1} units`
+local f = function<T>(x: T): T return x end
+print(label, v, s, f(1))
+"#;
+    let chunk = parse(src).expect("parse luau");
+    assert_eq!(chunk.language, Language::Luau);
+    let stats = ast_stats(&chunk);
+    assert!(stats.functions >= 2);
+    assert!(stats.branches >= 2);
+}
+
+#[test]
+fn parses_literals_and_operators() {
+    let src = r#"
+local a = 0xFF + 0b1010 + 1e3 + 1_000 + .5
+local b = 1 // 2 % 3 ^ 4 & 5 | 6 ~ 7 << 2 >> 1
+local c = [==[long
+string]==] .. 'a\65\x42\u{43}\n'
+local d = #c + -2 ^ 2
+return a, b, c, d
+"#;
+    parse(src).expect("literals");
+}
+
+#[test]
+fn reports_syntax_errors_with_location() {
+    let err = parse("local x = \n").unwrap_err();
+    assert!(err.line >= 1);
+    assert!(!err.message.is_empty());
+}
+
+#[test]
+fn deep_nesting_is_rejected_not_crashed() {
+    let mut src = String::from("local x = ");
+    for _ in 0..1000 {
+        src.push('(');
+    }
+    src.push('1');
+    for _ in 0..1000 {
+        src.push(')');
+    }
+    assert!(parse(&src).is_err());
+}
+
+#[test]
+fn one_line_label_is_not_a_type_assertion() {
+    let chunk = parse("local x = 1 goto skip x = 2 ::skip:: return x").expect("parse");
+    let _ = chunk;
+}
+
+#[test]
+fn luau_type_assertion_still_parses() {
+    let chunk = parse("local x = (1 :: number) :: any\nreturn x").expect("parse");
+    let _ = chunk;
+}
+
+#[test]
+fn large_integer_literals_keep_their_exact_value() {
+    use baka_parser::ast::{ExprKind, StmtKind};
+
+    let integer_of = |src: &str| -> Option<i64> {
+        let chunk = parse(src).expect("parse");
+        let stmt = chunk.block.stmts.first()?;
+        let StmtKind::Local { values, .. } = &stmt.kind else { return None };
+        match &values.first()?.kind {
+            ExprKind::Number { int_value, .. } => *int_value,
+            _ => None,
+        }
+    };
+
+    assert_eq!(integer_of("local x = 9223372036854775807"), Some(i64::MAX));
+    assert_eq!(integer_of("local x = 9007199254740993"), Some(9_007_199_254_740_993));
+    assert_eq!(integer_of("local x = 0xFFFFFFFFFFFFFFFF"), Some(-1));
+    assert_eq!(integer_of("local x = 0x8000000000000000"), Some(i64::MIN));
+    assert_eq!(integer_of("local x = 0x10000000000000000"), Some(0));
+    // A decimal integer that does not fit becomes a float, like Lua.
+    assert_eq!(integer_of("local x = 9223372036854775808"), None);
+    // Scientific and fractional forms are never integers.
+    assert_eq!(integer_of("local x = 1e3"), None);
+    assert_eq!(integer_of("local x = 1."), None);
+}
+
+#[test]
+fn continue_and_goto_are_contextual_names() {
+    parse("local continue = 1 print(continue)").expect("continue as a local");
+    parse("local t = { continue = 1 } t.continue = 2 t:continue()").expect("continue as a field");
+    parse("local goto = 1 goto = goto + 1").expect("goto as a name");
+    parse("for i = 1, 3 do if i == 2 then goto continue end print(i) ::continue:: end")
+        .expect("goto continue idiom");
+    parse("local function continue() end continue()").expect("continue as a function name");
+    // The real statements still parse.
+    parse("for i = 1, 3 do if i == 2 then continue end end").expect("continue statement");
+}
+
+#[test]
+fn interpolated_strings_decode_full_escapes() {
+    use baka_parser::ast::{ExprKind, InterpPartAst, StmtKind};
+
+    let chunk = parse("local n = 1 local s = `a\\65\\x41\\u{42}{n}` return s").expect("parse");
+    let stmt = &chunk.block.stmts[1];
+    let StmtKind::Local { values, .. } = &stmt.kind else { panic!("local expected") };
+    let ExprKind::Interp { parts } = &values[0].kind else { panic!("interp expected") };
+    let InterpPartAst::Str(bytes) = &parts[0] else { panic!("literal part expected") };
+    assert_eq!(bytes, b"aAAB");
+    let InterpPartAst::Expr(expr) = &parts[1] else { panic!("expression part expected") };
+    assert!(matches!(expr.kind, ExprKind::Name(ref n) if n == "n"));
+}
+
+#[test]
+fn luau_generic_type_packs_parse() {
+    parse("local function f<T...>(...: T...) return ... end print(f(1))")
+        .expect("variadic type pack parameter");
+    parse("type G<T...> = (T...) -> (T...)\nlocal x: G<number> = function(...) return ... end")
+        .expect("type pack alias");
+}

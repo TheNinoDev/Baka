@@ -1,0 +1,517 @@
+print(string.find("abcabc", "bc"))
+print(string.find("abcabc", "bc", 3))
+print(string.find("abcabc", "bc", -2))
+print(string.find("abcabc", "b", 1, true))
+print(string.find("a.b", ".", 1, true))
+print(string.find("abc", "", 2))
+print(string.find("abc", "", 4))
+print(string.find("abc", "", 5))
+print(string.find("abc", "^a"))
+print(string.find("zabc", "^a"))
+print(string.find("abc", "c$"))
+print(string.find("abc", "b$"))
+@@@
+print(string.match("abc123", "(%a+)(%d+)"))
+print(string.match("abc123", "()(%d+)"))
+print(string.match("  trim  ", "^%s*(.-)%s*$"))
+print(string.match("abc", "(.-)$"))
+print(string.match("aXbXc", "(.-)X"))
+print(string.match("aXbXc", ".-X(.-)X"))
+print(string.match("abc", "(.-)b(.-)"))
+print(string.match("abc", "(a)(.-)(c)"))
+print(string.match("abc", "(.-)z") == nil)
+print(string.match("(a(b)c)", "%b()"))
+print(string.match("a(b(c)d)e", "%b()"))
+print(string.match("hello world", "%f[%w]world"))
+print(string.match("THE (quick) fox", "%((%a+)%)"))
+@@@
+print(string.gsub("hello world", "(%w+)", "<%1>"))
+print(string.gsub("hello", "l", "L", 1))
+print(string.gsub("abc", "%w", function(c) return c:upper() end))
+print(string.gsub("abc", "(%w)", "%1%1"))
+print(string.gsub("abc", "(a)(b)(c)", "%3%2%1"))
+print(string.gsub("abc", "%%", "x"))
+print(string.gsub("a.b", "%.", "_"))
+print(string.gsub("abc", "b*", "-"))
+print(string.gsub("aaa", "a-", "x"))
+print(string.gsub("abc", "[^a]", ""))
+print(string.gsub("a1b2", "%d", function(d) return tonumber(d) * 2 end))
+print(string.gsub("abc", "(.-)b", "[%1]"))
+print(string.gsub("abc", "()", "|"))
+print(string.gsub("abc", "%w", { a = "A", b = false, c = 3 }))
+@@@
+for w in string.gmatch("one two  three", "%a+") do print(w) end
+for k, v in string.gmatch("a=1,b=2", "(%w+)=(%w+)") do print(k, v) end
+for c in string.gmatch("abc", ".") do print(c) end
+for a, b in string.gmatch("abc", "()()") do print(a, b) end
+@@@
+print(string.sub("abcdef", 2, 4))
+print(string.sub("abcdef", -3))
+print(string.sub("abcdef", 0, 2))
+print(string.sub("abcdef", 10, 12))
+print(string.sub("abcdef", -100, 2))
+print(string.sub("abcdef", 3, -3))
+print(#string.rep("ab", 3, ","))
+print(string.rep("ab", 0))
+print(string.rep("ab", 2, "--"))
+print(string.rep("", 5, "-"))
+@@@
+print(string.byte("abc", 1, 3))
+print(string.byte("abc", -1))
+print(string.byte("abc", 0))
+print(string.byte("abc", 2, 1))
+print(string.char(0x41, 0x42, 0x43))
+print(string.reverse("abc"))
+print(string.reverse(""))
+print(("abc"):upper(), ("ABC"):lower(), ("abc"):len())
+print(("hi"):rep(2), ("x"):byte())
+print(("%d"):format(5))
+print(("a,b,c"):find(","))
+print(type(("abc").sub))
+@@@
+print(string.format("%5.2f|%-5d|%05d|%x|%X|%o", 3.14159, 42, 42, 255, 255, 8))
+print(string.format("%e|%E|%g|%G", 1234.5, 0.00012, 0.0001, 123456789))
+print(string.format("%+d|% d|%#x|%#o", 5, 5, 5, 5))
+print(string.format("%c%c", 65, 66))
+print(string.format("%s|%s|%s", true, false, nil))
+print(string.format("%d", 3.0))
+print(string.format("%.3s|%10s|%-10s|", "abcdef", "ab", "ab"))
+print(string.format("%q", "line\nquote\"tab\t"))
+print(string.format("%q", "a\0b\1c\11d\123e"))
+print(string.format("%q", 1.5))
+print(string.format("%q", 42))
+print(string.format("%q", math.maxinteger))
+print(string.format("%q", math.mininteger))
+print(string.format("%q", 1/0))
+print(string.format("%q", -1/0))
+print(string.format("%q", 0/0))
+print(string.format("%a", 1.0))
+print(string.format("%A", 0.5))
+print(string.format("%a", 0.0))
+print(string.format("%.0f|%.0f|%.0f", 0.5, 1.5, 2.5))
+print(string.format("%5.1s|", "abcdef"))
+local ok1 = pcall(string.format, "%d", "x") print(ok1)
+local ok2 = pcall(string.format, "%q", {}) print(ok2)
+local ok3 = pcall(string.format, "%y", 1) print(ok3)
+print(string.format("[%.d]", 0))
+print(string.format("[%5.d]", 0))
+print(string.format("[%.f|%.e|%.g]", 1.5, 1.5, 1.5))
+print(string.format("[%.s]", "abc"))
+print(string.format("[%.0d|%#.0x|%#.3o]", 0, 0, 0))
+print((pcall(string.format, "% y", 1)))
+print((pcall(string.format, "%100d", 1)))
+print((pcall(string.format, "%#+z", 1)))
+print(string.format("%a", 5e-324))
+print(string.format("%A", 5e-324))
+print(string.format("%a", 2.2250738585072009e-308))
+print(string.format("%#.0e|%#.0g|%#.0g|%#.3g", 1, 1, 0, 1))
+print((pcall(string.format, "%5a", 1)))
+@@@
+print(string.pack("i4", 0x01020304):byte(1, 4))
+print(string.unpack("i4", string.pack("i4", 0x01020304)))
+print(string.pack(">I2", 0x0102):byte(1, 2))
+print(string.unpack(">I2", string.pack(">I2", 0x0102)))
+print(string.pack("<I2", 0x0102):byte(1, 2))
+print(string.pack("z", "hi"):byte(1, 4))
+print(string.unpack("z", string.pack("z", "hi")))
+print(string.pack("s4", "abc"):byte(1, 7))
+print(string.unpack("s4", string.pack("s4", "abc")))
+print(string.packsize("i4i8"))
+print(string.packsize("!8i1i8"))
+print(string.pack("c3", "ab"):byte(1, 3))
+print(string.pack("B", 255):byte())
+print(string.unpack("B", string.pack("B", 255)))
+print(select("#", string.unpack("i2i2", string.pack("i2i2", 5, 6))))
+local ok1 = pcall(string.pack, "B", 256) print(ok1)
+local ok2 = pcall(string.pack, "i1", 128) print(ok2)
+local ok3 = pcall(string.unpack, "i4", "ab") print(ok3)
+local ok4 = pcall(string.pack, "c2", "abc") print(ok4)
+local ok5 = pcall(string.packsize, "i0") print(ok5)
+local ok6 = pcall(string.pack, "z", "a\0b") print(ok6)
+@@@
+print(table.concat({ "a", "b", "c" }))
+print(table.concat({ "a", "b", "c" }, "-", 2, 3))
+print(table.concat({ 1, 2, 3 }))
+print(table.concat({}, ","))
+print(table.concat({ "a" }, ",", 2, 1))
+print(table.unpack({ 1, 2, 3 }))
+print(table.unpack({ 1, 2, 3 }, 2))
+print(table.unpack({ 1, 2, 3 }, 2, 4))
+print(select("#", table.unpack({ 1, 2, 3 }, 1, 5)))
+print(table.pack(1, nil, 3).n)
+print(table.pack(1, nil, 3)[1], table.pack(1, nil, 3)[2], table.pack(1, nil, 3)[3])
+local t = { 5, 2, 8, 1 }
+table.sort(t)
+print(table.concat(t, ","))
+table.sort(t, function(a, b) return a > b end)
+print(table.concat(t, ","))
+local u = { 1, 2, 3, 4 }
+table.move(u, 2, 4, 1)
+print(table.concat(u, ","))
+local v = { 1, 2, 3, 4, 5, 6 }
+table.move(v, 1, 4, 3)
+print(table.concat(v, ","))
+print(table.remove({ 1, 2, 3 }))
+print(table.remove({ 1, 2, 3 }, 1))
+print(table.remove({ 1, 2, 3 }, 2))
+print(table.remove({}, 1) == nil)
+local w = { 1, 2 }
+table.insert(w, 3)
+print(table.concat(w, ","))
+table.insert(w, 1, 0)
+print(table.concat(w, ","))
+@@@
+local t = { 10, 20, 30, nil, 50 }
+print(#t)
+print(rawlen(t))
+t[4] = 40
+print(#t)
+local s = {}
+s[1] = 1
+s[2] = 2
+s[3] = 3
+s[5] = 5
+print(#s)
+print(rawlen(s))
+print(type(next(s)))
+@@@
+print(math.abs(-3), math.ceil(1.2), math.floor(1.8), math.fmod(7, 3))
+print(math.fmod(-7, 3), math.fmod(7, -3), math.fmod(-7, -3))
+print(math.max(1, 5, 3), math.min(1, 5, 3))
+print(math.tointeger(3.0), math.tointeger(3.5), math.tointeger("3"))
+print(math.type(1), math.type(1.0), math.type("1"))
+print(math.ult(1, 2), math.ult(-1, 2))
+print(math.modf(3.7))
+print(math.modf(-3.7))
+print(math.huge, -math.huge, math.pi)
+local ok1 = pcall(math.fmod, 1, 0) print(ok1)
+@@@
+print(7 // 2, 7 % 2, -7 // 2, -7 % 2, 7.5 // 2, -7.5 % 2)
+print(2^10, 2^0.5)
+print(1 == 1.0, math.type(1 + 0.5))
+print("10" + 5, "0x10" + 0, "1e3" * 1)
+print(10 .. 20)
+print(1 & 2, 1 | 2, 1 ~ 2, ~0, 1 << 3, 1 >> 1)
+print(1 << 64, 1 >> 64, -1 >> 1)
+print(3 & -1, -3 | 0, 5 ~ 5)
+print(1.0 & 2)
+local ok1 = pcall(function() return 1.5 & 2 end) print(ok1)
+local ok2 = pcall(function() return "a" + 1 end) print(ok2)
+local ok3 = pcall(function() return 1 // 0 end) print(ok3)
+local ok4 = pcall(function() return 1 % 0 end) print(ok4)
+local ok5 = pcall(function() return 1.0 % 0 end) print(ok5)
+print(10 == "10")
+local ok6 = pcall(function() return 10 < "10" end) print(ok6)
+@@@
+print(tostring(nil), tostring(true), tostring(12), tostring(1.5))
+print(tostring(1.0), tostring(-0.0), tostring(1/0), tostring(-1/0))
+print(tonumber("0x10"), tonumber("  42  "), tonumber("1e3"), tonumber("ff", 16))
+print(tonumber("1.5", 10), tonumber("z", 36), tonumber("", 10))
+print(tonumber("10", 2), tonumber("2", 2), tonumber("  0x1p4  "))
+print(tonumber("inf"), tonumber("nan"))
+print(select("#", 1, nil, 3))
+print(select(2, "a", "b", "c"))
+print(select(-1, "a", "b", "c"))
+local oks = pcall(select, 0, "a") print(oks)
+@@@
+print(utf8.char(0x41, 0xE9, 0x20AC, 0x1F600))
+print(utf8.len("Aé€😀"))
+print(utf8.len("Aé€😀", 2))
+print(utf8.len("Aé€😀", 2, 3))
+print(utf8.codepoint("Aé€😀", 1, -1))
+print(utf8.offset("Aé€😀", 1), utf8.offset("Aé€😀", 2), utf8.offset("Aé€😀", 5))
+print(utf8.offset("Aé€😀", -1), utf8.offset("Aé€😀", -2))
+for a, b in utf8.codes("Aé€") do print(a, b) end
+local ok1 = pcall(utf8.char, 0x110000) print(ok1)
+local ok2 = pcall(utf8.codepoint, "\xff", 1) print(ok2)
+local ok3 = pcall(utf8.len, "\xff") print(ok3)
+@@@
+local mt = { __index = function(t, k) return k .. "!" end }
+local t = setmetatable({ a = 1 }, mt)
+print(t.a, t.b, rawget(t, "b"))
+local mt2 = { __index = { x = 10 } }
+local u = setmetatable({}, mt2)
+print(u.x, u.y)
+local store = {}
+local v = setmetatable({}, { __newindex = function(t, k, x) store[k] = x * 2 end })
+v.a = 5
+print(v.a, store.a)
+local callable = setmetatable({}, { __call = function(self, x, y) return x + y end })
+print(callable(2, 3))
+print(#setmetatable({ 1, 2, 3 }, { __len = function() return 99 end }))
+local a = setmetatable({ v = 2 }, { __add = function(x, y) return x.v + y.v end })
+local b = setmetatable({ v = 3 }, { __add = function(x, y) return x.v + y.v end })
+print(a + b)
+print(tostring(setmetatable({}, { __tostring = function() return "OBJ" end })))
+local protected = setmetatable({}, { __metatable = "locked" })
+print(getmetatable(protected))
+local okp = pcall(setmetatable, protected, {}) print(okp)
+local eq = setmetatable({}, { __eq = function() return true end })
+print(eq == setmetatable({}, { __eq = function() return true end }))
+local both = { __lt = function() return true end, __le = function() return false end }
+local lt = setmetatable({}, both)
+print(lt < setmetatable({}, both))
+print(lt <= setmetatable({}, both))
+print(lt > setmetatable({}, both))
+print(lt >= setmetatable({}, both))
+@@@
+local t = setmetatable({}, { __concat = function(a, b) return "CAT" end })
+print(t .. "x")
+print("x" .. t)
+local n = setmetatable({}, { __unm = function() return 7 end })
+print(-n)
+local idx = setmetatable({}, { __index = function(t, k) return rawget(t, k) end })
+idx[1] = "one"
+print(idx[1], idx[2])
+print(rawlen(setmetatable({ 1, 2 }, { __len = function() return 5 end })))
+print(rawequal(n, n), rawequal(1, 1.0), rawequal("a", "a"))
+@@@
+local function f(a, b, ...)
+  local x, y = ...
+  return a + b, x, y, select("#", ...)
+end
+print(f(1, 2, 3, 4, 5))
+print((f(1, 2, 3)))
+local function g(...) return select("#", ...) end
+print(g(), g(nil), g(nil, nil), g(1, nil))
+local function h() return 1, 2, 3 end
+print(h())
+print((h()))
+local t = { h() }
+print(#t)
+local u = { h(), 9 }
+print(#u)
+print(select("#", h(), h()))
+@@@
+local acc = {}
+for i = 1, 3 do
+  acc[i] = function() return i end
+end
+print(acc[1](), acc[2](), acc[3]())
+local fs = {}
+for i = 1, 3 do
+  local j = i
+  fs[i] = function() return j end
+end
+print(fs[1](), fs[2](), fs[3]())
+local function counter()
+  local n = 0
+  return function() n = n + 1 return n end
+end
+local c = counter()
+print(c(), c(), c())
+@@@
+local i = 0
+repeat
+  local x = i
+  i = i + 1
+until x >= 2
+print(i)
+local s = 0
+for j = 10, 1, -3 do s = s + j end
+print(s)
+local f = 0
+for j = 1, 2, 0.5 do f = f + j end
+print(f)
+local k = 1
+while true do
+  if k > 3 then break end
+  k = k + 1
+end
+print(k)
+@@@
+local function iter(t, i)
+  i = i + 1
+  if t[i] ~= nil then return i, t[i] end
+end
+local sum = 0
+for i, v in iter, { 1, 2, 3 }, 0 do sum = sum + i * v end
+print(sum)
+local function range(n)
+  local i = 0
+  return function()
+    i = i + 1
+    if i <= n then return i end
+  end
+end
+local total = 0
+for v in range(4) do total = total + v end
+print(total)
+@@@
+local ok, err = pcall(function() error("boom") end)
+print(ok, type(err))
+local ok2, err2 = pcall(function() error({ code = 42 }) end)
+print(ok2, type(err2), err2.code)
+local ok3, v = pcall(function() return 1, 2 end)
+print(ok3, v)
+local ok4, a, b = xpcall(function() return 1, 2 end, function(e) return e end)
+print(ok4, a, b)
+local ok5, e5 = xpcall(function() error("x") end, function(e) return "handled" end)
+print(ok5, e5)
+local okn2 = pcall(function() local x = nil; return x.y end)
+print(okn2)
+@@@
+local chunk = load("return 1 + 2")
+print(chunk())
+local chunk2 = load("local a, b = ... return a + b")
+print(chunk2(3, 4))
+local env = { y = 5 }
+local chunk3 = load("return y + 1", "chunk", "t", env)
+print(chunk3())
+local ok, err = load("return 1 +")
+print(ok == nil, type(err))
+print(load("return 1", "n", "b") == nil)
+@@@
+print(type(nil), type(true), type(1), type("s"), type({}), type(print))
+print(type(coroutine.create(function() end)))
+@@@
+local t = { 1, 2, 3 }
+print(table.concat(t, ",", 1, 3))
+print((pcall(table.concat, t, ",", -2, -1)))
+print((pcall(table.concat, t, ",", 0, 0)))
+print((pcall(table.concat, t, ",", 1, 2.5)))
+print(#"", #"abc", #"\0\0")
+print(("abc"):sub(2, 2):rep(3))
+print(string.format("%s", 1.25))
+print(tostring(2^63))
+print(2^63 == math.maxinteger + 1.0)
+print(9007199254740993)
+print(math.maxinteger + 1 == math.mininteger)
+print(math.mininteger - 1 == math.maxinteger)
+local oko = pcall(function() return math.maxinteger + 1 end) print(oko)
+@@@
+print(0x7fffffffffffffff)
+print(0xffffffffffffffff)
+print(-0x8000000000000000)
+print(0x10000000000000000 == 0)
+print(9223372036854775807)
+print(9223372036854775808)
+print(-9223372036854775808)
+print(1e308 * 10, -1e308 * 10)
+print(0.0 == -0.0)
+print(1/0 == math.huge, -1/0 == -math.huge)
+@@@
+local t = {}
+t[1.0] = "a"
+print(t[1], t[1.0])
+t[2^53] = "big"
+print(t[9007199254740992])
+local ok1 = pcall(function() local x = {} x[nil] = 1 end) print(ok1)
+local ok2 = pcall(function() local x = {} x[0/0] = 1 end) print(ok2)
+local u = {}
+u[true] = 1
+u["true"] = 2
+print(u[true], u["true"])
+@@@
+local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end
+print(fact(6))
+local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end
+print(fib(10))
+local function va(...) return ... end
+print(va(1, 2, 3))
+print((va(1, 2, 3)))
+print(va())
+@@@
+local s = "abc"
+print(s:byte(1), s:sub(2), s:len())
+print(#s, s:find("b"))
+print(("%s-%s"):format("a", "b"))
+print(string.format("%s", setmetatable({}, { __tostring = function() return "X" end })))
+print(("%5s"):format("ab"))
+@@@
+local t = { a = 1, b = 2 }
+local keys = {}
+for k, v in pairs(t) do keys[#keys + 1] = k .. v end
+table.sort(keys)
+print(table.concat(keys, ","))
+local arr = { 3, 1, 2 }
+local out = {}
+for i, v in ipairs(arr) do out[i] = v * 2 end
+print(table.concat(out, ","))
+for i, v in ipairs({ 1, nil, 3 }) do print(i, v) end
+@@@
+local ok1 = pcall(function() return #nil end) print(ok1)
+local ok2 = pcall(function() return nil .. "x" end) print(ok2)
+local ok3 = pcall(function() return {} < {} end) print(ok3)
+local ok4 = pcall(function() return 1 < "2" end) print(ok4)
+local ok5 = pcall(function() local t = nil; t.x = 1 end) print(ok5)
+local ok6 = pcall(function() local t = {}; return t.x.y end) print(ok6)
+@@@
+print(("abc"):match("^(.)(.)(.)$"))
+print(("abc"):gsub(".", function(c) return c:upper() end))
+print(("a b c"):gsub("%s+", " "))
+print(("  x  "):match("^%s*(.-)%s*$"))
+print(("x=1;y=2"):gsub("(%w+)=(%w+)", "%2=%1"))
+print(("abc"):find("b", 1, true))
+print(("a%b"):find("%%", 1, true))
+print(("abc"):match("%a+"))
+print(("123abc"):match("%d+"))
+print(("abc123def"):match("%a+(%d+)"))
+@@@
+print(string.format("%.14g", 0.1))
+print(string.format("%.17g", 0.1))
+print(string.format("%.99f", 0.1):sub(1, 20))
+print(tostring(0.1))
+print(tostring(1/3))
+print(tostring(123456789.123456789))
+print(tostring(1e15), tostring(1e16), tostring(1e-5), tostring(1e-4))
+print(tonumber(tostring(0.1)) == 0.1)
+print(tonumber(tostring(1/3)) == 1/3)
+
+@@@
+local mt = getmetatable("abc")
+print(mt == getmetatable("def"))
+print(mt.__index == string)
+print(("abc").missing == nil)
+print(getmetatable(1), getmetatable(nil), getmetatable(true))
+string.custom = function(self) return self:upper() .. "!" end
+print(("hi"):custom())
+mt.__metatable = "locked"
+print(getmetatable("xyz"))
+@@@
+local mt = getmetatable("")
+mt.__index = {}
+local ok = pcall(function() return ("abc"):upper() end)
+print(ok)
+print(("abc").len == nil)
+@@@
+local mt = getmetatable("")
+mt.__add = function(a, b) return "ADD" end
+local ok, value = pcall(function() return "a" + "b" end)
+print(ok, value)
+@@@
+local s = "abc"
+print(s:upper(), ("x"):rep(2))
+local mt = getmetatable(s)
+print(mt.__index.format("%d", 7))
+
+local function e(...)
+  local ok, m = pcall(string.format, ...)
+  return ok, m
+end
+print(e("%#d", "x"))
+print(e("%#d", 1))
+print(e("%#c", 65))
+print(e("%#s", {}))
+print(e("%..d", 0))
+print(e("%.", 1))
+print(e("%5", 1))
+print(e("%.2q", 1))
+print(e("%q", {}))
+print(e("%.0F", 1.5))
+print(e("%" .. string.rep("0", 40) .. "d", 1))
+print(e("%100a", 1))
+print(e("%#a", 1))
+print(e("%5s", "a\0b"))
+print(string.format("% 05d", 0))
+print(string.format("% 05d", 42))
+print(string.format("%p", nil))
+print(e("%q", 1))
+@@@
+print(string.format("%5.2f|%-5.2f|%05.2f", 1.5, 1.5, 1.5))
+print(string.format("%#o|%#.0o|%#x|%#X", 8, 0, 255, 255))
+print(string.format("%#.0f|%#.0e|%#.0g|%#.3g", 1, 1, 1, 1))
+print(string.format("%.0d|%.0u|%5.0d", 0, 0, 0))
+@@@
+print(string.format("%c%c%c", 65, 0, 255):byte(1, 3))
+print(#string.format("%c", 255))

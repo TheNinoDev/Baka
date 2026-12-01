@@ -1,0 +1,344 @@
+# API.md
+
+The BAKA engine is available over HTTP for headless integrations. The same JSON
+contract backs the desktop workspace and the CLI's `--json` output.
+
+## Running the server
+
+```powershell
+.\\BAKA.exe serve                 # headless, 127.0.0.1:8787
+.\\BAKA.exe serve --bind 0.0.0.0:9000
+.\\BAKA.exe ui                    # start and open the workspace
+.\\BAKA.exe ui --bind 127.0.0.1:8788 --no-open
+```
+
+The server binds to loopback by default. There is no authentication: do not bind
+a public interface unless the network is trusted.
+
+## Conventions
+
+- All API routes live under `/api/v1` except `/health`.
+- Requests and responses are `application/json; charset=utf-8`.
+- Unknown JSON fields in a request are ignored; invalid enum values return 400.
+- Request bodies are limited to 64 MiB; source text to 32 MiB.
+- Supply exactly one of `source` or `url`; both at once is `400 request/ambiguous`.
+- Heavy work runs on bounded pools. At most four synchronous engine requests run
+  at once; a request beyond that is refused with `429 server/busy` instead of
+  queueing unbounded blocking work. Background jobs run on two engine workers
+  with four pending slots (`429 server/busy` beyond that).
+- Retry a `429` after a short delay. The envelope carries the stable code
+  `server/busy` in `error.code`.
+
+## GET /health
+
+```json
+{
+  "status": "ok",
+  "version": "0.2.0",
+  "engine": "baka",
+  "uptime_ms": 1234,
+  "requests": 7
+}
+```
+
+## GET /api/v1/capabilities
+
+Returns the capability matrix, supported formats, honesty notes and limits.
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8787/api/v1/capabilities
+```
+
+## POST /api/v1/deobfuscate
+
+Request:
+
+```json
+{
+  "source": "local a = 2 * 3 + 4\nreturn a\n",
+  "filename": "sample.lua",
+  "options": {
+    "mode": "clean",
+    "dialect": "match-input",
+    "verify": true,
+    "differential": true,
+    "evaluate_calls": true,
+    "inline": true,
+    "whole_program": true,
+    "closed_prefix": true,
+    "indent": 2,
+    "max_rounds": 16,
+    "compare_profiles": 5,
+    "max_steps": 5000000
+  }
+}
+```
+
+`source` and `url` are mutually exclusive; exactly one is required. When `url` is
+used the server fetches the text with the same SSRF and size protections as the
+CLI.
+
+`options` fields:
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `mode` | string | `clean` | `faithful`, `clean`, `aggressive`, `analysis` |
+| `dialect` | string | `match-input` | `match-input`, `lua`, `luau` |
+| `verify` | bool | true | run the verifier |
+| `differential` | bool | true | execute original and output |
+| `analysis` | bool | true | collect pre-transform metrics |
+| `indent` | int | 2 | 1-8 |
+| `blank_lines` | bool | true | blank lines between blocks |
+| `max_rounds` | int | 16 | 1-64 |
+| `evaluate_calls` | bool | true | decoder evaluation |
+| `inline` | bool | true | single-return inlining |
+| `unroll` | bool | true | unroll short literal-bound numeric loops |
+| `whole_program` | bool | true | fold a closed, pure main chunk to its primitive result and replayed output |
+| `closed_prefix` | bool | true | fold the longest deterministic prefix of an impure chunk into literal locals |
+| `fallback_on_mismatch` | bool | true | return the reprint on mismatch |
+| `compare_profiles` | int | 5 | 1-16 |
+| `max_steps` | int | 5000000 | 1000-500000000 |
+
+Response: `DeobfuscateReport`.
+
+| Field | Meaning |
+| --- | --- |
+| `status` | `verified`, `unverified`, `rejected` or `error` |
+| `ok` | true only for `verified` (the rewrite is proven on tested paths) |
+| `language` | detected input dialect |
+| `output_dialect` | dialect of `code` |
+| `code` | reconstructed source, or the faithful reprint on rejection |
+| `input_bytes`, `output_bytes`, `input_lines`, `output_lines` | sizes |
+| `diagnostics` | `{ items: [...] }` with code, severity, message, line, column |
+| `notes` | honest notes about simulations or skipped checks |
+| `findings` | behavioural findings from analysis |
+| `metrics_before`, `metrics_after` | programme metrics |
+| `transform` | rounds, total changes, `evaluated_prefixes`, `evaluated_programs` and per-pass counters |
+| `verification` | full verifier report, or null when disabled |
+| `fallback_used` | true when a failed rewrite was replaced by the reprint |
+| `timings` | parse/analyze/transform/codegen/verify/total milliseconds |
+
+A parse error is a successful HTTP request with `status = "error"`, `ok = false`,
+empty `code` and a diagnostic. Only malformed requests return 4xx.
+
+## POST /api/v1/analyze
+
+Same request shape. Response: `AnalysisOutcome`.
+
+```json
+{
+  "ok": true,
+  "report": {
+    "language": "lua",
+    "lines": 12,
+    "bytes": 180,
+    "functions": [{ "name": "main", "params": 0, "statements": 3 }],
+    "calls": [{ "from_name": "main", "to": "dec", "via": "direct", "line": 7 }],
+    "globals": ["print"],
+    "literals": { "distinct_strings": 4, "strings": [] },
+    "findings": [],
+    "risk": {
+      "score": 25,
+      "level": "medium",
+      "capabilities": [
+        { "category": "network", "api": "HttpService:PostAsync", "severity": "medium",
+          "line": 7, "count": 1, "detail": "…" }
+      ],
+      "endpoints": [{ "kind": "webhook", "value": "https://…", "line": 7 }],
+      "summary": ["Network access through HttpService."],
+      "notes": ["Runtime-computed API targets are not resolved."]
+    },
+    "metrics": { "statements": 9, "cyclomatic": 3, "obfuscation_score": 41 },
+    "notes": []
+  },
+  "diagnostics": { "items": [] },
+  "elapsed_ms": 1.2
+}
+```
+
+### Behavioral risk
+
+`risk` is a capability inventory, not a verdict. It classifies API reference
+paths that are proven reachable from a local or global binding
+(`os.execute`, `io.open`, `loadstring`, `HttpService:PostAsync`, debug probes)
+into the categories `process`, `network`, `filesystem`, `dynamic_code`,
+`environment`, `roblox` and `anti_analysis`.
+
+| Field | Meaning |
+| --- | --- |
+| `score` | 0–100, capability breadth only |
+| `level` | `none`, `low`, `medium`, `high`, `critical` |
+| `capabilities` | one entry per resolved API path, with line and reference count |
+| `endpoints` | literal URLs and webhook endpoints found in the source |
+| `summary` | one sentence per present category |
+| `notes` | the honest limits of the assessment |
+
+Scoring weights are process 30, network 25 (plus 15 for an explicit webhook),
+filesystem 15, dynamic code 15, environment 10, Roblox 10 and anti-analysis 5,
+capped at 100. A score of 0 does not prove a script is safe: APIs outside the
+modelled set are not counted. Line numbers are 1-based; values that the program
+computes at runtime are not resolved.
+
+A resolved path counts when it is called and when it is passed to another
+function, so `pcall(os.execute, ...)` is a process capability. A path that is
+only tested (`if os.execute then`) is not counted, because the argument rule
+never treats a bare reference as a call. Endpoints come from individual string
+literals: a URL assembled by concatenation is reported as its literal
+fragments. The `notes` array repeats these limits in the response.
+
+## POST /api/v1/verify
+
+Compare arbitrary original and generated text without running the transform
+pipeline.
+
+```json
+{ "original": "return 1 + 1", "generated": "return 2" }
+```
+
+Response: `VerificationReport` with `status`, `method`, `scope`, `reparsed`,
+`relowered`, `printer_fixed_point`, `cases`, counts and `findings`. Verdicts are
+`verified`, `unverified`, `mismatch` and `failed`.
+
+## POST /api/v1/run
+
+Execute a script in the sandbox. Same request shape as `/deobfuscate`.
+
+```json
+{
+  "status": "completed",
+  "steps": 42,
+  "elapsed_ms": 0.8,
+  "returns": ["5"],
+  "output": ["hi"],
+  "error": null,
+  "simulated": [],
+  "notes": []
+}
+```
+
+Statuses: `completed`, `error`, `budget_exceeded`, `timeout`, `cancelled`,
+`unsupported`.
+
+## POST /api/v1/fetch
+
+```json
+{ "url": "https://example.com/script.lua" }
+```
+
+Returns the fetched document:
+
+| Field | Meaning |
+| --- | --- |
+| `requested_url` | URL as supplied |
+| `final_url` | URL after redirects |
+| `status` | HTTP status |
+| `content_type` | response header, if any |
+| `encoding` | `utf8` or `latin1` |
+| `source` | decoded text |
+| `bytes` | body bytes read |
+| `sha256` | lowercase hex digest of the raw body |
+| `redirects` | every hop, in order |
+
+Errors: `fetch/invalid-url`, `fetch/unsupported-scheme`, `fetch/blocked-host`,
+`fetch/too-large`, `fetch/too-many-redirects`, `fetch/http-error`,
+`fetch/network`, `fetch/decode`.
+
+## Jobs
+
+For long inputs, create a background job. Jobs are executed by a fixed pool of
+two engine workers with at most four jobs pending behind them, and they retain
+every progress event. Submitting beyond that capacity is refused with
+`429 server/busy`; the work is neither dropped silently nor queued forever.
+
+### POST /api/v1/jobs
+
+```json
+{
+  "kind": "deobfuscate",
+  "source": "...",
+  "filename": "script.lua",
+  "options": { "mode": "clean" }
+}
+```
+
+`kind` is `deobfuscate` or `analyze`. Response: `202 Accepted`.
+
+```json
+{ "id": "job-000001", "state": "queued" }
+```
+
+### GET /api/v1/jobs/{id}
+
+```json
+{
+  "id": "job-000001",
+  "kind": "deobfuscate",
+  "state": "done",
+  "ok": true,
+  "events": [{ "stage": "verify", "fraction": 0.9, "detail": "differential run" }],
+  "result": { "status": "verified" },
+  "error": null,
+  "elapsed_ms": 82.3,
+  "filename": "script.lua"
+}
+```
+
+States: `queued`, `running`, `done`, `error`. Up to 32 finished jobs are retained.
+
+### GET /api/v1/jobs/{id}/events
+
+Server-sent events. Each `progress` event carries `{stage, fraction, detail}`.
+Exactly one terminal event follows: `result` with the job snapshot, or `failed`
+with the error. A keep-alive comment is sent every 20 seconds.
+
+```javascript
+const events = new EventSource("/api/v1/jobs/job-000001/events");
+events.addEventListener("progress", e => console.log(JSON.parse(e.data)));
+events.addEventListener("result", e => console.log(JSON.parse(e.data).result));
+```
+
+## Errors
+
+All API errors use one envelope:
+
+```json
+{
+  "error": {
+    "code": "options/mode",
+    "message": "unknown output mode 'turbo'",
+    "status": 400,
+    "details": null
+  }
+}
+```
+
+Stable codes include `options/mode`, `options/dialect`, `options/indent`,
+`request/source`, `api/unknown`, `job/unknown`, `internal/error`, the `fetch/`
+family and the engine diagnostic codes (`parse/invalid-syntax`, `input/empty`,
+`input/binary`, `input/too-large`, `lower/failed`, `verify/rejected`).
+
+## Static workspace
+
+| Path | Content |
+| --- | --- |
+| `/` | workspace shell |
+| `/app.css` | monochrome stylesheet |
+| `/app.js` | client |
+| `/favicon.svg` | icon |
+
+Unknown non-API paths return the workspace shell (single-page behaviour).
+Unknown `/api/...` paths return the JSON 404 envelope.
+
+## Security notes
+
+- Analyzed scripts never execute outside the sandbox.
+- Fetching refuses credentials in URLs, non-HTTP schemes, private/loopback/
+  link-local/multicast/reserved addresses and bodies above the cap.
+- `/run` executes with step and time limits and captures output.
+- The server has no shell, file-write or process endpoint.
+- The workspace document is served with `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a
+  `Content-Security-Policy` that allows only same-origin script, style and
+  connection (`default-src 'self'; frame-ancestors 'none'`).
+- Analyzed text is rendered as text, never as markup: the workspace never
+  injects script content into the document.

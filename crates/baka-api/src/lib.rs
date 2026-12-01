@@ -1,0 +1,570 @@
+//! Headless HTTP API for the BAKA engine.
+//!
+//! The same JSON contract backs the CLI, the desktop workspace and any
+//! integration. Long jobs run on worker threads and report progress through a
+//! server-sent-event stream, so the interface stays responsive while a large
+//! script is being reconstructed.
+
+mod jobs;
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use baka_core::{EngineOptions, Progress};
+use baka_fetch::{FetchConfig, FetchError};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use jobs::{JobRequest, JobStore};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
+
+/// How many synchronous engine requests may run at once. Each one is a CPU
+/// bound blocking task with a step budget, so an unbounded number of concurrent
+/// requests would exhaust both the blocking pool and memory. Jobs have their
+/// own, smaller worker pool.
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
+
+#[derive(Clone)]
+pub struct AppState {
+    started: Instant,
+    jobs: JobStore,
+    requests: Arc<AtomicU64>,
+    engine: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self::with_concurrency(DEFAULT_MAX_CONCURRENT_REQUESTS)
+    }
+
+    /// Build state with a fixed engine concurrency. A value of zero rejects
+    /// every engine request with `429`; it exists for tests and for
+    /// embeddings that run the engine elsewhere.
+    pub fn with_concurrency(max_concurrent: usize) -> Self {
+        Self {
+            started: Instant::now(),
+            jobs: JobStore::new(),
+            requests: Arc::new(AtomicU64::new(0)),
+            engine: Arc::new(Semaphore::new(max_concurrent)),
+        }
+    }
+
+    /// Reserve one engine slot without waiting. Refusing with `429` is better
+    /// than queueing an unbounded number of blocking tasks.
+    fn engine_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        self.engine.clone().try_acquire_owned().map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "server/busy",
+                "the engine is busy with the maximum number of concurrent requests; retry shortly",
+            )
+        })
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Build the complete router, including the embedded workspace.
+pub fn router() -> Router {
+    let state = AppState::new();
+    router_with_state(state)
+}
+
+pub fn router_with_state(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/capabilities", get(capabilities))
+        .route("/deobfuscate", post(deobfuscate))
+        .route("/analyze", post(analyze))
+        .route("/verify", post(verify))
+        .route("/run", post(run))
+        .route("/fetch", post(fetch_url))
+        .route("/jobs", post(create_job))
+        .route("/jobs/{id}", get(job_status))
+        .route("/jobs/{id}/events", get(job_events))
+        .fallback(api_not_found)
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
+
+    Router::new()
+        .nest("/api/v1", api)
+        .route("/", get(index))
+        .route("/{*path}", get(asset))
+        .with_state(state)
+}
+
+/// Serve the API until the future is cancelled.
+pub async fn serve(addr: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    eprintln!("BAKA listening on http://{local}");
+    axum::serve(listener, router()).await?;
+    Ok(())
+}
+
+/// Bind on a caller-chosen listener, useful for tests with an ephemeral port.
+pub async fn serve_listener(
+    listener: tokio::net::TcpListener,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    axum::serve(listener, router()).await?;
+    Ok(())
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("api/unknown", "no such API endpoint")
+}
+
+async fn index() -> Response {
+    asset_response(&baka_ui::INDEX)
+}
+
+async fn asset(Path(path): Path<String>) -> Response {
+    if path.starts_with("api/") {
+        return ApiError::not_found("api/unknown", "no such API endpoint").into_response();
+    }
+    match baka_ui::find(&path) {
+        Some(asset) => asset_response(asset),
+        // Single-page application: unknown paths render the workspace.
+        None => asset_response(&baka_ui::INDEX),
+    }
+}
+
+fn asset_response(asset: &baka_ui::Asset) -> Response {
+    let mut response = asset.body.into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.mime));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=0, must-revalidate"),
+    );
+    // The workspace displays untrusted scripts. Lock the document down: no
+    // external resources, no framing, no inline script and no referrer leaks.
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    response
+}
+
+// -- shared request types ----------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OptionsRequest {
+    pub mode: Option<String>,
+    pub dialect: Option<String>,
+    pub verify: Option<bool>,
+    pub differential: Option<bool>,
+    pub analysis: Option<bool>,
+    pub indent: Option<usize>,
+    pub blank_lines: Option<bool>,
+    pub max_rounds: Option<u32>,
+    pub evaluate_calls: Option<bool>,
+    pub inline: Option<bool>,
+    pub unroll: Option<bool>,
+    pub whole_program: Option<bool>,
+    pub closed_prefix: Option<bool>,
+    pub fallback_on_mismatch: Option<bool>,
+    pub compare_profiles: Option<usize>,
+    pub max_steps: Option<u64>,
+}
+
+impl OptionsRequest {
+    pub fn to_engine(&self) -> Result<EngineOptions, ApiError> {
+        let mut options = EngineOptions::default();
+        if let Some(mode) = &self.mode {
+            options.output_mode = match mode.to_ascii_lowercase().as_str() {
+                "faithful" => baka_codegen::OutputMode::Faithful,
+                "clean" => baka_codegen::OutputMode::Clean,
+                "aggressive" => baka_codegen::OutputMode::Aggressive,
+                "analysis" => baka_codegen::OutputMode::Analysis,
+                other => {
+                    return Err(ApiError::bad_request(
+                        "options/mode",
+                        format!("unknown output mode '{other}'"),
+                    ))
+                }
+            };
+        }
+        if let Some(dialect) = &self.dialect {
+            options.dialect = match dialect.to_ascii_lowercase().as_str() {
+                "match-input" | "match" | "auto" => baka_codegen::Dialect::MatchInput,
+                "lua" => baka_codegen::Dialect::Lua,
+                "luau" => baka_codegen::Dialect::Luau,
+                other => {
+                    return Err(ApiError::bad_request(
+                        "options/dialect",
+                        format!("unknown dialect '{other}'"),
+                    ))
+                }
+            };
+        }
+        if let Some(v) = self.verify {
+            options.verify = v;
+        }
+        if let Some(v) = self.differential {
+            options.differential = v;
+        }
+        if let Some(v) = self.analysis {
+            options.analysis = v;
+        }
+        if let Some(v) = self.indent {
+            if !(1..=8).contains(&v) {
+                return Err(ApiError::bad_request("options/indent", "indent must be between 1 and 8"));
+            }
+            options.indent = v;
+        }
+        if let Some(v) = self.blank_lines {
+            options.blank_lines = v;
+        }
+        if let Some(v) = self.max_rounds {
+            options.transform.max_rounds = v.clamp(1, 64);
+        }
+        if let Some(v) = self.evaluate_calls {
+            options.transform.evaluate_calls = v;
+        }
+        if let Some(v) = self.inline {
+            options.transform.inlining = v;
+        }
+        if let Some(v) = self.unroll {
+            options.transform.unroll = v;
+        }
+        if let Some(v) = self.whole_program {
+            options.transform.whole_program = v;
+        }
+        if let Some(v) = self.closed_prefix {
+            options.transform.closed_prefix = v;
+        }
+        if let Some(v) = self.fallback_on_mismatch {
+            options.fallback_on_mismatch = v;
+        }
+        if let Some(v) = self.compare_profiles {
+            options.compare_profiles = v.clamp(1, 16);
+        }
+        if let Some(v) = self.max_steps {
+            options.max_steps = v.clamp(1_000, 500_000_000);
+        }
+        Ok(options)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SourceRequest {
+    pub source: Option<String>,
+    pub url: Option<String>,
+    pub filename: Option<String>,
+    pub options: OptionsRequest,
+}
+
+impl SourceRequest {
+    /// Resolve the source text, fetching a URL off the async reactor.
+    pub async fn resolve(&self) -> Result<String, ApiError> {
+        if self.source.is_some() && self.url.is_some() {
+            return Err(ApiError::bad_request(
+                "request/ambiguous",
+                "supply either 'source' or 'url', not both",
+            ));
+        }
+        if let Some(source) = &self.source {
+            return Ok(source.clone());
+        }
+        if let Some(url) = &self.url {
+            let url = url.clone();
+            let doc = tokio::task::spawn_blocking(move || baka_fetch::fetch(&url, &FetchConfig::default()))
+                .await
+                .map_err(|e| ApiError::internal(format!("fetch task failed: {e}")))?
+                .map_err(ApiError::from_fetch)?;
+            return Ok(doc.source);
+        }
+        Err(ApiError::bad_request("request/source", "either 'source' or 'url' is required"))
+    }
+}
+
+// -- handlers ----------------------------------------------------------------
+
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "version": VERSION,
+        "engine": "baka",
+        "uptime_ms": state.started.elapsed().as_millis() as u64,
+        "requests": state.requests.load(Ordering::Relaxed),
+    }))
+}
+
+async fn capabilities() -> Json<serde_json::Value> {
+    Json(json!({
+        "version": VERSION,
+        "formats": baka_core::capabilities::FORMATS,
+        "capabilities": baka_core::capabilities::matrix(),
+        "notes": baka_core::capabilities::honesty_notes(),
+        "limits": {
+            "max_source_bytes": 32 * 1024 * 1024,
+            "max_request_bytes": 64 * 1024 * 1024,
+            "max_fetch_bytes": 8 * 1024 * 1024,
+        }
+    }))
+}
+
+async fn deobfuscate(
+    State(state): State<AppState>,
+    Json(request): Json<SourceRequest>,
+) -> Result<Json<baka_core::DeobfuscateReport>, ApiError> {
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    let options = request.options.to_engine()?;
+    let source = request.resolve().await?;
+    let _permit = state.engine_permit()?;
+    let report = tokio::task::spawn_blocking(move || baka_core::deobfuscate(&source, &options))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?;
+    Ok(Json(report))
+}
+
+async fn analyze(
+    State(state): State<AppState>,
+    Json(request): Json<SourceRequest>,
+) -> Result<Json<baka_core::AnalysisOutcome>, ApiError> {
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    let options = request.options.to_engine()?;
+    let source = request.resolve().await?;
+    let _permit = state.engine_permit()?;
+    let outcome = tokio::task::spawn_blocking(move || baka_core::analyze_source(&source, &options))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?;
+    Ok(Json(outcome))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct VerifyRequest {
+    pub original: String,
+    pub generated: String,
+    #[serde(default)]
+    pub options: OptionsRequest,
+}
+
+async fn verify(
+    State(state): State<AppState>,
+    Json(request): Json<VerifyRequest>,
+) -> Result<Json<baka_verify::VerificationReport>, ApiError> {
+    let options = request.options.to_engine()?;
+    let original = request.original;
+    let generated = request.generated;
+    let _permit = state.engine_permit()?;
+    tokio::task::spawn_blocking(move || baka_core::verify_sources(&original, &generated, &options))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?
+        .map(Json)
+        .map_err(ApiError::from_bag)
+}
+
+async fn run(
+    State(state): State<AppState>,
+    Json(request): Json<SourceRequest>,
+) -> Result<Json<baka_core::SandboxReport>, ApiError> {
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    let options = request.options.to_engine()?;
+    let source = request.resolve().await?;
+    let _permit = state.engine_permit()?;
+    let outcome = tokio::task::spawn_blocking(move || baka_core::run_sandboxed(&source, &options))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?;
+    outcome.map(Json).map_err(ApiError::from_bag)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FetchRequest {
+    pub url: String,
+}
+
+async fn fetch_url(Json(request): Json<FetchRequest>) -> Result<Json<baka_fetch::FetchedDocument>, ApiError> {
+    let url = request.url;
+    tokio::task::spawn_blocking(move || baka_fetch::fetch(&url, &FetchConfig::default()))
+        .await
+        .map_err(|e| ApiError::internal(format!("fetch task failed: {e}")))?
+        .map(Json)
+        .map_err(ApiError::from_fetch)
+}
+
+async fn create_job(
+    State(state): State<AppState>,
+    Json(request): Json<JobRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    let options = request.options.to_engine()?;
+    let id = state.jobs.create(request, options)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "id": id, "state": "queued" }))))
+}
+
+async fn job_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<jobs::JobSnapshot>, ApiError> {
+    state
+        .jobs
+        .snapshot(&id)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("job/unknown", format!("no job with id '{id}'")))
+}
+
+async fn job_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::response::sse::Sse<impl futures_core::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>, ApiError> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use tokio_stream::wrappers::ReceiverStream;
+    use tokio_stream::StreamExt;
+
+    let store = state.jobs.clone();
+    if store.snapshot(&id).is_none() {
+        return Err(ApiError::not_found("job/unknown", format!("no job with id '{id}'")));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut sent = 0usize;
+        loop {
+            let snapshot = match store.snapshot(&id) {
+                Some(s) => s,
+                None => break,
+            };
+            if snapshot.events.len() > sent {
+                for event in &snapshot.events[sent..] {
+                    let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
+                    if tx.send(Ok(Event::default().event("progress").data(payload))).await.is_err() {
+                        return;
+                    }
+                }
+                sent = snapshot.events.len();
+            }
+            if snapshot.state != "queued" && snapshot.state != "running" {
+                let payload = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into());
+                let name = if snapshot.state == "done" { "result" } else { "failed" };
+                let _ = tx.send(Ok(Event::default().event(name).data(payload))).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    });
+    let stream = ReceiverStream::new(rx).map(|event| event);
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
+}
+
+// -- errors ------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApiErrorBody {
+    pub error: ApiErrorDetail,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApiErrorDetail {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub body: ApiErrorBody,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: ApiErrorBody {
+                error: ApiErrorDetail {
+                    code: code.to_string(),
+                    message: message.into(),
+                    status: Some(status.as_u16()),
+                    details: None,
+                },
+            },
+        }
+    }
+
+    pub fn bad_request(code: &str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    pub fn not_found(code: &str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, code, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal/error", message)
+    }
+
+    pub fn from_fetch(err: FetchError) -> Self {
+        let code = match &err {
+            FetchError::InvalidUrl { .. } => "fetch/invalid-url",
+            FetchError::UnsupportedScheme { .. } => "fetch/unsupported-scheme",
+            FetchError::BlockedHost { .. } => "fetch/blocked-host",
+            FetchError::TooLarge { .. } => "fetch/too-large",
+            FetchError::TooManyRedirects { .. } => "fetch/too-many-redirects",
+            FetchError::Http { .. } => "fetch/http-error",
+            FetchError::Network { .. } => "fetch/network",
+            FetchError::Decode { .. } => "fetch/decode",
+        };
+        Self::bad_request(code, err.to_string())
+    }
+
+    pub fn from_bag(bag: baka_diagnostics::DiagnosticBag) -> Self {
+        let message = if let Some(first) = bag.items.first() {
+            first.message.clone()
+        } else {
+            "the input could not be processed".into()
+        };
+        let mut error = Self::bad_request("engine/input", message);
+        error.body.error.details = serde_json::to_value(&bag).ok();
+        error
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+/// Read a raw body for tooling that posts plain Lua instead of JSON.
+pub async fn body_text(body: Bytes) -> String {
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+#[allow(dead_code)]
+fn progress_label(p: &Progress) -> String {
+    format!("{} ({:.0}%)", p.stage, p.fraction * 100.0)
+}
