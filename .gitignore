@@ -2,6 +2,9 @@
 /target/
 /dist/
 
+# Generated Tauri schemas
+/crates/baka-desktop/gen/
+
 # Local editor and OS files
 .vscode/
 .idea/

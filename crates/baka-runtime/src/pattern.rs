@@ -387,7 +387,11 @@ impl<'a> MatchState<'a> {
                     if !matched {
                         return Ok(None);
                     }
-                    return self.max_expand(*s, *p, ep + 1);
+                    // Lua consumes the mandatory first repetition and only
+                    // then expands. Starting the expansion at the same
+                    // position would let the fallback try zero repetitions,
+                    // so `a+[a-z]` could match the `a` with `[a-z]` alone.
+                    return self.max_expand(*s + 1, *p, ep + 1);
                 }
                 b'*' => return self.max_expand(*s, *p, ep + 1),
                 b'-' => return self.min_expand(*s, *p, ep + 1),

@@ -14,10 +14,11 @@ members = [
   "crates/baka-api",
   "crates/baka-cli",
   "crates/baka-ui",
+  "crates/baka-desktop",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"

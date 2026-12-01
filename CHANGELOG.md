@@ -3,6 +3,63 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [0.3.0] - 2026-12-01
+
+Third release. Adds the native desktop window, a simpler user-facing CLI, and a
+separate developer build, and fixes the Lua pattern engine so `+` no longer
+matches zero repetitions.
+
+### Added
+
+- **Native desktop window**: running `BAKA.exe` with no arguments opens the
+  bundled workspace in its own Tauri window (WebView2 on Windows) instead of a
+  browser tab. The window talks to an ephemeral loopback API over an embedded
+  server; closing the window stops the server.
+- **Developer build (`BAKA-dev.exe`)**: every release now ships a second Windows
+  archive. The user build exposes only `deobfuscate`, `analyze`, `run`, `fetch`,
+  `ui` and `guide`; the developer build adds `verify`, `serve`, `capabilities`
+  and `bench` for CI, integration and benchmarking. `--version` reports
+  `0.3.0-dev` for the developer binary.
+- **Guided tour**: `BAKA guide` explains every user command with examples.
+
+### Changed
+
+- **Deobfuscation writes a file**: a file input now produces a sibling
+  `NAME.deobf.lua` or `NAME.deobf.luau` and reports the path. `--stdout` prints
+  the result instead; `-o FILE` picks the output path; `-o -` still means
+  standard output.
+- **Shorter command line**: `deobf`/`deob`/`d` alias `deobfuscate`,
+  `info`/`scan` alias `analyze`, `exec`/`x` alias `run`, `get` aliases `fetch`,
+  and `app`/`desktop` alias `ui`. Help now starts with working examples.
+- **Deobfuscation exit code**: an unverified result returns exit code 2 instead
+  of 0, so scripts and CI can detect that the faithful reprint was emitted
+  without a verification claim.
+- **Usage errors exit 3**: argument errors used clap's default code 2, which
+  collided with the unverified result. Every usage or input error now returns
+  3, so 2 always means "unverified".
+- **No automatic browser launch**: `BAKA ui` always opens the native window on
+  desktop builds and never starts a browser.
+
+### Fixed
+
+- **Desktop binary failed in the loader**: the Tauri dependency imports
+  `TaskDialogIndirect` from `comctl32.dll`, which only version 6 of the library
+  exports. Without an application manifest the loader bound the import against
+  the version 5 library in `System32` and the process terminated with
+  `0xC0000139` (`STATUS_ENTRYPOINT_NOT_FOUND`) before `main`. The build now
+  embeds a manifest that declares the Common Controls 6 dependency and
+  per-monitor DPI awareness, together with the window icon.
+- **Lua pattern `+`**: the matcher consumed zero repetitions before expanding,
+  so patterns such as `(a+[a-z])` and `%a+%wx` accepted inputs Lua rejects.
+  The first repetition is now mandatory, matching Lua's `max_expand` semantics.
+
+### Known limitations
+
+- BAKA is Windows x64 only for now; other targets build from source.
+- The desktop window requires the system WebView2 runtime. The CLI and headless
+  API work without it.
+- VM bytecode is executed and folded, not lifted back to readable instructions.
+
 ## [0.2.0] - 2026-12-01
 
 Second release. Adds generalized-iteration and goto-loop reconstruction,
@@ -601,6 +658,7 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.3.0
 [0.2.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.2.0
 [0.1.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.1.0

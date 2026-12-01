@@ -1,10 +1,11 @@
 //! BAKA command line interface and desktop launcher.
 
+#[cfg(feature = "dev")]
 mod bench;
 
 use baka_codegen::{Dialect, OutputMode};
 use baka_core::{EngineOptions, Status};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,21 +15,27 @@ const EXIT_FAIL: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
 const EXIT_USAGE: u8 = 3;
 
+#[cfg(feature = "dev")]
+const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+#[cfg(not(feature = "dev"))]
+const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser, Debug)]
 #[command(
     name = "BAKA",
     version,
-    about = "BAKA - semantic Lua/Luau deobfuscation engine",
-    long_about = "BAKA reconstructs obfuscated Lua and Luau by proving semantics on a \
-structured IR. Everything runs locally; analyzed scripts are only ever executed inside \
-a resource-limited sandbox.",
-    disable_help_subcommand = true
+    about = "Reconstruct readable Lua and Luau from obfuscated scripts.",
+    long_about = "BAKA reconstructs obfuscated Lua and Luau by proving semantics on a structured \
+IR. Everything runs locally; analyzed scripts are only ever executed inside a resource-limited \
+sandbox. Run BAKA without arguments to open the desktop workspace.",
+    after_help = "QUICK START\n  BAKA script.lua              Write script.deobf.lua\n  BAKA script.lua --stdout     Print the result instead\n  BAKA script.lua -o clean.lua Pick the output path\n  BAKA ui                      Open the desktop workspace in its own window\n  BAKA deobf script.lua        Shorter alias for `deobfuscate`\n  BAKA analyze script.lua      Explain structure, metrics and risk\n  BAKA run script.lua          Execute the script in the sandbox\n  BAKA guide                   Show a guided tour of every command\n\nINPUT\n  Use \"-\" to read from standard input, --url to fetch a remote script, or\n  --text to pass source directly. Exit codes: 0 success, 1 engine error,\n  2 unverified, 3 usage error.\n\nDEVELOPER BUILD\n  BAKA-dev.exe adds `verify`, `serve`, `capabilities` and `bench`.",
+    help_template = "{before-help}{name} {version}\n{about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Input file to deobfuscate (shorthand for "deobfuscate FILE").
+    /// Script to reconstruct (shorthand for "BAKA deobfuscate FILE").
     #[arg(value_name = "FILE")]
     file: Option<PathBuf>,
 
@@ -38,54 +45,73 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Reconstruct a script.
+    /// Reconstruct a script into readable source.
+    #[command(visible_aliases = ["deobf", "deob", "d"])]
     Deobfuscate(SourceArgs),
-    /// Report structure, findings and metrics without rewriting.
+    /// Open the desktop workspace in its own native window.
+    #[command(visible_aliases = ["app", "desktop"])]
+    Ui,
+    /// Report structure, metrics and risk without rewriting.
+    #[command(visible_aliases = ["info", "scan"])]
     Analyze(SourceArgs),
-    /// Compare an original script with generated output.
-    Verify(VerifyArgs),
-    /// Execute a script inside the sandbox.
+    /// Execute a script inside the resource-limited sandbox.
+    #[command(visible_aliases = ["exec", "x"])]
     Run(SourceArgs),
-    /// Download source text with size and SSRF protections.
+    /// Check a generated script against the original. Developer build only.
+    #[cfg(feature = "dev")]
+    #[command(visible_alias = "ver")]
+    Verify(VerifyArgs),
+    /// Show a guided tour with examples for every command.
+    Guide,
+    /// Download a remote script with size and SSRF protections.
+    #[command(visible_alias = "get")]
     Fetch(FetchArgs),
-    /// Run the headless HTTP API.
+    /// Run the headless HTTP API (no window). Developer build only.
+    #[cfg(feature = "dev")]
+    #[command(visible_alias = "server")]
     Serve(ServeArgs),
-    /// Start the API and open the desktop workspace in a browser.
-    Ui(ServeArgs),
-    /// Print the capability matrix.
+    /// Show what BAKA can and cannot do. Developer build only.
+    #[cfg(feature = "dev")]
+    #[command(visible_alias = "caps")]
     Capabilities {
+        /// Print the matrix as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Run the built-in benchmark suite.
+    /// Run the built-in benchmark suite. Developer build only.
+    #[cfg(feature = "dev")]
+    #[command(visible_alias = "benchmark")]
     Bench(bench::BenchArgs),
 }
 
 #[derive(Args, Debug, Clone)]
 struct SourceArgs {
-    /// Input file, or "-" for standard input.
+    /// Lua or Luau file to read ("-" reads standard input).
     #[arg(value_name = "FILE")]
     file: Option<PathBuf>,
-    /// Fetch source from an HTTP(S) URL.
+    /// Fetch the script from an HTTP(S) URL instead of a file.
     #[arg(long, value_name = "URL", conflicts_with_all = ["file", "text"])]
     url: Option<String>,
-    /// Inline source text.
+    /// Pass the script text directly on the command line.
     #[arg(long, value_name = "TEXT", conflicts_with_all = ["file", "url"])]
     text: Option<String>,
     #[command(flatten)]
     engine: EngineArgs,
 }
 
+#[cfg(feature = "dev")]
 #[derive(Args, Debug, Clone)]
 struct VerifyArgs {
     /// Original script.
     #[arg(value_name = "ORIGINAL")]
     original: PathBuf,
-    /// Generated script to compare against it.
+    /// Generated script that should match the original.
     #[arg(long, value_name = "FILE")]
     generated: PathBuf,
+    /// Print the comparison as JSON.
     #[arg(long)]
     json: bool,
+    /// Skip executing both scripts side by side.
     #[arg(long)]
     no_differential: bool,
 }
@@ -102,54 +128,57 @@ struct FetchArgs {
     json: bool,
 }
 
+#[cfg(feature = "dev")]
 #[derive(Args, Debug, Clone)]
 struct ServeArgs {
-    /// Address to bind.
+    /// Address to bind (default 127.0.0.1:8787).
     #[arg(long, default_value = baka_api::DEFAULT_BIND, value_name = "HOST:PORT")]
     bind: String,
-    /// Do not open a browser (headless).
-    #[arg(long)]
-    no_open: bool,
 }
 
 #[derive(Args, Debug, Clone)]
 struct EngineArgs {
-    /// Output formatting mode.
-    #[arg(long, value_enum, default_value_t = Mode::Clean)]
+    /// Output style: faithful, clean, aggressive or analysis.
+    #[arg(long, short = 'm', value_enum, default_value_t = Mode::Clean, help_heading = "Output")]
     mode: Mode,
-    /// Output dialect.
-    #[arg(long, value_enum, default_value_t = DialectArg::MatchInput)]
+    /// Output dialect: match-input keeps the detected one.
+    #[arg(long, short = 't', value_enum, default_value_t = DialectArg::MatchInput, help_heading = "Output")]
     dialect: DialectArg,
-    /// Skip sandboxed differential verification.
-    #[arg(long)]
-    no_verify: bool,
-    /// Skip pre-transform analysis.
-    #[arg(long)]
-    no_analysis: bool,
     /// Indentation width in spaces.
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 2, help_heading = "Output")]
     indent: usize,
+    /// Write the result here instead of the default file.
+    #[arg(short, long, value_name = "FILE", help_heading = "Output")]
+    output: Option<PathBuf>,
+    /// Print the result to standard output instead of writing a file.
+    #[arg(long, help_heading = "Output")]
+    stdout: bool,
+    /// Print the full engine report as JSON.
+    #[arg(long, short = 'j', help_heading = "Output")]
+    json: bool,
+
+    /// Skip sandboxed differential verification of the result.
+    #[arg(long, help_heading = "Verification")]
+    no_verify: bool,
+    /// Print stage timings and pass counts to standard error.
+    #[arg(long, help_heading = "Verification")]
+    stats: bool,
+
+    /// Skip pre-transform analysis.
+    #[arg(long, help_heading = "Rewrite")]
+    no_analysis: bool,
     /// Maximum fixpoint rounds.
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 16, help_heading = "Rewrite")]
     max_rounds: u32,
-    /// Keep a closed pure main chunk intact instead of folding it to its result.
-    #[arg(long)]
+    /// Keep a closed pure main chunk instead of folding it to its result.
+    #[arg(long, help_heading = "Rewrite")]
     no_whole_program: bool,
     /// Keep a deterministic prefix of the main chunk instead of folding it.
-    #[arg(long)]
+    #[arg(long, help_heading = "Rewrite")]
     no_prefix: bool,
     /// Keep short numeric loops instead of unrolling them.
-    #[arg(long)]
+    #[arg(long, help_heading = "Rewrite")]
     no_unroll: bool,
-    /// Print the full engine report as JSON.
-    #[arg(long)]
-    json: bool,
-    /// Write output here instead of standard output.
-    #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
-    /// Print stage timings and pass counts to standard error.
-    #[arg(long)]
-    stats: bool,
 }
 
 impl EngineArgs {
@@ -207,7 +236,29 @@ impl From<DialectArg> for Dialect {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = match Cli::command().version(BUILD_VERSION).try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => {
+            // clap exits with 2 for usage errors, which is reserved here for an
+            // unverified rewrite. Print the message and use the documented code.
+            let code = match error.kind() {
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                    EXIT_OK
+                }
+                _ => EXIT_USAGE,
+            };
+            let _ = error.print();
+            return ExitCode::from(code);
+        }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let launched_from_shell = cli.file.is_none() && launched_by_explorer();
 
     let code = match cli.command {
         None => match cli.file {
@@ -217,23 +268,118 @@ fn main() -> ExitCode {
                 text: None,
                 engine: cli.engine,
             }),
-            None => {
-                eprintln!("BAKA {}: semantic recovery for Lua and Luau", env!("CARGO_PKG_VERSION"));
-                eprintln!("Run 'BAKA --help' for usage.");
-                EXIT_USAGE
-            }
+            None => run_desktop(launched_from_shell),
         },
         Some(Command::Deobfuscate(args)) => run_deobfuscate(args),
+        Some(Command::Ui) => run_desktop(false),
         Some(Command::Analyze(args)) => run_analyze(args),
-        Some(Command::Verify(args)) => run_verify(args),
         Some(Command::Run(args)) => run_script(args),
-        Some(Command::Fetch(args)) => run_fetch(args),
-        Some(Command::Serve(args)) => run_server(args, false),
-        Some(Command::Ui(args)) => run_server(args, true),
+        #[cfg(feature = "dev")]
+        Some(Command::Verify(args)) => run_verify(args),
+        Some(Command::Guide) => run_guide(),
+        #[cfg(feature = "dev")]
+        Some(Command::Serve(args)) => run_server(args),
+        #[cfg(feature = "dev")]
         Some(Command::Capabilities { json }) => run_capabilities(json),
+        Some(Command::Fetch(args)) => run_fetch(args),
+        #[cfg(feature = "dev")]
         Some(Command::Bench(args)) => bench::run(args),
     };
     ExitCode::from(code)
+}
+
+// -- desktop ----------------------------------------------------------------
+
+/// Open the native desktop window.
+///
+/// `from_shell` is true when the executable was started by a double click, in
+/// which case Windows created a console that belongs only to this process. The
+/// window is the real user interface there, so the console is hidden. Starting
+/// BAKA from a terminal keeps the console and prints a short hint instead.
+fn run_desktop(from_shell: bool) -> u8 {
+    if from_shell {
+        console::hide();
+    } else {
+        eprintln!("Opening the BAKA desktop window...");
+    }
+
+    match baka_desktop::launch() {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            if from_shell {
+                console::show();
+            }
+            eprintln!("error: could not open the desktop window: {e}");
+            eprintln!("hint: install the Microsoft Edge WebView2 runtime, or run");
+            eprintln!("      `BAKA serve` and open the printed address in a browser.");
+            if from_shell {
+                eprintln!();
+                eprintln!("Press Enter to close this window.");
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            }
+            EXIT_FAIL
+        }
+    }
+}
+
+/// True when a double click created a console owned by this process alone.
+///
+/// A terminal launch shares its console with the shell, so the process list
+/// contains more than one entry. This distinction lets `BAKA.exe` open the
+/// desktop window silently when double clicked while `BAKA` in a terminal
+/// keeps its console and its command-line behaviour.
+#[cfg(target_os = "windows")]
+fn launched_by_explorer() -> bool {
+    let mut processes = [0u32; 4];
+    let count = unsafe { console::GetConsoleProcessList(processes.as_mut_ptr(), 4) };
+    count == 1
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launched_by_explorer() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+mod console {
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> isize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(window: isize, command: i32) -> i32;
+    }
+
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+
+    pub fn hide() {
+        let window = unsafe { GetConsoleWindow() };
+        if window != 0 {
+            unsafe {
+                ShowWindow(window, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn show() {
+        let window = unsafe { GetConsoleWindow() };
+        if window != 0 {
+            unsafe {
+                ShowWindow(window, SW_SHOW);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod console {
+    pub fn hide() {}
+    pub fn show() {}
 }
 
 // -- input -------------------------------------------------------------------
@@ -252,8 +398,20 @@ fn resolve_source(args: &SourceArgs) -> Result<String, String> {
     }
     match &args.file {
         Some(path) if path.as_os_str() == "-" => read_stdin(),
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| format!("could not read {}: {e}", path.display())),
+        Some(path) if path.is_dir() => Err(format!(
+            "{} is a directory; pass a Lua or Luau file",
+            path.display()
+        )),
+        Some(path) => std::fs::read_to_string(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "could not find {}; pass a Lua/Luau file, or run `BAKA ui`",
+                    path.display()
+                )
+            } else {
+                format!("could not read {}: {e}", path.display())
+            }
+        }),
         None => {
             if std::io::stdin().is_terminal() {
                 Err("no input: pass a file, --url, --text, or pipe source on stdin".into())
@@ -272,11 +430,11 @@ fn read_stdin() -> Result<String, String> {
     Ok(text)
 }
 
-fn write_output(code: &str, output: &Option<PathBuf>) -> Result<(), String> {
+fn write_output(code: &str, output: Option<&std::path::Path>) -> Result<(), String> {
     match output {
-        Some(path) => std::fs::write(path, code)
+        Some(path) if path.as_os_str() != "-" => std::fs::write(path, code)
             .map_err(|e| format!("could not write {}: {e}", path.display())),
-        None => {
+        _ => {
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
             lock.write_all(code.as_bytes())
@@ -287,6 +445,42 @@ fn write_output(code: &str, output: &Option<PathBuf>) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Where a reconstruction goes when the user did not pass `--output`.
+///
+/// A real input file gets a sibling `NAME.deobf.EXT` file, because printing
+/// reconstructed source into a terminal is not how anyone reads or runs it.
+/// Standard input, `--text` and `--url` have no natural file name, so they keep
+/// the traditional standard-output behaviour and remain easy to pipe.
+fn output_destination(args: &SourceArgs) -> Option<PathBuf> {
+    if args.engine.stdout {
+        return Some(PathBuf::from("-"));
+    }
+    if let Some(path) = &args.engine.output {
+        return Some(path.clone());
+    }
+    if args.engine.json {
+        return None;
+    }
+    let file = args.file.as_ref()?;
+    if file.as_os_str() == "-" {
+        return None;
+    }
+    Some(default_output_path(file))
+}
+
+fn default_output_path(input: &std::path::Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "script".to_string());
+    let extension = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("luau"))
+        .unwrap_or("lua");
+    input.with_file_name(format!("{stem}.deobf.{extension}"))
 }
 
 // -- commands ----------------------------------------------------------------
@@ -301,11 +495,12 @@ fn run_deobfuscate(args: SourceArgs) -> u8 {
     };
     let options = args.engine.to_engine();
     let report = baka_core::deobfuscate(&source, &options);
+    let destination = output_destination(&args);
 
     if args.engine.json {
         match serde_json::to_string_pretty(&report) {
             Ok(json) => {
-                if let Err(e) = write_output(&json, &args.engine.output) {
+                if let Err(e) = write_output(&json, destination.as_deref()) {
                     eprintln!("error: {e}");
                     return EXIT_FAIL;
                 }
@@ -316,15 +511,20 @@ fn run_deobfuscate(args: SourceArgs) -> u8 {
             }
         }
     } else {
-        if let Err(e) = write_output(&report.code, &args.engine.output) {
+        if let Err(e) = write_output(&report.code, destination.as_deref()) {
             eprintln!("error: {e}");
             return EXIT_FAIL;
         }
         print_report_stderr(&report, args.engine.stats);
     }
 
+    if let Some(path) = destination.as_deref().filter(|p| p.as_os_str() != "-") {
+        eprintln!("wrote {}", path.display());
+    }
+
     match report.status {
-        Status::Verified | Status::Unverified => EXIT_OK,
+        Status::Verified => EXIT_OK,
+        Status::Unverified => EXIT_UNVERIFIED,
         _ => EXIT_FAIL,
     }
 }
@@ -406,7 +606,7 @@ fn run_analyze(args: SourceArgs) -> u8 {
                 return EXIT_FAIL;
             }
         };
-        if let Err(e) = write_output(&json, &args.engine.output) {
+        if let Err(e) = write_output(&json, args.engine.output.as_deref()) {
             eprintln!("error: {e}");
             return EXIT_FAIL;
         }
@@ -478,6 +678,9 @@ fn run_analyze(args: SourceArgs) -> u8 {
     EXIT_OK
 }
 
+#[cfg(feature = "dev")]
+#[cfg(feature = "dev")]
+#[cfg(feature = "dev")]
 fn run_verify(args: VerifyArgs) -> u8 {
     let original = match std::fs::read_to_string(&args.original) {
         Ok(s) => s,
@@ -591,7 +794,7 @@ fn run_fetch(args: FetchArgs) -> u8 {
             if args.json {
                 match serde_json::to_string_pretty(&doc) {
                     Ok(json) => {
-                        if let Err(e) = write_output(&json, &args.output) {
+                        if let Err(e) = write_output(&json, args.output.as_deref()) {
                             eprintln!("error: {e}");
                             return EXIT_FAIL;
                         }
@@ -601,7 +804,7 @@ fn run_fetch(args: FetchArgs) -> u8 {
                         return EXIT_FAIL;
                     }
                 }
-            } else if let Err(e) = write_output(&doc.source, &args.output) {
+            } else if let Err(e) = write_output(&doc.source, args.output.as_deref()) {
                 eprintln!("error: {e}");
                 return EXIT_FAIL;
             }
@@ -620,7 +823,8 @@ fn run_fetch(args: FetchArgs) -> u8 {
     }
 }
 
-fn run_server(args: ServeArgs, open: bool) -> u8 {
+#[cfg(feature = "dev")]
+fn run_server(args: ServeArgs) -> u8 {
     let bind = args.bind.clone();
     let port = bind.rsplit(':').next().unwrap_or("8787");
     let url = if bind.starts_with("0.0.0.0:") || bind.starts_with("[::]:") {
@@ -629,12 +833,8 @@ fn run_server(args: ServeArgs, open: bool) -> u8 {
         format!("http://{bind}")
     };
 
-    if open && !args.no_open {
-        eprintln!("BAKA workspace: {url}");
-        open_browser(&url);
-    } else {
-        eprintln!("BAKA listening on {url}");
-    }
+    eprintln!("BAKA listening on {url}");
+    eprintln!("The headless API is ready. Press Ctrl+C to stop.");
 
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(r) => r,
@@ -646,29 +846,87 @@ fn run_server(args: ServeArgs, open: bool) -> u8 {
     match runtime.block_on(baka_api::serve(&bind)) {
         Ok(()) => EXIT_OK,
         Err(e) => {
-            eprintln!("error: {e}");
+            if e.to_string().contains("address already in use") {
+                eprintln!("error: {url} is already in use");
+                eprintln!("hint: pass --bind 127.0.0.1:PORT to choose another port.");
+            } else {
+                eprintln!("error: {e}");
+            }
             EXIT_FAIL
         }
     }
 }
 
-fn open_browser(url: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+fn run_guide() -> u8 {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "BAKA {} - guided tour\n",
+        BUILD_VERSION
+    );
+    let _ = writeln!(
+        out,
+        "1. Reconstruct a script\n   \
+         BAKA script.lua              writes script.deobf.lua\n   \
+         BAKA script.lua --stdout     prints the result instead\n   \
+         BAKA script.lua -o clean.lua picks the output path\n   \
+         BAKA deobf script.lua        shorter alias\n\n   \
+         Modes:\n     \
+         faithful    keep the original structure, rewrite only what is proven\n     \
+         clean       default: readable names, formatting and folded constants\n     \
+         aggressive  fold as much as the sandbox can prove\n     \
+         analysis    prefer explanatory structure over compactness\n"
+    );
+    let _ = writeln!(
+        out,
+        "2. Understand a script without changing it\n   \
+         BAKA analyze script.lua\n   \
+         BAKA analyze script.lua --json\n\n   \
+         Reports language, metrics, literals, findings, capabilities and risk.\n"
+    );
+    let _ = writeln!(
+        out,
+        "3. Run a script safely\n   \
+         BAKA run script.lua\n\n   \
+         The sandbox has step, memory and output limits and no filesystem,\n   \
+         process or network access.\n"
+    );
+    let _ = writeln!(
+        out,
+        "4. Trust the output\n   \
+         Every reconstruction is reparsed and executed beside the original\n   \
+         inside the sandbox. Exit code 2 means it could not be verified.\n"
+    );
+    let _ = writeln!(
+        out,
+        "5. Work without the terminal\n   \
+         BAKA ui\n\n   \
+         Opens the desktop workspace in its own window. The window is a native\n   \
+         Tauri shell, not a browser tab.\n"
+    );
+    #[cfg(feature = "dev")]
+    let _ = writeln!(
+        out,
+        "6. Developer and CI commands\n   \
+         BAKA verify orig.lua --generated clean.lua  differential re-check\n   \
+         BAKA serve                    headless HTTP API for integrations\n   \
+         BAKA capabilities             full support matrix\n   \
+         BAKA bench --runs 5           reproducible benchmark suite\n"
+    );
+    let _ = writeln!(
+        out,
+        "Input can be a file, \"-\" for standard input, --url for a remote script,\n\
+         or --text for source passed directly. Add --json for machine-readable\n\
+         reports. A file input writes a sibling NAME.deobf.EXT file.\n"
+    );
+    let _ = writeln!(
+        out,
+        "Exit codes: 0 success, 1 engine error, 2 unverified, 3 usage error."
+    );
+    EXIT_OK
 }
 
+#[cfg(feature = "dev")]
 fn run_capabilities(json: bool) -> u8 {
     if json {
         let payload = serde_json::json!({

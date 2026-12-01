@@ -13,7 +13,7 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 8.84 MB |
+| Binary | BAKA.exe, 16.7 MB (BAKA-dev.exe, 17.1 MB) |
 
 Reproduce with:
 
@@ -39,15 +39,15 @@ cargo build --release -p baka-cli
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 7.24 ms | 7.18 ms | 7.47 ms | 2,002 | 1.59 MB/s | verified |
-| functions | 24.75 ms | 24.56 ms | 26.43 ms | 602 | 0.53 MB/s | verified |
-| decoder | 21.13 ms | 20.62 ms | 22.65 ms | 124 | 0.10 MB/s | verified |
-| dispatcher | 3.60 ms | 3.39 ms | 3.63 ms | 149 | 0.81 MB/s | verified |
-| mixed | 6.22 ms | 5.98 ms | 6.49 ms | 1,002 | 0.97 MB/s | verified |
-| closed | 3.41 ms | 3.29 ms | 3.90 ms | 1 | 0.02 MB/s | verified |
-| prefix | 2.96 ms | 2.86 ms | 3.06 ms | 3 | 0.04 MB/s | verified |
+| arith | 9.04 ms | 8.18 ms | 10.54 ms | 2,002 | 1.24 MB/s | verified |
+| functions | 29.92 ms | 27.86 ms | 31.39 ms | 602 | 0.43 MB/s | verified |
+| decoder | 23.54 ms | 22.94 ms | 26.23 ms | 124 | 0.09 MB/s | verified |
+| dispatcher | 3.91 ms | 3.44 ms | 4.19 ms | 149 | 0.73 MB/s | verified |
+| mixed | 7.38 ms | 7.35 ms | 8.31 ms | 1,002 | 0.80 MB/s | verified |
+| closed | 3.87 ms | 3.21 ms | 4.25 ms | 1 | 0.02 MB/s | verified |
+| prefix | 3.27 ms | 3.03 ms | 3.54 ms | 3 | 0.03 MB/s | verified |
 
-Aggregate: 35,836 bytes in 69.30 ms, 0.52 MB/s per full pipeline pass including
+Aggregate: 35,836 bytes in 80.93 ms, 0.44 MB/s per full pipeline pass including
 verification. Every workload verified. The `closed` and `prefix` workloads are
 tiny but verification-bound: the sandbox runs the original loop and the literal
 output for every profile.
@@ -56,13 +56,13 @@ output for every profile.
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 0.89 | 0.72 | 2.23 | 0.02 | 2.88 | 7.14 |
-| functions | 0.84 | 1.33 | 10.91 | 2.62 | 8.47 | 24.80 |
-| decoder | 0.14 | 0.03 | 5.37 | 0.04 | 16.59 | 22.28 |
-| dispatcher | 0.24 | 0.06 | 0.41 | 0.01 | 2.31 | 3.13 |
-| mixed | 0.33 | 0.31 | 2.55 | 0.04 | 2.29 | 5.77 |
-| closed | 0.02 | 0.00 | 0.22 | 0.02 | 2.80 | 3.08 |
-| prefix | 0.02 | 0.00 | 0.44 | 0.02 | 2.68 | 3.20 |
+| arith | 1.09 | 0.74 | 2.38 | 0.02 | 3.06 | 7.91 |
+| functions | 1.05 | 1.20 | 13.03 | 2.58 | 9.65 | 28.37 |
+| decoder | 0.11 | 0.03 | 6.12 | 0.04 | 16.23 | 22.62 |
+| dispatcher | 0.21 | 0.05 | 0.52 | 0.01 | 2.49 | 3.39 |
+| mixed | 0.38 | 0.31 | 2.85 | 0.05 | 2.79 | 6.60 |
+| closed | 0.03 | 0.00 | 0.29 | 0.02 | 3.14 | 3.53 |
+| prefix | 0.02 | 0.00 | 0.47 | 0.02 | 2.38 | 2.93 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -102,10 +102,10 @@ checks). Transform dominates the helper workload because 120 calls are inlined.
 
 The randomized suite generates semantics-preserving obfuscation from a seed and
 requires: verified status, decoder removed, dispatcher removed, and identical
-observable output. Current result: 154/154 cases across dispatcher (default break, break branch,
-do-wrapped, snapshot table state, direct table state, string/boolean states,
-goto loops, guard dispatchers, nested guards, handler tables), bounded while
-bytecode interpreters (including extended pure bodies), repeat/until
-counters, ordered ipairs arrays, long library-driven payload builders, gsub
-function callbacks,
-payload, buffer, dead-table and literal-library-table shapes. The suite is part of `cargo test`.
+observable output. Current result: 309/309 cases across nine families —
+dispatcher (default break, break branch, do-wrapped, snapshot table state, direct
+table state, string/boolean states, goto loops, guard dispatchers, nested guards,
+handler tables), bounded while bytecode interpreters (including extended pure
+bodies), repeat/until counters, ordered ipairs arrays, long library-driven payload
+builders, gsub function callbacks, payload, buffer, dead-table and
+literal-library-table shapes. The suite is part of `cargo test`.

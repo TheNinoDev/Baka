@@ -49,7 +49,7 @@ outputs.
 | **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
 | **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |
 | **Honest reporting** | `verified`, `unverified`, `rejected` and `error` are separate states. Only `verified` is success. |
-| **Single executable** | The CLI, HTTP API and workspace are embedded in one `BAKA.exe`; no Node, Python, JIT or WebView runtime. |
+| **Single executable** | The CLI, HTTP API and workspace are embedded in one `BAKA.exe`; the optional desktop window uses the operating system WebView2. No Node, Python or JIT. |
 
 ## Demo
 
@@ -90,12 +90,16 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.2.0-win64.zip` from
-[Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and run:
+Download `BAKA-v0.3.0-win64.zip` from
+[Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
+double-click `BAKA.exe` for the desktop workspace or run:
 
 ```powershell
-.\BAKA.exe deobfuscate .\script.lua
+.\BAKA.exe .\script.lua        # writes .\script.deobf.lua
 ```
+
+The same release also ships `BAKA-v0.3.0-dev-win64.zip`, whose `BAKA-dev.exe`
+adds `verify`, `serve`, `capabilities` and `bench`.
 
 ### Build from source
 
@@ -106,8 +110,9 @@ cargo build --release -p baka-cli
 .\target\release\BAKA.exe --version
 ```
 
-The build produces one self-contained executable. No runtime dependencies are
-installed.
+The build produces one self-contained executable. The optional desktop window
+uses the WebView2 runtime that ships with Windows 11 (and current Windows 10);
+the CLI and headless API do not need it.
 
 ## Front ends
 
@@ -117,31 +122,33 @@ installed.
 BAKA.exe [OPTIONS] [FILE] [COMMAND]
 
 Commands:
-  deobfuscate   Reconstruct a script
+  deobfuscate   Reconstruct a script and write NAME.deobf.lua
   analyze       Report structure, findings and metrics without rewriting
-  verify        Compare an original script with generated output
   run           Execute a script inside the sandbox
   fetch         Download source text with size and SSRF protections
-  serve         Run the headless HTTP API
-  ui            Start the API and open the desktop workspace in a browser
-  capabilities  Print the capability matrix
-  bench         Run the built-in benchmark suite
+  ui            Open the desktop workspace in its own window
+  guide         Show a guided tour of every command
 ```
+
+The developer archive adds `verify`, `serve`, `capabilities` and `bench`.
 
 Common examples:
 
 ```powershell
-# Reconstruct to stdout
-BAKA.exe deobfuscate .\sample.lua
+# Reconstruct: writes sample.deobf.lua next to the input
+BAKA.exe sample.lua
+
+# Short alias, print instead of writing a file
+BAKA.exe deobf sample.lua --stdout
 
 # Full JSON report, including pass counts and verification evidence
-BAKA.exe deobfuscate .\sample.lua --json
+BAKA.exe deobfuscate sample.lua --json
 
 # Structure, metrics and behavioral risk findings
-BAKA.exe analyze .\sample.lua
+BAKA.exe analyze sample.lua
 
 # Execute untrusted code inside the sandbox
-BAKA.exe run .\sample.lua --json
+BAKA.exe run sample.lua --json
 
 # Fetch a remote source with SSRF protection, then reconstruct
 BAKA.exe deobfuscate --url https://example.com/script.lua
@@ -152,8 +159,10 @@ CLI's `--help`.
 
 ### Headless API
 
+The HTTP API ships in the developer build:
+
 ```powershell
-BAKA.exe serve --no-open --bind 127.0.0.1:8787
+BAKA-dev.exe serve --no-open --bind 127.0.0.1:8787
 ```
 
 ```powershell
@@ -169,14 +178,17 @@ progress events. Requests are bounded by fixed worker pools. See
 
 ### Desktop workspace
 
+Double-click `BAKA.exe`, or run:
+
 ```powershell
 BAKA.exe ui
 ```
 
-`ui` starts the local API and opens the bundled monochrome workspace: live
-progress, diagnostics with jump-to-line, analysis tables, a verification view,
-the capability matrix, URL loading and local persistence. The workspace is
-embedded in the binary and served from `127.0.0.1`.
+The bundled monochrome workspace opens in its own native window (Tauri hosting
+the system WebView2), never in a browser tab: live progress, diagnostics with
+jump-to-line, analysis tables, a verification view, the capability matrix, URL
+loading and local persistence. The workspace is embedded in the binary and
+served from a loopback address that stops with the window.
 
 ## How it works
 
@@ -219,6 +231,7 @@ embedded in the binary and served from `127.0.0.1`.
 | `baka-api` | axum router, job store, SSE, embedded workspace |
 | `baka-cli` | argument parsing, terminal output, benchmark suite |
 | `baka-ui` | workspace assets compiled into the binary |
+| `baka-desktop` | Tauri window hosting the workspace against a loopback API |
 
 The dependency direction is acyclic:
 parser → ir → analysis → transform → codegen → verify → core → api/cli.
@@ -245,7 +258,7 @@ metatable-bearing tables are refused.
 
 The authoritative matrix lives in
 [ENGINE_CAPABILITIES.md](ENGINE_CAPABILITIES.md) and is printed by
-`BAKA.exe capabilities`. It tracks 21 capabilities with explicit limits
+`BAKA-dev.exe capabilities`. It tracks 21 capabilities with explicit limits
 (7 supported, 13 partial, 1 unsupported) across parsing, MIR, analysis,
 transforms, runtime fidelity, verification, fetching and the front ends.
 
@@ -281,15 +294,15 @@ What BAKA does **not** claim:
 
 ## Benchmarks
 
-The binary ships a reproducible benchmark suite:
+The developer binary ships the reproducible benchmark suite:
 
 ```powershell
-.\BAKA.exe bench --runs 5
-.\BAKA.exe bench --runs 5 --json
+.\BAKA-dev.exe bench --runs 5
+.\BAKA-dev.exe bench --runs 5 --json
 ```
 
 Current release results on the reference machine (AMD Ryzen 5 5500, Windows 11):
-35,836 bytes processed in 69.30 ms, **0.52 MB/s per full pipeline pass**
+35,836 bytes processed in 80.93 ms, **0.44 MB/s per full pipeline pass**
 including verification. All seven workloads verified. Results, per-stage
 breakdowns and reproduction instructions are in [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -299,7 +312,7 @@ breakdowns and reproduction instructions are in [BENCHMARKS.md](BENCHMARKS.md).
 cargo test --workspace
 ```
 
-The suite contains 512 test functions across 13 crates, including:
+The suite contains 530 test functions across 14 crates, including:
 
 - pipeline tests for every transform, with positive and refusal cases;
 - a randomized obfuscation suite that generates dispatchers, loops, decoders
@@ -339,6 +352,7 @@ crates/
   baka-api/         HTTP API and embedded workspace
   baka-cli/         CLI and benchmarks
   baka-ui/          workspace assets
+  baka-desktop/     Tauri desktop window
 docs:
   ARCHITECTURE.md   engine design and invariants
   ENGINE_CAPABILITIES.md  authoritative capability matrix

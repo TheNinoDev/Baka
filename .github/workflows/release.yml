@@ -22,8 +22,17 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
+      - name: Build user binary
         run: cargo build --release -p baka-cli --locked
+
+      - name: Build developer binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/BAKA.exe dist/BAKA.exe
+          cargo build --release -p baka-cli --features dev --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/BAKA.exe dist/BAKA-dev.exe
 
       - name: Package release
         shell: pwsh
@@ -31,12 +40,19 @@ jobs:
           $version = $env:GITHUB_REF_NAME
           ./scripts/release-notes.ps1 -Version $version
           $stage = "dist/BAKA-$version-win64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/BAKA.exe $stage/
-          Copy-Item README.md, LICENSE, CHANGELOG.md, ARCHITECTURE.md, API.md, ENGINE_CAPABILITIES.md, BENCHMARKS.md $stage/
+          $devStage = "dist/BAKA-$version-dev-win64"
+          New-Item -ItemType Directory -Force -Path $stage, $devStage | Out-Null
+          $docs = "README.md", "LICENSE", "CHANGELOG.md", "ARCHITECTURE.md", "API.md", "ENGINE_CAPABILITIES.md", "BENCHMARKS.md"
+          Copy-Item dist/BAKA.exe $stage/
+          Copy-Item dist/BAKA-dev.exe $devStage/
+          Copy-Item $docs $stage/
+          Copy-Item $docs $devStage/
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/BAKA-$version-win64.zip"
-          $hash = (Get-FileHash "dist/BAKA-$version-win64.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  BAKA-$version-win64.zip" | Set-Content "dist/BAKA-$version-win64.zip.sha256" -Encoding ascii
+          Compress-Archive -Path "$devStage/*" -DestinationPath "dist/BAKA-$version-dev-win64.zip"
+          foreach ($name in @("BAKA-$version-win64.zip", "BAKA-$version-dev-win64.zip")) {
+            $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $name" | Set-Content "dist/$name.sha256" -Encoding ascii
+          }
 
       - name: Publish GitHub release
         shell: pwsh
@@ -47,6 +63,8 @@ jobs:
           gh release create $version `
             "dist/BAKA-$version-win64.zip" `
             "dist/BAKA-$version-win64.zip.sha256" `
+            "dist/BAKA-$version-dev-win64.zip" `
+            "dist/BAKA-$version-dev-win64.zip.sha256" `
             --title "BAKA $version" `
             --notes-file dist/release-notes.md `
             --verify-tag

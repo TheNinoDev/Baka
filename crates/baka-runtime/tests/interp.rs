@@ -1268,6 +1268,32 @@ fn string_patterns_match_lua_edge_cases() {
 }
 
 #[test]
+fn plus_quantifier_never_matches_zero_repetitions() {
+    // Lua consumes the mandatory first repetition before `max_expand` runs.
+    // Treating `+` as `*` made `a+[a-z]` match the `a` with `[a-z]` alone and
+    // let frontier patterns match at a position the quantifier never reached.
+    let r = returns(
+        r#"local a, b = string.find("a-b_c", "a+[a-z]")
+           local c, d = string.find("xxaaabyy", "%a+%wx")
+           local e, f = string.gsub("  x y  ", "(%s[%s%d]+[%s%d]+)", "-")
+           local g = string.find("a-b_c", "(a+[a-z])")
+           local h, i = string.find("aaab", "a+")
+           local j = string.match("aaab", "a+b")
+           return a, b, c, d, e, f, g, h, i, j"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], serde_json::Value::Null);
+    assert_eq!(r[2], serde_json::Value::Null);
+    assert_eq!(r[3], serde_json::Value::Null);
+    assert_eq!(r[4], "  x y  ");
+    assert_eq!(r[5], 0);
+    assert_eq!(r[6], serde_json::Value::Null);
+    assert_eq!(r[7], 1);
+    assert_eq!(r[8], 3);
+    assert_eq!(r[9], "aaab");
+}
+
+#[test]
 fn table_unpack_reports_a_catchable_budget_error() {
     let r = returns(
         r#"local ok, err = pcall(table.unpack, {1}, 1, math.maxinteger)

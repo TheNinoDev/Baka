@@ -1,0 +1,18 @@
+[package]
+name = "baka-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native desktop window for the BAKA workspace"
+
+[lib]
+name = "baka_desktop"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+baka-api = { path = "../baka-api" }
+tauri = { version = "2" }
+tokio = { workspace = true }

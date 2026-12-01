@@ -7,7 +7,7 @@ Legend: DONE = implemented and tested; PARTIAL = implemented with documented
 limits; NEXT = planned and actionable; RESEARCH = requires investigation before
 a design can be promised.
 
-## Current state (v0.2.0)
+## Current state (v0.3.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -28,15 +28,15 @@ a design can be promised.
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
 | Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
 | Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
-| CLI | DONE | 9 commands, exit codes, benchmark suite |
+| CLI | DONE | 6 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
 | Headless API | DONE | 17 HTTP integration tests, bounded request and job pools |
 | Embedded workspace | DONE | served from the binary, API-driven |
-| Portable single executable | DONE | 8.6 MB release binary |
+| Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
 | Randomized obfuscation regression suite | DONE | 309 generated cases across nine families: dispatchers, state machines, loops, decoders, buffers and payloads |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
-| Native desktop window | PARTIAL | bundled workspace in the system browser |
+| Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
 
 ## Next milestones
 
@@ -91,7 +91,7 @@ matrix says exactly which subset is covered.
 - API: request cancellation, per-request timeouts, optional bearer token.
 - UI: drag-and-drop files, diff view between input and output, keyboard
   navigation for diagnostics, explicit capability badges.
-- Packaging: Linux and macOS release builds, checksum manifest.
+- Packaging: Linux and macOS release builds.
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
@@ -174,6 +174,28 @@ matrix says exactly which subset is covered.
   including repeat/until counters, table-field induction, backward-goto loops,
   ordered ipairs arrays, generalized-iteration sums and long library-driven
   payload builders.
+
+### Product polish (v0.3.0)
+
+- Double-clicking `BAKA.exe` opens the workspace in a native Tauri window; the
+  same window is available as `BAKA ui`. The workspace is never sent to a
+  browser, and the API listens on an ephemeral loopback port chosen by the OS.
+- One engine, two artefacts: `BAKA.exe` carries the user commands
+  (`deobfuscate`, `analyze`, `run`, `fetch`, `ui`, `guide`) and `BAKA-dev.exe`
+  adds `verify`, `serve`, `capabilities` and `bench` behind the `dev` feature.
+- `deobfuscate` writes `<stem>.deobf.<lua|luau>` next to the input by default,
+  switches to stdout for stdin, `--text`, `--url`, `--stdout` and `-o -`, and
+  accepts `-o FILE` for an explicit destination.
+- Short aliases (`deobf`, `info`, `exec`, `get`, `app`), a `guide` command and
+  a rewritten help header make the CLI self-explanatory.
+- The executable embeds an application manifest (Common Controls 6,
+  per-monitor DPI awareness, Windows 10/11) and its window icon. Tauri's
+  dialogs import `TaskDialogIndirect`, which only the version 6 library
+  exports; without the manifest the loader terminated the process with
+  `0xC0000139` before `main`.
+- The Lua pattern `+` quantifier now consumes one mandatory repetition before
+  expanding, matching the reference implementation in `lstrlib.c`; a runtime
+  regression test covers a quantifier that must match a non-empty run.
 
 ## Failure backlog
 

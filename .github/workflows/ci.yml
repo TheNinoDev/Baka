@@ -26,5 +26,8 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
+      - name: Check developer build
+        run: cargo check -p baka-cli --features dev --locked
+
       - name: Build release binary
         run: cargo build --release -p baka-cli --locked

@@ -26,6 +26,9 @@ baka-diagnostics <──┴─────────────────�
                                                         baka-ui (assets)
 ```
 
+`baka-desktop` sits beside `baka-cli` above `baka-api`: it starts an ephemeral
+loopback server and hosts the same workspace in a native Tauri window.
+
 ## Parser
 
 - Hand-written lexer. Tokens carry byte spans. Long brackets, Lua 5.1 short
@@ -246,18 +249,31 @@ rejects binary content.
   `result` or `failed` event.
 - The UI is static HTML/CSS/JS compiled with `include_str!`. It never talks to a
   third party; the only requests are to the local engine.
+- `baka-desktop` starts the same API on an ephemeral loopback port, then opens a
+  Tauri window pointed at the workspace. Embedded assets are served by
+  `baka-api`, so the desktop build does not depend on a browser or an external
+  frontend server. Closing the window ends the process.
 
 ## CLI
 
-Commands: `deobfuscate`, `analyze`, `verify`, `run`, `fetch`, `serve`, `ui`,
-`capabilities` and `bench`. Exit codes: 0 success (verified or explicitly
-unverified), 1 failure, 2 unverified from `verify`, 3 usage/input error.
+The user build exposes `deobfuscate`, `analyze`, `run`, `fetch`, `ui` and
+`guide`. The `dev` feature adds `verify`, `serve`, `capabilities` and `bench`
+for the `BAKA-dev.exe` artefact. Exit codes: 0 success (verified), 1 failure,
+2 unverified output, 3 usage/input error.
 
 ## Packaging
 
 `cargo build --release` produces a single `BAKA.exe` with the assets and the
 engine inside. The default release profile uses thin LTO, one codegen unit and
-stripped symbols. No runtime DLL, Node, Python or WebView installation is
-required. The binary is currently built and benchmarked on Windows; the source
-is platform-neutral and Linux/macOS builds are a packaging task, not an
+stripped symbols. A build script embeds the application manifest (Common
+Controls 6, per-monitor DPI awareness, Windows 10/11) and the window icon;
+Common Controls 6 is mandatory because Tauri's dialogs import
+`TaskDialogIndirect`, which the version 5 library in `System32` does not export.
+
+The executable links the Microsoft C runtime (`VCRUNTIME140`), which ships with
+Windows or the Visual C++ redistributable, and the optional desktop window uses
+the system WebView2 runtime. No Node, Python, browser engine or separate asset
+directory is involved; the CLI and headless API need no WebView at all. The
+binary is currently built and benchmarked on Windows; the source is
+platform-neutral and Linux/macOS builds are a packaging task, not an
 architectural one.
