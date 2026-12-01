@@ -510,6 +510,10 @@ fn run_deobfuscate(args: SourceArgs) -> u8 {
                 return EXIT_FAIL;
             }
         }
+    } else if report.status == Status::Error {
+        // Nothing was produced. Writing here would replace a previous output
+        // file with an empty string or an unchanged copy of the broken input.
+        print_report_stderr(&report, args.engine.stats);
     } else {
         if let Err(e) = write_output(&report.code, destination.as_deref()) {
             eprintln!("error: {e}");
@@ -518,8 +522,10 @@ fn run_deobfuscate(args: SourceArgs) -> u8 {
         print_report_stderr(&report, args.engine.stats);
     }
 
-    if let Some(path) = destination.as_deref().filter(|p| p.as_os_str() != "-") {
-        eprintln!("wrote {}", path.display());
+    if args.engine.json || report.status != Status::Error {
+        if let Some(path) = destination.as_deref().filter(|p| p.as_os_str() != "-") {
+            eprintln!("wrote {}", path.display());
+        }
     }
 
     match report.status {

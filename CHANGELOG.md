@@ -3,6 +3,19 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [0.3.1] - 2026-12-01
+
+Patch release. A run that ends in `error` can no longer replace an earlier
+reconstruction with an empty file.
+
+### Fixed
+
+- **Failed runs leave the output alone**: `deobfuscate` no longer creates or
+  overwrites the sibling `NAME.deobf.lua` file when the engine reports
+  `error` (for example on empty, binary or unparsable input). Diagnostics and
+  exit code 1 remain, `--stdout` prints nothing, and a previous reconstruction
+  is preserved. Verified, unverified and rejected runs still write as before.
+
 ## [0.3.0] - 2026-12-01
 
 Third release. Adds the native desktop window, a simpler user-facing CLI, and a
@@ -658,7 +671,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.3.1
 [0.3.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.3.0
 [0.2.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.2.0
 [0.1.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.1.0

@@ -90,7 +90,7 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.3.0-win64.zip` from
+Download `BAKA-v0.3.1-win64.zip` from
 [Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
 double-click `BAKA.exe` for the desktop workspace or run:
 
@@ -98,7 +98,7 @@ double-click `BAKA.exe` for the desktop workspace or run:
 .\BAKA.exe .\script.lua        # writes .\script.deobf.lua
 ```
 
-The same release also ships `BAKA-v0.3.0-dev-win64.zip`, whose `BAKA-dev.exe`
+The same release also ships `BAKA-v0.3.1-dev-win64.zip`, whose `BAKA-dev.exe`
 adds `verify`, `serve`, `capabilities` and `bench`.
 
 ### Build from source
@@ -312,7 +312,7 @@ breakdowns and reproduction instructions are in [BENCHMARKS.md](BENCHMARKS.md).
 cargo test --workspace
 ```
 
-The suite contains 530 test functions across 14 crates, including:
+The suite contains 533 test functions across 14 crates, including:
 
 - pipeline tests for every transform, with positive and refusal cases;
 - a randomized obfuscation suite that generates dispatchers, loops, decoders
