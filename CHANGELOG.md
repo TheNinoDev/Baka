@@ -26,6 +26,16 @@ semantic versioning once the engine leaves 0.x.
   ordered print log. The suite asserts that inlining, constant propagation,
   unrolling and dead-code elimination actually fire, and a set of raising
   programs requires the same error kind and message after every rewrite.
+- **Reference-interpreter differential suite**: the sandbox is checked against a
+  real Lua 5.4 interpreter. Nineteen curated programs cover integer and float
+  spelling, integer limits, string basics, formatting, patterns, substitutions,
+  frontier and balanced patterns, table operations, metatable dispatch, varargs,
+  recursion, goto, `pcall`, conversions, packed values, `load` and `math`. A
+  grammar-directed generator then builds randomized programs from numeric,
+  integer, float, string, table, closure, metatable, pattern, formatting and
+  conversion families and requires byte-identical `print` output. The suite
+  reports a skip when no interpreter is on `PATH`; CI fetches a checksummed
+  Lua 5.4.6 build so it runs there too. Stress-verified at 3000 generated cases.
 - **Nested transition dispatchers**: a flattened dispatcher whose next state is
   computed by a helper that is itself a second literal dispatcher is now traced.
   The helper may be a `while true` branch chain that returns a literal, a loop

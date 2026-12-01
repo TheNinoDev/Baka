@@ -23,6 +23,25 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Reference Lua 5.4 (optional)
+        shell: pwsh
+        run: |
+          try {
+            $zip = Join-Path $env:RUNNER_TEMP "lua-5.4.6.zip"
+            Invoke-WebRequest -Uri "https://github.com/DevelopersCommunity/cmake-lua/releases/download/v5.4.6/Lua-5.4.6-win64.zip" -OutFile $zip
+            $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+            if ($hash -ne "24B4E1B3EE77C71199D84A8597F15AD4E11E011B8AAC3789B6E2BC805E9844A4") {
+              throw "unexpected archive hash $hash"
+            }
+            $dir = Join-Path $env:RUNNER_TEMP "lua-5.4.6"
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $lua = Get-ChildItem $dir -Recurse -Filter lua.exe | Select-Object -First 1
+            Split-Path $lua.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            & $lua.FullName -v
+          } catch {
+            Write-Warning "reference Lua unavailable; runtime differential tests will skip: $_"
+          }
+
       - name: Test workspace
         run: cargo test --workspace --locked
 

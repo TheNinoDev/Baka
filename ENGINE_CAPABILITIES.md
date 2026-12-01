@@ -33,6 +33,12 @@ Structured MIR keeps evaluation order, multiple returns, varargs, closures,
 upvalues, metamethods and aliasing explicit. Rewrites only run when their
 preconditions are proven on the MIR.
 
+The sandbox that decides every fold is itself checked against the reference Lua
+5.4 interpreter. A curated corpus and a grammar-directed randomized corpus must
+produce byte-identical `print` output, including integer and float spelling,
+patterns, metatables and formatting. When no reference interpreter is available
+those checks report a skip; they never fake a pass.
+
 ### Behavioral risk assessment - supported
 
 Analysis resolves API reference paths on the MIR and classifies what a program
