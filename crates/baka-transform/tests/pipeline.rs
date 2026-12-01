@@ -143,6 +143,98 @@ fn inlines_single_return_helper() {
 }
 
 #[test]
+fn inlines_the_first_value_of_a_multi_return_helper() {
+    // The helper also returns a decoy; the single local target truncates the
+    // call, so only the first returned value reaches the assignment.
+    let (code, sig) = check(
+        "local function split(x) return x + 1, \"decoy\" end local a = split(41) return a",
+    );
+    assert!(sig.contains("42"), "{sig}");
+    assert!(!code.contains("split("), "helper call survived: {code}");
+}
+
+#[test]
+fn inlines_a_multi_return_helper_inside_a_parenthesised_call() {
+    // Parentheses force one value even though the helper returns two.
+    let (code, sig) = check("local function twice(x) return x * 2, 0 end return (twice(21))");
+    assert!(sig.contains("42"), "{sig}");
+    assert!(!code.contains("twice("), "helper call survived: {code}");
+}
+
+#[test]
+fn inlines_a_multi_return_helper_whose_extra_value_is_a_parameter() {
+    // A decoder commonly returns the value and the next position; the position
+    // is discarded when only the value is assigned.
+    let src = r#"local function step(value, pos) return value + 1, pos end
+local v = step(41, 0)
+return v"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("42"), "{sig}");
+    assert!(!code.contains("step("), "helper call survived: {code}");
+}
+
+#[test]
+fn keeps_a_multi_return_helper_where_every_value_is_used() {
+    // `local a, b = pair(5, 6)` expands the call. Replacing it by the first
+    // value would drop the second target.
+    let src = "local function pair(x, y) return x, y end local a, b = pair(5, 6) return a + b";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    assert_eq!(stats.sites, 0, "an expanded call was inlined");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("pair(5, 6)"), "the helper call was removed:\n{code}");
+}
+
+#[test]
+fn keeps_a_multi_return_helper_whose_extra_value_can_raise() {
+    // The dropped return evaluates print. Inlining would remove the side
+    // effect, so the helper is not a candidate at all.
+    let src = r#"local function pair(x) return x + 1, print("side") end
+local a = pair(41)
+return a"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    assert_eq!(stats.sites, 0, "a side-effecting extra return was dropped");
+}
+
+#[test]
+fn keeps_a_multi_return_helper_whose_extra_value_is_an_index() {
+    // Reading a field can invoke a metamethod, so the discarded return cannot
+    // be removed even though its result is unused.
+    let src = r#"local function pair(t, k) return 1, t[k] end
+local a = pair({}, "x")
+return a"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    assert_eq!(stats.sites, 0, "a metamethod-capable extra return was dropped");
+}
+
+#[test]
+fn keeps_a_statement_call_when_inlining_would_leave_a_bare_value() {
+    // `g()` is a statement. Inlining its body would leave `42` alone on a line,
+    // which is not Lua, so the call stays while its argument is still folded.
+    let src = "local function f(x) return x + 1 end local function g() return 42 end g(f(0))";
+    let mut module = lower(src);
+    baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("f(0)"), "the argument was not inlined:\n{code}");
+    assert!(code.contains("g("), "a bare value replaced the statement:\n{code}");
+}
+
+#[test]
+fn collapses_a_statement_call_to_its_inner_call() {
+    // A helper whose body returns a call can be inlined in statement position
+    // because the replacement is still a call statement.
+    let src = "local function f() return print(\"x\") end f() return 1";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the statement call was not inlined");
+    assert!(code.contains("print(\"x\")"), "the inner call was not exposed:\n{code}");
+    assert!(!code.contains("\nf()"), "the statement call survived:\n{code}");
+}
+
+#[test]
 fn folds_calls_through_a_stable_table_field_alias() {
     // The field of a constructor table that is never written, captured or used
     // as a value still names the closure stored in it.

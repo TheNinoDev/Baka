@@ -129,10 +129,10 @@ pub fn matrix() -> Vec<Capability> {
     );
     add(
         "inlining",
-        "Single-return helper inlining",
+        "Pure helper inlining",
         Support::Partial,
-        "Locally bound closures whose body is a single return expression, that are never reassigned and not captured, are inlined at their call sites when evaluation order allows it. A local initialised from a literal-key field of a local constructor table counts as such a binding when the table is never written, captured or used as a value.",
-        None,
+        "Locally bound closures whose body is a single return statement, that are never reassigned and not captured, are inlined at their call sites when evaluation order allows it. A helper that returns several expressions is inlined where Lua adjusts the call to one value, provided every dropped return is a pure read that cannot raise. A local initialised from a literal-key field of a local constructor table counts as such a binding when the table is never written, captured or used as a value.",
+        Some("A call whose result is expanded into several targets or into another call's argument list keeps the helper. A dropped return that calls, indexes, concatenates or performs arithmetic is preserved because it can raise or invoke a metamethod. A call statement is rewritten only when the replacement is still a call statement, so no bare value is emitted as a statement."),
     );
     add(
         "loop-unrolling",

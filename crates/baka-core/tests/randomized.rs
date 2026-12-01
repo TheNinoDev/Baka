@@ -632,6 +632,17 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             source.push_str("  end\n  state = advance(state)\nend\nreturn tostring(acc)\n");
             expected = add.to_string();
         }
+        17 => {
+            // A helper that returns the value plus a discarded key. The single
+            // assignment target truncates the call, so the helper inlines to
+            // the computed value and the key disappears.
+            let base = rng.range(1, 60) as i64;
+            let add = rng.range(1, 40) as i64;
+            source.push_str(&format!(
+                "local function split(value, key)\n  return value + {add}, key\nend\nlocal result = split({base}, \"unused\")\nreturn tostring(result)\n"
+            ));
+            expected = (base + add).to_string();
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -1370,7 +1381,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 17;
+        let variant = case as usize % 18;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -1413,6 +1424,13 @@ fn randomized_structural_families_round_trip() {
                 assert!(
                     !report.code.contains("while") && !report.code.contains("repeat"),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",
+                    report.code
+                );
+            }
+            17 => {
+                assert!(
+                    !report.code.contains("split("),
+                    "seed {seed}: truncated helper call survived\n{}",
                     report.code
                 );
             }

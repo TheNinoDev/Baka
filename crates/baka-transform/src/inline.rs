@@ -1,14 +1,22 @@
-//! Inlining of single-return helper functions.
+//! Inlining of pure helper functions.
 //!
-//! Only closures that
-//!   * capture nothing,
-//!   * are never used as a value (every read is a direct call),
-//!   * return exactly one expression,
-//!   * use each parameter at most once,
-//! are inlined. Call arguments must be non-throwing values, so moving the body
-//! to the call site cannot change which error is raised first. These rules are
-//! stricter than typical compiler inlining on purpose: the goal is readable
-//! output with provably identical behaviour, not maximum reduction.
+//! A closure is inlined when it
+//!   * captures nothing,
+//!   * is never used as a value (every read is a direct call),
+//!   * has no nested closure,
+//!   * uses each parameter at most once in the returned value, and its body is
+//!     a single `return`.
+//!
+//! A helper that returns one expression is inlined in any position that accepts
+//! a call. A helper that returns several expressions is inlined only where Lua
+//! adjusts the call to one value (a single assignment target, an operand, a
+//! parenthesised call), and only when every dropped return expression is a pure
+//! read that cannot raise. A call whose results are all used keeps the helper.
+//!
+//! Call arguments must be non-throwing values, so moving the body to the call
+//! site cannot change which error is raised first. These rules are stricter than
+//! typical compiler inlining on purpose: the goal is readable output with
+//! provably identical behaviour, not maximum reduction.
 
 use baka_analysis::collect;
 use baka_ir::*;
@@ -22,8 +30,22 @@ pub struct InlineStats {
 }
 
 struct Candidate {
-    body: Expr,
+    /// Return expressions in source order. Only the first is substituted, and
+    /// only a single-expression helper may be substituted where all of a call's
+    /// results are consumed.
+    values: Vec<Expr>,
     params: Vec<VarId>,
+}
+
+impl Candidate {
+    /// The expression that replaces a call in a context with this arity.
+    fn value(&self, single: bool) -> Option<&Expr> {
+        if single || self.values.len() == 1 {
+            self.values.first()
+        } else {
+            None
+        }
+    }
 }
 
 pub fn run(module: &mut Module) -> InlineStats {
@@ -48,10 +70,17 @@ pub fn run(module: &mut Module) -> InlineStats {
             continue;
         }
         let body = match &g.body.stmts[0].kind {
-            StmtKind::Return { values } if values.len() == 1 => values[0].clone(),
+            StmtKind::Return { values } if !values.is_empty() => values.clone(),
             _ => continue,
         };
-        if !params_used_at_most_once(&body, &g.params) {
+        // Only the first returned value reaches a truncating call site. The
+        // original helper still evaluates the remaining return expressions
+        // before the caller discards them, so they must be pure reads that
+        // cannot raise before they can be dropped.
+        if body[1..].iter().any(|e| !droppable(e)) {
+            continue;
+        }
+        if !params_used_at_most_once(&body[0], &g.params) {
             continue;
         }
         let vf = &facts.vars[*v as usize];
@@ -63,7 +92,7 @@ pub fn run(module: &mut Module) -> InlineStats {
         }
         candidates.insert(
             *v,
-            Candidate { body, params: g.params.clone() },
+            Candidate { values: body, params: g.params.clone() },
         );
     }
     if candidates.is_empty() {
@@ -238,29 +267,41 @@ fn inline_block(b: &mut Block, cands: &BTreeMap<VarId, Candidate>, stats: &mut I
     }
 }
 
+/// Whether the expression at `index` of a value list is adjusted to one value.
+/// Only the last expression may expand, and only into more than one target
+/// slot; an expression before it always provides exactly one value.
+fn value_single(index: usize, count: usize, targets: usize) -> bool {
+    index + 1 < count || targets <= index + 1
+}
+
 fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
     match &mut st.kind {
-        StmtKind::Local { values, .. } => {
-            for e in values.iter_mut() {
-                inline_expr(e, cands, stats);
+        StmtKind::Local { vars, values } => {
+            let targets = vars.len();
+            let count = values.len();
+            for (index, e) in values.iter_mut().enumerate() {
+                inline_expr(e, cands, stats, value_single(index, count, targets));
             }
         }
         StmtKind::Assign { targets, values } => {
-            for e in values.iter_mut() {
-                inline_expr(e, cands, stats);
-            }
+            // Target prefixes are evaluated before the values.
             for t in targets.iter_mut() {
                 if let Place::Index { obj, key } = t {
-                    inline_expr(obj, cands, stats);
-                    inline_expr(key, cands, stats);
+                    inline_expr(obj, cands, stats, true);
+                    inline_expr(key, cands, stats, true);
                 }
             }
+            let slots = targets.len();
+            let count = values.len();
+            for (index, e) in values.iter_mut().enumerate() {
+                inline_expr(e, cands, stats, value_single(index, count, slots));
+            }
         }
-        StmtKind::Expr(e) => inline_expr(e, cands, stats),
+        StmtKind::Expr(e) => inline_statement(e, cands, stats),
         StmtKind::Do(b) => inline_block(b, cands, stats),
         StmtKind::If { branches, else_block } => {
             for (c, b) in branches.iter_mut() {
-                inline_expr(c, cands, stats);
+                inline_expr(c, cands, stats, true);
                 inline_block(b, cands, stats);
             }
             if let Some(b) = else_block {
@@ -268,101 +309,168 @@ fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &m
             }
         }
         StmtKind::While { cond, body } => {
-            inline_expr(cond, cands, stats);
+            inline_expr(cond, cands, stats, true);
             inline_block(body, cands, stats);
         }
         StmtKind::Repeat { body, cond } => {
             inline_block(body, cands, stats);
-            inline_expr(cond, cands, stats);
+            inline_expr(cond, cands, stats, true);
         }
         StmtKind::NumericFor { start, limit, step, body, .. } => {
-            inline_expr(start, cands, stats);
-            inline_expr(limit, cands, stats);
+            inline_expr(start, cands, stats, true);
+            inline_expr(limit, cands, stats, true);
             if let Some(s) = step {
-                inline_expr(s, cands, stats);
+                inline_expr(s, cands, stats, true);
             }
             inline_block(body, cands, stats);
         }
         StmtKind::GenericFor { exprs, body, .. } => {
-            for e in exprs.iter_mut() {
-                inline_expr(e, cands, stats);
+            let count = exprs.len();
+            for (index, e) in exprs.iter_mut().enumerate() {
+                // The last expression expands into the iterator triple.
+                inline_expr(e, cands, stats, index + 1 < count);
             }
             inline_block(body, cands, stats);
         }
         StmtKind::Return { values } => {
-            for e in values.iter_mut() {
-                inline_expr(e, cands, stats);
+            let count = values.len();
+            for (index, e) in values.iter_mut().enumerate() {
+                inline_expr(e, cands, stats, index + 1 < count);
             }
         }
         _ => {}
     }
 }
 
-fn inline_expr(e: &mut Expr, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
+/// Inline inside a call statement without replacing the call itself by a bare
+/// value, which is not a valid Lua statement. A statement discards every
+/// result, so only the first returned value would be evaluated.
+fn inline_statement(e: &mut Expr, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
     match e {
         Expr::Call { func, args } => {
-            for a in args.iter_mut() {
-                inline_expr(a, cands, stats);
+            let count = args.len();
+            for (index, a) in args.iter_mut().enumerate() {
+                inline_expr(a, cands, stats, index + 1 < count);
             }
-            if let Expr::Var(v) = func.as_ref() {
-                if let Some(c) = cands.get(v) {
-                    if args.len() <= c.params.len() && args.iter().all(is_safe_value) {
-                        let mut map: BTreeMap<VarId, Expr> = BTreeMap::new();
-                        for (i, p) in c.params.iter().enumerate() {
-                            map.insert(*p, args.get(i).cloned().unwrap_or_else(Expr::nil));
-                        }
-                        *e = substitute(&c.body, &map);
-                        stats.sites += 1;
-                        // The substituted expression may itself contain calls.
-                        inline_expr(e, cands, stats);
-                        return;
-                    }
-                }
+            inline_expr(func, cands, stats, true);
+            let Some(mut replaced) = candidate_call(func, args, cands, true) else {
+                return;
+            };
+            // The substitution may itself contain calls. Rewriting it can turn
+            // it into a bare value, so trial changes are committed only when
+            // the result still parses as a statement.
+            let mut trial = InlineStats::default();
+            inline_expr(&mut replaced, cands, &mut trial, true);
+            if matches!(replaced, Expr::Call { .. } | Expr::MethodCall { .. }) {
+                *e = replaced;
+                stats.sites += 1 + trial.sites;
             }
-            inline_expr(func, cands, stats);
         }
         Expr::MethodCall { obj, args, .. } => {
-            inline_expr(obj, cands, stats);
-            for a in args.iter_mut() {
-                inline_expr(a, cands, stats);
+            inline_expr(obj, cands, stats, true);
+            let count = args.len();
+            for (index, a) in args.iter_mut().enumerate() {
+                inline_expr(a, cands, stats, index + 1 < count);
+            }
+        }
+        _ => inline_expr(e, cands, stats, true),
+    }
+}
+
+fn inline_expr(
+    e: &mut Expr,
+    cands: &BTreeMap<VarId, Candidate>,
+    stats: &mut InlineStats,
+    single: bool,
+) {
+    match e {
+        Expr::Call { func, args } => {
+            let count = args.len();
+            for (index, a) in args.iter_mut().enumerate() {
+                // Only the last argument expands to all of a call's returns.
+                inline_expr(a, cands, stats, index + 1 < count);
+            }
+            if let Some(replacement) = candidate_call(func, args, cands, single) {
+                *e = replacement;
+                stats.sites += 1;
+                // The substituted expression may itself contain calls.
+                inline_expr(e, cands, stats, single);
+                return;
+            }
+            inline_expr(func, cands, stats, true);
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            inline_expr(obj, cands, stats, true);
+            let count = args.len();
+            for (index, a) in args.iter_mut().enumerate() {
+                inline_expr(a, cands, stats, index + 1 < count);
             }
         }
         Expr::Index(a, b) => {
-            inline_expr(a, cands, stats);
-            inline_expr(b, cands, stats);
+            inline_expr(a, cands, stats, true);
+            inline_expr(b, cands, stats, true);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            inline_expr(lhs, cands, stats);
-            inline_expr(rhs, cands, stats);
+            inline_expr(lhs, cands, stats, true);
+            inline_expr(rhs, cands, stats, true);
         }
-        Expr::Unary { operand, .. } => inline_expr(operand, cands, stats),
-        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => inline_expr(inner, cands, stats),
+        Expr::Unary { operand, .. } => inline_expr(operand, cands, stats, true),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            inline_expr(inner, cands, stats, true);
+        }
         Expr::Table(entries) => {
-            for entry in entries.iter_mut() {
+            let last = entries.len();
+            for (index, entry) in entries.iter_mut().enumerate() {
                 match entry {
-                    TableEntry::Value(v) => inline_expr(v, cands, stats),
-                    TableEntry::Named { value, .. } => inline_expr(value, cands, stats),
+                    // Only a trailing list field expands to all values.
+                    TableEntry::Value(v) => {
+                        inline_expr(v, cands, stats, index + 1 < last);
+                    }
+                    TableEntry::Named { value, .. } => inline_expr(value, cands, stats, true),
                     TableEntry::Indexed { key, value } => {
-                        inline_expr(key, cands, stats);
-                        inline_expr(value, cands, stats);
+                        inline_expr(key, cands, stats, true);
+                        inline_expr(value, cands, stats, true);
                     }
                 }
             }
         }
         Expr::IfExpr { cond, then_body, else_body } => {
-            inline_expr(cond, cands, stats);
-            inline_expr(then_body, cands, stats);
-            inline_expr(else_body, cands, stats);
+            inline_expr(cond, cands, stats, true);
+            inline_expr(then_body, cands, stats, true);
+            inline_expr(else_body, cands, stats, true);
         }
         Expr::Interp(parts) => {
             for p in parts.iter_mut() {
                 if let InterpPartIr::Expr(x) = p {
-                    inline_expr(x, cands, stats);
+                    inline_expr(x, cands, stats, true);
                 }
             }
         }
         _ => {}
     }
+}
+
+/// The substituted body for a direct call to a candidate, when the argument
+/// count fits and every argument is a value that cannot raise while evaluated.
+fn candidate_call(
+    func: &Expr,
+    args: &[Expr],
+    cands: &BTreeMap<VarId, Candidate>,
+    single: bool,
+) -> Option<Expr> {
+    let Expr::Var(v) = func else {
+        return None;
+    };
+    let candidate = cands.get(v)?;
+    let value = candidate.value(single)?;
+    if args.len() > candidate.params.len() || !args.iter().all(is_safe_value) {
+        return None;
+    }
+    let mut map: BTreeMap<VarId, Expr> = BTreeMap::new();
+    for (index, param) in candidate.params.iter().enumerate() {
+        map.insert(*param, args.get(index).cloned().unwrap_or_else(Expr::nil));
+    }
+    Some(substitute(value, &map))
 }
 
 fn substitute(e: &Expr, map: &BTreeMap<VarId, Expr>) -> Expr {
@@ -434,6 +542,28 @@ fn is_safe_value(e: &Expr) -> bool {
         Expr::Unary { op: UnOp::Not, operand } => is_safe_value(operand),
         Expr::Unary { op: UnOp::Neg, operand } => matches!(operand.as_ref(), Expr::Const(Literal::Int(_)) | Expr::Const(Literal::Num(_))),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => is_safe_value(inner),
+        _ => false,
+    }
+}
+
+/// A return expression that may be dropped without changing behaviour: a read
+/// of an existing value, a literal, a closure, a table of those, or a unary
+/// operator that cannot raise. Calls, indexing, arithmetic and concatenation
+/// are not droppable because they can invoke a metamethod or raise.
+fn droppable(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Var(_) | Expr::Closure(_) => true,
+        Expr::Unary { op: UnOp::Not, operand } => droppable(operand),
+        Expr::Unary { op: UnOp::Neg, operand } => matches!(
+            operand.as_ref(),
+            Expr::Const(Literal::Int(_)) | Expr::Const(Literal::Num(_))
+        ),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => droppable(inner),
+        Expr::Table(entries) => entries.iter().all(|entry| match entry {
+            TableEntry::Value(v) => droppable(v),
+            TableEntry::Named { value, .. } => droppable(value),
+            TableEntry::Indexed { key, value } => droppable(key) && droppable(value),
+        }),
         _ => false,
     }
 }

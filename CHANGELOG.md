@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Multi-return helper inlining**: a helper whose body returns several
+  expressions is inlined where Lua adjusts its call to one value, such as a
+  single assignment target, an operand or a parenthesised call. The dropped
+  returns must be pure reads that cannot raise (literals, locals, closures or a
+  table of those). A call whose result expands into several targets or another
+  call's argument list keeps the helper.
 - **Nested transition dispatchers**: a flattened dispatcher whose next state is
   computed by a helper that is itself a second literal dispatcher is now traced.
   The helper may be a `while true` branch chain that returns a literal, a loop
@@ -17,10 +23,17 @@ semantic versioning once the engine leaves 0.x.
   Missing branches or map keys, cycles, computed updates and non-literal exit
   tests keep the helper and the outer loop untouched.
 
+### Fixed
+
+- **Statement-position inlining no longer emits a bare value**: a helper call
+  used as a statement is replaced only when the substitution is still a call
+  statement. A value alone on a line is not valid Lua.
+
 ### Changed
 
-- The randomized structural family gained all three nested-transition shapes,
-  so the new recovery is exercised on generated programs.
+- The randomized structural family gained all three nested-transition shapes and
+  a truncated two-value helper, so the new recoveries are exercised on generated
+  programs.
 
 ## [0.4.0] - 2026-12-01
 

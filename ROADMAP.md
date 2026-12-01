@@ -20,7 +20,7 @@ a design can be promised.
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
-| Single-return inlining | PARTIAL | strict single-use precondition |
+| Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating call sites, droppable extra returns, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 128 for pure local bodies, final counter preserved |
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
@@ -32,7 +32,7 @@ a design can be promised.
 | Headless API | DONE | 17 HTTP integration tests, bounded request and job pools |
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
-| Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions), default 309 cases, stress-verified at 5000 cases per family |
+| Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated multi-return helpers), default 309 cases, stress-verified at 5000 cases per family |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
@@ -42,7 +42,8 @@ a design can be promised.
 
 ### M1 - expand recovery coverage (NEXT)
 
-- Multi-return helper inlining when every call site truncates to one value.
+- Expand a multi-return helper into every target when all of its returned
+  values are used (`local a, b = pair()` and `return pair()`).
 
 ### M2 - randomized and adversarial testing (NEXT)
 
@@ -94,6 +95,13 @@ matrix says exactly which subset is covered.
 
 ### Post-0.4.0 recovery
 
+- A helper that returns several expressions is inlined where Lua adjusts the
+  call to one value (a single assignment target, an operand, a parenthesised
+  call) when every dropped return is a pure read that cannot raise. A call whose
+  result expands into several targets or another call's argument list keeps the
+  helper. The randomized structural family gained a truncated two-value helper.
+- A helper call used as a statement is rewritten only when the substitution is
+  still a call statement; the inliner never emits a bare value on a line.
 - A dispatcher whose next state is computed by a helper that is itself a second
   literal dispatcher is reconstructed. The helper may be a `while true` branch
   chain returning a literal, a loop that rewrites its parameter through a
