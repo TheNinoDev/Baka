@@ -300,9 +300,13 @@ assignment target list, a return list, a call's final argument, a trailing table
 list field or a generic-for expression list. Every returned expression is then
 preserved, including one that can raise. Only the final spliced expression
 keeps the expanding adjustment, so a nested multi-return helper call is not
-silently truncated. A local initialised from a literal-key field of a local
-constructor table is resolved to the stored closure when the table is never
-written, captured or used as a value.
+silently truncated. An argument is only moved into the body when it is a
+literal, a closure, a table of those or a local that no closure writes, so no
+expression in the body can change the value between the call and its
+substituted use. A
+local initialised from a literal-key field of a local constructor table is
+resolved to the stored closure when the table is never written, captured or
+used as a value.
 
 ### Bounded loop unrolling - partial
 

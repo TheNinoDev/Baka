@@ -19,15 +19,18 @@
 //! across the returned list, because the argument expression would otherwise be
 //! duplicated.
 //!
-//! Call arguments must be non-throwing values, so moving the body to the call
-//! site cannot change which error is raised first. These rules are stricter than
-//! typical compiler inlining on purpose: the goal is readable output with
-//! provably identical behaviour, not maximum reduction.
+//! Call arguments must be non-throwing values whose evaluation can move from
+//! the argument list to the substituted expression: literals, closures, tables
+//! of those, unary operators over those, or a local that no closure writes. A
+//! local read is not movable when a closure writes it, because an expression in
+//! the helper body could reassign it before the substituted read. These rules
+//! are stricter than typical compiler inlining on purpose: the goal is readable
+//! output with provably identical behaviour, not maximum reduction.
 
 use baka_analysis::collect;
 use baka_ir::*;
 use baka_parser::UnOp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct InlineStats {
@@ -65,6 +68,32 @@ impl Candidate {
     }
 }
 
+/// Candidates plus the variables whose reads may move into a helper body.
+/// A local that no closure writes cannot be reassigned by an expression in that
+/// body, so reading it at the substitution point yields the same value.
+struct Candidates {
+    by_var: BTreeMap<VarId, Candidate>,
+    stable_vars: BTreeSet<VarId>,
+}
+
+impl Candidates {
+    fn get(&self, v: &VarId) -> Option<&Candidate> {
+        self.by_var.get(v)
+    }
+
+    fn insert(&mut self, v: VarId, candidate: Candidate) {
+        self.by_var.insert(v, candidate);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_var.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.by_var.len()
+    }
+}
+
 pub fn run(module: &mut Module) -> InlineStats {
     let facts = collect(module);
     // Direct-call use counts per candidate variable.
@@ -72,7 +101,19 @@ pub fn run(module: &mut Module) -> InlineStats {
     for f in &module.functions {
         count_direct_calls(&f.body, &mut direct);
     }
-    let mut candidates: BTreeMap<VarId, Candidate> = BTreeMap::new();
+    // A read of a local that a closure writes can observe that write after it
+    // moves into the helper body, so only locals no closure writes are stable.
+    let stable_vars: BTreeSet<VarId> = facts
+        .vars
+        .iter()
+        .enumerate()
+        .filter(|(_, vf)| !vf.captured_write)
+        .map(|(id, _)| id as VarId)
+        .collect();
+    let mut candidates = Candidates {
+        by_var: BTreeMap::new(),
+        stable_vars,
+    };
     for (v, gid) in &facts.closure_of_var {
         let g = &module.functions[*gid as usize];
         if !g.upvalues.is_empty() || g.vararg || g.params.len() > 8 {
@@ -127,7 +168,7 @@ pub fn run(module: &mut Module) -> InlineStats {
         inline_block(&mut body, &candidates, &mut stats);
         module.functions[f].body = body;
     }
-    for _ in &candidates {
+    for _ in 0..candidates.len() {
         stats.functions += 1;
     }
     stats
@@ -284,7 +325,7 @@ fn params_used_at_most_once(e: &Expr, params: &[VarId]) -> bool {
     ok
 }
 
-fn inline_block(b: &mut Block, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
+fn inline_block(b: &mut Block, cands: &Candidates, stats: &mut InlineStats) {
     for st in &mut b.stmts {
         inline_stmt(st, cands, stats);
     }
@@ -313,7 +354,7 @@ fn params_used_at_most_once_across(values: &[Expr], params: &[VarId]) -> bool {
     ok
 }
 
-fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
+fn inline_stmt(st: &mut Statement, cands: &Candidates, stats: &mut InlineStats) {
     match &mut st.kind {
         StmtKind::Local { vars, values } => {
             let targets = vars.len();
@@ -372,7 +413,7 @@ fn inline_stmt(st: &mut Statement, cands: &BTreeMap<VarId, Candidate>, stats: &m
 fn inline_value_list(
     values: &mut Vec<Expr>,
     targets: usize,
-    cands: &BTreeMap<VarId, Candidate>,
+    cands: &Candidates,
     stats: &mut InlineStats,
 ) {
     let count = values.len();
@@ -394,7 +435,7 @@ fn inline_value_list(
 /// list, a generic-for expression list, a call argument list or a table field).
 fn inline_expanding_list(
     values: &mut Vec<Expr>,
-    cands: &BTreeMap<VarId, Candidate>,
+    cands: &Candidates,
     stats: &mut InlineStats,
 ) {
     let Some((tail, head)) = values.split_last_mut() else {
@@ -414,7 +455,7 @@ fn inline_expanding_list(
 /// with the adjustment implied by `single`.
 fn inline_tail(
     e: &mut Expr,
-    cands: &BTreeMap<VarId, Candidate>,
+    cands: &Candidates,
     stats: &mut InlineStats,
     single: bool,
 ) -> Option<Vec<Expr>> {
@@ -439,7 +480,7 @@ fn inline_tail(
 
 /// Inline a call argument list. The last argument expands into all of a call's
 /// returns, so a multi-return helper is spliced there too.
-fn inline_args(args: &mut Vec<Expr>, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
+fn inline_args(args: &mut Vec<Expr>, cands: &Candidates, stats: &mut InlineStats) {
     let Some((tail, head)) = args.split_last_mut() else {
         return;
     };
@@ -455,7 +496,7 @@ fn inline_args(args: &mut Vec<Expr>, cands: &BTreeMap<VarId, Candidate>, stats: 
 /// Inline inside a call statement without replacing the call itself by a bare
 /// value, which is not a valid Lua statement. A statement discards every
 /// result, so only the first returned value would be evaluated.
-fn inline_statement(e: &mut Expr, cands: &BTreeMap<VarId, Candidate>, stats: &mut InlineStats) {
+fn inline_statement(e: &mut Expr, cands: &Candidates, stats: &mut InlineStats) {
     match e {
         Expr::Call { func, args } => {
             inline_args(args, cands, stats);
@@ -483,7 +524,7 @@ fn inline_statement(e: &mut Expr, cands: &BTreeMap<VarId, Candidate>, stats: &mu
 
 fn inline_expr(
     e: &mut Expr,
-    cands: &BTreeMap<VarId, Candidate>,
+    cands: &Candidates,
     stats: &mut InlineStats,
     single: bool,
 ) {
@@ -563,7 +604,7 @@ fn inline_expr(
 /// The substituted return list for a multi-return helper whose call is the
 /// final expression of an expanding list. Splicing preserves every returned
 /// value and every return expression's evaluation.
-fn expanded_call(e: &Expr, cands: &BTreeMap<VarId, Candidate>) -> Option<Vec<Expr>> {
+fn expanded_call(e: &Expr, cands: &Candidates) -> Option<Vec<Expr>> {
     let Expr::Call { func, args } = e else {
         return None;
     };
@@ -574,7 +615,9 @@ fn expanded_call(e: &Expr, cands: &BTreeMap<VarId, Candidate>) -> Option<Vec<Exp
     if candidate.values.len() < 2 || !candidate.expandable {
         return None;
     }
-    if args.len() > candidate.params.len() || !args.iter().all(is_safe_value) {
+    if args.len() > candidate.params.len()
+        || !args.iter().all(|arg| is_movable_value(arg, cands))
+    {
         return None;
     }
     let mut map: BTreeMap<VarId, Expr> = BTreeMap::new();
@@ -595,7 +638,7 @@ fn expanded_call(e: &Expr, cands: &BTreeMap<VarId, Candidate>) -> Option<Vec<Exp
 fn candidate_call(
     func: &Expr,
     args: &[Expr],
-    cands: &BTreeMap<VarId, Candidate>,
+    cands: &Candidates,
     single: bool,
 ) -> Option<Expr> {
     let Expr::Var(v) = func else {
@@ -603,7 +646,9 @@ fn candidate_call(
     };
     let candidate = cands.get(v)?;
     let value = candidate.value(single)?;
-    if args.len() > candidate.params.len() || !args.iter().all(is_safe_value) {
+    if args.len() > candidate.params.len()
+        || !args.iter().all(|arg| is_movable_value(arg, cands))
+    {
         return None;
     }
     let mut map: BTreeMap<VarId, Expr> = BTreeMap::new();
@@ -671,17 +716,27 @@ fn substitute(e: &Expr, map: &BTreeMap<VarId, Expr>) -> Expr {
     }
 }
 
-fn is_safe_value(e: &Expr) -> bool {
+/// A value whose evaluation can move from the call's argument list to the
+/// return expression that uses the parameter. It must not raise, and a local
+/// read must be stable: a closure inside the helper body can reassign a local
+/// it captured, so only locals that no closure writes qualify.
+fn is_movable_value(e: &Expr, cands: &Candidates) -> bool {
     match e {
-        Expr::Const(_) | Expr::Var(_) | Expr::Closure(_) => true,
+        Expr::Const(_) | Expr::Closure(_) => true,
+        Expr::Var(v) => cands.stable_vars.contains(v),
         Expr::Table(entries) => entries.iter().all(|entry| match entry {
-            TableEntry::Value(v) => is_safe_value(v),
-            TableEntry::Named { value, .. } => is_safe_value(value),
-            TableEntry::Indexed { key, value } => is_safe_value(key) && is_safe_value(value),
+            TableEntry::Value(v) => is_movable_value(v, cands),
+            TableEntry::Named { value, .. } => is_movable_value(value, cands),
+            TableEntry::Indexed { key, value } => {
+                is_movable_value(key, cands) && is_movable_value(value, cands)
+            }
         }),
-        Expr::Unary { op: UnOp::Not, operand } => is_safe_value(operand),
-        Expr::Unary { op: UnOp::Neg, operand } => matches!(operand.as_ref(), Expr::Const(Literal::Int(_)) | Expr::Const(Literal::Num(_))),
-        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => is_safe_value(inner),
+        Expr::Unary { op: UnOp::Not, operand } => is_movable_value(operand, cands),
+        Expr::Unary { op: UnOp::Neg, operand } => matches!(
+            operand.as_ref(),
+            Expr::Const(Literal::Int(_)) | Expr::Const(Literal::Num(_))
+        ),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => is_movable_value(inner, cands),
         _ => false,
     }
 }

@@ -29,6 +29,11 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Captured arguments no longer move across writes**: a helper call whose
+  argument named a captured local could be inlined into the body, where a later
+  call in that body reassigns the local; the substituted read then observed the
+  new value instead of the value passed at the call. Only a literal, closure,
+  table of those or a local that no closure writes is movable now.
 - **Nested expansion keeps every value**: when a spliced multi-return helper
   ended in another multi-return helper call, that final call was treated as a
   truncated value during the rewrite and its remaining results disappeared.

@@ -280,6 +280,63 @@ fn keeps_a_multi_return_helper_that_repeats_a_parameter() {
 }
 
 #[test]
+fn keeps_a_helper_whose_captured_argument_changes_inside_the_body() {
+    // `x` is captured by `bump`, so `cb()` can reassign it. Moving the read of
+    // `x` into the helper body would observe the new value instead of the value
+    // passed at the call.
+    let src = r#"local x = 1
+local function bump()
+  x = 2
+  return 7
+end
+local function add_late(a, cb)
+  return cb() + a
+end
+return add_late(x, bump)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(stats.sites, 0, "a captured argument moved across a write");
+    assert!(code.contains("add_late(x, bump)"), "the helper call was removed:\n{code}");
+
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "the moved argument changed the result:\n{code}"
+    );
+    assert!(signature(&transformed).contains("8"), "{:?}", signature(&transformed));
+}
+
+#[test]
+fn inlines_a_read_only_captured_local_argument() {
+    // `get` captures x but never writes it, so moving the read of x into the
+    // body still observes the same value.
+    let src = r#"local x = 41
+local function get()
+  return x
+end
+local function add(a, cb)
+  return cb() + a
+end
+return add(x, get)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the helper call was not inlined");
+    assert!(!code.contains("add(x, get)"), "the helper call survived:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "the moved argument changed the result:\n{code}"
+    );
+    assert!(signature(&transformed).contains("82"), "{:?}", signature(&transformed));
+}
+
+#[test]
 fn keeps_a_multi_return_helper_whose_extra_value_can_raise() {
     // The dropped return evaluates print. Inlining would remove the side
     // effect, so the helper is not a candidate at all.
