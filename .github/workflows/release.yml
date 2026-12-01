@@ -1,1 +1,52 @@
-name: Releaseon:  push:    tags:      - "v*"permissions:  contents: writejobs:  publish:    name: build and publish    runs-on: windows-latest    steps:      - name: Checkout        uses: actions/checkout@v7      - name: Rust toolchain        uses: dtolnay/rust-toolchain@stable      - name: Cache        uses: Swatinem/rust-cache@v2      - name: Build release binary        run: cargo build --release -p baka-cli --locked      - name: Package release        shell: pwsh        run: |          $version = $env:GITHUB_REF_NAME          ./scripts/release-notes.ps1 -Version $version          $stage = "dist/BAKA-$version-win64"          New-Item -ItemType Directory -Force -Path $stage | Out-Null          Copy-Item target/release/BAKA.exe $stage/          Copy-Item README.md, LICENSE, CHANGELOG.md, ARCHITECTURE.md, API.md, ENGINE_CAPABILITIES.md, BENCHMARKS.md $stage/          Compress-Archive -Path "$stage/*" -DestinationPath "dist/BAKA-$version-win64.zip"          $hash = (Get-FileHash "dist/BAKA-$version-win64.zip" -Algorithm SHA256).Hash.ToLower()          "$hash  BAKA-$version-win64.zip" | Set-Content "dist/BAKA-$version-win64.zip.sha256" -Encoding ascii      - name: Publish GitHub release        shell: pwsh        env:          GH_TOKEN: ${{ github.token }}        run: |          $version = $env:GITHUB_REF_NAME          gh release create $version `            "dist/BAKA-$version-win64.zip" `            "dist/BAKA-$version-win64.zip.sha256" `            --title "BAKA $version" `            --notes-file dist/release-notes.md `            --verify-tag
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: build and publish
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p baka-cli --locked
+
+      - name: Package release
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          ./scripts/release-notes.ps1 -Version $version
+          $stage = "dist/BAKA-$version-win64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/BAKA.exe $stage/
+          Copy-Item README.md, LICENSE, CHANGELOG.md, ARCHITECTURE.md, API.md, ENGINE_CAPABILITIES.md, BENCHMARKS.md $stage/
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/BAKA-$version-win64.zip"
+          $hash = (Get-FileHash "dist/BAKA-$version-win64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  BAKA-$version-win64.zip" | Set-Content "dist/BAKA-$version-win64.zip.sha256" -Encoding ascii
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          gh release create $version `
+            "dist/BAKA-$version-win64.zip" `
+            "dist/BAKA-$version-win64.zip.sha256" `
+            --title "BAKA $version" `
+            --notes-file dist/release-notes.md `
+            --verify-tag
