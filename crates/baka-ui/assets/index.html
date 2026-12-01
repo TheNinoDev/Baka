@@ -9,163 +9,138 @@
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-  <div class="frame">
-    <aside class="rail">
-      <div class="brand">
-        <div class="brand-mark">BAKA</div>
-        <div class="brand-sub">Lua · Luau · recovery</div>
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z"/><path d="M14 3v5h5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  </svg>
+
+  <div class="app">
+    <header class="bar">
+      <div class="bar-l">
+        <div class="brand"><svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#141416"/><path d="M16 50V14h16c7 0 12 4 12 10 0 4-2 7-5 9 4 2 6 5 6 9 0 6-5 8-12 8H16zm8-21h7c3 0 5-1 5-4s-2-4-5-4h-7v8zm0 14h8c3 0 5-1 5-4s-2-4-5-4h-8v8z" fill="#f2f2f2"/><rect x="47" y="14" width="4" height="36" fill="#e5334b"/></svg><span class="brand-mark">BAKA</span></div>
+        <span class="vr"></span>
+        <input id="filename" class="filename" value="untitled.lua" spellcheck="false" aria-label="Document name" />
+        <span id="lang-badge" class="badge">lua</span>
       </div>
-
-      <nav class="nav" aria-label="Sections">
-        <button class="nav-item active" data-focus="workspace">
-          <span class="nav-index">01</span><span>Workspace</span>
-        </button>
-        <button class="nav-item" data-focus="analysis">
-          <span class="nav-index">02</span><span>Analysis</span>
-        </button>
-        <button class="nav-item" data-focus="verify">
-          <span class="nav-index">03</span><span>Verification</span>
-        </button>
-        <button class="nav-item" id="nav-capabilities">
-          <span class="nav-index">04</span><span>Capabilities</span>
-        </button>
-      </nav>
-
-      <div class="rail-notes">
-        <div class="rail-note">
-          <span class="label">Engine</span>
-          <span id="engine-version">—</span>
-        </div>
-        <div class="rail-note">
-          <span class="label">Mode</span>
-          <span>Local · offline</span>
-        </div>
-      </div>
-
-      <div class="rail-foot">
-        <span id="rail-dot" class="dot"></span>
-        <span id="rail-status">idle</span>
-      </div>
-    </aside>
-
-    <main class="stage">
-      <header class="topbar">
-        <div class="doc">
-          <input id="filename" class="filename" value="untitled.lua" spellcheck="false" aria-label="Document name" />
-          <span id="lang-badge" class="badge">lua</span>
-        </div>
-        <div class="topbar-actions">
-          <button id="btn-fetch" class="btn ghost" title="Fetch source from a URL">Load URL</button>
-          <button id="btn-analyze" class="btn" title="Analyze without rewriting">Analyze</button>
-          <button id="btn-run" class="btn primary" title="Reconstruct (Ctrl+Enter)">
-            <span class="btn-label">Reconstruct</span>
-          </button>
-        </div>
-      </header>
-
-      <div class="progress" id="progress" aria-hidden="true">
-        <div class="progress-bar" id="progress-bar"></div>
-      </div>
-
-      <section class="work" id="workspace">
-        <div class="pane input-pane">
-          <div class="pane-head">
-            <span class="label">Input</span>
-            <span class="meta" id="input-meta">0 bytes · 0 lines</span>
-          </div>
-          <div class="editor">
-            <div class="gutter" id="gutter"></div>
-            <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off"
-              placeholder="Paste Lua or Luau source, or load a URL."></textarea>
-          </div>
-          <div class="options" id="options">
-            <label class="check"><input type="checkbox" id="opt-verify" checked /><span>Verify</span></label>
-            <label class="check"><input type="checkbox" id="opt-differential" checked /><span>Differential run</span></label>
-            <label class="check"><input type="checkbox" id="opt-evaluate" checked /><span>Evaluate decoders</span></label>
-            <label class="check"><input type="checkbox" id="opt-prefix" checked /><span>Fold prefixes</span></label>
-            <label class="check"><input type="checkbox" id="opt-inline" checked /><span>Inline helpers</span></label>
-            <div class="select-wrap">
-              <span class="label">Mode</span>
-              <select id="opt-mode">
-                <option value="clean">Clean</option>
-                <option value="faithful">Faithful</option>
-                <option value="aggressive">Aggressive</option>
-                <option value="analysis">Analysis</option>
-              </select>
+      <div class="bar-r">
+        <div class="seg" id="mode-seg" role="group" aria-label="Mode"></div>
+        <div class="pop-wrap">
+          <button id="btn-options" class="btn" title="Pipeline options" aria-haspopup="true"><svg class="ico"><use href="#i-sliders"/></svg><span class="t">Options</span><svg class="ico chev"><use href="#i-chev"/></svg></button>
+          <div class="pop" id="options" role="dialog" aria-label="Pipeline options">
+            <div class="pop-title">Pipeline</div>
+            <label class="check"><span>Verify<small>Run original and output, compare</small></span><input type="checkbox" id="opt-verify" checked /></label>
+            <label class="check"><span>Differential run<small>Several deterministic profiles</small></span><input type="checkbox" id="opt-differential" checked /></label>
+            <label class="check"><span>Evaluate decoders<small>Execute proven string decoders</small></span><input type="checkbox" id="opt-evaluate" checked /></label>
+            <label class="check"><span>Fold prefixes<small>Collapse closed setup code</small></span><input type="checkbox" id="opt-prefix" checked /></label>
+            <label class="check"><span>Inline helpers<small>Inline single-use wrappers</small></span><input type="checkbox" id="opt-inline" checked /></label>
+            <div class="check sel"><span>Dialect</span>
+              <select id="opt-dialect"><option value="match-input">Match input</option><option value="lua">Lua</option><option value="luau">Luau</option></select>
             </div>
-            <div class="select-wrap">
-              <span class="label">Dialect</span>
-              <select id="opt-dialect">
-                <option value="match-input">Match input</option>
-                <option value="lua">Lua</option>
-                <option value="luau">Luau</option>
-              </select>
-            </div>
+            <select id="opt-mode" hidden><option value="clean">Clean</option><option value="faithful">Faithful</option><option value="aggressive">Aggressive</option><option value="analysis">Analysis</option></select>
           </div>
         </div>
+        <span class="vr"></span>
+        <button id="btn-fetch" class="btn ghost" title="Fetch source from a URL"><svg class="ico"><use href="#i-link"/></svg><span class="t">Load URL</span></button>
+        <button id="btn-analyze" class="btn" title="Analyze without rewriting (Ctrl+Shift+Enter)"><svg class="ico"><use href="#i-search"/></svg><span class="t">Analyze</span></button>
+        <button id="btn-run" class="btn primary" title="Reconstruct (Ctrl+Enter)"><svg class="ico"><use href="#i-bolt"/></svg><span class="btn-label t">Reconstruct</span><kbd>Ctrl ↵</kbd></button>
+        <span class="vr"></span>
+        <button id="nav-capabilities" class="btn icon" title="Capability matrix" aria-label="Capabilities"><svg class="ico"><use href="#i-info"/></svg></button>
+      </div>
+    </header>
 
-        <div class="pane output-pane">
-          <div class="pane-head">
-            <div class="tabs" id="tabs" role="tablist">
-              <button class="tab active" data-tab="code" role="tab">Reconstructed</button>
-              <button class="tab" data-tab="diff" role="tab">Diff</button>
-              <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
-              <button class="tab" data-tab="analysis" role="tab">Analysis</button>
-              <button class="tab" data-tab="verify" role="tab">Verification</button>
-            </div>
-            <div class="pane-tools">
-              <button class="icon-btn" id="btn-copy" title="Copy output">Copy</button>
-              <button class="icon-btn" id="btn-download" title="Download output">Save</button>
-            </div>
-          </div>
+    <div class="progress" id="progress" aria-hidden="true"><div class="progress-bar" id="progress-bar"></div></div>
 
-          <div class="views">
-            <div class="view active" id="view-code" role="tabpanel">
-              <div class="code-wrap">
-                <div class="gutter code-gutter" id="code-gutter"></div>
-                <pre class="code" id="code"><code id="code-body"></code></pre>
-              </div>
-              <div class="empty" id="code-empty">
-                <div class="empty-mark">∅</div>
-                <p>No reconstruction yet.</p>
-                <p class="dim">Paste a script and press Reconstruct.</p>
-              </div>
-            </div>
-
-            <div class="view" id="view-diff" role="tabpanel">
-              <div class="empty" id="diff-empty"><p>No differences to show.</p><p class="dim">Reconstruct a script to compare it with the input.</p></div>
-              <div class="diff" id="diff-body"></div>
-            </div>
-
-            <div class="view" id="view-diagnostics" role="tabpanel">
-              <div class="empty" id="diag-empty"><p>No diagnostics.</p></div>
-              <div class="list" id="diag-list"></div>
-            </div>
-
-            <div class="view" id="view-analysis" role="tabpanel">
-              <div class="empty" id="analysis-empty"><p>No analysis yet.</p><p class="dim">Run Analyze or Reconstruct.</p></div>
-              <div id="analysis-body" class="analysis-body"></div>
-            </div>
-
-            <div class="view" id="view-verify" role="tabpanel">
-              <div class="empty" id="verify-empty"><p>No verification yet.</p></div>
-              <div id="verify-body" class="analysis-body"></div>
+    <main class="work" id="workspace">
+      <section class="pane input-pane">
+        <div class="pane-head">
+          <span class="label">Input</span>
+          <span class="meta" id="input-meta">0 B · 0 lines</span>
+        </div>
+        <div class="editor">
+          <div class="gutter" id="gutter"></div>
+          <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder=" "></textarea>
+          <div class="hint">
+            <div class="hint-mark"><svg class="ico"><use href="#i-file"/></svg></div>
+            <h2>Drop a script to begin</h2>
+            <p>Paste Lua or Luau anywhere in this pane, drop a file, or pull one from a URL.</p>
+            <div class="hint-actions">
+              <button class="btn" id="btn-sample">Try a sample</button>
+              <button class="btn ghost" id="btn-hint-url"><svg class="ico"><use href="#i-link"/></svg>Load URL</button>
             </div>
           </div>
         </div>
       </section>
 
-      <footer class="statusbar">
-        <span id="status-dot" class="dot"></span>
-        <span id="status-text">Ready</span>
-        <span class="spacer"></span>
-        <span class="stat"><span class="label">Total</span><span id="stat-total">—</span></span>
-        <span class="stat"><span class="label">Changes</span><span id="stat-changes">—</span></span>
-        <span class="stat"><span class="label">In</span><span id="stat-in">—</span></span>
-        <span class="stat"><span class="label">Out</span><span id="stat-out">—</span></span>
-      </footer>
+      <section class="pane output-pane">
+        <div class="pane-head tabbar">
+          <div class="tabs" id="tabs" role="tablist">
+            <button class="tab active" data-tab="code" role="tab">Result</button>
+            <button class="tab" data-tab="diff" role="tab">Diff</button>
+            <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
+            <button class="tab" data-tab="analysis" role="tab">Analysis</button>
+            <button class="tab" data-tab="verify" role="tab">Verification</button>
+            <i class="tab-ink" id="tab-ink"></i>
+          </div>
+          <div class="pane-tools">
+            <button class="icon-btn" id="btn-copy" title="Copy output"><svg class="ico"><use href="#i-copy"/></svg>Copy</button>
+            <button class="icon-btn" id="btn-download" title="Download output"><svg class="ico"><use href="#i-down"/></svg>Save</button>
+          </div>
+        </div>
+
+        <div class="result" id="result" data-state="idle">
+          <div class="verdict"><span class="vdot"></span><div><div class="vtitle" id="verdict">Ready</div><div class="vsub" id="verdict-sub">Reconstruct a script to see the outcome.</div></div></div>
+          <div class="sizes">
+            <div class="sz"><b id="stat-in">—</b><i>→</i><b id="stat-out">—</b><em id="stat-delta"></em></div>
+            <div class="bar-track"><i id="size-bar"></i></div>
+          </div>
+          <div class="kpi"><span class="label">Changes</span><b id="stat-changes">—</b></div>
+          <div class="kpi"><span class="label">Time</span><b id="stat-total">—</b></div>
+        </div>
+
+        <div class="views">
+          <div class="view active" id="view-code" role="tabpanel">
+            <div class="code-wrap">
+              <div class="gutter code-gutter" id="code-gutter"></div>
+              <pre class="code" id="code"><code id="code-body"></code></pre>
+            </div>
+            <div class="empty" id="code-empty"><div class="empty-mark"><svg class="ico"><use href="#i-bolt"/></svg></div><p>No reconstruction yet</p><p class="dim">Press Reconstruct or Ctrl + Enter.</p></div>
+          </div>
+          <div class="view" id="view-diff" role="tabpanel">
+            <div class="empty" id="diff-empty"><p>No differences to show</p><p class="dim">Reconstruct a script to compare it with the input.</p></div>
+            <div class="diff" id="diff-body"></div>
+          </div>
+          <div class="view" id="view-diagnostics" role="tabpanel">
+            <div class="empty" id="diag-empty"><p>No diagnostics</p></div>
+            <div class="list" id="diag-list"></div>
+          </div>
+          <div class="view" id="view-analysis" role="tabpanel">
+            <div class="empty" id="analysis-empty"><p>No analysis yet</p><p class="dim">Run Analyze or Reconstruct.</p></div>
+            <div id="analysis-body" class="analysis-body"></div>
+          </div>
+          <div class="view" id="view-verify" role="tabpanel">
+            <div class="empty" id="verify-empty"><p>No verification yet</p></div>
+            <div id="verify-body" class="analysis-body"></div>
+          </div>
+        </div>
+      </section>
     </main>
+
+    <footer class="statusbar">
+      <span id="status-dot" class="dot"></span>
+      <span id="status-text">Ready</span>
+      <span class="spacer"></span>
+      <span class="stat">Local · offline</span>
+      <span class="stat">Engine <span id="engine-version">—</span></span>
+    </footer>
   </div>
+  <div hidden><span id="rail-dot" class="dot"></span><span id="rail-status"></span></div>
 
   <dialog id="url-dialog" class="dialog">
     <form method="dialog" class="dialog-body">
@@ -186,9 +161,7 @@
       <h2>What the engine does</h2>
       <p class="dim">Generated from the engine's own constants. Nothing here is a marketing claim.</p>
       <div id="cap-list" class="cap-list"></div>
-      <div class="dialog-actions">
-        <button class="btn ghost" id="cap-close">Close</button>
-      </div>
+      <div class="dialog-actions"><button class="btn ghost" id="cap-close">Close</button></div>
     </div>
   </dialog>
 

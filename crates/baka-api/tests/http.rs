@@ -162,7 +162,7 @@ async fn workspace_is_served_from_the_binary() {
     let html = reqwest::get(format!("{base}/")).await.expect("index").text().await.unwrap();
     assert!(html.contains("BAKA"), "{html}");
     let css = reqwest::get(format!("{base}/app.css")).await.expect("css").text().await.unwrap();
-    assert!(css.contains("--accent"), "{css}");
+    assert!(css.contains("--bg"), "{css}");
     let js = reqwest::get(format!("{base}/app.js")).await.expect("js").text().await.unwrap();
     assert!(js.contains("startJob"), "{js}");
 }

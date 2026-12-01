@@ -53,6 +53,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **Workspace redesign**: the desktop workspace uses a denser monochrome
+  design with one crimson accent, a clearer top bar, pane and tab hierarchy, explicit focus states, a single-column layout below 900 px and
+  reduced-motion support. The desktop window opens in dark theme. The SVG
+  sprite moved from an inline style to a stylesheet rule, so the strict
+  `style-src 'self'` policy no longer reports a violation and the sprite no
+  longer contributes a line box above the shell.
 - The randomized structural family gained all three nested-transition shapes,
   a truncated two-value helper, an expanded two-value helper and a nested
   multi-return helper, so the new recoveries are exercised on generated

@@ -29,6 +29,7 @@ pub fn launch() -> Result<(), String> {
                 .title("BAKA - semantic Lua/Luau recovery")
                 .inner_size(1440.0, 920.0)
                 .min_inner_size(960.0, 640.0)
+                .theme(Some(tauri::Theme::Dark))
                 .center()
                 .build()?;
             Ok(())

@@ -227,6 +227,11 @@
     els.codeGutter.textContent = gutterText(lines);
     els.codeEmpty.style.display = text ? "none" : "flex";
     els.code.parentElement.style.display = text ? "grid" : "none";
+    if (text) {
+      els.code.parentElement.classList.remove("reveal");
+      void els.code.parentElement.offsetWidth;
+      els.code.parentElement.classList.add("reveal");
+    }
   }
 
   /* ---------- diff ---------- */
@@ -419,12 +424,20 @@
     for (var j = 0; j < views.length; j += 1) {
       views[j].classList.toggle("active", views[j].id === "view-" + name);
     }
+    placeInk();
+    stagger($("view-" + name));
+    var navKey = name === "analysis" ? "analysis" : (name === "verify" ? "verify" : "workspace");
+    var navs = document.querySelectorAll(".nav-item[data-focus]");
+    for (var ni = 0; ni < navs.length; ni += 1) {
+      navs[ni].classList.toggle("active", navs[ni].getAttribute("data-focus") === navKey);
+    }
   }
 
   /* ---------- status ---------- */
 
   function setRunning(running, label) {
     state.running = running;
+    if (running) setVerdict("running", "Working…", "Running the engine.");
     $("btn-run").disabled = running;
     $("btn-analyze").disabled = running;
     els.progress.classList.toggle("working", running);
@@ -576,6 +589,7 @@
 
   function fail(message) {
     closeStreams();
+    setVerdict("error", "Failed", message);
     setRunning(false);
     finishStatus("Failed — " + message, "warn");
     toast(message, true);
@@ -588,6 +602,7 @@
     if (kind === "analyze") {
       renderAnalysis(snapshot.result);
       finishStatus("Analysis complete", "ok");
+      setVerdict("analysis", "Analyzed", "No rewrite was performed.");
       showTab("analysis");
       return;
     }
@@ -595,6 +610,61 @@
   }
 
   /* ---------- report rendering ---------- */
+
+  var REDUCED = !!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+  function tween(el) {
+    var text = el.textContent;
+    var m = /^([−+]?)(\d+(?:\.\d+)?)(.*)$/.exec(text);
+    if (!m || REDUCED) return;
+    var to = parseFloat(m[2]);
+    var dec = (m[2].split(".")[1] || "").length;
+    var t0 = null;
+    cancelAnimationFrame(el._raf);
+    function step(ts) {
+      if (t0 === null) t0 = ts;
+      var p = Math.min(1, (ts - t0) / 750);
+      var e = 1 - Math.pow(1 - p, 3);
+      if (p < 1) { el.textContent = m[1] + (to * e).toFixed(dec) + m[3]; el._raf = requestAnimationFrame(step); }
+      else el.textContent = text;
+    }
+    el._raf = requestAnimationFrame(step);
+  }
+
+  function stagger(view) {
+    if (!view) return;
+    var items = view.querySelectorAll(".diag,.metric,.section,.diff-row,.kv");
+    for (var i = 0; i < items.length; i += 1) {
+      if (i < 26) { items[i].style.setProperty("--i", i); items[i].classList.add("st"); }
+      else items[i].classList.remove("st");
+    }
+  }
+
+  function placeInk() {
+    var a = document.querySelector(".tab.active");
+    var ink = $("tab-ink");
+    if (!a || !ink) return;
+    ink.style.setProperty("--x", (a.offsetLeft + 10) + "px");
+    ink.style.setProperty("--w", Math.max(0, a.offsetWidth - 20) + "px");
+  }
+
+  var VERDICTS = {
+    verified: ["Verified", "Output reproduces the original's behaviour."],
+    unverified: ["Unverified", "Verification was off or inconclusive."],
+    rejected: ["Rejected", "Rewrite failed verification. Faithful reprint shown."],
+    error: ["Error", "The script could not be processed."]
+  };
+
+  function setVerdict(state, title, sub) {
+    $("result").setAttribute("data-state", state);
+    $("verdict").textContent = title;
+    $("verdict-sub").textContent = sub;
+    $("stat-delta").textContent = "";
+    var vb = $("verdict").parentNode;
+    vb.classList.remove("swap");
+    void vb.offsetWidth;
+    vb.classList.add("swap");
+  }
 
   function renderReport(report) {
     if (!report) { fail("empty report"); return; }
@@ -609,6 +679,15 @@
     els.statChanges.textContent = report.transform ? fmtNum(report.transform.total_changes) : "—";
     els.statIn.textContent = fmtBytes(report.input_bytes);
     els.statOut.textContent = fmtBytes(report.output_bytes);
+    var vd = VERDICTS[report.status] || [capitalize(report.status || "unknown"), ""];
+    setVerdict(VERDICTS[report.status] ? report.status : "unverified", vd[0], vd[1]);
+    if (report.input_bytes > 0 && typeof report.output_bytes === "number") {
+      var pct = Math.round((1 - report.output_bytes / report.input_bytes) * 100);
+      $("stat-delta").textContent = (pct >= 0 ? "−" : "+") + Math.abs(pct) + "%";
+      $("size-bar").style.width = Math.max(2, Math.min(100, report.output_bytes / report.input_bytes * 100)) + "%";
+    }
+    ["stat-in", "stat-out", "stat-changes", "stat-total", "stat-delta"].forEach(function (id) { tween($(id)); });
+    setTimeout(placeInk, 0);
 
     renderDiagnostics(report.diagnostics);
     renderAnalysisFromReport(report);
@@ -1135,7 +1214,7 @@
         var tr = document.createElement("tr");
         var verdict = document.createElement("td");
         verdict.textContent = c.verdict;
-        if (c.verdict === "mismatch") verdict.style.color = "#f2f2f2";
+        verdict.className = "verdict " + c.verdict;
         var detail = c.detail || "";
         [
           [c.profile, "name"],
@@ -1319,6 +1398,8 @@
     try {
       await navigator.clipboard.writeText(code);
       toast("Output copied.");
+      $("btn-copy").classList.add("flash");
+      setTimeout(function () { $("btn-copy").classList.remove("flash"); }, 900);
     } catch (e) {
       toast("Clipboard is unavailable in this context.", true);
     }
@@ -1402,6 +1483,67 @@
 
   restoreState();
   refreshSourceMeta();
+
+  var SAMPLE = 'local payload = "\\100\\102\\110\\113"\nlocal function decode(s)\n  local out = {}\n  for i = 1, #s do\n    out[i] = string.char(s:byte(i) - 3)\n  end\n  return table.concat(out)\nend\nprint(decode(payload))\n';
+
+  (function () {
+    var sel = $("opt-mode"), seg = $("mode-seg"), pop = $("options");
+    var thumb = document.createElement("i");
+    thumb.className = "seg-thumb";
+    seg.appendChild(thumb);
+    function sync() {
+      Array.prototype.forEach.call(seg.querySelectorAll("button"), function (b) {
+        var on = b.getAttribute("data-v") === sel.value;
+        b.classList.toggle("on", on);
+        if (on) {
+          thumb.style.setProperty("--x", b.offsetLeft + "px");
+          thumb.style.setProperty("--w", b.offsetWidth + "px");
+        }
+      });
+    }
+    Array.prototype.forEach.call(sel.options, function (o) {
+      var b = document.createElement("button");
+      b.setAttribute("data-v", o.value);
+      b.textContent = o.text;
+      b.title = o.text + " mode";
+      b.addEventListener("click", function () {
+        sel.value = o.value;
+        sel.dispatchEvent(new Event("change"));
+        sync();
+      });
+      seg.appendChild(b);
+    });
+    sync();
+    placeInk();
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () { thumb.classList.add("ready"); $("tab-ink").classList.add("ready"); });
+    });
+    window.addEventListener("resize", function () { sync(); placeInk(); });
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { sync(); placeInk(); });
+    $("btn-options").addEventListener("click", function (ev) { ev.stopPropagation(); pop.classList.toggle("open"); });
+    document.addEventListener("click", function (ev) { if (!pop.contains(ev.target)) pop.classList.remove("open"); });
+    document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") pop.classList.remove("open"); });
+    $("btn-sample").addEventListener("click", function () {
+      els.filename.value = "sample.lua";
+      els.source.focus();
+      if (REDUCED) { els.source.value = SAMPLE; refreshSourceMeta(); saveState(); return; }
+      var n = 0;
+      els.source.value = "";
+      (function tick() {
+        n = Math.min(SAMPLE.length, n + 5);
+        els.source.value = SAMPLE.slice(0, n);
+        refreshSourceMeta();
+        if (n < SAMPLE.length) setTimeout(tick, 14); else saveState();
+      })();
+    });
+    $("btn-hint-url").addEventListener("click", function () { $("btn-fetch").click(); });
+    window.addEventListener("keydown", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && ev.target !== els.source) {
+        ev.preventDefault();
+        startJob(ev.shiftKey ? "analyze" : "deobfuscate");
+      }
+    });
+  })();
 
   apiGet("/health").then(function (health) {
     $("engine-version").textContent = "v" + health.version;
