@@ -1,4 +1,4 @@
-use baka_runtime::{execute, ExecResult, RunStatus, RuntimeConfig, Value};
+use baka_runtime::{execute, execute_as, ExecResult, Language, RunStatus, RuntimeConfig, Value};
 
 fn run(source: &str) -> ExecResult {
     let config = RuntimeConfig::default();
@@ -17,12 +17,24 @@ fn returns(source: &str) -> Vec<serde_json::Value> {
     result.returned_json()
 }
 
+fn luau_returns(source: &str) -> Vec<serde_json::Value> {
+    let result = execute_as(source, Language::Luau, &RuntimeConfig::default()).expect("parse");
+    assert!(
+        result.error.is_none(),
+        "unexpected error: {:?} (output: {:?}, unsupported: {:?})",
+        result.error,
+        result.output,
+        result.unsupported
+    );
+    result.returned_json()
+}
+
 #[test]
 fn arithmetic_and_strings() {
     let r = returns(r#"local a = 1 + 2 * 3; local s = "x" .. a; return s, a, 7 // 2, 7 % 2"#);
     assert_eq!(r[0], "x7");
     assert_eq!(r[1], 7);
-    assert_eq!(r[2], 3);
+    assert_eq!(r[2], 3.0);
     assert_eq!(r[3], 1);
 }
 
@@ -281,7 +293,7 @@ fn luau_buffers_support_bit_fields() {
            buffer.writebits(b, 1, 3, 0)
            return first, byte, buffer.readu8(b, 0)"#,
     );
-    assert_eq!(r[0], 5);
+    assert_eq!(r[0], 5.0);
     assert_eq!(r[1], 10);
     assert_eq!(r[2], 0);
 }
@@ -339,7 +351,7 @@ fn tables_pairs_and_ipairs() {
     );
     assert_eq!(r[0], 140);
     assert_eq!(r[1], 4);
-    assert_eq!(r[2], 3);
+    assert_eq!(r[2], 3.0);
 }
 
 #[test]
@@ -745,7 +757,7 @@ fn load_errors_propagate_through_pcall() {
 #[test]
 fn loadstring_second_argument_is_a_chunk_name() {
     let r = returns(r#"local f = loadstring("return 5", "=chunkname") return f()"#);
-    assert_eq!(r[0], 5);
+    assert_eq!(r[0], 5.0);
 }
 
 #[test]
@@ -927,7 +939,7 @@ fn utf8_offset_and_gsub_replacement_details() {
     );
     assert_eq!(r[0], 2);
     assert_eq!(r[1], 4);
-    assert_eq!(r[2], 3);
+    assert_eq!(r[2], 3.0);
     assert_eq!(r[3], false);
     assert_eq!(r[4], "invalid capture index %1");
 }
@@ -1485,7 +1497,7 @@ fn table_constructors_keep_nil_holes_in_the_array_part() {
     );
     assert_eq!(r[0], 3);
     assert_eq!(r[1], 1);
-    assert_eq!(r[2], 3);
+    assert_eq!(r[2], 3.0);
     assert_eq!(r[3], 0);
     assert_eq!(r[4], false);
     assert_eq!(
@@ -1701,4 +1713,138 @@ fn stable_strings_refuses_object_renderings() {
         .expect("parse")
         .clone();
     assert!(default.error.is_none(), "{:?}", default.error);
+}
+
+// ---------------------------------------------------------------------------
+// Function environments (Luau `getfenv` / `setfenv`)
+// ---------------------------------------------------------------------------
+
+/// `setfenv(1, env)` changes global resolution inside the *calling* function
+/// only, and the function value it returns is the caller.
+#[test]
+fn setfenv_replaces_the_calling_functions_globals() {
+    let r = luau_returns(
+        r#"local getfenv, setfenv = getfenv, setfenv
+           local function f()
+             local gf = getfenv
+             local env = { x = 7 }
+             setfenv(1, env)
+             return x, gf(1) == env
+           end
+           return f()"#,
+    );
+    assert_eq!(r[0], 7.0);
+    assert_eq!(r[1], true);
+}
+
+/// Level 0 is the thread environment: `getfenv(0)` reads it and
+/// `setfenv(0, t)` replaces it without touching the running chunk's globals.
+#[test]
+fn setfenv_level_zero_changes_the_thread_environment_only() {
+    let r = luau_returns(
+        r#"local getfenv, setfenv = getfenv, setfenv
+           local before = getfenv(0)
+           local env = { mark = 3 }
+           setfenv(0, env)
+           return getfenv(0) == env, getfenv(1) == before, env.mark"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], 3.0);
+}
+
+/// A closure inherits the environment of the function that creates it, so a
+/// closure made before `setfenv` keeps the old one and a later one sees the new.
+#[test]
+fn closures_created_after_setfenv_inherit_the_new_environment() {
+    let r = luau_returns(
+        r#"local getfenv, setfenv = getfenv, setfenv
+           local before = function() return x end
+           local env = { x = 41 }
+           setfenv(1, env)
+           local after = function() return x + 1 end
+           return getfenv(after) == env, getfenv(before) == env, before() == nil, after()"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], 42.0);
+}
+
+/// `setfenv(f, t)` persists the environment on the function value and returns
+/// that same function, and later calls resolve globals through `t`.
+#[test]
+fn setfenv_on_a_function_value_persists_and_returns_the_function() {
+    let r = luau_returns(
+        r#"local getfenv, setfenv = getfenv, setfenv
+           local function f() return y end
+           local env = { y = 9 }
+           local returned = setfenv(f, env)
+           return returned == f, getfenv(f) == env, f()"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], 9.0);
+}
+
+/// A function that changes its own environment sees the new table for the rest
+/// of the current invocation, not only on the next call.
+#[test]
+fn setfenv_on_the_running_function_takes_effect_immediately() {
+    let r = luau_returns(
+        r#"local setfenv = setfenv
+           local f
+           f = function()
+             local st = setfenv
+             st(f, { v = 5 })
+             return v
+           end
+           return f()"#,
+    );
+    assert_eq!(r[0], 5.0);
+}
+
+/// Stack levels count C frames: `pcall(setfenv, 2, t)` is called from `pcall`,
+/// so level 2 is the main chunk, exactly like the reference interpreter.
+#[test]
+fn setfenv_levels_count_native_call_frames() {
+    let r = luau_returns(
+        r#"local pcall, setfenv = pcall, setfenv
+           local ok = pcall(setfenv, 2, { q = 11 })
+           return ok, q"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], 11.0);
+}
+
+/// A missing or nil target means level 1, the function calling `getfenv`.
+#[test]
+fn getfenv_defaults_to_the_calling_function() {
+    let r = luau_returns(
+        r#"local getfenv, setfenv = getfenv, setfenv
+           local function f()
+             local gf = getfenv
+             local env = {}
+             setfenv(1, env)
+             return gf() == env, gf(nil) == env
+           end
+           return f()"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+}
+
+/// C functions resolve globals against the thread environment; `setfenv` must
+/// refuse them and invalid levels must not silently clamp.
+#[test]
+fn environment_errors_match_the_reference_contract() {
+    let r = luau_returns(
+        r#"local pcall, getfenv, setfenv, print = pcall, getfenv, setfenv, print
+           return pcall(getfenv, -1) and true or false,
+                  pcall(getfenv, 100) and true or false,
+                  pcall(setfenv, print, {}) and true or false"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], false);
 }

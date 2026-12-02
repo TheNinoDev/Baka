@@ -15,13 +15,15 @@ binary itself, so they can be reproduced without extra tooling.
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
 | Binary | BAKA.exe, 16.0 MB (BAKA-dev.exe, 16.3 MB) |
 
-Reproduce with:
+Reproduce with the developer build, which is the only one that ships `bench`:
 
 ```powershell
-cargo build --release -p baka-cli
+cargo build --release -p baka-cli --features dev
 .\\target\\release\\BAKA.exe bench --runs 5
 .\\target\\release\\BAKA.exe bench --runs 1 --json
 ```
+
+The release workflow copies that binary to `BAKA-dev.exe`.
 
 ## Workloads
 
@@ -39,15 +41,15 @@ cargo build --release -p baka-cli
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 9.43 ms | 8.65 ms | 10.14 ms | 2,002 | 1.22 MB/s | verified |
-| functions | 26.57 ms | 25.01 ms | 27.75 ms | 602 | 0.49 MB/s | verified |
-| decoder | 20.45 ms | 20.11 ms | 27.09 ms | 124 | 0.10 MB/s | verified |
-| dispatcher | 3.36 ms | 2.94 ms | 3.79 ms | 149 | 0.87 MB/s | verified |
-| mixed | 6.62 ms | 6.15 ms | 7.29 ms | 1,002 | 0.91 MB/s | verified |
-| closed | 2.99 ms | 2.87 ms | 3.16 ms | 1 | 0.03 MB/s | verified |
-| prefix | 2.67 ms | 2.60 ms | 2.84 ms | 3 | 0.04 MB/s | verified |
+| arith | 7.92 ms | 7.50 ms | 8.62 ms | 2,002 | 1.46 MB/s | verified |
+| functions | 27.09 ms | 25.29 ms | 28.21 ms | 602 | 0.48 MB/s | verified |
+| decoder | 21.17 ms | 19.63 ms | 25.10 ms | 124 | 0.10 MB/s | verified |
+| dispatcher | 3.52 ms | 3.15 ms | 3.69 ms | 149 | 0.83 MB/s | verified |
+| mixed | 6.66 ms | 6.31 ms | 7.03 ms | 1,002 | 0.91 MB/s | verified |
+| closed | 3.25 ms | 2.94 ms | 3.64 ms | 1 | 0.02 MB/s | verified |
+| prefix | 2.73 ms | 2.63 ms | 2.80 ms | 3 | 0.04 MB/s | verified |
 
-Aggregate: 35,836 bytes in 72.09 ms, 0.47 MB/s per full pipeline pass including
+Aggregate: 35,836 bytes in 72.34 ms, 0.50 MB/s per full pipeline pass including
 verification. Every workload verified. The `closed` and `prefix` workloads are
 tiny but verification-bound: the sandbox runs the original loop and the literal
 output for every profile.
@@ -56,13 +58,13 @@ output for every profile.
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.26 | 0.94 | 2.67 | 0.02 | 2.55 | 8.00 |
-| functions | 0.87 | 1.17 | 12.47 | 2.34 | 9.70 | 27.15 |
-| decoder | 0.15 | 0.04 | 4.91 | 0.05 | 14.47 | 19.75 |
-| dispatcher | 0.16 | 0.06 | 0.50 | 0.02 | 2.31 | 3.16 |
-| mixed | 0.34 | 0.31 | 3.09 | 0.08 | 2.34 | 6.40 |
-| closed | 0.02 | 0.00 | 0.23 | 0.02 | 2.42 | 2.72 |
-| prefix | 0.02 | 0.00 | 0.40 | 0.01 | 2.05 | 2.52 |
+| arith | 1.05 | 0.71 | 2.58 | 0.02 | 3.40 | 8.29 |
+| functions | 1.19 | 1.19 | 11.69 | 2.65 | 9.70 | 27.09 |
+| decoder | 0.13 | 0.03 | 4.92 | 0.05 | 14.93 | 20.15 |
+| dispatcher | 0.13 | 0.05 | 0.45 | 0.01 | 2.20 | 2.94 |
+| mixed | 0.46 | 0.31 | 3.09 | 0.05 | 2.38 | 6.56 |
+| closed | 0.02 | 0.00 | 0.21 | 0.01 | 2.83 | 3.10 |
+| prefix | 0.03 | 0.00 | 0.48 | 0.03 | 2.06 | 2.65 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -72,6 +74,8 @@ checks). Transform dominates the helper workload because 120 calls are inlined.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-02 | Executable `getfenv`/`setfenv` function environments | within run-to-run noise: 5-run medians 7.92 ms (arith), 27.09 ms (functions), aggregate 72.34 ms with every workload verified; native-call frame bookkeeping adds one reference clone per call |
+| 2026-12-02 | Scope-aware library dialect inference | no measurable regression on any workload: 5-run medians 8.63 ms (arith), 26.49 ms (functions), aggregate 72.94 ms with every workload verified |
 | 2026-12-01 | Reference Lua differential corpus widened to 16 families | 3,000 randomized programs match Lua 5.4.6 byte for byte, including `string.pack`, `utf8`, pattern captures, `__index` chains and integer/float edge cases |
 | 2026-12-01 | Dialect detection reads the parsed tree and core reuses that chunk | the second full parse per run is gone; medians refreshed to 9.43 ms (arith) and 26.57 ms (functions), every workload still verified |
 | 2026-12-01 | Sandbox releases `_G` and inherited chunk environments on teardown | a 45,000-case sweep no longer retains every run: 5,000 cases per family peak at 57-829 MB (was 23 GB) |

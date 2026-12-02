@@ -209,3 +209,40 @@ fn a_shared_library_name_leaves_the_dialect_ambiguous() {
     assert_eq!(report.status, Status::Verified, "{:#?}\n{}", report.diagnostics, report.code);
     assert_eq!(report.language, "lua");
 }
+
+#[test]
+fn a_setfenv_sandbox_wrapper_verifies_instead_of_falling_back() {
+    // The common obfuscator preamble: replace the chunk environment with a
+    // proxy whose __index is the real globals. The runtime must execute it,
+    // so constant folding before it stays differentially verified. The
+    // transform itself stays conservative and never removes the call.
+    let src = "local env = setmetatable({}, { __index = _G })\nsetfenv(1, env)\nlocal a = 2 + 3\nprint(a)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(report.code.contains("setfenv(1, env)"), "{}", report.code);
+    assert!(report.code.contains("print(5)"), "{}", report.code);
+}
+
+#[test]
+fn getfenv_reads_the_environment_of_a_rewritten_closure() {
+    // A closure installed into a custom environment resolves globals through
+    // it, and `getfenv` reads the table back. This is recovery evidence, not a
+    // fold: the chunk stays verified with every call intact.
+    let src = "local env = { x = 4 }\nlocal f = function() return x end\nsetfenv(f, env)\nreturn getfenv(f) == env, f()\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(report.code.contains("setfenv(f, env)"), "{}", report.code);
+    assert!(report.code.contains("getfenv(f)"), "{}", report.code);
+}

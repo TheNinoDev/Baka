@@ -175,8 +175,10 @@ A new pass must:
 - `load`/`loadstring` accept UTF-8 text only, support a table environment on
   `load` (a non-table environment is refused), refuse binary chunks, and are
   bounded to 64 chunks per run with nesting limited by the sandbox stack depth.
-- `loadfile`, `dofile` and `setfenv` are refused; `require` returns an empty
-  table with an unsupported note.
+- `loadfile` and `dofile` are refused; `require` returns an empty table with an
+  unsupported note. `getfenv`/`setfenv` model per-function and thread
+  environments over live closures, but `_ENV` is not synthesised as an upvalue
+  and changing the environment of a C function is refused.
 - Whole-program evaluation refuses direct table iteration because Lua and Luau
   leave iteration order unspecified.
 - Verification is path-based evidence, not a formal proof.

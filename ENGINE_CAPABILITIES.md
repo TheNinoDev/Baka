@@ -44,8 +44,9 @@ proven:
    `math.noise`, `math.atan2`, `math.frexp`, `math.ldexp`, `math.log10`,
    `table.clear`, `table.clone`, `table.freeze`, `table.isfrozen`,
    `table.find`, `table.create`, `string.split`, `debug.info`,
-   `coroutine.finally`), the Luau base globals (`typeof`, `gcinfo`) and the
-   Luau-only libraries (`buffer`, `vector`) select Luau. Lua-only members
+   `coroutine.finally`), reads of the Luau base globals (`typeof`, `gcinfo`)
+   and member access on the Luau-only libraries (`buffer`, `vector`) select
+   Luau. Lua-only members
    (`math.type`, `math.ult`, `math.tointeger`, `math.tofloat`,
    `math.maxinteger`, `math.mininteger`, `debug.getinfo`, the debug hook and
    scope-introspection entry points, `os.exit`, `os.getenv`, `os.remove`,
@@ -53,8 +54,9 @@ proven:
    globals (`io`, `package`, `loadfile`, `dofile`, `module`) select Lua. Roblox
    evidence is read from member and method use only: `game:GetService(...)`,
    `workspace.Part` and `task.wait(...)` select Luau, while a bare
-   `local z = game` stays neutral because an ordinary Lua chunk can use that
-   name for an opaque runtime dependency.
+   `local z = game`, a bare `wait(1)` read or a bare `vector` table stays
+   neutral because an ordinary Lua chunk can use those names for its own
+   globals; only member access proves the Roblox or Luau library.
 3. For input that does not parse, a masked-source scan with comments, strings
    and interpolated-string bodies blanked out, plus the `--!strict` family of
    pragmas, which exist only as comments.
@@ -284,6 +286,22 @@ Limit: a custom environment must be a table; binary chunks, `loadfile` and
 `dofile` are refused.
 At most 64 distinct chunks are compiled per run; loaded-call nesting is bounded
 by that budget and the sandbox stack depth.
+
+### Per-function environments - partial
+
+`getfenv` and `setfenv` execute against live closures instead of reporting an
+unsupported feature. A closure inherits the environment of the function that
+creates it, `setfenv(1, t)` replaces the calling function's globals and returns
+that function, and `setfenv(0, t)` replaces the thread environment that C
+functions resolve against. Stack levels count native call frames exactly like
+the reference interpreter, so a `pcall(setfenv, 2, t)` targeted at the main
+chunk behaves the same. Global reads and writes go through the active
+environment, including `__index` chains, so the common
+`setfenv(1, setmetatable({}, {__index = _G}))` sandbox pattern runs and
+verifies.
+
+Limit: `_ENV` is not synthesised as an upvalue, and changing the environment of
+a C function is refused with the same contract as Luau.
 
 ### Flattened dispatch reconstruction - partial
 
@@ -555,7 +573,17 @@ bounded by that budget and the sandbox stack depth. `load` accepts a table as it
 fourth argument and the chunk resolves globals against that table; a non-table
 environment, binary chunks, `loadfile` and `dofile` are refused.
 
-`setfenv` is refused with an unsupported error. `require` never loads a host
+`getfenv` and `setfenv` model Lua 5.1/Luau function environments. A closure
+inherits the environment of the function that creates it, `setfenv(1, t)`
+replaces the calling function's globals and returns that function, `setfenv(0, t)`
+replaces the thread environment that C functions resolve against, and stack
+levels count native call frames just like the reference implementation. Global
+reads and writes then go through the active environment, honouring `__index`
+chains, so the common `setfenv(1, setmetatable({}, {__index = _G}))` sandbox
+pattern executes faithfully; `getfenv(f)` reads back a closure's environment.
+
+Limit: `_ENV` is not synthesised as an upvalue, and changing the environment of a
+C function is refused exactly as Luau refuses it. `require` never loads a host
 module: it returns an empty table and records an unsupported note.
 `collectgarbage` is a deterministic no-op. `io` never touches the host
 filesystem.

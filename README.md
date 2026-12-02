@@ -302,7 +302,7 @@ The developer binary ships the reproducible benchmark suite:
 ```
 
 Current release results on the reference machine (AMD Ryzen 5 5500, Windows 11):
-35,836 bytes processed in 80.93 ms, **0.44 MB/s per full pipeline pass**
+35,836 bytes processed in 72.34 ms, **0.50 MB/s per full pipeline pass**
 including verification. All seven workloads verified. Results, per-stage
 breakdowns and reproduction instructions are in [BENCHMARKS.md](BENCHMARKS.md).
 

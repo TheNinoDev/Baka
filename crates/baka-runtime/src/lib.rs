@@ -296,6 +296,7 @@ pub fn call_library_function_with_callbacks(
             id: interp.next_func_id(),
             func: callback.fid,
             env,
+            global_env: RefCell::new(None),
             captures: Vec::new(),
             name: None,
             chunk: None,

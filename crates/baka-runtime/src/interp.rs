@@ -422,6 +422,22 @@ pub struct Interp<'a> {
     /// code may read or replace its fields, so it has to be one live table.
     pub(crate) string_metatable: TableRef,
     pub(crate) frame: Rc<Frame>,
+    /// The global environment table of every active frame, innermost last.
+    /// The main chunk and each function invocation push one entry, so
+    /// `getfenv(level)` can walk the live call chain independently of the
+    /// lexical one in `Frame::parent`. Native functions push the thread
+    /// environment because that is the environment a C function sees.
+    pub(crate) frame_envs: Vec<TableRef>,
+    /// The function value behind each active frame, used by `setfenv(level, t)`
+    /// to persist the new environment on the function itself. Native frames
+    /// have no Lua function and therefore `None`; `setfenv` refuses them.
+    pub(crate) active_funcs: Vec<Option<Rc<LuaFunction>>>,
+    /// The environment a C function resolves globals against, changed by
+    /// `setfenv(0, t)` and returned by `getfenv(0)`.
+    pub(crate) thread_env: TableRef,
+    /// A stable function value for the main chunk, created when it starts so
+    /// `setfenv(1, t)` can return the running chunk and `getfenv` can read it.
+    pub(crate) main_func: Option<Rc<LuaFunction>>,
     pub(crate) compiled: HashMap<FuncId, Rc<Vec<Op<'a>>>>,
     pub(crate) source: Rc<String>,
     pub(crate) map: SourceMap,
@@ -482,10 +498,14 @@ impl<'a> Interp<'a> {
             module,
             config,
             globals: globals.clone(),
-            root_globals: globals,
+            root_globals: globals.clone(),
+            thread_env: globals,
             string_lib,
             string_metatable,
             frame: Frame::root(),
+            frame_envs: Vec::new(),
+            active_funcs: Vec::new(),
+            main_func: None,
             compiled: HashMap::new(),
             source: source_rc.clone(),
             map: map.clone(),
@@ -542,15 +562,57 @@ impl<'a> Interp<'a> {
         self.map.line_col(offset).0
     }
 
+    /// The global table of the currently running function: a table installed
+    /// by `setfenv` for this frame, otherwise the active module's globals.
+    pub(crate) fn current_globals(&self) -> TableRef {
+        self.frame_envs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.globals.clone())
+    }
+
+    /// The environment a function value resolves globals against.
+    pub(crate) fn function_env(&self, f: &Rc<LuaFunction>) -> TableRef {
+        if let Some(table) = f.global_env.borrow().clone() {
+            return table;
+        }
+        match &f.chunk {
+            Some(chunk) => match &chunk.env {
+                LoadedEnv::Root => self.root_globals.clone(),
+                LoadedEnv::Table(table) => table.clone(),
+            },
+            None => self.root_globals.clone(),
+        }
+    }
+
+    /// Environment of the frame `level` calls out: 1 is the caller of the C
+    /// function that is asking. `getfenv` and `setfenv` push their own native
+    /// frame, so the queried level is always one entry below the top; this is
+    /// exactly what Luau's `lua_getstack` numbering means for a C function.
+    pub(crate) fn env_index_at_level(&self, level: usize) -> Option<usize> {
+        let len = self.frame_envs.len();
+        if level >= 1 && len >= level + 1 {
+            Some(len - 1 - level)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn env_at_level(&self, level: usize) -> Option<TableRef> {
+        self.env_index_at_level(level)
+            .map(|index| self.frame_envs[index].clone())
+    }
+
     pub fn get_global(&mut self, name: &str) -> LuaResult<Value> {
-        let v = self.globals.borrow().get_str(name);
+        let env = self.current_globals();
+        let v = env.borrow().get_str(name);
         if !v.is_nil() {
             return Ok(v);
         }
-        let mm = self.globals.borrow().get_metamethod("__index");
+        let mm = env.borrow().get_metamethod("__index");
         if let Some(mm) = mm {
             let key = Value::from_str(name);
-            let obj = Value::Table(self.globals.clone());
+            let obj = Value::Table(env);
             let r = self.call_value(&mm, vec![obj, key])?;
             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
         }
@@ -576,7 +638,7 @@ impl<'a> Interp<'a> {
 
     pub fn set_global(&mut self, name: &str, v: Value) {
         let key = LuaKey::Str(Rc::from(name.as_bytes().to_vec().into_boxed_slice()));
-        self.globals.borrow_mut().set(key, v);
+        self.current_globals().borrow_mut().set(key, v);
     }
 
     /// Install a native function into the global table.
@@ -775,6 +837,7 @@ impl<'a> Interp<'a> {
             id: self.next_func_id(),
             func: fid,
             env,
+            global_env: RefCell::new(None),
             captures: Vec::new(),
             name: None,
             chunk: None,
@@ -888,8 +951,26 @@ impl<'a> Interp<'a> {
         self.call_stack.clear();
         self.call_stack.push(CallInfo { name: "main chunk".into(), line: 0 });
         let main = self.module.main;
+        // The main chunk is a function value too: `setfenv(1, t)` returns it
+        // and `getfenv` of that handle must read back the live environment.
+        let handle = Rc::new(LuaFunction {
+            id: self.next_func_id(),
+            func: main,
+            env: Frame::root(),
+            global_env: RefCell::new(Some(self.globals.clone())),
+            captures: Vec::new(),
+            name: Some("main chunk".into()),
+            chunk: None,
+        });
+        self.main_func = Some(handle.clone());
+        self.frame_envs.clear();
+        self.frame_envs.push(self.globals.clone());
+        self.active_funcs.clear();
+        self.active_funcs.push(Some(handle));
         let ops = self.ops_for(main)?;
         let result = self.exec_ops(ops);
+        self.frame_envs.pop();
+        self.active_funcs.pop();
         self.call_stack.pop();
         self.observed = self
             .config
@@ -1291,10 +1372,19 @@ impl<'a> Interp<'a> {
                 // deeper nested function captures, and the deeper function is
                 // created when the intermediate one runs.
                 let captures = self.capture_cells();
+                // A closure inherits the environment of the function that
+                // creates it. Store a strong table only when it differs from
+                // the module globals, so a surviving closure does not pin the
+                // whole standard library; `None` resolves through the chunk.
+                let global_env = match self.frame_envs.last().cloned() {
+                    Some(table) if !Rc::ptr_eq(&table, &self.globals) => Some(table),
+                    _ => None,
+                };
                 Ok(Value::Function(Rc::new(LuaFunction {
                     id: self.next_func_id(),
                     func: *fid,
                     env: self.frame.clone(),
+                    global_env: RefCell::new(global_env),
                     captures,
                     name,
                     chunk: self.chunk.clone(),
@@ -1489,7 +1579,11 @@ impl<'a> Interp<'a> {
                 self.depth += 1;
                 self.call_stack.push(CallInfo { name: nf.name.to_string(), line: 0 });
                 self.trace.push(TraceKind::Call, 0, nf.name.to_string(), Some(self.depth));
+                self.frame_envs.push(self.thread_env.clone());
+                self.active_funcs.push(None);
                 let result = (nf.func)(self, args);
+                self.frame_envs.pop();
+                self.active_funcs.pop();
                 self.call_stack.pop();
                 self.depth -= 1;
                 match result {
@@ -1513,9 +1607,13 @@ impl<'a> Interp<'a> {
                 self.depth += 1;
                 self.call_stack.push(CallInfo { name: bf.name.to_string(), line: 0 });
                 self.trace.counters.stdlib_calls += 1;
+                self.frame_envs.push(self.thread_env.clone());
+                self.active_funcs.push(None);
                 let mut state = bf.state.borrow_mut();
                 let result = (bf.func)(self, &mut state, args);
                 drop(state);
+                self.frame_envs.pop();
+                self.active_funcs.pop();
                 self.call_stack.pop();
                 self.depth -= 1;
                 match result {
@@ -1672,8 +1770,13 @@ impl<'a> Interp<'a> {
         self.depth += 1;
         self.call_stack.push(CallInfo { name: name.clone(), line });
         self.trace.push(TraceKind::Call, line, name, Some(self.depth));
+        let frame_env = self.function_env(lf);
+        self.frame_envs.push(frame_env);
+        self.active_funcs.push(Some(lf.clone()));
         let old = std::mem::replace(&mut self.frame, frame);
         let result = self.exec_ops(ops);
+        self.frame_envs.pop();
+        self.active_funcs.pop();
         self.frame = old;
         self.call_stack.pop();
         self.depth -= 1;

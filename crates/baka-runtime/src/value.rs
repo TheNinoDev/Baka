@@ -257,6 +257,13 @@ pub struct LuaFunction {
     pub id: u64,
     pub func: baka_ir::FuncId,
     pub env: Rc<Frame>,
+    /// The table this closure resolves free globals against.
+    ///
+    /// `None` means "the module globals of the chunk this function belongs to",
+    /// which is the common case and lets a loaded chunk inherit its own
+    /// environment without pinning the root table in every closure. `setfenv`
+    /// stores a concrete table here and `getfenv` reads it back.
+    pub global_env: RefCell<Option<TableRef>>,
     /// The variables this closure captured *at creation time*. Lua binds
     /// upvalues per closure, so a later `declare` of the same VarId in a loop
     /// must not retarget an existing closure; seeding the callee frame with

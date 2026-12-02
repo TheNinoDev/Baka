@@ -54,7 +54,7 @@ pub fn matrix() -> Vec<Capability> {
         "dialect",
         "Dialect inference",
         Support::Supported,
-        "The dialect is inferred from unambiguous syntax, then from free global and library references read from the parsed tree with lexical scoping, then from masked source text and --!strict pragmas when the input does not parse. Luau-only members such as math.round, table.clear, string.split, debug.info and coroutine.finally, the Luau base globals typeof and gcinfo, the buffer and vector libraries and Roblox member/method use select Luau; math.type, debug.getinfo, os.exit, io and package select Lua. Names both runtimes provide, including bit32, table.pack, table.unpack, string.gmatch, coroutine.wrap, setfenv and getfenv, are neutral, and a member read only counts when its base is a free global.",
+        "The dialect is inferred from unambiguous syntax, then from free global and library references read from the parsed tree with lexical scoping, then from masked source text and --!strict pragmas when the input does not parse. Luau-only members such as math.round, table.clear, string.split, debug.info and coroutine.finally, the Luau base globals typeof and gcinfo, member access on the Luau-only libraries buffer and vector, and Roblox member and method use select Luau; math.type, debug.getinfo, os.exit, io and package select Lua. Names both runtimes provide, including bit32, table.pack, table.unpack, string.gmatch, coroutine.wrap, setfenv and getfenv, are neutral, and a member read only counts when its base is a free global.",
         Some("A plain-syntax chunk with no dialect-specific syntax and no dialect-specific library member is treated as Lua. There is no input-dialect override; adding one would be a new CLI and API surface."),
     );
     add(
@@ -112,6 +112,13 @@ pub fn matrix() -> Vec<Capability> {
         Support::Partial,
         "load and loadstring compile UTF-8 text in the shared sandbox. Loaded chunks can define and return closures, write globals, recurse and call closures from the host chunk.",
         Some("A custom environment must be a table; binary chunks, loadfile and dofile are refused. At most 64 distinct chunks are compiled per run, and loaded-call nesting is bounded by the sandbox stack depth."),
+    );
+    add(
+        "environments",
+        "Per-function environments",
+        Support::Partial,
+        "getfenv and setfenv model Lua 5.1/Luau function environments. A closure inherits the environment of the function that creates it, setfenv(1, t) replaces the calling function's globals and returns that function, setfenv(0, t) replaces the thread environment that C functions resolve against, and stack levels include native call frames. Global reads and writes then go through the active environment, including __index chains, so the common setfenv(1, setmetatable({}, {__index = _G})) pattern runs faithfully.",
+        Some("_ENV is not synthesised as an upvalue, and changing the environment of a C function is refused with the same contract as Luau."),
     );
     add(
         "control-flow",

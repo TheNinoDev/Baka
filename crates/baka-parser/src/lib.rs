@@ -279,20 +279,25 @@ fn detect_language_pragmas(source: &str) -> (i32, i32) {
 /// `setfenv` and `getfenv` exist in Luau and Lua 5.1. All of those are neutral
 /// rather than evidence for one side.
 const LUAU_NAMES: &[&str] = &[
-    // Luau base library.
+    // Luau base library. Both names are unusual enough that an ordinary Lua
+    // script would define them locally rather than read them as globals.
     "typeof",
     "gcinfo",
-    // Luau-only libraries.
-    "buffer",
-    "vector",
 ];
+
+/// Luau-only libraries whose *name* is plausible as a user global, so only a
+/// member access counts: `vector.new(...)` cannot be Lua's standard library,
+/// while a bare `local v = vector` can be a game framework's module table.
+const LUAU_BASES: &[&str] = &["buffer", "vector"];
 
 /// Roblox globals that are evidence only when the script reads a member of
 /// them or calls a method on them.
 ///
 /// A *bare* `local z = game` is exactly how an ordinary Lua script names an
 /// opaque runtime dependency, so it must not flip the dialect; `game:GetService`
-/// or `workspace.Part` cannot be anything but Roblox.
+/// or `workspace.Part` cannot be anything but Roblox. A bare call is ambiguous
+/// for the same reason (`wait`, `spawn` and `time` are ordinary names in a
+/// plain Lua game script), so the former global-function markers are neutral.
 const ROBLOX_BASES: &[&str] = &[
     "game",
     "workspace",
@@ -323,17 +328,6 @@ const ROBLOX_BASES: &[&str] = &[
     "OverlapParams",
     "Random",
     "DateTime",
-];
-
-/// Roblox global functions that are evidence only when they are called.
-const ROBLOX_CALLS: &[&str] = &[
-    "tick",
-    "time",
-    "elapsedTime",
-    "wait",
-    "spawn",
-    "delay",
-    "printidentity",
 ];
 
 /// Free globals that only the Lua reference provides.
@@ -420,8 +414,8 @@ fn is_roblox_base(name: &str) -> bool {
     ROBLOX_BASES.contains(&name)
 }
 
-fn is_roblox_call(name: &str) -> bool {
-    ROBLOX_CALLS.contains(&name)
+fn is_luau_base(name: &str) -> bool {
+    LUAU_BASES.contains(&name)
 }
 
 struct ApiScan {
@@ -627,6 +621,20 @@ impl ApiScan {
         }
     }
 
+    /// A member read or method call on a Luau-only library. The bare name is
+    /// deliberately not evidence; see `LUAU_BASES`.
+    fn luau_library_base(&mut self, obj: &Expr) {
+        let ExprKind::Name(base) = &obj.kind else {
+            return;
+        };
+        if self.is_local(base) {
+            return;
+        }
+        if is_luau_base(base) {
+            self.luau += 1;
+        }
+    }
+
     fn expr(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::Name(name) => {
@@ -643,6 +651,7 @@ impl ApiScan {
             ExprKind::Field { obj, name } => {
                 self.member(obj, name);
                 self.roblox_base(obj);
+                self.luau_library_base(obj);
                 self.expr(obj);
             }
             ExprKind::Index { obj, key } => {
@@ -652,16 +661,17 @@ impl ApiScan {
                     }
                 }
                 self.roblox_base(obj);
+                self.luau_library_base(obj);
                 self.expr(obj);
                 self.expr(key);
             }
-            ExprKind::Call { func, args, .. } => {
-                if let ExprKind::Name(name) = &func.kind {
-                    if !self.is_local(name)
-                        && (is_roblox_base(name) || is_roblox_call(name))
-                    {
-                        self.luau += 1;
-                    }
+            ExprKind::Call { func, args, method } => {
+                // `obj:method(args)` is a member access with the method name;
+                // it must be evidence exactly like `obj.method`.
+                if let Some(name) = method {
+                    self.member(func, name);
+                    self.roblox_base(func);
+                    self.luau_library_base(func);
                 }
                 self.expr(func);
                 for arg in args {
@@ -975,6 +985,19 @@ mod dialect_tests {
             detect_language("print(typeof)\nlocal typeof = 1"),
             Language::Luau
         );
+    }
+
+    #[test]
+    fn ambiguous_runtime_names_need_a_member_access() {
+        // A game framework can use `vector`, `buffer` or `wait` as its own
+        // global, so a bare name is not evidence for the dialect. A member
+        // access on a Luau-only library is.
+        assert_eq!(detect_language("local v = vector\nprint(v)"), Language::Unknown);
+        assert_eq!(detect_language("local b = buffer\nprint(b)"), Language::Unknown);
+        assert_eq!(detect_language("wait(1)"), Language::Unknown);
+        assert_eq!(detect_language("tick()"), Language::Unknown);
+        assert_eq!(detect_language("local v = vector.new(1, 2, 3)"), Language::Luau);
+        assert_eq!(detect_language("local b = buffer.create(8)"), Language::Luau);
     }
 
     #[test]

@@ -741,12 +741,85 @@ fn l_require(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     one(Value::table())
 }
 
-fn l_getfenv(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    one(Value::Table(i.globals.clone()))
+/// Resolve a numeric environment target. Luau rejects a negative level and a
+/// level past the end of the live stack instead of silently snapping to one.
+fn env_level(i: &Interp, value: &Value, fname: &str) -> LuaResult<usize> {
+    let level = i.check_int(value, fname, 1)?;
+    if level < 0 {
+        return Err(lua_err(format!(
+            "invalid argument #1 to '{fname}' (level must be non-negative)"
+        )));
+    }
+    Ok(level as usize)
 }
 
-fn l_setfenv(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    Err(i.unsupported_api("setfenv"))
+fn l_getfenv(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let env = match args.first() {
+        // Luau treats a missing or nil target as level 1, the caller.
+        None | Some(Value::Nil) => i
+            .env_at_level(1)
+            .ok_or_else(|| lua_err("invalid argument #1 to 'getfenv' (invalid level)"))?,
+        Some(Value::Function(f)) => i.function_env(f),
+        // A C function resolves globals against the thread environment.
+        Some(Value::Native(_) | Value::Builtin(_)) => i.thread_env.clone(),
+        Some(other) => {
+            let level = env_level(i, other, "getfenv")?;
+            if level == 0 {
+                i.thread_env.clone()
+            } else {
+                i.env_at_level(level)
+                    .ok_or_else(|| lua_err("invalid argument #1 to 'getfenv' (invalid level)"))?
+            }
+        }
+    };
+    one(Value::Table(env))
+}
+
+fn l_setfenv(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let Some(target) = args.first().cloned() else {
+        return Err(lua_err(
+            "missing argument #1 to 'setfenv' (function or number expected)",
+        ));
+    };
+    let Some(table) = args.get(1).and_then(|value| value.as_table()) else {
+        return Err(lua_err("invalid argument #2 to 'setfenv' (table expected)"));
+    };
+    match &target {
+        Value::Function(f) => {
+            *f.global_env.borrow_mut() = Some(table.clone());
+            // A function can change its own environment while it is running;
+            // every active frame of that function must see the write at once.
+            for (index, owner) in i.active_funcs.iter().enumerate() {
+                if owner.as_ref().is_some_and(|active| Rc::ptr_eq(active, f)) {
+                    i.frame_envs[index] = table.clone();
+                }
+            }
+            one(Value::Function(f.clone()))
+        }
+        Value::Native(_) | Value::Builtin(_) => Err(lua_err(
+            "'setfenv' cannot change environment of given object",
+        )),
+        other => {
+            let level = env_level(i, other, "setfenv")?;
+            if level == 0 {
+                // The thread environment is what C functions and a later
+                // getfenv(0) observe; the running Lua frame keeps its own.
+                i.thread_env = table;
+                return Ok(Vec::new());
+            }
+            let Some(index) = i.env_index_at_level(level) else {
+                return Err(lua_err("invalid argument #1 to 'setfenv' (invalid level)"));
+            };
+            let Some(function) = i.active_funcs[index].clone() else {
+                return Err(lua_err(
+                    "'setfenv' cannot change environment of given object",
+                ));
+            };
+            i.frame_envs[index] = table.clone();
+            *function.global_env.borrow_mut() = Some(table);
+            one(Value::Function(function))
+        }
+    }
 }
 
 fn l_load(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -913,6 +986,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         id: i.next_func_id(),
         func: loaded.module.main,
         env: Frame::root(),
+        global_env: RefCell::new(None),
         captures: Vec::new(),
         name: Some("loaded chunk".to_string()),
         chunk: Some(loaded),

@@ -7,6 +7,15 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Per-function environments**: `getfenv`/`setfenv` are executed, not refused.
+  A closure inherits the environment of the function that creates it,
+  `setfenv(1, t)` replaces the calling function's globals and returns that
+  function, `setfenv(0, t)` replaces the thread environment that C functions
+  resolve against, and stack levels count native call frames like Luau. Global
+  reads and writes go through the live environment with `__index` chains, so the
+  common `setfenv(1, setmetatable({}, {__index = _G}))` sandbox pattern verifies
+  instead of falling back to an unverified reprint. `_ENV` is still not
+  synthesised and C-function environments are refused, as documented.
 - **Luau reference-interpreter differential suite**: the runtime is now checked
   against a real Luau 0.748 binary, not just Lua 5.4. Nineteen curated programs
   cover the single-number model, `tostring` spelling, `string.format` with its
@@ -131,17 +140,19 @@ semantic versioning once the engine leaves 0.x.
   lexical scoping. `math.round`/`clamp`/`sign`/`map`/`lerp`/`isnan`/`isinf`/
   `isfinite`/`noise`/`atan2`/`frexp`/`ldexp`/`log10`, `table.clear`/`clone`/
   `freeze`/`isfrozen`/`find`/`create`, `string.split`, `debug.info`,
-  `coroutine.finally`, `typeof`, `gcinfo`, `buffer`, `vector` and Roblox
-  member/method use select Luau, while `math.type`/`ult`/`tointeger`,
+  `coroutine.finally`, the Luau base globals `typeof` and `gcinfo`, member use
+  on the Luau-only `buffer`/`vector` libraries, and Roblox member/method use
+  select Luau, while `math.type`/`ult`/`tointeger`,
   `debug.getinfo` and the hook/introspection entry points,
   `os.exit`/`getenv`/`remove`/`rename`/`execute`/`tmpname`, `io`, `package`,
   `loadfile` and `dofile` select Lua. Markers that exist in both runtimes
   (`bit32`, `table.pack`/`unpack`, `string.gmatch`, `coroutine.wrap`,
   `setfenv`, `getfenv`, `warn`) no longer vote, a member read only counts when
   its base is a free global (a local named `math` is not the library), and a
-  bare `game` read stays neutral because an ordinary Lua chunk can use that
-  name for an opaque dependency; `game:GetService(...)` and
-  `workspace.Part` remain Roblox evidence. The masked-source fallback used for
+  bare `game`, `vector`, `buffer` or `wait` stays neutral because an ordinary
+  Lua chunk can use those names for its own globals; `game:GetService(...)`,
+  `workspace.Part` and `buffer.create(8)` remain evidence. The masked-source
+  fallback used for
   input that does not parse is now case-insensitive, which previously made
   every `Instance.new(` or `game.GetService` marker unreachable.
 - **Luau integral values print without a fake float suffix**: the printer emits
