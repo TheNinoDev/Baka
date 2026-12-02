@@ -611,19 +611,12 @@ impl<'a> Interp<'a> {
         if !self.luau && name == "_ENV" {
             return Ok(Value::Table(self.current_globals()));
         }
-        let env = self.current_globals();
-        let v = env.borrow().get_str(name);
-        if !v.is_nil() {
-            return Ok(v);
-        }
-        let mm = env.borrow().get_metamethod("__index");
-        if let Some(mm) = mm {
-            let key = Value::from_str(name);
-            let obj = Value::Table(env);
-            let r = self.call_value(&mm, vec![obj, key])?;
-            return Ok(r.into_iter().next().unwrap_or(Value::Nil));
-        }
-        Ok(Value::Nil)
+        // A free name is `_ENV.name`, so it honours the environment's full
+        // `__index` chain. The chain may be a table (the common sandbox
+        // `setmetatable({}, {__index = _G})` shape) or a function; calling a
+        // table-valued `__index` would be wrong.
+        let env = Value::Table(self.current_globals());
+        self.get_index(&env, &Value::from_str(name))
     }
 
     /// Resolve a dotted path such as `string.char` in the current global
@@ -643,9 +636,20 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Raw install into the current global table. Setup code and library
+    /// registration use this: the standard library must exist before user
+    /// metamethods can intercept anything.
     pub fn set_global(&mut self, name: &str, v: Value) {
         let key = LuaKey::Str(Rc::from(name.as_bytes().to_vec().into_boxed_slice()));
         self.current_globals().borrow_mut().set(key, v);
+    }
+
+    /// Store a global from running script code. A global assignment is
+    /// `_ENV.name = value`, so the environment's `__newindex` chain applies
+    /// exactly as it does for any other table store.
+    pub fn set_global_checked(&mut self, name: &str, v: Value) -> LuaResult<()> {
+        let env = Value::Table(self.current_globals());
+        self.set_index(&env, &Value::from_str(name), v)
     }
 
     /// Install a native function into the global table.
@@ -1135,7 +1139,7 @@ impl<'a> Interp<'a> {
                             self.note_watched_write(v, &val);
                             *c.borrow_mut() = val;
                         }
-                        Target::Global(name) => self.set_global(&name, val),
+                        Target::Global(name) => self.set_global_checked(&name, val)?,
                         Target::Index(o, k) => self.set_index(&o, &k, val)?,
                     }
                 }

@@ -827,6 +827,126 @@ fn hazards(gen: &mut Gen) {
         gen.out
             .push_str(&format!("print(\"haz-goto\", {index})\n"));
     }
+
+    // 12. Closures made in different loop iterations capture different
+    // variables. A rewrite that hoists the body would share one variable.
+    {
+        let numeric = gen.name("hn");
+        let generic = gen.name("hgc");
+        gen.out.push_str(&format!("local {numeric} = {{}}\n"));
+        gen.out.push_str(&format!(
+            "for hi = 1, 3 do {numeric}[hi] = function() return hi end end\n"
+        ));
+        gen.out.push_str(&format!(
+            "local {generic} = {{}}\n"
+        ));
+        gen.out.push_str(&format!(
+            "for _, hv in ipairs({{\"a\", \"b\", \"c\"}}) do {generic}[#{generic} + 1] = function() return hv end end\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-loopcap\", {numeric}[1](), {numeric}[2](), {numeric}[3](), {generic}[1](), {generic}[2](), {generic}[3]())\n"
+        ));
+    }
+
+    // 13. Two closures share one upvalue. Reading through the second must see
+    // the write performed by the first, in call order.
+    {
+        let cell = gen.name("hu");
+        let bump = gen.name("hub");
+        let peek = gen.name("hup");
+        gen.out.push_str(&format!("local {cell} = 0\n"));
+        gen.out.push_str(&format!(
+            "local function {bump}()\n  {cell} = {cell} + 1\n  return {cell}\nend\n"
+        ));
+        gen.out.push_str(&format!(
+            "local function {peek}()\n  return {cell}\nend\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-upvalue\", {bump}(), {peek}(), {bump}(), {peek}())\n"
+        ));
+    }
+
+    // 14. Varargs adjustment at every position: assignment, return, a trailing
+    // argument, a parenthesised truncation and a table constructor.
+    {
+        let pack = gen.name("hvp");
+        gen.out.push_str(&format!(
+            "local function {pack}(...)\n  return select(\"#\", ...), ...\nend\n"
+        ));
+        let first = gen.name("hv");
+        let count = gen.name("hv");
+        let second = gen.name("hv");
+        gen.out.push_str(&format!(
+            "local {first}, {count}, {second} = {pack}(10, 20, 30)\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-vararg\", {first}, {count}, {second})\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-vararg-all\", {pack}(10, 20, 30))\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-vararg-trunc\", ({pack}(10, 20, 30)))\n"
+        ));
+        gen.out.push_str(&format!(
+            "local {first} = {{{pack}(10, 20, 30)}}\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-vararg-table\", #{first}, {first}[1], {first}[2], {first}[3], {first}[4])\n"
+        ));
+    }
+
+    // 15. Metamethod operand order and side-effect order. A rewrite that swaps
+    // the operands of `<`, `<=` or `..` changes both the result and the log.
+    {
+        let log = gen.name("hm");
+        let record = gen.name("hmr");
+        let mt = gen.name("hmt");
+        gen.out.push_str(&format!("local {log} = {{}}\n"));
+        gen.out.push_str(&format!(
+            "local function {record}(tag, value)\n  {log}[#{log} + 1] = tag\n  return value\nend\n"
+        ));
+        gen.out.push_str(&format!("local {mt} = {{}}\n"));
+        gen.out.push_str(&format!(
+            "{mt}.__index = function(_, key) return {record}(\"index\", tostring(key)) end\n"
+        ));
+        gen.out.push_str(&format!(
+            "{mt}.__newindex = function(t, key, value) {record}(\"newindex\", key) rawset(t, key, value) end\n"
+        ));
+        gen.out.push_str(&format!(
+            "{mt}.__lt = function(a, b) return {record}(\"lt\", a.v) < b.v end\n"
+        ));
+        gen.out.push_str(&format!(
+            "{mt}.__le = function(a, b) return {record}(\"le\", a.v) <= b.v end\n"
+        ));
+        gen.out.push_str(&format!(
+            "{mt}.__concat = function() return {record}(\"concat\", \"cat\") end\n"
+        ));
+        gen.out.push_str(&format!(
+            "{mt}.__call = function(_, ...) return {record}(\"call\", select(\"#\", ...)), ... end\n"
+        ));
+        gen.out.push_str(&format!(
+            "{mt}.__len = function() return {record}(\"len\", 9) end\n"
+        ));
+        let a = gen.name("hva");
+        let b = gen.name("hvb");
+        gen.out
+            .push_str(&format!("local {a} = setmetatable({{v = 1}}, {mt})\n"));
+        gen.out
+            .push_str(&format!("local {b} = setmetatable({{v = 2}}, {mt})\n"));
+        gen.out.push_str(&format!(
+            "print(\"haz-meta1\", {a}.missing, {a} < {b}, {a} > {b}, {a} <= {b}, {a} >= {b})\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-meta2\", {a} .. {b}, #{a}, {a}(1, 2, 3))\n"
+        ));
+        gen.out.push_str(&format!(
+            "{a}.z = {record}(\"assign\", 4)\n"
+        ));
+        gen.out.push_str(&format!(
+            "print(\"haz-meta3\", {a}.z, table.concat({log}, \",\"))\n"
+        ));
+    }
 }
 
 fn program(seed: u64) -> String {
@@ -1042,6 +1162,109 @@ fn raising_programs_keep_the_same_error() {
             format!("{:?}", original.status),
             "Error",
             "case {index} should raise: {:?}\nsource:\n{source}",
+            original.error
+        );
+        check_source(source, seed);
+    }
+}
+
+/// Feature programs that must complete and print the same values after every
+/// rewrite. They cover the semantic areas the random generator does not model
+/// directly: lexical and implicit `_ENV`, loaded-chunk environments, shared
+/// upvalues, vararg adjustment and metamethod operand order.
+const FEATURES: &[&str] = &[
+    // A lexical `_ENV` redirects free names only inside its scope.
+    "local print, tostring = print, tostring\n\
+     do\n\
+     \x20 local _ENV = { GLOBALX = 7, print = print, tostring = tostring }\n\
+     \x20 print(\"env-lexical\", GLOBALX, tostring(GLOBALX))\n\
+     end\n\
+     print(\"env-after\", GLOBALX)\n",
+    // A closure created before the implicit rebinding sees the new table,
+    // because both resolve the same chunk cell at call time.
+    "local function probe() return tostring(IMPLICIT) end\n\
+     local print, tostring = print, tostring\n\
+     _ENV = { IMPLICIT = 42, print = print, tostring = tostring }\n\
+     print(\"env-implicit\", probe())\n",
+    // A loaded chunk rebinds its persistent `_ENV` upvalue; the second call
+    // must observe the first call's table, not a fresh one.
+    "local f = load(\"_ENV = { n = ((_ENV or {}).n or 0) + 1 } return _ENV.n\")\n\
+     print(\"env-loaded\", f(), f(), f())\n",
+    // An explicit environment table shared by a loaded chunk receives writes.
+    "local shared = setmetatable({}, { __index = { n = 10 } })\n\
+     local bump = load(\"n = n + 1 return n\", \"chunk\", \"t\", shared)\n\
+     print(\"env-shared\", bump(), bump(), rawget(shared, \"n\"))\n",
+    // Two closures over one upvalue observe each other's writes in call order.
+    "local function make()\n\
+     \x20 local n = 0\n\
+     \x20 return function() n = n + 1 return n end, function() return n end\n\
+     end\n\
+     local inc, get = make()\n\
+     print(\"shared-upvalue\", inc(), inc(), get(), inc(), get())\n",
+    // Vararg adjustment in assignment, return, truncation and construction.
+    "local function pack(...) return select(\"#\", ...), ... end\n\
+     local a, b, c = pack(10, 20, 30)\n\
+     print(\"vararg\", a, b, c)\n\
+     print(\"vararg-all\", pack(10, 20, 30))\n\
+     print(\"vararg-trunc\", (pack(10, 20, 30)))\n\
+     local t = {pack(10, 20, 30)}\n\
+     print(\"vararg-table\", #t, t[1], t[2], t[3], t[4])\n",
+    // Metamethod operand order is observable through the log.
+    "local log = {}\n\
+     local function record(tag, value)\n\
+     \x20 log[#log + 1] = tag\n\
+     \x20 return value\n\
+     end\n\
+     local mt = {}\n\
+     mt.__index = function(_, key) return record(\"index\", tostring(key)) end\n\
+     mt.__newindex = function(t, key, value) record(\"newindex\", key) rawset(t, key, value) end\n\
+     mt.__lt = function(a, b) return record(\"lt\", a.v) < b.v end\n\
+     mt.__le = function(a, b) return record(\"le\", a.v) <= b.v end\n\
+     mt.__concat = function() return record(\"concat\", \"cat\") end\n\
+     mt.__call = function(_, ...) return record(\"call\", select(\"#\", ...)), ... end\n\
+     mt.__len = function() return record(\"len\", 9) end\n\
+     local a = setmetatable({v = 1}, mt)\n\
+     local b = setmetatable({v = 2}, mt)\n\
+     print(\"meta1\", a.missing, a < b, a > b, a <= b, a >= b)\n\
+     print(\"meta2\", a .. b, #a, a(1, 2, 3))\n\
+     a.z = record(\"assign\", 4)\n\
+     print(\"meta3\", a.z, table.concat(log, \",\"))\n",
+    // Errors handled inside the sandbox stay comparable when their message is
+    // location-free, and error objects keep their identity and fields.
+    "local function fail(code) error({ code = code }, 0) end\n\
+     local ok, err = pcall(fail, 7)\n\
+     print(\"pcall1\", ok, type(err), err.code)\n\
+     local ok2, msg = pcall(function() error(\"raw\", 0) end)\n\
+     print(\"pcall2\", ok2, msg)\n\
+     print(\"pcall3\", pcall(function() return 1, 2, 3 end))\n\
+     print(\"pcall4\", select(\"#\", pcall(function() return end)))\n\
+     print(\"pcall5\", xpcall(function() error(\"deep\", 0) end, function(m) return \"handled:\" .. m end))\n\
+     print(\"pcall6\", pcall(function() local x = nil return x.y end) and \"ok\" or \"failed\")\n",
+    // `_ENV` as a parameter redirects the body's free names.
+    "local function run(_ENV)\n\
+     \x20 return FREE\n\
+     end\n\
+     print(\"env-param\", run({ FREE = 11 }), run({ FREE = 12 }))\n",
+    // A metatable __index chain is observed through a free-name lookup.
+    "local print, tostring = print, tostring\n\
+     local base = { greeting = \"hello\" }\n\
+     local env = setmetatable({}, { __index = base })\n\
+     do\n\
+     \x20 local _ENV = env\n\
+     \x20 print(\"env-index\", greeting, tostring(greeting))\n\
+     end\n\
+     print(\"env-index-after\", greeting)\n",
+];
+
+#[test]
+fn semantic_features_survive_every_rewrite() {
+    for (index, source) in FEATURES.iter().enumerate() {
+        let seed = 0x5EED_0000 + index as u64;
+        let original = run(source, seed);
+        assert_eq!(
+            format!("{:?}", original.status),
+            "Completed",
+            "feature {index} should complete: {:?}\nsource:\n{source}",
             original.error
         );
         check_source(source, seed);

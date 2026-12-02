@@ -674,6 +674,26 @@ fn load_uses_a_custom_environment() {
 }
 
 #[test]
+fn a_table_environment_index_chain_and_newindex_are_followed() {
+    // A global read is `_ENV.name`: a table-valued `__index` must be followed
+    // as a chain, not called. A global write must honour `__newindex`. Lua 5.4
+    // oracle: 15  5  15.
+    let r = returns(
+        r#"local base = { x = 10 }
+           local env = setmetatable({}, {
+             __index = base,
+             __newindex = function(_, k, v) base[k] = v end,
+           })
+           local f = load("y = 5 result = x + y return result", "custom", "t", env)
+           local result = f()
+           return result, base.y, base.result"#,
+    );
+    assert_eq!(r[0], 15);
+    assert_eq!(r[1], 5);
+    assert_eq!(r[2], 15);
+}
+
+#[test]
 fn a_custom_environment_does_not_see_root_globals() {
     let r = returns(
         r#"MARKER = 7
