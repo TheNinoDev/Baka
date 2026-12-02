@@ -27,6 +27,50 @@ strings, generics, goto/labels and long brackets.
 Limit: Luau-specific syntax is rejected when the chosen output dialect is plain
 Lua.
 
+### Dialect inference - supported
+
+Because the parser accepts the union grammar, the engine has to decide which
+runtime a chunk came from: the dialect selects the input semantics, the default
+output dialect and the number formatting of the sandbox. Detection runs in three
+stages, most reliable first, and reports `unknown` as plain Lua when nothing is
+proven:
+
+1. Unambiguous syntax from the parsed tree: type annotations, compound
+   assignment, `continue`, if-expressions, interpolated strings and type
+   assertions select Luau; labels and `goto` select Lua.
+2. Free global and library references from the parsed tree, with lexical
+   scoping. Luau-only members (`math.round`, `math.clamp`, `math.sign`,
+   `math.map`, `math.lerp`, `math.isnan`, `math.isinf`, `math.isfinite`,
+   `math.noise`, `math.atan2`, `math.frexp`, `math.ldexp`, `math.log10`,
+   `table.clear`, `table.clone`, `table.freeze`, `table.isfrozen`,
+   `table.find`, `table.create`, `string.split`, `debug.info`,
+   `coroutine.finally`), the Luau base globals (`typeof`, `gcinfo`) and the
+   Luau-only libraries (`buffer`, `vector`) select Luau. Lua-only members
+   (`math.type`, `math.ult`, `math.tointeger`, `math.tofloat`,
+   `math.maxinteger`, `math.mininteger`, `debug.getinfo`, the debug hook and
+   scope-introspection entry points, `os.exit`, `os.getenv`, `os.remove`,
+   `os.rename`, `os.execute`, `os.tmpname`, `os.setlocale`) and the Lua-only
+   globals (`io`, `package`, `loadfile`, `dofile`, `module`) select Lua. Roblox
+   evidence is read from member and method use only: `game:GetService(...)`,
+   `workspace.Part` and `task.wait(...)` select Luau, while a bare
+   `local z = game` stays neutral because an ordinary Lua chunk can use that
+   name for an opaque runtime dependency.
+3. For input that does not parse, a masked-source scan with comments, strings
+   and interpolated-string bodies blanked out, plus the `--!strict` family of
+   pragmas, which exist only as comments.
+
+A name that both runtimes provide is never evidence: `bit32`, `table.pack`,
+`table.unpack`, `table.move`, `string.gmatch`, `coroutine.wrap`, `coroutine.close`,
+`setfenv`, `getfenv`, `unpack`, `loadstring`, `warn` and `utf8.*` all stay
+neutral. A member read only counts when its base is a free global, so a local
+table named `math` is not the standard library and `math.round = f` is not a
+reference to the runtime's function.
+
+Limit: a plain-syntax chunk that uses no dialect-specific syntax and no
+dialect-specific library member is indistinguishable and is treated as Lua.
+There is no input-dialect override; making one available would be a new CLI and
+API surface.
+
 ### Lua semantics preservation - supported
 
 Structured MIR keeps evaluation order, multiple returns, varargs, closures,

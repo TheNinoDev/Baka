@@ -51,6 +51,13 @@ pub fn matrix() -> Vec<Capability> {
         Some("Luau-specific syntax is rejected when the chosen output dialect is plain Lua."),
     );
     add(
+        "dialect",
+        "Dialect inference",
+        Support::Supported,
+        "The dialect is inferred from unambiguous syntax, then from free global and library references read from the parsed tree with lexical scoping, then from masked source text and --!strict pragmas when the input does not parse. Luau-only members such as math.round, table.clear, string.split, debug.info and coroutine.finally, the Luau base globals typeof and gcinfo, the buffer and vector libraries and Roblox member/method use select Luau; math.type, debug.getinfo, os.exit, io and package select Lua. Names both runtimes provide, including bit32, table.pack, table.unpack, string.gmatch, coroutine.wrap, setfenv and getfenv, are neutral, and a member read only counts when its base is a free global.",
+        Some("A plain-syntax chunk with no dialect-specific syntax and no dialect-specific library member is treated as Lua. There is no input-dialect override; adding one would be a new CLI and API surface."),
+    );
+    add(
         "semantics",
         "Lua semantics preservation",
         Support::Supported,

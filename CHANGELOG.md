@@ -125,6 +125,25 @@ semantic versioning once the engine leaves 0.x.
   and never decreased; under that witness all partial sums are exact and the
   addition is commutative in any iteration order. Multiplication, negative
   entries, non-integral values and any decreasing write still refuse the fold.
+- **Dialect inference follows the real library surface**: a plain-syntax Luau
+  script was read as Lua unless it contained Luau-only syntax. Detection now
+  also reads free global and library references from the parsed tree with
+  lexical scoping. `math.round`/`clamp`/`sign`/`map`/`lerp`/`isnan`/`isinf`/
+  `isfinite`/`noise`/`atan2`/`frexp`/`ldexp`/`log10`, `table.clear`/`clone`/
+  `freeze`/`isfrozen`/`find`/`create`, `string.split`, `debug.info`,
+  `coroutine.finally`, `typeof`, `gcinfo`, `buffer`, `vector` and Roblox
+  member/method use select Luau, while `math.type`/`ult`/`tointeger`,
+  `debug.getinfo` and the hook/introspection entry points,
+  `os.exit`/`getenv`/`remove`/`rename`/`execute`/`tmpname`, `io`, `package`,
+  `loadfile` and `dofile` select Lua. Markers that exist in both runtimes
+  (`bit32`, `table.pack`/`unpack`, `string.gmatch`, `coroutine.wrap`,
+  `setfenv`, `getfenv`, `warn`) no longer vote, a member read only counts when
+  its base is a free global (a local named `math` is not the library), and a
+  bare `game` read stays neutral because an ordinary Lua chunk can use that
+  name for an opaque dependency; `game:GetService(...)` and
+  `workspace.Part` remain Roblox evidence. The masked-source fallback used for
+  input that does not parse is now case-insensitive, which previously made
+  every `Instance.new(` or `game.GetService` marker unreachable.
 - **Luau integral values print without a fake float suffix**: the printer emits
   `1` rather than `1.0` for an integral double in Luau output, while Lua output
   keeps the `.0` that distinguishes a float from an integer.

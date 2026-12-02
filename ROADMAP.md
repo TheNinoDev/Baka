@@ -12,6 +12,7 @@ a design can be promised.
 | Area | Status | Evidence |
 | --- | --- | --- |
 | Lua 5.1-5.4 + Luau parsing | DONE | `baka-parser` tests, union grammar |
+| Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist |

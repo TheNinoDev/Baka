@@ -50,12 +50,19 @@ pub fn parse_expression(source: &str) -> Result<Expr, ParseError> {
 /// Heuristic dialect detection.
 ///
 /// The parser accepts the union of Lua 5.1-5.4 and Luau syntax, so detection
-/// decides only the default output dialect and the number formatting the
-/// sandbox uses. It must never be influenced by inert text: a pattern such as
-/// `"(%w+)%s*=%s*(%w+)"` contains `*=`, and a comment can contain any marker.
-/// The scored scan therefore runs on a copy with comments and string bodies
-/// blanked out, and unambiguous syntax (compound assignment, `continue`, type
-/// annotations, labels and `goto`) is read from the parsed tree instead.
+/// decides only the input semantics, the default output dialect and the number
+/// formatting the sandbox uses. It must never be influenced by inert text: a
+/// pattern such as `"(%w+)%s*=%s*(%w+)"` contains `*=`, and a comment can
+/// contain any marker. Detection therefore runs in three stages, most reliable
+/// first:
+///
+/// 1. unambiguous syntax read from the parsed tree (compound assignment,
+///    `continue`, type annotations, labels and `goto`);
+/// 2. free global and library references read from the parsed tree, with
+///    lexical scoping so a local that shadows `math` is not evidence;
+/// 3. for input that did not parse at all, a masked source scan (comments,
+///    strings and interpolated-string bodies blanked out) plus the
+///    `--!strict` family of pragmas, which only exist as comments.
 pub fn detect_language(source: &str) -> Language {
     match parse(source) {
         Ok(chunk) => chunk.language,
@@ -66,15 +73,17 @@ pub fn detect_language(source: &str) -> Language {
     }
 }
 
-/// Detect the dialect from a parsed block plus the weak library/API hints in
-/// the source text. Syntax that only one dialect can parse is definitive;
-/// library usage only matters when the syntax is silent.
+/// Detect the dialect from a parsed block. Syntax that only one dialect can
+/// parse is definitive; library usage only matters when the syntax is silent.
 pub(crate) fn detect_language_for(source: &str, block: &Block) -> Language {
     let (luau, lua) = detect_language_syntax(block);
     if luau > 0 || lua > 0 {
         return resolve_language(luau, lua);
     }
-    let (luau, lua) = detect_language_hints(source);
+    let (mut luau, mut lua) = detect_language_api(block);
+    let (pragma_luau, pragma_lua) = detect_language_pragmas(source);
+    luau += pragma_luau;
+    lua += pragma_lua;
     resolve_language(luau, lua)
 }
 
@@ -250,22 +259,466 @@ fn scan_expr_syntax(expr: &Expr, luau: &mut i32, lua: &mut i32) {
     }
 }
 
-/// Weak library and Roblox hints, read from a copy of the source with comment
-/// and string bodies blanked out.
-fn detect_language_hints(source: &str) -> (i32, i32) {
-    let mut luau = 0i32;
-    let mut lua = 0i32;
-
-    // Explicit dialect pragmas are comments, so they are read before masking.
+/// Explicit dialect pragmas are comments, so the parsed tree cannot see them.
+fn detect_language_pragmas(source: &str) -> (i32, i32) {
     let raw = source.to_ascii_lowercase();
+    let mut luau = 0i32;
     for pragma in ["--!strict", "--!nonstrict", "--!nocheck"] {
         if raw.contains(pragma) {
             luau += 6;
         }
     }
+    (luau, 0)
+}
 
+/// Free names that only Luau provides and that no plausible Lua script would
+/// define as a global, so a bare read is evidence.
+///
+/// Verified against Luau 0.748 and Lua 5.4.6: `warn` exists in Lua 5.4 as well,
+/// `bit32` exists in Lua 5.2/5.3 and in Luau, and `unpack`, `loadstring`,
+/// `setfenv` and `getfenv` exist in Luau and Lua 5.1. All of those are neutral
+/// rather than evidence for one side.
+const LUAU_NAMES: &[&str] = &[
+    // Luau base library.
+    "typeof",
+    "gcinfo",
+    // Luau-only libraries.
+    "buffer",
+    "vector",
+];
+
+/// Roblox globals that are evidence only when the script reads a member of
+/// them or calls a method on them.
+///
+/// A *bare* `local z = game` is exactly how an ordinary Lua script names an
+/// opaque runtime dependency, so it must not flip the dialect; `game:GetService`
+/// or `workspace.Part` cannot be anything but Roblox.
+const ROBLOX_BASES: &[&str] = &[
+    "game",
+    "workspace",
+    "script",
+    "shared",
+    "plugin",
+    "task",
+    "Instance",
+    "Enum",
+    "CFrame",
+    "Vector2",
+    "Vector3",
+    "Color3",
+    "BrickColor",
+    "UDim",
+    "UDim2",
+    "Ray",
+    "Region3",
+    "NumberRange",
+    "NumberSequence",
+    "ColorSequence",
+    "Rect",
+    "TweenInfo",
+    "Faces",
+    "Axes",
+    "PhysicalProperties",
+    "RaycastParams",
+    "OverlapParams",
+    "Random",
+    "DateTime",
+];
+
+/// Roblox global functions that are evidence only when they are called.
+const ROBLOX_CALLS: &[&str] = &[
+    "tick",
+    "time",
+    "elapsedTime",
+    "wait",
+    "spawn",
+    "delay",
+    "printidentity",
+];
+
+/// Free globals that only the Lua reference provides.
+const LUA_GLOBALS: &[&str] = &["io", "package", "loadfile", "dofile", "module"];
+
+/// Library members that a dialect added. The base library tables themselves
+/// (`math`, `table`, `string`, `os`, `debug`, `coroutine`, `utf8`, `bit32`)
+/// exist in both runtimes, so only the member can be evidence.
+const LUAU_MEMBERS: &[(&str, &[&str])] = &[
+    (
+        "math",
+        &[
+            "atan2", "frexp", "ldexp", "log10", "noise", "clamp", "sign", "round", "map", "lerp",
+            "isnan", "isinf", "isfinite", "nan", "phi", "sqrt2", "tau",
+        ],
+    ),
+    (
+        "table",
+        &["create", "find", "clear", "freeze", "isfrozen", "clone"],
+    ),
+    ("string", &["split"]),
+    ("debug", &["info"]),
+    ("coroutine", &["finally"]),
+];
+
+const LUA_MEMBERS: &[(&str, &[&str])] = &[
+    (
+        "math",
+        &[
+            "type",
+            "ult",
+            "maxinteger",
+            "mininteger",
+            "tointeger",
+            "tofloat",
+        ],
+    ),
+    (
+        "debug",
+        &[
+            "getinfo",
+            "sethook",
+            "gethook",
+            "getlocal",
+            "setlocal",
+            "getupvalue",
+            "setupvalue",
+            "getregistry",
+            "upvalueid",
+            "upvaluejoin",
+        ],
+    ),
+    (
+        "os",
+        &[
+            "exit", "getenv", "remove", "rename", "execute", "tmpname", "setlocale",
+        ],
+    ),
+];
+
+/// Library evidence read from the parsed tree with lexical scoping.
+///
+/// Reading the tree instead of the text is what makes the evidence sound: a
+/// local named `math` or `game` shadows the global, so it is not a reference to
+/// the library at all, and a write such as `math.round = f` does not prove that
+/// the environment provided `math.round`.
+fn detect_language_api(block: &Block) -> (i32, i32) {
+    let mut scan = ApiScan::new();
+    for stmt in &block.stmts {
+        scan.stmt(stmt);
+    }
+    (scan.luau, scan.lua)
+}
+
+fn is_luau_global(name: &str) -> bool {
+    LUAU_NAMES.contains(&name)
+}
+
+fn is_lua_global(name: &str) -> bool {
+    LUA_GLOBALS.contains(&name)
+}
+
+fn is_roblox_base(name: &str) -> bool {
+    ROBLOX_BASES.contains(&name)
+}
+
+fn is_roblox_call(name: &str) -> bool {
+    ROBLOX_CALLS.contains(&name)
+}
+
+struct ApiScan {
+    luau: i32,
+    lua: i32,
+    scopes: Vec<Vec<String>>,
+}
+
+impl ApiScan {
+    fn new() -> Self {
+        Self {
+            luau: 0,
+            lua: 0,
+            scopes: vec![Vec::new()],
+        }
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .rev()
+            .any(|scope| scope.iter().any(|local| local == name))
+    }
+
+    fn declare(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(name.to_string());
+        }
+    }
+
+    fn enter(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    fn leave(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn block(&mut self, block: &Block) {
+        self.enter();
+        for stmt in &block.stmts {
+            self.stmt(stmt);
+        }
+        self.leave();
+    }
+
+    fn body(&mut self, body: &FuncBody) {
+        self.enter();
+        for param in &body.params {
+            self.declare(&param.name);
+        }
+        for stmt in &body.body.stmts {
+            self.stmt(stmt);
+        }
+        self.leave();
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Assign { targets, values } => {
+                for target in targets {
+                    self.target(target);
+                }
+                for value in values {
+                    self.expr(value);
+                }
+            }
+            StmtKind::Local { names, values } => {
+                // A local is only in scope after its declaration, so the
+                // initialisers still see the enclosing binding.
+                for value in values {
+                    self.expr(value);
+                }
+                for name in names {
+                    self.declare(&name.name);
+                }
+            }
+            StmtKind::CompoundAssign { target, value, .. } => {
+                self.target(target);
+                self.expr(value);
+            }
+            StmtKind::Call(expr) => self.expr(expr),
+            StmtKind::Do(block) => self.block(block),
+            StmtKind::While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            StmtKind::Repeat { body, cond } => {
+                // `until` can see the body's locals, so they share a scope.
+                self.enter();
+                for stmt in &body.stmts {
+                    self.stmt(stmt);
+                }
+                self.expr(cond);
+                self.leave();
+            }
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (cond, block) in branches {
+                    self.expr(cond);
+                    self.block(block);
+                }
+                if let Some(block) = else_block {
+                    self.block(block);
+                }
+            }
+            StmtKind::NumericFor {
+                name,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                self.expr(start);
+                self.expr(limit);
+                if let Some(step) = step {
+                    self.expr(step);
+                }
+                self.enter();
+                self.declare(&name.name);
+                for stmt in &body.stmts {
+                    self.stmt(stmt);
+                }
+                self.leave();
+            }
+            StmtKind::GenericFor { names, exprs, body } => {
+                for expr in exprs {
+                    self.expr(expr);
+                }
+                self.enter();
+                for name in names {
+                    self.declare(&name.name);
+                }
+                for stmt in &body.stmts {
+                    self.stmt(stmt);
+                }
+                self.leave();
+            }
+            // The target of a declaration is written, not read, so it cannot
+            // prove that the base table exists.
+            StmtKind::FunctionDecl { body, .. } => self.body(body),
+            StmtKind::LocalFunction { name, body } => {
+                self.declare(&name.name);
+                self.body(body);
+            }
+            StmtKind::Return { values } => {
+                for value in values {
+                    self.expr(value);
+                }
+            }
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Goto(_)
+            | StmtKind::Label(_)
+            | StmtKind::TypeAlias { .. } => {}
+        }
+    }
+
+    fn target(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Name(_) => {}
+            ExprKind::Field { obj, .. } => self.expr(obj),
+            ExprKind::Index { obj, key } => {
+                self.expr(obj);
+                self.expr(key);
+            }
+            _ => self.expr(expr),
+        }
+    }
+
+    fn member(&mut self, obj: &Expr, name: &str) {
+        let ExprKind::Name(base) = &obj.kind else {
+            return;
+        };
+        if self.is_local(base) {
+            return;
+        }
+        for (library, members) in LUAU_MEMBERS {
+            if *library == base.as_str() && members.contains(&name) {
+                self.luau += 1;
+            }
+        }
+        for (library, members) in LUA_MEMBERS {
+            if *library == base.as_str() && members.contains(&name) {
+                self.lua += 1;
+            }
+        }
+    }
+
+    /// A member read or method call on a Roblox global. The bare name alone is
+    /// deliberately not evidence; see `ROBLOX_BASES`.
+    fn roblox_base(&mut self, obj: &Expr) {
+        let ExprKind::Name(base) = &obj.kind else {
+            return;
+        };
+        if self.is_local(base) {
+            return;
+        }
+        if is_roblox_base(base) {
+            self.luau += 1;
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if self.is_local(name) {
+                    return;
+                }
+                if is_luau_global(name) {
+                    self.luau += 1;
+                }
+                if is_lua_global(name) {
+                    self.lua += 1;
+                }
+            }
+            ExprKind::Field { obj, name } => {
+                self.member(obj, name);
+                self.roblox_base(obj);
+                self.expr(obj);
+            }
+            ExprKind::Index { obj, key } => {
+                if let ExprKind::Str(bytes) = &key.kind {
+                    if let Ok(name) = std::str::from_utf8(bytes) {
+                        self.member(obj, name);
+                    }
+                }
+                self.roblox_base(obj);
+                self.expr(obj);
+                self.expr(key);
+            }
+            ExprKind::Call { func, args, .. } => {
+                if let ExprKind::Name(name) = &func.kind {
+                    if !self.is_local(name)
+                        && (is_roblox_base(name) || is_roblox_call(name))
+                    {
+                        self.luau += 1;
+                    }
+                }
+                self.expr(func);
+                for arg in args {
+                    self.expr(arg);
+                }
+            }
+            ExprKind::Closure(body) => self.body(body),
+            ExprKind::Table { fields } => {
+                for field in fields {
+                    match field {
+                        TableField::Value(value) => self.expr(value),
+                        TableField::Named { value, .. } => self.expr(value),
+                        TableField::Indexed { key, value } => {
+                            self.expr(key);
+                            self.expr(value);
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            ExprKind::Unary { operand, .. } => self.expr(operand),
+            ExprKind::Paren(inner) | ExprKind::TypeAssert { expr: inner, .. } => self.expr(inner),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.expr(cond);
+                self.expr(then_body);
+                self.expr(else_body);
+            }
+            ExprKind::Interp { parts } => {
+                for part in parts {
+                    if let InterpPartAst::Expr(expr) = part {
+                        self.expr(expr);
+                    }
+                }
+            }
+            ExprKind::Nil
+            | ExprKind::Bool(_)
+            | ExprKind::Number { .. }
+            | ExprKind::Str(_)
+            | ExprKind::Vararg => {}
+        }
+    }
+}
+
+/// Weak library and Roblox hints, read from a copy of the source with comment
+/// and string bodies blanked out.
+fn detect_language_hints(source: &str) -> (i32, i32) {
+    let (mut luau, mut lua) = detect_language_pragmas(source);
     let masked = mask_inert_text(source);
-    let lower = masked.as_str();
+    let lower = masked.to_ascii_lowercase();
+    let lower = lower.as_str();
 
     // Syntax that plain Lua cannot parse. Compound assignment is Luau-only in
     // every form, including the bitwise and shift operators.
@@ -292,22 +745,70 @@ fn detect_language_hints(source: &str) -> (i32, i32) {
 
     // Lua-only library surface. Statement syntax (`goto`, labels, `continue`,
     // compound assignment) is read from the parsed tree instead, because a bare
-    // word can also be an ordinary identifier.
+    // word can also be an ordinary identifier. `bit32`, `table.pack`,
+    // `table.unpack`, `string.gmatch`, `coroutine.wrap`, `setfenv` and
+    // `getfenv` all exist in Luau too, so they are not evidence for either
+    // side.
     for marker in [
-        "bit32.", "setfenv(", "getfenv(", "string.gmatch(", "table.pack(",
-        "math.type(", "table.unpack(", "coroutine.wrap(", "os.exit(",
+        "math.type(",
+        "math.ult(",
+        "debug.getinfo(",
+        "debug.sethook(",
+        "debug.gethook(",
+        "os.exit(",
+        "os.getenv(",
+        "os.remove(",
+        "os.rename(",
+        "os.execute(",
+        "os.tmpname(",
+        "io.",
+        "package.",
+        "loadfile(",
+        "dofile(",
     ] {
         if lower.contains(marker) {
             lua += 1;
         }
     }
 
-    // Roblox API usage implies the Luau runtime, but it is weaker evidence than
-    // syntax, so it only breaks ties.
+    // Luau and Roblox API usage implies the Luau runtime, but it is weaker
+    // evidence than syntax.
     for marker in [
-        "game:", "game.getservice", "workspace.", "shared.", "script.parent",
-        "instance.new(", "task.wait(", "task.spawn(", "task.delay(", "task.defer(",
         "typeof(",
+        "gcinfo(",
+        "buffer.",
+        "vector.",
+        "math.atan2(",
+        "math.frexp(",
+        "math.ldexp(",
+        "math.log10(",
+        "math.noise(",
+        "math.clamp(",
+        "math.sign(",
+        "math.round(",
+        "math.map(",
+        "math.lerp(",
+        "math.isnan(",
+        "math.isinf(",
+        "math.isfinite(",
+        "table.create(",
+        "table.find(",
+        "table.clear(",
+        "table.freeze(",
+        "table.isfrozen(",
+        "table.clone(",
+        "string.split(",
+        "debug.info(",
+        "coroutine.finally(",
+        "game:",
+        "workspace.",
+        "shared.",
+        "script.parent",
+        "instance.new(",
+        "task.wait(",
+        "task.spawn(",
+        "task.delay(",
+        "task.defer(",
     ] {
         if lower.contains(marker) {
             luau += 1;
@@ -425,9 +926,55 @@ mod dialect_tests {
     }
 
     #[test]
-    fn lua_goto_and_bit32_are_lua() {
-        assert_eq!(detect_language("local a = bit32.band(1, 3)"), Language::Lua);
+    fn ambiguous_library_surface_does_not_decide_the_dialect() {
+        // `bit32` exists in Lua 5.2/5.3 and in Luau; `unpack`, `setfenv` and
+        // `getfenv` exist in Lua 5.1 and in Luau. None of them separates the
+        // two runtimes BAKA models, so they stay neutral.
+        assert_eq!(
+            detect_language("local a = bit32.band(1, 3)"),
+            Language::Unknown
+        );
+        assert_eq!(detect_language("print(unpack({1, 2}))"), Language::Unknown);
+        assert_eq!(
+            detect_language("local e = setfenv\nprint(e)"),
+            Language::Unknown
+        );
         assert_eq!(detect_language("::again:: goto again"), Language::Lua);
+    }
+
+    #[test]
+    fn dialect_only_library_surface_is_detected() {
+        // Each expectation is verified against Luau 0.748 and Lua 5.4.6.
+        assert_eq!(detect_language("print(math.round(2.5))"), Language::Luau);
+        assert_eq!(
+            detect_language("local t = {1} print(table.clear(t))"),
+            Language::Luau
+        );
+        assert_eq!(detect_language("print(string.split('a,b', ','))"), Language::Luau);
+        assert_eq!(detect_language("print(debug.info(1, 'l'))"), Language::Luau);
+        assert_eq!(detect_language("print(math.type(1))"), Language::Lua);
+        assert_eq!(detect_language("os.exit(0)"), Language::Lua);
+        assert_eq!(detect_language("print(debug.getinfo(1))"), Language::Lua);
+        assert_eq!(detect_language("io.write('x')"), Language::Lua);
+        // `warn` exists in Lua 5.4 and in Luau, so it must not decide.
+        assert_eq!(detect_language("warn('x')"), Language::Unknown);
+    }
+
+    #[test]
+    fn a_shadowed_library_name_is_not_evidence() {
+        // A local table named `math` is not the standard library, and a write
+        // to a member does not prove the runtime provided it.
+        assert_eq!(
+            detect_language("local math = {round = function(x) return x end}\nprint(math.round(1))"),
+            Language::Unknown
+        );
+        assert_eq!(detect_language("math.round = f"), Language::Unknown);
+        // A declaration only takes effect after it, so the earlier read is the
+        // global.
+        assert_eq!(
+            detect_language("print(typeof)\nlocal typeof = 1"),
+            Language::Luau
+        );
     }
 
     #[test]
@@ -463,7 +1010,19 @@ mod dialect_tests {
 
     #[test]
     fn roblox_api_is_treated_as_luau() {
-        assert_eq!(detect_language("local p = game:GetService('Players')"), Language::Luau);
-        assert_eq!(detect_language("task.wait(1) workspace.Part:Destroy()"), Language::Luau);
+        assert_eq!(
+            detect_language("local p = game:GetService('Players')"),
+            Language::Luau
+        );
+        assert_eq!(
+            detect_language("task.wait(1) workspace.Part:Destroy()"),
+            Language::Luau
+        );
+        // `table.unpack` exists in both dialects, so it must not cancel the
+        // Roblox evidence and force a Lua tie.
+        assert_eq!(
+            detect_language("local p = game:GetService('Players')\nprint(table.unpack({1}))"),
+            Language::Luau
+        );
     }
 }

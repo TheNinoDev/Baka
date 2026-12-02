@@ -174,3 +174,38 @@ fn luau_constant_power_uses_the_vm_shortcut() {
     assert_eq!(report.status, Status::Verified, "{:#?}\n{}", report.diagnostics, report.code);
     assert!(report.code.contains("-103.82300000000002"), "{}", report.code);
 }
+
+#[test]
+fn a_luau_only_library_call_selects_luau_semantics() {
+    // `math.round` does not exist in Lua 5.4, and this file contains no
+    // Luau-only syntax, so the library reference is the only evidence. Luau
+    // prints the shortest round-trip spelling of a double, Lua 5.4 prints 14
+    // significant digits; misreading the dialect would change the output text.
+    let src = "print(math.round(2.5), tostring(1 / 3))\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}\n{}", report.diagnostics, report.code);
+    assert_eq!(report.language, "luau");
+    assert!(report.code.contains("0.3333333333333333"), "{}", report.code);
+}
+
+#[test]
+fn a_lua_only_library_call_selects_lua_semantics() {
+    // `math.type` exists in Lua 5.3+ and not in Luau, so this is a Lua chunk
+    // even though the syntax alone would be ambiguous.
+    let src = "print(math.type(1), tostring(1 / 3))\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}\n{}", report.diagnostics, report.code);
+    assert_eq!(report.language, "lua");
+    assert!(report.code.contains("0.33333333333333"), "{}", report.code);
+    assert!(!report.code.contains("0.3333333333333333"), "{}", report.code);
+}
+
+#[test]
+fn a_shared_library_name_leaves_the_dialect_ambiguous() {
+    // `table.unpack` exists in Lua 5.2+ and in Luau, and `bit32` exists in
+    // Lua 5.2/5.3 and in Luau, so neither decides. The default stays Lua.
+    let src = "print(table.unpack({1, 2}))\nprint(bit32.band(5, 3))\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}\n{}", report.diagnostics, report.code);
+    assert_eq!(report.language, "lua");
+}
