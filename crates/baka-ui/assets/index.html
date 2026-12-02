@@ -248,6 +248,20 @@
             <label class="check"><span>Evaluate decoders<small>Execute proven string decoders</small></span><input type="checkbox" id="opt-evaluate" checked /></label>
             <label class="check"><span>Fold prefixes<small>Collapse closed setup code</small></span><input type="checkbox" id="opt-prefix" checked /></label>
             <label class="check"><span>Inline helpers<small>Inline single-use wrappers</small></span><input type="checkbox" id="opt-inline" checked /></label>
+            <label class="check"><span>Unroll short loops<small>Literal bounds only</small></span><input type="checkbox" id="opt-unroll" checked /></label>
+            <label class="check"><span>Fold whole program<small>Closed, pure chunks only</small></span><input type="checkbox" id="opt-whole" checked /></label>
+            <label class="check"><span>Initial analysis<small>Facts and risk findings before rewriting</small></span><input type="checkbox" id="opt-analysis" checked /></label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Limits</div>
+            <div class="settings-row">
+              <label class="field"><span>Indent</span>
+                <select id="opt-indent"><option value="2">2 spaces</option><option value="4">4 spaces</option><option value="3">3 spaces</option></select>
+              </label>
+              <label class="field"><span>Max rounds</span>
+                <input type="number" id="opt-rounds" min="1" max="64" step="1" value="16" />
+              </label>
+            </div>
           </div>
         </section>
 

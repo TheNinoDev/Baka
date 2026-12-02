@@ -267,6 +267,9 @@ body.dropping .input-pane::after{content:"Drop a Lua or Luau file";position:abso
 .settings-pane{display:none;flex-direction:column;gap:16px}
 .settings-pane.active{display:flex;animation:fade .2s var(--ease)}
 .settings-group{display:flex;flex-direction:column;gap:9px;padding:14px;border:1px solid var(--hair);border-radius:11px;background:rgba(255,255,255,.015)}
+.settings-row{display:flex;gap:12px;flex-wrap:wrap}
+.settings-row .field{flex:1 1 130px}
+.settings-row .field input{width:100%;min-width:0}
 .settings-group-title{font:650 10px var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--ink3)}
 .field{display:flex;flex-direction:column;gap:6px}
 .field>span{font-size:12px;font-weight:550;color:var(--ink2)}

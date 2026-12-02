@@ -43,7 +43,9 @@ semantic versioning once the engine leaves 0.x.
   the workspace owns the titlebar. Release builds start without a console
   window, and a fatal startup error uses a native message box.
 - **Settings dialog**: a gear opens General, AI (AI builds only) and About tabs,
-  closes on an outside click, and stores provider settings locally.
+  closes on an outside click, and stores provider settings locally. The General
+  tab exposes the same pipeline controls as the CLI: initial analysis, loop
+  unrolling, whole-program folding, indentation and the fixpoint round budget.
 
 ### Changed
 
