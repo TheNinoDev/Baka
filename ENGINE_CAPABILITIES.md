@@ -487,6 +487,16 @@ The sandbox implements the following as real behaviour, not stubs:
   every fractional digit, and zero padding after a sign or a space follows C.
   `%p` prints the sandbox identity and is marked simulated, so it is never
   folded;
+- Luau's single number type also follows the reference compiler's constant
+  power shortcut: a constant exponent of 2, 3 or 0.5 uses `x * x`, `x * x * x`
+  or `sqrt(x)` (`LOP_POWK`), while a power whose two operands are both
+  compile-time constants keeps the constant folder's `pow` result. A constant
+  exponent is recognised through literal arithmetic, through locals that are
+  never assigned (including upvalues) and through a literal table with
+  constant string-keyed fields (`({a = 3}).a`, `{} and 3`). A table read
+  through a local, a vector constant and any call stay unknown, and the
+  distinction is carried in the MIR, so printing and re-lowering preserve it
+  exactly;
 - Luau: `buffer` including create, fromstring, tostring, len, copy, fill,
   string and bit-field access, and the fixed-width integer and float accessors;
 - Roblox: `Instance`, `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim`,

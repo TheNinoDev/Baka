@@ -306,6 +306,7 @@ fn addend_ok(e: &Expr, accumulator: VarId) -> bool {
         Expr::Index(obj, key) => addend_ok(obj, accumulator) && addend_ok(key, accumulator),
         Expr::Unary { operand, .. } => addend_ok(operand, accumulator),
         Expr::Binary { lhs, rhs, .. } => addend_ok(lhs, accumulator) && addend_ok(rhs, accumulator),
+        Expr::FastPow { base, .. } => addend_ok(base, accumulator),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => addend_ok(inner, accumulator),
         Expr::IfExpr {
             cond,

@@ -271,6 +271,49 @@ pub enum TableEntry {
     Indexed { key: Expr, value: Expr },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastPowKind {
+    /// `x ^ 2` evaluated as `x * x`.
+    Square,
+    /// `x ^ 3` evaluated as `x * x * x`.
+    Cube,
+    /// `x ^ 0.5` evaluated as `sqrt(x)`.
+    Sqrt,
+}
+
+impl FastPowKind {
+    /// The exponent text the node was created from.
+    pub fn exponent(self) -> &'static str {
+        match self {
+            FastPowKind::Square => "2",
+            FastPowKind::Cube => "3",
+            FastPowKind::Sqrt => "0.5",
+        }
+    }
+
+    /// The exponent as written in the reference interpreter.
+    pub fn exponent_value(self) -> f64 {
+        match self {
+            FastPowKind::Square => 2.0,
+            FastPowKind::Cube => 3.0,
+            FastPowKind::Sqrt => 0.5,
+        }
+    }
+
+    /// The VM's constant-power shortcut, if this exponent has one.
+    pub fn from_exponent(exponent: f64) -> Option<FastPowKind> {
+        if exponent == 2.0 {
+            Some(FastPowKind::Square)
+        } else if exponent == 3.0 {
+            Some(FastPowKind::Cube)
+        } else if exponent == 0.5 {
+            Some(FastPowKind::Sqrt)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum InterpPartIr {
     Str(Vec<u8>),
@@ -305,6 +348,20 @@ pub enum Expr {
     },
     /// Parenthesised call/vararg: observable multi-return is truncated to one.
     Truncate(Box<Expr>),
+    /// A Luau `^` whose right operand was a compile-time constant.
+    ///
+    /// The compiler emits `LOP_POWK` whenever the exponent is a constant,
+    /// and the VM evaluates `^2`, `^3` and `^0.5` as `x*x`, `x*x*x` and
+    /// `sqrt(x)` instead of `pow`. Those can differ from `pow` in the last
+    /// bit, which is observable through `tostring`. The node keeps that
+    /// distinction: an exponent that BAKA's later constant propagation
+    /// resolves — a written local, a call result — keeps plain `pow`, because
+    /// the reference compiler had no constant at that point. A non-number base
+    /// still takes the ordinary `pow` path, including metamethods.
+    FastPow {
+        base: Box<Expr>,
+        kind: FastPowKind,
+    },
     Vararg,
     IfExpr {
         cond: Box<Expr>,
@@ -414,6 +471,8 @@ impl Expr {
             }
             Expr::Unary { op: UnOp::Neg | UnOp::BNot, operand } => operand.is_number_expr(),
             Expr::Truncate(inner) => inner.is_pure(),
+            // Only a numeric base evaluates without a metamethod or coercion.
+            Expr::FastPow { base, .. } => base.is_number_expr(),
             Expr::IfExpr { cond, then_body, else_body } => cond.is_pure() && then_body.is_pure() && else_body.is_pure(),
             Expr::Interp(parts) => parts.iter().all(|p| match p {
                 InterpPartIr::Str(_) => true,

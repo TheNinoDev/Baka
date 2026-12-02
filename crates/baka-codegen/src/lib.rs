@@ -725,7 +725,18 @@ impl<'a> Emitter<'a> {
                 }
                 let lp = if op.is_right_assoc() { prec + 1 } else { prec };
                 let rp = if op.is_right_assoc() { prec } else { prec + 1 };
+                // Unary minus binds tighter than every binary operator except
+                // `^`, so a left operand that prints with a leading '-' needs
+                // parentheses for a power: `-4.7 ^ 2` reparses as
+                // `-(4.7 ^ 2)`, but the operand is the negative number.
+                let lhs_parens = lp > 11 && self.starts_with_negative_literal(lhs);
+                if lhs_parens {
+                    self.push("(");
+                }
                 self.emit_expr(lhs, lp, false, indent);
+                if lhs_parens {
+                    self.push(")");
+                }
                 if *op == BinOp::Concat {
                     self.push(" .. ");
                 } else {
@@ -734,6 +745,32 @@ impl<'a> Emitter<'a> {
                     self.push(" ");
                 }
                 self.emit_expr(rhs, rp, true, indent);
+                if need_parens {
+                    self.push(")");
+                }
+            }
+            Expr::FastPow { base, kind } => {
+                // `^` binds tighter than anything on the left and is
+                // right-associative, so the base is printed at one level
+                // tighter than the operator.
+                let prec = BinOp::Pow.precedence();
+                let need_parens = prec < parent_prec;
+                if need_parens {
+                    self.push("(");
+                }
+                // The base is printed at one level tighter than `^`, and a
+                // negative literal must not be left bare: `-4.7 ^ 2` reparses
+                // as `-(4.7 ^ 2)`.
+                let base_parens = self.starts_with_negative_literal(base);
+                if base_parens {
+                    self.push("(");
+                }
+                self.emit_expr(base, prec + 1, false, indent);
+                if base_parens {
+                    self.push(")");
+                }
+                self.push(" ^ ");
+                self.push(kind.exponent());
                 if need_parens {
                     self.push(")");
                 }
@@ -1709,6 +1746,7 @@ impl<'a> Namer<'a> {
                 self.expr(lhs);
                 self.expr(rhs);
             }
+            Expr::FastPow { base, .. } => self.expr(base),
             Expr::Unary { operand, .. } => self.expr(operand),
             Expr::Truncate(inner) => self.expr(inner),
             Expr::IfExpr { cond, then_body, else_body } => {

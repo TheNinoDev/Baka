@@ -163,3 +163,14 @@ return f(dec()) .. s.char(63)
     assert!(report.transform.folded_table_reads >= 7, "{:?}", report.transform);
     assert!(report.transform.evaluated_calls >= 2, "{:?}", report.transform);
 }
+
+#[test]
+fn luau_constant_power_uses_the_vm_shortcut() {
+    // Type annotations force Luau detection. The helper is inlined and its
+    // cube is folded: `pow(-4.7, 3)` rounds to -103.82300000000001, while the
+    // reference VM's `x * x * x` shortcut rounds to -103.82300000000002.
+    let src = "local function cube(v: number): number\n  return v ^ 3\nend\nprint(cube(-4.7))\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}\n{}", report.diagnostics, report.code);
+    assert!(report.code.contains("-103.82300000000002"), "{}", report.code);
+}

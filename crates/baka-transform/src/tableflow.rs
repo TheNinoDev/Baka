@@ -202,6 +202,7 @@ fn scan_expr(expr: &Expr, candidates: &BTreeMap<VarId, LiteralTable>, escaped: &
             }
             scan_expr(key, candidates, escaped);
         }
+        Expr::FastPow { base, .. } => scan_expr(base, candidates, escaped),
         Expr::Unary { op: baka_parser::UnOp::Len, operand } => {
             if !matches!(operand.as_ref(), Expr::Var(var) if candidates.contains_key(var)) {
                 scan_expr(operand, candidates, escaped);

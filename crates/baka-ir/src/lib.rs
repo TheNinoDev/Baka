@@ -6,6 +6,7 @@
 //! control-flow graph is derived by `baka-analysis`.
 
 pub mod lower;
+pub mod luau_pow;
 pub mod mir;
 pub mod num;
 pub mod stats;

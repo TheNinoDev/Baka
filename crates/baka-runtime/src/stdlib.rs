@@ -1031,40 +1031,12 @@ fn s_byte(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(s[a..b].iter().map(|b| Value::Int(*b as i64)).collect())
 }
 
-fn s_char(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn s_char(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let mut out = Vec::with_capacity(args.len());
     for (n, v) in args.iter().enumerate() {
-        let c = match v {
-            Value::Int(i) => *i,
-            Value::Num(f) => exact_integer(*f).ok_or_else(|| {
-                lua_err(format!(
-                    "bad argument #{} to 'string.char' (number has no integer representation)",
-                    n + 1
-                ))
-            })?,
-            Value::Str(s) => match parse_number_bytes(s) {
-                Some(Number::Int(i)) => i,
-                Some(Number::Num(f)) => exact_integer(f).ok_or_else(|| {
-                    lua_err(format!(
-                        "bad argument #{} to 'string.char' (number has no integer representation)",
-                        n + 1
-                    ))
-                })?,
-                None => {
-                    return Err(lua_err(format!(
-                        "bad argument #{} to 'string.char' (number expected, got string)",
-                        n + 1
-                    )))
-                }
-            },
-            other => {
-                return Err(lua_err(format!(
-                    "bad argument #{} to 'string.char' (number expected, got {})",
-                    n + 1,
-                    other.type_name()
-                )))
-            }
-        };
+        // `luaL_checkinteger`: Lua 5.4 rejects a value without an exact integer
+        // representation, Luau casts the double and truncates.
+        let c = i.check_int(v, "char", n + 1)?;
         if !(0..=255).contains(&c) {
             return Err(lua_err(format!(
                 "bad argument #{} to 'string.char' (value out of range)",

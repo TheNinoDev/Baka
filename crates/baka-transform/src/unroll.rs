@@ -609,6 +609,7 @@ fn scan_frozen_expr(
                 scan_frozen_expr(operand, arrays, escaped);
             }
         }
+        Expr::FastPow { base, .. } => scan_frozen_expr(base, arrays, escaped),
         Expr::Call { func, args } => {
             scan_frozen_expr(func, arrays, escaped);
             for arg in args {
@@ -1821,6 +1822,7 @@ fn substitute_expr(expr: &mut Expr, cell: &Cell, value: i64) {
             substitute_expr(obj, cell, value);
             substitute_expr(key, cell, value);
         }
+        Expr::FastPow { base, .. } => substitute_expr(base, cell, value),
         Expr::Call { func, args } => {
             substitute_expr(func, cell, value);
             for arg in args {

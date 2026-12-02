@@ -317,6 +317,7 @@ fn stable_expr(e: &Expr, table: VarId) -> bool {
             }
         }),
         Expr::Binary { lhs, rhs, .. } => stable_expr(lhs, table) && stable_expr(rhs, table),
+        Expr::FastPow { base, .. } => stable_expr(base, table),
         Expr::Unary { operand, .. } => stable_expr(operand, table),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => stable_expr(inner, table),
         Expr::IfExpr { cond, then_body, else_body } => {
@@ -560,6 +561,7 @@ impl<'a> Ctx<'a> {
                 self.expr(lhs);
                 self.expr(rhs);
             }
+            Expr::FastPow { base, .. } => self.expr(base),
             Expr::Unary { operand, .. } => self.expr(operand),
             Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => self.expr(inner),
             Expr::IfExpr { cond, then_body, else_body } => {

@@ -1543,6 +1543,7 @@ fn scan_table_use(
             scan_table_read_root(operand, tables, libs, escaped);
         }
         Expr::Unary { operand, .. } => scan_table_use(operand, tables, libs, escaped),
+        Expr::FastPow { base, .. } => scan_table_use(base, tables, libs, escaped),
         Expr::Call { func, args } => {
             scan_table_use(func, tables, libs, escaped);
             let reads_only = libs.pristine

@@ -2098,6 +2098,7 @@ fn value_vars(e: &Expr, out: &mut BTreeSet<VarId>) {
             }
             value_vars(key, out);
         }
+        Expr::FastPow { base, .. } => value_vars(base, out),
         Expr::Call { func, args } => {
             value_vars(func, out);
             for a in args {

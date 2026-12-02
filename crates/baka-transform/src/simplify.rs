@@ -701,6 +701,7 @@ pub fn simplify_expr(e: &mut Expr, stats: &mut SimplifyStats) {
             simplify_expr(lhs, stats);
             simplify_expr(rhs, stats);
         }
+        Expr::FastPow { base, .. } => simplify_expr(base, stats),
         Expr::Unary { operand, .. } => simplify_expr(operand, stats),
         Expr::Truncate(inner) => {
             simplify_expr(inner, stats);

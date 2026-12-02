@@ -350,6 +350,7 @@ fn expr_computes(e: &Expr) -> bool {
         | Expr::Call { .. }
         | Expr::MethodCall { .. }
         | Expr::Binary { .. }
+        | Expr::FastPow { .. }
         | Expr::Unary { .. }
         | Expr::Truncate(_)
         | Expr::IfExpr { .. }
@@ -627,6 +628,7 @@ impl<'a> Check<'a> {
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr_ok(lhs, scope, fn_depth) && self.expr_ok(rhs, scope, fn_depth)
             }
+            Expr::FastPow { base, .. } => self.expr_ok(base, scope, fn_depth),
             Expr::Unary { operand, .. } => self.expr_ok(operand, scope, fn_depth),
             Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
                 self.expr_ok(inner, scope, fn_depth)

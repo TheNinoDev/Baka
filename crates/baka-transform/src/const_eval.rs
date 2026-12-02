@@ -42,6 +42,11 @@ fn eval_impl(e: &Expr, libs: &LibraryKnowledge) -> Option<Literal> {
             eval_unary(*op, v)
         }
         Expr::Binary { op, lhs, rhs } => eval_binary(*op, lhs, rhs, libs),
+        // The reference Luau compiler evaluates `x ^ 2`, `x ^ 3` and `x ^ 0.5`
+        // with multiplication or `sqrt` when the exponent was constant. The
+        // node records that spelling, so folding must not silently switch to
+        // `pow`.
+        Expr::FastPow { base, kind } => fast_pow(*kind, &eval_impl(base, libs)?),
         // Parentheses only truncate multiple returns; a literal is a single value.
         Expr::Truncate(inner) => eval_impl(inner, libs),
         Expr::IfExpr { cond, then_body, else_body } => {
@@ -88,6 +93,20 @@ fn eval_impl(e: &Expr, libs: &LibraryKnowledge) -> Option<Literal> {
         }
         _ => None,
     }
+}
+
+fn fast_pow(kind: FastPowKind, value: &Literal) -> Option<Literal> {
+    let base = match value {
+        Literal::Int(i) => *i as f64,
+        Literal::Num(n) => *n,
+        _ => return None,
+    };
+    let result = match kind {
+        FastPowKind::Square => base * base,
+        FastPowKind::Cube => base * base * base,
+        FastPowKind::Sqrt => base.sqrt(),
+    };
+    Some(Literal::Num(result))
 }
 
 fn eval_unary(op: UnOp, v: Literal) -> Option<Literal> {

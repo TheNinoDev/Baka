@@ -119,6 +119,7 @@ pub fn lower_chunk_as(chunk: &Chunk, language: baka_parser::Language) -> Result<
     let mut l = Lowerer::new(language, chunk.span.end as usize);
     let body = l.lower_top(&chunk.block)?;
     l.finish_main(body, chunk.span);
+    crate::luau_pow::classify(&mut l.module);
     Ok(l.module)
 }
 

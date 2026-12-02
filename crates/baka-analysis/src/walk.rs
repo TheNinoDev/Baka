@@ -43,6 +43,7 @@ pub fn each_expr<'a, F: FnMut(&'a Expr)>(e: &'a Expr, f: &mut F) {
             each_expr(lhs, f);
             each_expr(rhs, f);
         }
+        Expr::FastPow { base, .. } => each_expr(base, f),
         Expr::Unary { operand, .. } => each_expr(operand, f),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => each_expr(inner, f),
         Expr::IfExpr { cond, then_body, else_body } => {
@@ -96,6 +97,7 @@ pub fn each_expr_mut<F: FnMut(&mut Expr)>(e: &mut Expr, f: &mut F) {
             each_expr_mut(lhs, f);
             each_expr_mut(rhs, f);
         }
+        Expr::FastPow { base, .. } => each_expr_mut(base, f),
         Expr::Unary { operand, .. } => each_expr_mut(operand, f),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => each_expr_mut(inner, f),
         Expr::IfExpr { cond, then_body, else_body } => {

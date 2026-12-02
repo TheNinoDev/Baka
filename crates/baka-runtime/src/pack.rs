@@ -420,6 +420,9 @@ pub fn s_unpack(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let items = parse_format(&fmt, i.luau).map_err(lua_err)?;
     let start = match args.get(2) {
         None | Some(Value::Nil) => 1i64,
+        // Luau's `luaL_checkinteger` truncates a fractional position toward
+        // zero; Lua 5.4 requires an exact integer representation.
+        Some(v) if i.luau => crate::value::expect_int_luau(v, "unpack", 3)?,
         Some(v) => expect_int(v, "unpack", 3)?,
     };
     let len = data.len() as i64;

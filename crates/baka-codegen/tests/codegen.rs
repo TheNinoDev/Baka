@@ -285,3 +285,51 @@ fn negation_of_a_negative_number_literal_is_parenthesised() {
     let out = roundtrip("local y = -(-3.5) return y", CodegenConfig::default());
     assert!(out.contains("-(-3.5)"), "{out}");
 }
+
+#[test]
+fn negative_literal_power_base_is_parenthesised() {
+    use baka_codegen::generate_expression;
+    use baka_ir::{Expr, FastPowKind, Literal};
+    let chunk = parse("local y = 1").expect("parse");
+    let m = lower_chunk(&chunk).expect("lower");
+    let cfg = CodegenConfig::default();
+    let negative = || Box::new(Expr::Const(Literal::Num(-4.7)));
+
+    // `^` is the only binary operator that binds tighter than unary minus, so
+    // the other operators keep the bare literal and still mean `(-4.7) op y`.
+    assert_eq!(
+        generate_expression(
+            &m,
+            &Expr::Binary {
+                op: baka_parser::BinOp::Add,
+                lhs: negative(),
+                rhs: Box::new(Expr::Var(0)),
+            },
+            &cfg
+        ),
+        "-4.7 + y"
+    );
+    assert_eq!(
+        generate_expression(
+            &m,
+            &Expr::Binary {
+                op: baka_parser::BinOp::Pow,
+                lhs: negative(),
+                rhs: Box::new(Expr::Const(Literal::Num(3.0))),
+            },
+            &cfg
+        ),
+        "(-4.7) ^ 3.0"
+    );
+    assert_eq!(
+        generate_expression(
+            &m,
+            &Expr::FastPow {
+                base: negative(),
+                kind: FastPowKind::Square,
+            },
+            &cfg
+        ),
+        "(-4.7) ^ 2"
+    );
+}

@@ -177,6 +177,7 @@ fn measure_expr(e: &Expr, m: &mut FuncMetrics) {
             measure_expr(lhs, m);
             measure_expr(rhs, m);
         }
+        Expr::FastPow { base, .. } => measure_expr(base, m),
         Expr::Unary { operand, .. } => measure_expr(operand, m),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => measure_expr(inner, m),
         Expr::IfExpr { cond, then_body, else_body } => {

@@ -332,6 +332,7 @@ impl<'a> Propagator<'a> {
                 self.expr(lhs, env);
                 self.expr(rhs, env);
             }
+            Expr::FastPow { base, .. } => self.expr(base, env),
             Expr::Unary { operand, .. } => self.expr(operand, env),
             Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => self.expr(inner, env),
             Expr::IfExpr { cond, then_body, else_body } => {

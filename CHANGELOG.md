@@ -8,16 +8,31 @@ semantic versioning once the engine leaves 0.x.
 ### Added
 
 - **Luau reference-interpreter differential suite**: the runtime is now checked
-  against a real Luau 0.748 binary, not just Lua 5.4. Seventeen curated programs
+  against a real Luau 0.748 binary, not just Lua 5.4. Nineteen curated programs
   cover the single-number model, `tostring` spelling, `string.format` with its
   truncating integer conversions, `%q` quoting, `string.pack` sizes, `bit32`,
   `buffer`, `utf8`, metatables, generalized iteration, interpolated strings,
-  `typeof`, `loadstring` and `math` (including `lerp`, `clamp`, `map`, `round`,
-  `sign`, `isnan`, `isinf`, `isfinite`, `nan`, `phi` and `sqrt2`). A
-  grammar-directed generator then builds randomized programs from fifteen
-  families and requires byte-identical `print` output. `BAKA_LUAU` or a `luau`
-  binary on `PATH` enables it; without one the suite reports a skip, never a
-  pass. Stress-verified at 2000 generated cases.
+  `typeof`, `loadstring`, `math` (including `lerp`, `clamp`, `map`, `round`,
+  `sign`, `isnan`, `isinf`, `isfinite`, `nan`, `phi` and `sqrt2`) and the
+  compiler's constant-power classification. A grammar-directed generator then
+  builds randomized programs from fifteen families and requires byte-identical
+  `print` output. `BAKA_LUAU` or a `luau` binary on `PATH` enables it; without
+  one the suite reports a skip, never a pass. Stress-verified at 10000
+  generated cases.
+- **Luau constant-power fidelity**: the sandbox reproduces the reference
+  compiler's `LOP_POWK` classification. `x ^ 2`, `x ^ 3` and `x ^ 0.5` are
+  evaluated as `x * x`, `x * x * x` and `sqrt(x)` when the exponent is a
+  compile-time constant, while a power whose two operands are both compile-time
+  constants keeps the constant folder's `pow` result. Constant exponents flow
+  through literal arithmetic and locals that are never assigned, including
+  upvalues; a reassigned local (including a compound assignment) drops back to
+  `pow`. A constant table literal is modelled the way the reference folder
+  models it, so `({a = 3}).a`, `({a = 1 + 2})["a"]`, `{} and 3` and
+  `if {} then 3 else 2` are constant exponents too, while a positional field, a
+  nested table, a duplicate or empty key, a table read through a local and any
+  call stay unknown. The classification is recorded in the MIR as
+  `Expr::FastPow`, so printing, re-lowering and constant folding cannot change
+  a last bit.
 - **Multi-return helper inlining**: a helper whose body returns several
   expressions is inlined where Lua adjusts its call to one value, such as a
   single assignment target, an operand or a parenthesised call. The dropped
@@ -113,6 +128,12 @@ semantic versioning once the engine leaves 0.x.
 - **Luau integral values print without a fake float suffix**: the printer emits
   `1` rather than `1.0` for an integral double in Luau output, while Lua output
   keeps the `.0` that distinguishes a float from an integer.
+- **A negative power base keeps its parentheses**: a `^` whose left operand was
+  a negative numeric literal printed as `-4.7 ^ 2`, which reparses as
+  `-(4.7 ^ 2)` and flips the sign of a square. The printer now emits
+  `(-4.7) ^ 2` for both a plain power and a constant-power node, while `+`,
+  `*` and the other operators keep the bare literal because unary minus already
+  binds tighter than they do.
 
 ### Changed
 

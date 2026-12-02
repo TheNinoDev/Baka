@@ -1,7 +1,7 @@
 use crate::error::*;
 use crate::trace::{Trace, TraceKind, TraceLevel};
 use crate::value::*;
-use baka_ir::{Block, Expr, FuncId, InterpPartIr, Literal, Module, Place, Statement, StmtKind, TableEntry, VarId};
+use baka_ir::{Block, Expr, FastPowKind, FuncId, InterpPartIr, Literal, Module, Place, Statement, StmtKind, TableEntry, VarId};
 use baka_parser::{BinOp, Language, SourceMap, Span, UnOp};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1327,6 +1327,25 @@ impl<'a> Interp<'a> {
             Expr::Unary { op, operand } => {
                 let v = self.eval(operand)?;
                 self.unary(*op, &v)
+            }
+            Expr::FastPow { base, kind } => {
+                let value = self.eval(base)?;
+                // `LOP_POWK` takes the multiplication shortcut only when the
+                // base is already a number. A string base is coerced and a
+                // table dispatches `__pow`, both through the ordinary `pow`
+                // path with the numeric exponent.
+                if matches!(value, Value::Int(_) | Value::Num(_)) {
+                    let x = value.as_f64().unwrap_or(f64::NAN);
+                    let result = match kind {
+                        FastPowKind::Square => x * x,
+                        FastPowKind::Cube => x * x * x,
+                        FastPowKind::Sqrt => x.sqrt(),
+                    };
+                    Ok(Value::Num(result))
+                } else {
+                    let exponent = Value::Num(kind.exponent_value());
+                    self.arith(BinOp::Pow, &value, &exponent)
+                }
             }
             Expr::Truncate(inner) => self.eval(inner),
             Expr::Vararg => Ok(self.frame.varargs.first().cloned().unwrap_or(Value::Nil)),

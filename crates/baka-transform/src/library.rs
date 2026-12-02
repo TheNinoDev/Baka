@@ -425,6 +425,9 @@ pub fn read_is_pure(e: &Expr, libs: &LibraryKnowledge) -> bool {
                     && *op == baka_parser::BinOp::Concat
             }
         }
+        // The constant-power shortcut only avoids `pow` for a numeric base.
+        // Any other value dispatches `__pow`, which can run user code.
+        Expr::FastPow { base, .. } => base.is_number_expr(),
         Expr::Unary { op: baka_parser::UnOp::Not, operand } => read_is_pure(operand, libs),
         Expr::Unary { op: baka_parser::UnOp::Len, operand } => {
             matches!(operand.as_ref(), Expr::Const(Literal::Str(_)) | Expr::Table(_))

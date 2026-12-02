@@ -260,6 +260,7 @@ fn scan_expr(e: &Expr, tables: &BTreeMap<VarId, LiteralTable>, escaped: &mut BTr
             }
             scan_expr(key, tables, escaped);
         }
+        Expr::FastPow { base, .. } => scan_expr(base, tables, escaped),
         Expr::Call { func, args } => {
             scan_expr(func, tables, escaped);
             for a in args {

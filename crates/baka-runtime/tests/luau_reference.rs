@@ -313,6 +313,45 @@ const CASES: &[(&str, &str)] = &[
          print(string.unpack(\"<I2\", string.pack(\"<I2\", 65535)))",
     ),
     (
+        "fractional argument truncation",
+        "print(string.byte(\"abc\", 1.9), string.sub(\"abcdef\", 2.7, 4.2), string.rep(\"x\", 2.9))\n\
+         print(string.find(\"abcabc\", \"a\", 1.8))\n\
+         print(string.unpack(\"<i4\", \"\\1\\0\\0\\0\\2\\0\\0\\0\", 1.5))\n\
+         print(string.unpack(\"<i4\", \"\\1\\0\\0\\0\\2\\0\\0\\0\", -6.5))\n\
+         print(string.unpack(\"<i4\", string.pack(\"<i4\", 1.9)))\n\
+         print(string.char(65.9), string.format(\"%d\", 3.99), string.format(\"%x\", -1.5))\n\
+         print(table.concat({1, 2, 3}, \",\", 1.5), table.concat({1, 2, 3}, \",\", 1.5, 2.5))\n\
+         local moved = table.move({1, 2, 3}, 1.5, 2.9, 1, {})\n\
+         print(moved[1], moved[2])\n\
+         local b = buffer.create(4)\n\
+         buffer.writeu8(b, 1.5, 7)\n\
+         print(buffer.readu8(b, 1), buffer.len(b))",
+    ),
+    (
+        "constant power classification",
+        "local function square(x) return x ^ 2 end\n\
+         local function cube(x) return x ^ 3 end\n\
+         local function root(x) return x ^ 0.5 end\n\
+         print(square(1.1), cube(-4.7), root(2))\n\
+         local constant = -4.7\n\
+         print(constant ^ 3)\n\
+         local exponent = 3\n\
+         local function viaLocal(x) return x ^ exponent end\n\
+         print(viaLocal(-4.7))\n\
+         local mutable = -4.7\n\
+         mutable ^= 3\n\
+         print(mutable)\n\
+         local late\n\
+         late = 3\n\
+         local function viaLate(x) return x ^ late end\n\
+         print(viaLate(-4.7))\n\
+         local function sum(x) return x ^ (1 + 2) end\n\
+         local function length(x) return x ^ #\"abc\" end\n\
+         local function selected(x) return x ^ (true and 3 or 4) end\n\
+         local function dynamic(x) return x ^ math.floor(3.7) end\n\
+         print(sum(-4.7), length(-4.7), selected(-4.7), dynamic(-4.7))",
+    ),
+    (
         "sorting",
         "local words = {\"b\", \"a\", \"c\"}\n\
          table.sort(words, function(a, b) return a > b end)\n\

@@ -672,6 +672,10 @@ fn substitute(e: &Expr, map: &BTreeMap<VarId, Expr>) -> Expr {
             method: method.clone(),
             args: args.iter().map(|a| substitute(a, map)).collect(),
         },
+        Expr::FastPow { base, kind } => Expr::FastPow {
+            base: Box::new(substitute(base, map)),
+            kind: *kind,
+        },
         Expr::Table(entries) => Expr::Table(
             entries
                 .iter()
