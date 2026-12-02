@@ -1,6 +1,7 @@
 //! Roblox data types: Vector3, Vector2, CFrame, Color3, UDim, UDim2,
 //! Random, NumberRange, BrickColor, NumberSequence, ColorSequence, Rect,
-//! Font, PhysicalProperties and TweenInfo.
+//! Font, PhysicalProperties, TweenInfo, DateTime, Faces, Axes, Region3 and
+//! the integer vectors.
 //!
 //! The implementation follows Roblox's documented arithmetic closely enough
 //! for behavioral analysis: results are deterministic and use the same
@@ -45,6 +46,55 @@ pub(crate) fn mk_udim(i: &Interp, scale: f64, offset: f64) -> Value {
 
 pub(crate) fn mk_udim2(i: &Interp, xs: f64, xo: f64, ys: f64, yo: f64) -> Value {
     udv(i, UserDataKind::UDim2([xs, xo], [ys, yo]), "UDim2")
+}
+
+pub(crate) fn mk_vector3int16(i: &Interp, x: i64, y: i64, z: i64) -> Value {
+    udv(i, UserDataKind::Vector3int16 { x, y, z }, "Vector3int16")
+}
+
+pub(crate) fn mk_vector2int16(i: &Interp, x: i64, y: i64) -> Value {
+    udv(i, UserDataKind::Vector2int16 { x, y }, "Vector2int16")
+}
+
+pub(crate) fn mk_region3(i: &Interp, min: (f64, f64, f64), max: (f64, f64, f64)) -> Value {
+    udv(i, UserDataKind::Region3 { min, max }, "Region3")
+}
+
+pub(crate) fn mk_region3int16(
+    i: &Interp,
+    min: (i64, i64, i64),
+    max: (i64, i64, i64),
+) -> Value {
+    udv(i, UserDataKind::Region3int16 { min, max }, "Region3int16")
+}
+
+pub(crate) fn mk_faces(i: &Interp, bits: u8) -> Value {
+    udv(i, UserDataKind::Faces(bits), "Faces")
+}
+
+pub(crate) fn mk_axes(i: &Interp, bits: u8) -> Value {
+    udv(i, UserDataKind::Axes(bits), "Axes")
+}
+
+pub(crate) fn mk_datetime(i: &Interp, unix: i64, millis: u32) -> Value {
+    udv(i, UserDataKind::DateTime { unix, millis }, "DateTime")
+}
+
+pub(crate) fn mk_ray(
+    i: &Interp,
+    origin: (f64, f64, f64),
+    direction: (f64, f64, f64),
+    unit: (f64, f64, f64),
+) -> Value {
+    udv(
+        i,
+        UserDataKind::Ray {
+            origin,
+            direction,
+            unit,
+        },
+        "Ray",
+    )
 }
 
 pub(crate) fn mk_number_range_value(i: &Interp, a: f64, b: f64) -> Value {
@@ -191,6 +241,26 @@ pub fn as_color3(v: &Value) -> Option<(f64, f64, f64)> {
     }
 }
 
+pub fn as_vector3int16(v: &Value) -> Option<(i64, i64, i64)> {
+    match v {
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::Vector3int16 { x, y, z } => Some((*x, *y, *z)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn as_vector2int16(v: &Value) -> Option<(i64, i64)> {
+    match v {
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::Vector2int16 { x, y } => Some((*x, *y)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn num(args: &[Value], i: usize, fname: &str) -> LuaResult<f64> {
     expect_number(&args.get(i).cloned().unwrap_or(Value::Nil), fname, i + 1)
 }
@@ -242,6 +312,12 @@ pub fn install(i: &mut Interp) {
     v2.borrow_mut().set_str("xAxis", mk_vec2(i, 1.0, 0.0));
     v2.borrow_mut().set_str("yAxis", mk_vec2(i, 0.0, 1.0));
     i.set_global("Vector2", Value::Table(v2));
+
+    let v3i = table_ctor(i, "Vector3int16", &[("new", rb_vector3int16_new)]);
+    i.set_global("Vector3int16", Value::Table(v3i));
+
+    let v2i = table_ctor(i, "Vector2int16", &[("new", rb_vector2int16_new)]);
+    i.set_global("Vector2int16", Value::Table(v2i));
 
     let cf = table_ctor(i, "CFrame", &[
         ("new", rb_cframe_new),
@@ -303,6 +379,32 @@ pub fn install(i: &mut Interp) {
     let rect = table_ctor(i, "Rect", &[("new", rb_rect_new)]);
     i.set_global("Rect", Value::Table(rect));
 
+    let region = table_ctor(i, "Region3", &[("new", rb_region3_new)]);
+    i.set_global("Region3", Value::Table(region));
+
+    let region16 = table_ctor(i, "Region3int16", &[("new", rb_region3int16_new)]);
+    i.set_global("Region3int16", Value::Table(region16));
+
+    let faces = table_ctor(i, "Faces", &[("new", rb_faces_new)]);
+    i.set_global("Faces", Value::Table(faces));
+
+    let axes = table_ctor(i, "Axes", &[("new", rb_axes_new)]);
+    i.set_global("Axes", Value::Table(axes));
+
+    let datetime = table_ctor(
+        i,
+        "DateTime",
+        &[
+            ("now", rb_datetime_now),
+            ("fromUnixTimestamp", rb_datetime_from_unix),
+            ("fromUnixTimestampMillis", rb_datetime_from_unix_millis),
+            ("fromUniversalTime", rb_datetime_from_universal),
+            ("fromLocalTime", rb_datetime_from_universal),
+            ("fromIsoDate", rb_datetime_from_iso),
+        ],
+    );
+    i.set_global("DateTime", Value::Table(datetime));
+
     let font = table_ctor(
         i,
         "Font",
@@ -360,6 +462,40 @@ fn install_metatables(i: &mut Interp) {
     i.register_in(&v2, "__eq", v2_eq);
     i.register_in(&v2, "__tostring", v2_tostring);
     i.world.mts.insert("Vector2".into(), v2);
+
+    let v3i = i.table_ref(vec![]);
+    i.register_in(&v3i, "__add", v3i_add);
+    i.register_in(&v3i, "__sub", v3i_sub);
+    i.register_in(&v3i, "__mul", v3i_mul);
+    i.register_in(&v3i, "__div", v3i_div);
+    i.register_in(&v3i, "__unm", v3i_unm);
+    i.register_in(&v3i, "__eq", v3i_eq);
+    i.register_in(&v3i, "__tostring", v3i_tostring);
+    i.world.mts.insert("Vector3int16".into(), v3i);
+
+    let v2i = i.table_ref(vec![]);
+    i.register_in(&v2i, "__add", v2i_add);
+    i.register_in(&v2i, "__sub", v2i_sub);
+    i.register_in(&v2i, "__mul", v2i_mul);
+    i.register_in(&v2i, "__div", v2i_div);
+    i.register_in(&v2i, "__unm", v2i_unm);
+    i.register_in(&v2i, "__eq", v2i_eq);
+    i.register_in(&v2i, "__tostring", v2i_tostring);
+    i.world.mts.insert("Vector2int16".into(), v2i);
+
+    for name in [
+        "Region3",
+        "Region3int16",
+        "Faces",
+        "Axes",
+        "DateTime",
+        "Ray",
+    ] {
+        let mt = i.table_ref(vec![]);
+        i.register_in(&mt, "__eq", ud_eq);
+        i.register_in(&mt, "__tostring", ud_tostring);
+        i.world.mts.insert(name.into(), mt);
+    }
 
     let cf = i.table_ref(vec![]);
     i.register_in(&cf, "__mul", cf_mul);
@@ -455,6 +591,256 @@ fn rb_vector2_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let x = opt_num(&args, 0, "Vector2.new", 0.0)?;
     let y = opt_num(&args, 1, "Vector2.new", 0.0)?;
     one(mk_vec2(i, x, y))
+}
+
+fn wrap_int16(value: i64) -> i64 {
+    value as i16 as i64
+}
+
+fn to_int16(value: f64) -> i64 {
+    wrap_int16(value.trunc() as i64)
+}
+
+fn rb_vector3int16_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = opt_num(&args, 0, "Vector3int16.new", 0.0)?;
+    let y = opt_num(&args, 1, "Vector3int16.new", 0.0)?;
+    let z = opt_num(&args, 2, "Vector3int16.new", 0.0)?;
+    one(mk_vector3int16(i, to_int16(x), to_int16(y), to_int16(z)))
+}
+
+fn rb_vector2int16_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let x = opt_num(&args, 0, "Vector2int16.new", 0.0)?;
+    let y = opt_num(&args, 1, "Vector2int16.new", 0.0)?;
+    one(mk_vector2int16(i, to_int16(x), to_int16(y)))
+}
+
+fn rb_region3_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let min = vec_arg(&args, 0, "Region3.new")?;
+    let max = vec_arg(&args, 1, "Region3.new")?;
+    if min.0 > max.0 || min.1 > max.1 || min.2 > max.2 {
+        return Err(lua_err(
+            "Region3.new: the minimum extent must not exceed the maximum extent",
+        ));
+    }
+    one(mk_region3(i, min, max))
+}
+
+fn rb_region3int16_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let min = args
+        .first()
+        .and_then(as_vector3int16)
+        .ok_or_else(|| lua_err("Region3int16.new: Vector3int16 expected for minimum"))?;
+    let max = args
+        .get(1)
+        .and_then(as_vector3int16)
+        .ok_or_else(|| lua_err("Region3int16.new: Vector3int16 expected for maximum"))?;
+    one(mk_region3int16(i, min, max))
+}
+
+fn normal_id_from_value(v: &Value) -> Option<u8> {
+    match v {
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::EnumItem { enum_name, value, .. } if enum_name == "NormalId" => {
+                u8::try_from(*value).ok().filter(|n| *n <= 5)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn axis_from_value(v: &Value) -> Option<u8> {
+    match v {
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::EnumItem { enum_name, value, .. } if enum_name == "Axis" => {
+                u8::try_from(*value).ok().filter(|n| *n <= 2)
+            }
+            UserDataKind::EnumItem { enum_name, value, .. } if enum_name == "NormalId" => {
+                // A NormalId names the same direction as its axis:
+                // Right/Left -> X, Top/Bottom -> Y, Back/Front -> Z.
+                let n = u8::try_from(*value).ok().filter(|n| *n <= 5)?;
+                Some(n % 3)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn rb_faces_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut bits = 0u8;
+    for v in &args {
+        match normal_id_from_value(v) {
+            Some(n) => bits |= 1 << n,
+            None => {
+                return Err(lua_err(
+                    "Faces.new: NormalId expected for every argument",
+                ))
+            }
+        }
+    }
+    one(mk_faces(i, bits))
+}
+
+fn rb_axes_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let mut bits = 0u8;
+    for v in &args {
+        match axis_from_value(v) {
+            Some(n) => bits |= 1 << n,
+            None => return Err(lua_err("Axes.new: Axis or NormalId expected for every argument")),
+        }
+    }
+    one(mk_axes(i, bits))
+}
+
+fn check_datetime_year(unix: i64) -> LuaResult<()> {
+    let year = crate::stdlib::civil_from_unix(unix).0;
+    if !(1400..=9999).contains(&year) {
+        return Err(lua_err(
+            "DateTime: timestamp is outside the supported year range 1400-9999",
+        ));
+    }
+    Ok(())
+}
+
+fn rb_datetime_now(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let unix = crate::stdlib::EPOCH_BASE + i.world.clock as i64;
+    one(mk_datetime(i, unix, 0))
+}
+
+fn rb_datetime_from_unix(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let unix = num(&args, 0, "DateTime.fromUnixTimestamp")?.trunc() as i64;
+    check_datetime_year(unix)?;
+    one(mk_datetime(i, unix, 0))
+}
+
+fn rb_datetime_from_unix_millis(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let millis = num(&args, 0, "DateTime.fromUnixTimestampMillis")?.trunc() as i64;
+    let unix = millis.div_euclid(1000);
+    let rem = millis.rem_euclid(1000) as u32;
+    check_datetime_year(unix)?;
+    one(mk_datetime(i, unix, rem))
+}
+
+fn rb_datetime_from_universal(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let year = num(&args, 0, "DateTime.fromUniversalTime")?.trunc() as i64;
+    let month = num(&args, 1, "DateTime.fromUniversalTime")?.trunc() as u32;
+    let day = num(&args, 2, "DateTime.fromUniversalTime")?.trunc() as u32;
+    let hour = opt_num(&args, 3, "DateTime.fromUniversalTime", 0.0)?.trunc() as i64;
+    let minute = opt_num(&args, 4, "DateTime.fromUniversalTime", 0.0)?.trunc() as i64;
+    let second = opt_num(&args, 5, "DateTime.fromUniversalTime", 0.0)?.trunc() as i64;
+    let millis = opt_num(&args, 6, "DateTime.fromUniversalTime", 0.0)?.trunc() as i64;
+    if !(1400..=9999).contains(&year) {
+        return Err(lua_err(
+            "DateTime.fromUniversalTime: year must be between 1400 and 9999",
+        ));
+    }
+    if !(1..=12).contains(&month) {
+        return Err(lua_err("DateTime.fromUniversalTime: month must be between 1 and 12"));
+    }
+    if !(1..=31).contains(&day) {
+        return Err(lua_err("DateTime.fromUniversalTime: day must be between 1 and 31"));
+    }
+    if !(0..=23).contains(&hour) {
+        return Err(lua_err("DateTime.fromUniversalTime: hour must be between 0 and 23"));
+    }
+    if !(0..=59).contains(&minute) {
+        return Err(lua_err("DateTime.fromUniversalTime: minute must be between 0 and 59"));
+    }
+    if !(0..=59).contains(&second) {
+        return Err(lua_err("DateTime.fromUniversalTime: second must be between 0 and 59"));
+    }
+    if !(0..=999).contains(&millis) {
+        return Err(lua_err(
+            "DateTime.fromUniversalTime: millisecond must be between 0 and 999",
+        ));
+    }
+    let unix = crate::stdlib::days_from_civil(year, month, day) * 86_400
+        + hour * 3600
+        + minute * 60
+        + second;
+    one(mk_datetime(i, unix, millis as u32))
+}
+
+fn rb_datetime_from_iso(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let text = match args.first() {
+        Some(Value::Str(s)) => String::from_utf8_lossy(s).into_owned(),
+        _ => return Err(lua_err("DateTime.fromIsoDate: string expected")),
+    };
+    let (unix, millis) = parse_iso_date(&text)
+        .ok_or_else(|| lua_err(format!("DateTime.fromIsoDate: '{text}' is not an ISO 8601 date")))?;
+    check_datetime_year(unix)?;
+    one(mk_datetime(i, unix, millis))
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SS[.fff][Z]`. The sandbox has no timezone
+/// database, so an explicit offset is accepted only when it is UTC.
+pub(crate) fn parse_iso_date(text: &str) -> Option<(i64, u32)> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let digits = |from: usize, len: usize| -> Option<i64> {
+        let chunk = bytes.get(from..from + len)?;
+        if !chunk.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(chunk).ok()?.parse().ok()
+    };
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year = digits(0, 4)?;
+    let month = digits(5, 2)? as u32;
+    let day = digits(8, 2)? as u32;
+    let sep = *bytes.get(10)?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let hour = digits(11, 2)?;
+    if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let minute = digits(14, 2)?;
+    let second = digits(17, 2)?;
+    let mut pos = 19;
+    let mut millis = 0u32;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let fraction = &text[start..pos];
+        if fraction.is_empty() || fraction.len() > 9 {
+            return None;
+        }
+        let taken = fraction.len().min(3);
+        for ch in fraction.bytes().take(taken) {
+            millis = millis * 10 + u32::from(ch - b'0');
+        }
+        for _ in taken..3 {
+            millis *= 10;
+        }
+    }
+    match bytes.get(pos) {
+        None => {}
+        Some(b'Z') | Some(b'z') if pos + 1 == bytes.len() => {}
+        _ => return None,
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let unix = crate::stdlib::days_from_civil(year, month, day) * 86_400
+        + hour * 3600
+        + minute * 60
+        + second;
+    let check = crate::stdlib::civil_from_unix(unix);
+    if check.0 != year || check.1 != month || check.2 != day {
+        return None;
+    }
+    Some((unix, millis))
 }
 
 fn rb_cframe_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -1152,6 +1538,91 @@ pub fn index_userdata(i: &mut Interp, u: &UserData, key: &str) -> Option<Value> 
             "Dot" | "Lerp" | "Abs" | "Ceil" | "Floor" | "Sign" | "Round" | "Min" | "Max" => Some(bind(key)),
             _ => None,
         },
+        UserDataKind::Vector3int16 { x, y, z } => match key {
+            "X" => Some(Value::Int(*x)),
+            "Y" => Some(Value::Int(*y)),
+            "Z" => Some(Value::Int(*z)),
+            _ => None,
+        },
+        UserDataKind::Vector2int16 { x, y } => match key {
+            "X" => Some(Value::Int(*x)),
+            "Y" => Some(Value::Int(*y)),
+            _ => None,
+        },
+        UserDataKind::Region3 { min, max } => match key {
+            "CFrame" => Some(mk_cframe(
+                i,
+                [
+                    (min.0 + max.0) / 2.0,
+                    (min.1 + max.1) / 2.0,
+                    (min.2 + max.2) / 2.0,
+                ],
+                identity_rot(),
+            )),
+            "Size" => Some(mk_vec3(
+                i,
+                max.0 - min.0,
+                max.1 - min.1,
+                max.2 - min.2,
+            )),
+            _ => None,
+        },
+        UserDataKind::Region3int16 { min, max } => match key {
+            "Min" => Some(mk_vector3int16(i, min.0, min.1, min.2)),
+            "Max" => Some(mk_vector3int16(i, max.0, max.1, max.2)),
+            _ => None,
+        },
+        UserDataKind::DateTime { unix, millis } => match key {
+            "UnixTimestamp" => Some(Value::Int(*unix)),
+            "UnixTimestampMillis" => Some(Value::Int(unix * 1000 + *millis as i64)),
+            "Millisecond" => Some(Value::Int(*millis as i64)),
+            "Second" | "Minute" | "Hour" | "Day" | "Month" | "Year" => {
+                let c = crate::stdlib::civil_from_unix(*unix);
+                let field = match key {
+                    "Second" => c.5 as i64,
+                    "Minute" => c.4 as i64,
+                    "Hour" => c.3 as i64,
+                    "Day" => c.2 as i64,
+                    "Month" => c.1 as i64,
+                    _ => c.0,
+                };
+                Some(Value::Int(field))
+            }
+            "FormatUniversalTime" | "FormatLocalTime" | "ToIsoDate" | "ToUniversalTime"
+            | "ToLocalTime" => Some(bind(key)),
+            _ => None,
+        },
+        UserDataKind::Faces(bits) => match key {
+            "Top" | "Bottom" | "Left" | "Right" | "Front" | "Back" => {
+                let index = match key {
+                    "Right" => 0,
+                    "Top" => 1,
+                    "Back" => 2,
+                    "Left" => 3,
+                    "Bottom" => 4,
+                    _ => 5,
+                };
+                Some(Value::Bool(bits & (1 << index) != 0))
+            }
+            _ => None,
+        },
+        UserDataKind::Axes(bits) => match key {
+            "X" | "Left" | "Right" => Some(Value::Bool(bits & 1 != 0)),
+            "Y" | "Top" | "Bottom" => Some(Value::Bool(bits & 2 != 0)),
+            "Z" | "Front" | "Back" => Some(Value::Bool(bits & 4 != 0)),
+            _ => None,
+        },
+        UserDataKind::Ray {
+            origin,
+            direction,
+            unit,
+        } => match key {
+            "Origin" => Some(mk_vec3(i, origin.0, origin.1, origin.2)),
+            "Direction" => Some(mk_vec3(i, direction.0, direction.1, direction.2)),
+            "Unit" => Some(mk_vec3(i, unit.0, unit.1, unit.2)),
+            "ClosestPoint" | "Distance" => Some(bind(key)),
+            _ => None,
+        },
         UserDataKind::CFrame { pos, rot } => match key {
             "X" => Some(Value::Num(pos[0])),
             "Y" => Some(Value::Num(pos[1])),
@@ -1332,6 +1803,14 @@ pub fn method(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaRe
             UserDataKind::CFrame { pos, rot } => cframe_method(i, name.as_str(), *pos, *rot, rest),
             UserDataKind::Color3(r, g, b) => color3_method(i, name.as_str(), (*r, *g, *b), rest),
             UserDataKind::Random(state_cell) => random_method(i, name.as_str(), state_cell, rest),
+            UserDataKind::DateTime { unix, millis } => {
+                datetime_method(i, name.as_str(), *unix, *millis, rest)
+            }
+            UserDataKind::Ray {
+                origin,
+                direction,
+                unit,
+            } => ray_method(i, name.as_str(), *origin, *direction, *unit, rest),
             UserDataKind::Rect { min, max } => match name.as_str() {
                 "Contains" => {
                     let point = rest
@@ -1350,6 +1829,85 @@ pub fn method(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaRe
             _ => Err(lua_err(format!("{name}: unsupported receiver"))),
         },
         _ => Err(lua_err(format!("{name}: method requires a Roblox data type"))),
+    }
+}
+
+fn ray_method(
+    i: &mut Interp,
+    name: &str,
+    origin: (f64, f64, f64),
+    _direction: (f64, f64, f64),
+    unit: (f64, f64, f64),
+    args: &[Value],
+) -> LuaResult<Vec<Value>> {
+    let p = args
+        .first()
+        .and_then(as_vec3)
+        .ok_or_else(|| lua_err(format!("Ray:{name}: Vector3 expected")))?;
+    let to_point = (p.0 - origin.0, p.1 - origin.1, p.2 - origin.2);
+    let projected = to_point.0 * unit.0 + to_point.1 * unit.1 + to_point.2 * unit.2;
+    // A ray starts at its origin, so points behind it clamp to the origin.
+    let t = projected.max(0.0);
+    let closest = (
+        origin.0 + unit.0 * t,
+        origin.1 + unit.1 * t,
+        origin.2 + unit.2 * t,
+    );
+    match name {
+        "ClosestPoint" => one(mk_vec3(i, closest.0, closest.1, closest.2)),
+        "Distance" => {
+            let dx = p.0 - closest.0;
+            let dy = p.1 - closest.1;
+            let dz = p.2 - closest.2;
+            one(Value::Num((dx * dx + dy * dy + dz * dz).sqrt()))
+        }
+        _ => Err(lua_err(format!("Ray:{name} is not implemented"))),
+    }
+}
+
+fn datetime_method(
+    i: &mut Interp,
+    name: &str,
+    unix: i64,
+    millis: u32,
+    args: &[Value],
+) -> LuaResult<Vec<Value>> {
+    use crate::stdlib::{civil_from_unix, format_time};
+    match name {
+        "ToIsoDate" => {
+            let (year, month, day, hour, minute, second, _, _) = civil_from_unix(unix);
+            let text = if millis == 0 {
+                format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+            } else {
+                format!(
+                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
+                )
+            };
+            one(Value::string(text))
+        }
+        "FormatUniversalTime" | "FormatLocalTime" => {
+            let format = match args.first() {
+                Some(Value::Str(s)) => String::from_utf8_lossy(s).into_owned(),
+                _ => return Err(lua_err(format!("DateTime:{name}: format string expected"))),
+            };
+            one(Value::string(format_time(&format, unix)))
+        }
+        "ToUniversalTime" | "ToLocalTime" => {
+            let (year, month, day, hour, minute, second, _, _) = civil_from_unix(unix);
+            let t = i.table_ref(vec![]);
+            {
+                let mut t = t.borrow_mut();
+                t.set_str("Year", Value::Int(year));
+                t.set_str("Month", Value::Int(month as i64));
+                t.set_str("Day", Value::Int(day as i64));
+                t.set_str("Hour", Value::Int(hour as i64));
+                t.set_str("Minute", Value::Int(minute as i64));
+                t.set_str("Second", Value::Int(second as i64));
+                t.set_str("Millisecond", Value::Int(millis as i64));
+            }
+            one(Value::Table(t))
+        }
+        _ => Err(lua_err(format!("DateTime:{name} is not implemented"))),
     }
 }
 
@@ -1704,6 +2262,204 @@ fn v2_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(vec![Value::string(format_number(v.0) + ", " + &format_number(v.1))])
 }
 
+fn v3i_add(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    let a = as_vector3int16(&a).ok_or_else(|| lua_err("Vector3int16 expected"))?;
+    let b = as_vector3int16(&b).ok_or_else(|| lua_err("Vector3int16 expected"))?;
+    Ok(vec![mk_vector3int16(
+        i,
+        wrap_int16(a.0 + b.0),
+        wrap_int16(a.1 + b.1),
+        wrap_int16(a.2 + b.2),
+    )])
+}
+
+fn v3i_sub(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    let a = as_vector3int16(&a).ok_or_else(|| lua_err("Vector3int16 expected"))?;
+    let b = as_vector3int16(&b).ok_or_else(|| lua_err("Vector3int16 expected"))?;
+    Ok(vec![mk_vector3int16(
+        i,
+        wrap_int16(a.0 - b.0),
+        wrap_int16(a.1 - b.1),
+        wrap_int16(a.2 - b.2),
+    )])
+}
+
+fn v3i_mul(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    if let Some(v) = as_vector3int16(&a) {
+        if let Some(w) = as_vector3int16(&b) {
+            return Ok(vec![mk_vector3int16(
+                i,
+                wrap_int16(v.0 * w.0),
+                wrap_int16(v.1 * w.1),
+                wrap_int16(v.2 * w.2),
+            )]);
+        }
+        if let Some(n) = b.as_f64() {
+            return Ok(vec![mk_vector3int16(
+                i,
+                to_int16(v.0 as f64 * n),
+                to_int16(v.1 as f64 * n),
+                to_int16(v.2 as f64 * n),
+            )]);
+        }
+    }
+    if let (Some(n), Some(v)) = (a.as_f64(), as_vector3int16(&b)) {
+        return Ok(vec![mk_vector3int16(
+            i,
+            to_int16(v.0 as f64 * n),
+            to_int16(v.1 as f64 * n),
+            to_int16(v.2 as f64 * n),
+        )]);
+    }
+    Err(lua_err("attempt to multiply Vector3int16 with incompatible value"))
+}
+
+fn v3i_div(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    let v = as_vector3int16(&a).ok_or_else(|| lua_err("Vector3int16 expected"))?;
+    if let Some(n) = b.as_f64() {
+        return Ok(vec![mk_vector3int16(
+            i,
+            to_int16(v.0 as f64 / n),
+            to_int16(v.1 as f64 / n),
+            to_int16(v.2 as f64 / n),
+        )]);
+    }
+    if let Some(w) = as_vector3int16(&b) {
+        return Ok(vec![mk_vector3int16(
+            i,
+            to_int16(v.0 as f64 / w.0 as f64),
+            to_int16(v.1 as f64 / w.1 as f64),
+            to_int16(v.2 as f64 / w.2 as f64),
+        )]);
+    }
+    Err(lua_err("attempt to divide Vector3int16 with incompatible value"))
+}
+
+fn v3i_unm(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = args
+        .first()
+        .and_then(as_vector3int16)
+        .ok_or_else(|| lua_err("Vector3int16 expected"))?;
+    Ok(vec![mk_vector3int16(
+        i,
+        wrap_int16(-v.0),
+        wrap_int16(-v.1),
+        wrap_int16(-v.2),
+    )])
+}
+
+fn v3i_eq(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    Ok(vec![Value::Bool(
+        as_vector3int16(&a) == as_vector3int16(&b),
+    )])
+}
+
+fn v3i_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = args
+        .first()
+        .and_then(as_vector3int16)
+        .ok_or_else(|| lua_err("Vector3int16 expected"))?;
+    Ok(vec![Value::string(format!("{}, {}, {}", v.0, v.1, v.2))])
+}
+
+fn v2i_add(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    let a = as_vector2int16(&a).ok_or_else(|| lua_err("Vector2int16 expected"))?;
+    let b = as_vector2int16(&b).ok_or_else(|| lua_err("Vector2int16 expected"))?;
+    Ok(vec![mk_vector2int16(
+        i,
+        wrap_int16(a.0 + b.0),
+        wrap_int16(a.1 + b.1),
+    )])
+}
+
+fn v2i_sub(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    let a = as_vector2int16(&a).ok_or_else(|| lua_err("Vector2int16 expected"))?;
+    let b = as_vector2int16(&b).ok_or_else(|| lua_err("Vector2int16 expected"))?;
+    Ok(vec![mk_vector2int16(
+        i,
+        wrap_int16(a.0 - b.0),
+        wrap_int16(a.1 - b.1),
+    )])
+}
+
+fn v2i_mul(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    if let Some(v) = as_vector2int16(&a) {
+        if let Some(w) = as_vector2int16(&b) {
+            return Ok(vec![mk_vector2int16(
+                i,
+                wrap_int16(v.0 * w.0),
+                wrap_int16(v.1 * w.1),
+            )]);
+        }
+        if let Some(n) = b.as_f64() {
+            return Ok(vec![mk_vector2int16(
+                i,
+                to_int16(v.0 as f64 * n),
+                to_int16(v.1 as f64 * n),
+            )]);
+        }
+    }
+    if let (Some(n), Some(v)) = (a.as_f64(), as_vector2int16(&b)) {
+        return Ok(vec![mk_vector2int16(
+            i,
+            to_int16(v.0 as f64 * n),
+            to_int16(v.1 as f64 * n),
+        )]);
+    }
+    Err(lua_err("attempt to multiply Vector2int16 with incompatible value"))
+}
+
+fn v2i_div(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    let v = as_vector2int16(&a).ok_or_else(|| lua_err("Vector2int16 expected"))?;
+    if let Some(n) = b.as_f64() {
+        return Ok(vec![mk_vector2int16(
+            i,
+            to_int16(v.0 as f64 / n),
+            to_int16(v.1 as f64 / n),
+        )]);
+    }
+    if let Some(w) = as_vector2int16(&b) {
+        return Ok(vec![mk_vector2int16(
+            i,
+            to_int16(v.0 as f64 / w.0 as f64),
+            to_int16(v.1 as f64 / w.1 as f64),
+        )]);
+    }
+    Err(lua_err("attempt to divide Vector2int16 with incompatible value"))
+}
+
+fn v2i_unm(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = args
+        .first()
+        .and_then(as_vector2int16)
+        .ok_or_else(|| lua_err("Vector2int16 expected"))?;
+    Ok(vec![mk_vector2int16(i, wrap_int16(-v.0), wrap_int16(-v.1))])
+}
+
+fn v2i_eq(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    Ok(vec![Value::Bool(
+        as_vector2int16(&a) == as_vector2int16(&b),
+    )])
+}
+
+fn v2i_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = args
+        .first()
+        .and_then(as_vector2int16)
+        .ok_or_else(|| lua_err("Vector2int16 expected"))?;
+    Ok(vec![Value::string(format!("{}, {}", v.0, v.1))])
+}
+
 fn cf_mul(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let (a, b) = binary_operands(&args);
     if let Some((p1, r1)) = as_cframe(&a) {
@@ -1825,6 +2581,32 @@ fn ud_eq(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             ) => at == bt && ac == bc,
             (UserDataKind::ColorSequence(a), UserDataKind::ColorSequence(b)) => a == b,
             (
+                UserDataKind::Region3 { min: amin, max: amax },
+                UserDataKind::Region3 { min: bmin, max: bmax },
+            ) => amin == bmin && amax == bmax,
+            (
+                UserDataKind::Region3int16 { min: amin, max: amax },
+                UserDataKind::Region3int16 { min: bmin, max: bmax },
+            ) => amin == bmin && amax == bmax,
+            (UserDataKind::Faces(a), UserDataKind::Faces(b)) => a == b,
+            (UserDataKind::Axes(a), UserDataKind::Axes(b)) => a == b,
+            (
+                UserDataKind::DateTime { unix: au, millis: am },
+                UserDataKind::DateTime { unix: bu, millis: bm },
+            ) => au == bu && am == bm,
+            (
+                UserDataKind::Ray {
+                    origin: ao,
+                    direction: ad,
+                    unit: au,
+                },
+                UserDataKind::Ray {
+                    origin: bo,
+                    direction: bd,
+                    unit: bu,
+                },
+            ) => ao == bo && ad == bd && au == bu,
+            (
                 UserDataKind::Rect { min: amin, max: amax },
                 UserDataKind::Rect { min: bmin, max: bmax },
             ) => amin == bmin && amax == bmax,
@@ -1926,6 +2708,67 @@ fn ud_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             format_number(min.1),
             format_number(max.0),
             format_number(max.1)
+        ),
+        UserDataKind::Region3 { min, max } => format!(
+            "{}, {}, {}; {}, {}, {}",
+            format_number(min.0),
+            format_number(min.1),
+            format_number(min.2),
+            format_number(max.0),
+            format_number(max.1),
+            format_number(max.2)
+        ),
+        UserDataKind::Region3int16 { min, max } => format!(
+            "{}, {}, {}; {}, {}, {}",
+            min.0, min.1, min.2, max.0, max.1, max.2
+        ),
+        UserDataKind::DateTime { unix, millis } => {
+            let (year, month, day, hour, minute, second, _, _) =
+                crate::stdlib::civil_from_unix(*unix);
+            if *millis == 0 {
+                format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+            } else {
+                format!(
+                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
+                )
+            }
+        }
+        UserDataKind::Faces(bits) => {
+            let names: Vec<&str> = [
+                (0, "Right"),
+                (1, "Top"),
+                (2, "Back"),
+                (3, "Left"),
+                (4, "Bottom"),
+                (5, "Front"),
+            ]
+            .iter()
+            .filter(|(n, _)| bits & (1u8 << *n) != 0)
+            .map(|(_, name)| *name)
+            .collect();
+            format!("Faces({})", names.join(", "))
+        }
+        UserDataKind::Axes(bits) => {
+            let names: Vec<&str> = ["X", "Y", "Z"]
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| bits & (1u8 << *n) != 0)
+                .map(|(_, name)| *name)
+                .collect();
+            format!("Axes({})", names.join(", "))
+        }
+        UserDataKind::Ray {
+            origin,
+            direction,
+            ..
+        } => format!(
+            "{}, {}, {}; {}, {}, {}",
+            format_number(origin.0),
+            format_number(origin.1),
+            format_number(origin.2),
+            format_number(direction.0),
+            format_number(direction.1),
+            format_number(direction.2)
         ),
         UserDataKind::Font { family, weight, style } => {
             format!("Font({family}, {weight}, {style})")

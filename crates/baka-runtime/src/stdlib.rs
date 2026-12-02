@@ -3066,7 +3066,7 @@ fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 // OS library (virtual, deterministic)
 // ---------------------------------------------------------------------------
 
-const EPOCH_BASE: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z, deterministic run base.
+pub(crate) const EPOCH_BASE: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z, deterministic run base.
 
 fn o_time(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if let Value::Table(t) = arg(&args, 0) {
@@ -3124,6 +3124,13 @@ fn o_date(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         t.set_str("isdst", Value::Bool(false));
         return one(Value::Table(Rc::new(RefCell::new(t))));
     }
+    one(Value::string(format_time(&format, stamp)))
+}
+
+/// Formats a Unix timestamp with the `os.date` specifiers the sandbox
+/// implements. Local time equals UTC because there is no timezone database.
+pub(crate) fn format_time(format: &str, stamp: i64) -> String {
+    let (year, month, day, hour, minute, second, weekday, yday) = civil_from_unix(stamp);
     let month_names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let day_names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     let mut out = String::new();
@@ -3167,7 +3174,7 @@ fn o_date(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             None => out.push('%'),
         }
     }
-    one(Value::string(out))
+    out
 }
 
 fn o_difftime(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -3188,7 +3195,7 @@ fn o_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Err(i.unsupported_api("os"))
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -3198,7 +3205,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn civil_from_unix(stamp: i64) -> (i64, u32, u32, u32, u32, u32, u32, u32) {
+pub(crate) fn civil_from_unix(stamp: i64) -> (i64, u32, u32, u32, u32, u32, u32, u32) {
     let days = stamp.div_euclid(86400);
     let secs = stamp.rem_euclid(86400);
     let z = days + 719_468;

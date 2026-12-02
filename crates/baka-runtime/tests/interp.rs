@@ -695,6 +695,164 @@ fn roblox_sequence_properties_and_custom_physical_properties() {
 }
 
 #[test]
+fn roblox_integer_vectors() {
+    let r = returns(
+        r#"local a = Vector3int16.new(1, 2, 3)
+           local b = Vector3int16.new(10, 20, 30)
+           local sum = a + b
+           local scaled = a * 2
+           local v2 = Vector2int16.new(4, 5)
+           return sum.X, sum.Z, scaled.Y, (-a).X, tostring(a), typeof(a),
+                  v2.X, (v2 + Vector2int16.new(1, 1)).Y, tostring(v2),
+                  a == Vector3int16.new(1, 2, 3), a + Vector3int16.new(1, 1, 1) == b"#,
+    );
+    assert_eq!(r[0], 11);
+    assert_eq!(r[1], 33);
+    assert_eq!(r[2], 4);
+    assert_eq!(r[3], -1);
+    assert_eq!(r[4], "1, 2, 3");
+    assert_eq!(r[5], "Vector3int16");
+    assert_eq!(r[6], 4);
+    assert_eq!(r[7], 6);
+    assert_eq!(r[8], "4, 5");
+    assert_eq!(r[9], true);
+    assert_eq!(r[10], false);
+}
+
+#[test]
+fn roblox_regions() {
+    let r = returns(
+        r#"local region = Region3.new(Vector3.new(-2, -4, -6), Vector3.new(2, 4, 6))
+           local int = Region3int16.new(Vector3int16.new(1, 2, 3), Vector3int16.new(4, 5, 6))
+           local ok, err = pcall(function()
+             Region3.new(Vector3.new(1, 0, 0), Vector3.new(0, 0, 0))
+           end)
+           return region.CFrame.Position.X, region.Size.X, region.Size.Y, region.Size.Z,
+                  int.Min.X, int.Max.Z, typeof(region), typeof(int), ok, type(err),
+                  region == Region3.new(Vector3.new(-2, -4, -6), Vector3.new(2, 4, 6))"#,
+    );
+    assert_eq!(r[0], 0.0);
+    assert_eq!(r[1], 4.0);
+    assert_eq!(r[2], 8.0);
+    assert_eq!(r[3], 12.0);
+    assert_eq!(r[4], 1);
+    assert_eq!(r[5], 6);
+    assert_eq!(r[6], "Region3");
+    assert_eq!(r[7], "Region3int16");
+    assert_eq!(r[8], false);
+    assert_eq!(r[9], "string");
+    assert_eq!(r[10], true);
+}
+
+#[test]
+fn roblox_datetime() {
+    let r = returns(
+        r#"local dt = DateTime.fromUniversalTime(2026, 12, 2, 10, 30, 15, 250)
+           local parsed = DateTime.fromIsoDate("2020-02-29T23:59:58.5Z")
+           local badDay, badDayErr = pcall(function()
+             DateTime.fromIsoDate("2020-02-30T00:00:00Z")
+           end)
+           local badYear, badYearErr = pcall(function()
+             DateTime.fromUniversalTime(1000, 1, 1)
+           end)
+           local table = dt:ToUniversalTime()
+           return dt.Year, dt.Month, dt.Day, dt.Hour, dt.Minute, dt.Second,
+                  dt.Millisecond, dt.UnixTimestamp, dt.UnixTimestampMillis,
+                  dt:ToIsoDate(), parsed:ToIsoDate(),
+                  dt:FormatUniversalTime("%Y-%m-%d %H:%M:%S %A"),
+                  typeof(dt), tostring(dt) == dt:ToIsoDate(),
+                  table.Year, table.Millisecond, typeof(table),
+                  badDay, type(badDayErr), badYear, type(badYearErr),
+                  DateTime.now().Year"#,
+    );
+    assert_eq!(r[0], 2026);
+    assert_eq!(r[1], 12);
+    assert_eq!(r[2], 2);
+    assert_eq!(r[3], 10);
+    assert_eq!(r[4], 30);
+    assert_eq!(r[5], 15);
+    assert_eq!(r[6], 250);
+    assert_eq!(r[7], 1796207415);
+    assert_eq!(r[8], 1796207415250i64);
+    assert_eq!(r[9], "2026-12-02T10:30:15.250Z");
+    assert_eq!(r[10], "2020-02-29T23:59:58.500Z");
+    assert_eq!(r[11], "2026-12-02 10:30:15 Wednesday");
+    assert_eq!(r[12], "DateTime");
+    assert_eq!(r[13], true);
+    assert_eq!(r[14], 2026);
+    assert_eq!(r[15], 250);
+    assert_eq!(r[16], "table");
+    assert_eq!(r[17], false);
+    assert_eq!(r[18], "string");
+    assert_eq!(r[19], false);
+    assert_eq!(r[20], "string");
+    assert_eq!(r[21], 2026);
+}
+
+#[test]
+fn roblox_faces_and_axes() {
+    let r = returns(
+        r#"local faces = Faces.new(Enum.NormalId.Top, Enum.NormalId.Bottom)
+           local axes = Axes.new(Enum.Axis.X, Enum.Axis.Z)
+           local fromNormal = Axes.new(Enum.NormalId.Top)
+           local badFace, faceErr = pcall(function() Faces.new(Enum.Axis.X) end)
+           local badAxis, axisErr = pcall(function() Axes.new(Enum.Material.Plastic) end)
+           return faces.Top, faces.Bottom, faces.Front, typeof(faces), tostring(faces),
+                  faces == Faces.new(Enum.NormalId.Top, Enum.NormalId.Bottom),
+                  axes.X, axes.Y, axes.Z, axes.Top, axes.Left, axes.Front,
+                  typeof(axes), tostring(axes), fromNormal.Y,
+                  badFace, type(faceErr), badAxis, type(axisErr)"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "Faces");
+    assert_eq!(r[4], "Faces(Top, Bottom)");
+    assert_eq!(r[5], true);
+    assert_eq!(r[6], true);
+    assert_eq!(r[7], false);
+    assert_eq!(r[8], true);
+    assert_eq!(r[9], false);
+    assert_eq!(r[10], true);
+    assert_eq!(r[11], true);
+    assert_eq!(r[12], "Axes");
+    assert_eq!(r[13], "Axes(X, Z)");
+    assert_eq!(r[14], true);
+    assert_eq!(r[15], false);
+    assert_eq!(r[16], "string");
+    assert_eq!(r[17], false);
+    assert_eq!(r[18], "string");
+}
+
+#[test]
+fn roblox_ray_queries() {
+    let r = returns(
+        r#"local ray = Ray.new(Vector3.new(0, 0, 0), Vector3.new(0, 0, 10))
+           local closest = ray:ClosestPoint(Vector3.new(3, 4, 5))
+           local behind = ray:ClosestPoint(Vector3.new(3, 4, -5))
+           return ray.Origin.X, ray.Direction.Z, ray.Unit.Z,
+                  closest.X, closest.Y, closest.Z,
+                  ray:Distance(Vector3.new(3, 4, 5)),
+                  behind.Z, ray:Distance(Vector3.new(3, 4, -5)),
+                  typeof(ray),
+                  ray == Ray.new(Vector3.new(), Vector3.new(0, 0, 10)),
+                  ray == Ray.new(Vector3.new(), Vector3.new(0, 0, 20))"#,
+    );
+    assert_eq!(r[0], 0.0);
+    assert_eq!(r[1], 10.0);
+    assert_eq!(r[2], 1.0);
+    assert_eq!(r[3], 0.0);
+    assert_eq!(r[4], 0.0);
+    assert_eq!(r[5], 5.0);
+    assert!((r[6].as_f64().unwrap() - 5.0).abs() < 1e-9);
+    assert_eq!(r[7], 0.0);
+    assert!((r[8].as_f64().unwrap() - 50.0_f64.sqrt()).abs() < 1e-9);
+    assert_eq!(r[9], "Ray");
+    assert_eq!(r[10], true);
+    assert_eq!(r[11], false);
+}
+
+#[test]
 fn load_executes_text_chunks() {
     let r = returns(r#"local f = load("return 1 + 2") return f()"#);
     assert_eq!(r[0], 3);

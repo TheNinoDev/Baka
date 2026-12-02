@@ -793,7 +793,7 @@ pub(crate) fn index_userdata(i: &mut Interp, u: &UserData, key: &Value) -> LuaRe
             if kind == "Enum" {
                 return Ok(Some(enum_category(i, &name)));
             }
-            if matches!(kind.as_str(), "Tween" | "DataStore" | "Path" | "AnimationTrack" | "Ray") {
+            if matches!(kind.as_str(), "Tween" | "DataStore" | "Path" | "AnimationTrack") {
                 let is_method = match kind.as_str() {
                     "Tween" => matches!(name.as_str(), "Play" | "Cancel" | "Pause"),
                     "DataStore" => matches!(
@@ -803,7 +803,6 @@ pub(crate) fn index_userdata(i: &mut Interp, u: &UserData, key: &Value) -> LuaRe
                     ),
                     "Path" => matches!(name.as_str(), "ComputeAsync" | "GetWaypoints" | "Destroy"),
                     "AnimationTrack" => matches!(name.as_str(), "Play" | "Stop" | "AdjustSpeed" | "GetTimeOfKeyframe"),
-                    "Ray" => matches!(name.as_str(), "ClosestPoint" | "Distance"),
                     _ => false,
                 };
                 if is_method {
@@ -1860,11 +1859,7 @@ fn rb_ray_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         .ok_or_else(|| lua_err("Ray.new: Vector3 expected for direction"))?;
     let len = (dir.0 * dir.0 + dir.1 * dir.1 + dir.2 * dir.2).sqrt();
     let unit = if len > 1e-9 { (dir.0 / len, dir.1 / len, dir.2 / len) } else { (0.0, 0.0, 0.0) };
-    let mut fields = BTreeMap::new();
-    fields.insert("Origin".to_string(), crate::roblox_data::mk_vec3(i, origin.0, origin.1, origin.2));
-    fields.insert("Direction".to_string(), crate::roblox_data::mk_vec3(i, dir.0, dir.1, dir.2));
-    fields.insert("Unit".to_string(), crate::roblox_data::mk_vec3(i, unit.0, unit.1, unit.2));
-    Ok(vec![opaque_value(i, "Ray", fields)])
+    Ok(vec![crate::roblox_data::mk_ray(i, origin, dir, unit)])
 }
 
 fn instance_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -2110,7 +2105,7 @@ fn method(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaResult
             UserDataKind::Opaque { kind, fields } => {
                 if matches!(
                     kind.as_str(),
-                    "Tween" | "DataStore" | "Path" | "AnimationTrack" | "Ray"
+                    "Tween" | "DataStore" | "Path" | "AnimationTrack"
                         | "DataStorePage" | "Mouse"
                 ) {
                     opaque_method(i, kind, fields, &name, &rest)
@@ -2799,11 +2794,6 @@ fn opaque_method(
             "GetWaypoints" => Ok(vec![Value::table()]),
             "Destroy" => Ok(vec![]),
             _ => Err(lua_err(format!("Path:{name} is not implemented"))),
-        },
-        "Ray" => match name {
-            "ClosestPoint" => Ok(vec![fields.borrow().get("Origin").cloned().unwrap_or(Value::Nil)]),
-            "Distance" => Ok(vec![Value::Num(0.0)]),
-            _ => Err(lua_err(format!("Ray:{name} is not implemented"))),
         },
         "Mouse" => match name {
             "GetMouse" => Ok(vec![Value::Nil]),

@@ -9,14 +9,19 @@ semantic versioning once the engine leaves 0.x.
 
 - **Roblox value types**: `NumberSequence`, `NumberSequenceKeypoint`,
   `ColorSequence`, `ColorSequenceKeypoint`, `Rect`, `Font`,
-  `PhysicalProperties` and `TweenInfo` are real values with documented
-  constructors, fields, equality and `tostring`; `Rect:Contains` is executed.
-  `TweenService:Create` validates its `TweenInfo`, tweens expose `PlaybackState`
-  and `TweenInfo`, `Pause`/`Cancel` update that state, and `Completed` receives
-  `Enum.PlaybackState.Completed`. Beam, Trail and ParticleEmitter sequence
-  properties, TextLabel `FontFace`, ImageLabel `SliceCenter` and
-  `BasePart.CustomPhysicalProperties` use the typed values instead of opaque
-  numbers or booleans. Playback is deterministic: `Play` applies the goal and
+  `PhysicalProperties`, `TweenInfo`, `DateTime`, `Faces`, `Axes`,
+  `Vector3int16`, `Vector2int16`, `Region3`, `Region3int16` and `Ray` are real
+  values with documented constructors, fields, equality and `tostring`.
+  `Rect:Contains`, `Ray:ClosestPoint`, `Ray:Distance`, the ISO 8601 and
+  `os.date`-style `DateTime` conversions, and integer-vector arithmetic execute
+  for real. `TweenService:Create` validates its `TweenInfo`, tweens expose
+  `PlaybackState` and `TweenInfo`, `Pause`/`Cancel` update that state, and
+  `Completed` receives `Enum.PlaybackState.Completed`. Beam, Trail and
+  ParticleEmitter sequence properties, TextLabel `FontFace`, ImageLabel
+  `SliceCenter` and `BasePart.CustomPhysicalProperties` use the typed values
+  instead of opaque numbers or booleans. `DateTime.now()` follows the
+  deterministic sandbox clock (2026-01-01 UTC plus simulated task time) and
+  local time equals UTC. Playback is deterministic: `Play` applies the goal and
   completes in the same step rather than simulating wall-clock time.
 - **Self-update**: `BAKA update` downloads the published portable Windows
   archive, verifies the attached SHA-256, extracts the single `BAKA.exe` member
