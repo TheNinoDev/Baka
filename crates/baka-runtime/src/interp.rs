@@ -474,9 +474,16 @@ impl<'a> Interp<'a> {
     pub fn new(module: &'a Module, source: &str, config: RuntimeConfig) -> Self {
         let mut interp = Self::base(module, source, config);
         crate::stdlib::install(&mut interp);
-        if interp.config.roblox {
+        if interp.config.roblox && interp.root_module.language != Language::Lua {
+            // Roblox is a Luau environment. A chunk proven to be plain Lua keeps
+            // the reference globals only, so `if game then` cannot send it down
+            // a Roblox path that the detected dialect cannot execute.
             crate::roblox::install(&mut interp);
         }
+        // Shape the library after the optional Roblox layer so a Lua 5.1-5.4
+        // chunk does not see Luau-only globals (`typeof`, `buffer`, ...) and a
+        // Luau chunk does not see the Lua-only ones.
+        crate::stdlib::shape_surface(&mut interp);
         interp
     }
 
@@ -695,6 +702,9 @@ impl<'a> Interp<'a> {
             let first = r.into_iter().next().unwrap_or(Value::Nil);
             return match &first {
                 Value::Str(s) => Ok(String::from_utf8_lossy(s).into_owned()),
+                // Lua's `lua_isstring` accepts a number here and converts it,
+                // so `__tostring` returning 42 yields "42", not an error.
+                Value::Num(_) | Value::Int(_) => Ok(tostring(&first, self.luau)),
                 _ => Err(lua_err("'__tostring' must return a string")),
             };
         }
@@ -721,7 +731,15 @@ impl<'a> Interp<'a> {
             // so the run is marked as approximated.
             self.note_simulated("text of a NaN value");
         }
-        Ok(tostring(v, self.luau))
+        let rendered = tostring(v, self.luau);
+        // `luaL_tolstring` prefixes a metatable's string `__name`, when there
+        // is one, before the address-only rendering (`Name: 0x...`), not
+        // before the default `table: 0x...` text.
+        if let Some(Value::Str(name)) = self.metamethod(v, "__name") {
+            let address = rendered.rsplit(": ").next().unwrap_or(&rendered);
+            return Ok(format!("{}: {}", String::from_utf8_lossy(&name), address));
+        }
+        Ok(rendered)
     }
 
     pub fn typeof_value(&mut self, v: &Value) -> String {

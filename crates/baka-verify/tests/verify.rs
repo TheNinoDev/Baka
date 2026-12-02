@@ -56,6 +56,20 @@ fn semantic_change_is_detected() {
 }
 
 #[test]
+fn undetected_chunks_run_the_same_union_surface_on_both_sides() {
+    // This chunk proves no dialect: it reaches the Luau-only `typeof` through
+    // reflection. The original and the reprint must both execute with the
+    // union surface, or the reprint (forced to plain Lua) would see nil.
+    let src = "local g = _G\nlocal t = g[\"typeof\"]\nif type(t) == \"function\" then return t({}) end\nreturn \"none\"";
+    let module = lower(src);
+    assert_eq!(module.language, baka_parser::Language::Unknown);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    let report = verify(&module, src, &code, &quick(VerifyConfig::default()));
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    assert_eq!(report.mismatched_cases, 0);
+}
+
+#[test]
 fn vararg_profiles_are_exercised() {
     let src = "local n = select(\"#\", ...)\nif n > 0 then return n, ... else return 0 end";
     let module = lower(src);

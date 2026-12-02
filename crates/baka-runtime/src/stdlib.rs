@@ -10,11 +10,21 @@ use crate::pattern;
 use crate::trace::TraceKind;
 use crate::value::*;
 use crate::interp::Interp;
+use baka_parser::Language;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
+}
+
+/// How Lua names an argument in a `bad argument #n` message: an absent
+/// argument is "no value", a present one is its type name.
+fn arg_description(args: &[Value], i: usize) -> String {
+    match args.get(i) {
+        None => "no value".to_string(),
+        Some(v) => v.type_name().to_string(),
+    }
 }
 
 fn arg_str(args: &[Value], i: usize, fname: &str) -> LuaResult<Rc<[u8]>> {
@@ -157,6 +167,9 @@ pub fn install(interp: &mut Interp) {
         ("sin", m_sin),
         ("cos", m_cos),
         ("tan", m_tan),
+        ("sinh", m_sinh),
+        ("cosh", m_cosh),
+        ("tanh", m_tanh),
         ("asin", m_asin),
         ("acos", m_acos),
         ("atan", m_atan),
@@ -203,6 +216,12 @@ pub fn install(interp: &mut Interp) {
     interp.register_in(&os_lib, "getenv", o_getenv);
     interp.register_in(&os_lib, "exit", o_exit);
     interp.register_in(&os_lib, "tmpname", o_unsupported);
+    // The host process and filesystem are out of reach for the sandbox; these
+    // exist as functions so a Lua script sees its real library shape, and they
+    // record an unsupported note instead of pretending to succeed.
+    for name in ["execute", "remove", "rename", "setlocale"] {
+        interp.register_in(&os_lib, name, o_unsupported);
+    }
     interp.set_global("os", Value::Table(os_lib));
 
     let coroutine_lib = interp.table_ref(vec![]);
@@ -270,9 +289,79 @@ pub fn install(interp: &mut Interp) {
     interp.set_global("io", Value::Table(io_lib));
 
     interp.set_global("package", Value::table());
+}
 
-    if interp.is_luau() {
-        install_luau_surface(interp);
+/// Shape the library tables to the detected dialect.
+///
+/// The base installation is the union of Lua 5.1-5.4 and Roblox Luau, because
+/// a syntactically ambiguous chunk may come from either runtime. A script can
+/// observe the difference (`type(math.type)`, `if typeof then`), so the dialect
+/// decides what the global environment actually contains. `Language::Unknown`
+/// keeps the union: such a chunk used no dialect-specific name, so it cannot
+/// tell the difference and gains the widest execution surface.
+pub(crate) fn shape_surface(interp: &mut Interp) {
+    match interp.root_module.language {
+        Language::Luau => install_luau_surface(interp),
+        Language::Lua => install_lua_surface(interp),
+        Language::Unknown => {}
+    }
+}
+
+/// Remove the Luau-only additions from a chunk that is known to be Lua.
+///
+/// Names that existed in *some* Lua 5.1-5.4 release stay: `bit32` (5.2/5.3),
+/// `newproxy`, `getfenv`, `setfenv`, `unpack` and `loadstring` (5.1), and the
+/// deprecated math helpers. Removing those would break an older Lua script,
+/// which the union parser accepts.
+fn install_lua_surface(interp: &mut Interp) {
+    if let Some(string) = global_table(interp, "string") {
+        string.borrow_mut().set_str("split", Value::Nil);
+    }
+    if let Some(table) = global_table(interp, "table") {
+        for name in ["clear", "clone", "create", "find", "freeze", "isfrozen"] {
+            table.borrow_mut().set_str(name, Value::Nil);
+        }
+    }
+    if let Some(math) = global_table(interp, "math") {
+        let mut math = math.borrow_mut();
+        for name in ["clamp", "map", "noise", "round", "sign"] {
+            math.set_str(name, Value::Nil);
+        }
+        // `math.e` and `math.tau` are Luau constants; no Lua release defines
+        // them.
+        math.set_str("e", Value::Nil);
+        math.set_str("tau", Value::Nil);
+    }
+    if let Some(utf8) = global_table(interp, "utf8") {
+        // Grapheme iteration is a Roblox extension; the reference `utf8` has
+        // only the byte-oriented functions.
+        utf8.borrow_mut().set_str("graphemes", Value::Nil);
+    }
+    if let Some(debug) = global_table(interp, "debug") {
+        // `debug.info` is Luau; Lua 5.4 keeps `debug.getinfo` and the raw
+        // metatable and userdata accessors. The introspection hooks that would
+        // expose interpreter internals stay unsupported functions so the
+        // library shape matches while the sandbox refuses the action.
+        debug.borrow_mut().set_str("info", Value::Nil);
+        for name in [
+            "debug",
+            "getmetatable",
+            "getuservalue",
+            "setcstacklimit",
+            "setmetatable",
+            "setuservalue",
+            "upvalueid",
+            "upvaluejoin",
+        ] {
+            interp.register_in(&debug, name, d_unsupported);
+        }
+    }
+    if let Some(coroutine) = global_table(interp, "coroutine") {
+        coroutine.borrow_mut().set_str("finally", Value::Nil);
+    }
+    // `typeof` is a Luau/Roblox global and `buffer` a Luau value type.
+    for name in ["buffer", "typeof"] {
+        interp.globals.borrow_mut().set_str(name, Value::Nil);
     }
 }
 
@@ -291,8 +380,17 @@ fn install_luau_surface(interp: &mut Interp) {
     for name in ["load", "loadfile", "dofile", "io", "package"] {
         interp.globals.borrow_mut().set_str(name, Value::Nil);
     }
-    interp.register("typeof", l_typeof);
+    // The Roblox layer registers its own `typeof`, which knows the simulated
+    // Roblox types; only add the plain Luau version when there is none.
+    if interp.globals.borrow().get_str("typeof").is_nil() {
+        interp.register("typeof", l_typeof);
+    }
     interp.register("gcinfo", l_gcinfo);
+
+    if let Some(string) = global_table(interp, "string") {
+        // Luau has no binary chunk dumping.
+        string.borrow_mut().set_str("dump", Value::Nil);
+    }
 
     if let Some(math) = global_table(interp, "math") {
         interp.register_in(&math, "lerp", m_lerp);
@@ -310,7 +408,15 @@ fn install_luau_surface(interp: &mut Interp) {
 
     if let Some(os) = global_table(interp, "os") {
         let mut os = os.borrow_mut();
-        for name in ["getenv", "exit", "tmpname"] {
+        for name in [
+            "execute",
+            "exit",
+            "getenv",
+            "remove",
+            "rename",
+            "setlocale",
+            "tmpname",
+        ] {
             os.set_str(name, Value::Nil);
         }
     }
@@ -332,9 +438,26 @@ fn install_luau_surface(interp: &mut Interp) {
     }
 
     if let Some(debug) = global_table(interp, "debug") {
-        // Luau's debug library is only `info` and `traceback`; the Lua hook and
-        // local/upvalue introspection entry points do not exist.
-        for name in ["getinfo", "sethook", "gethook", "getlocal", "setlocal", "getupvalue", "setupvalue", "getregistry"] {
+        // Luau's debug library is only `info` and `traceback`; the Lua hook,
+        // metatable and local/upvalue introspection entry points do not exist.
+        for name in [
+            "debug",
+            "getinfo",
+            "gethook",
+            "getlocal",
+            "getmetatable",
+            "getregistry",
+            "getupvalue",
+            "getuservalue",
+            "setcstacklimit",
+            "sethook",
+            "setlocal",
+            "setmetatable",
+            "setupvalue",
+            "setuservalue",
+            "upvalueid",
+            "upvaluejoin",
+        ] {
             debug.borrow_mut().set_str(name, Value::Nil);
         }
         interp.register_in(&debug, "info", d_info);
@@ -655,6 +778,13 @@ fn l_error(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn l_pcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    // Lua requires at least the value to call; a missing argument raises
+    // before the protected call starts, so `pcall()` itself fails.
+    if args.is_empty() {
+        return Err(lua_err(
+            "bad argument #1 to 'pcall' (value expected)",
+        ));
+    }
     let f = arg(&args, 0);
     let call_args = args.iter().skip(1).cloned().collect();
     match i.call_value(&f, call_args) {
@@ -676,6 +806,14 @@ fn l_pcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 fn l_xpcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let f = arg(&args, 0);
     let handler = arg(&args, 1);
+    // Lua type-checks the message handler before running the protected call,
+    // so a nil or non-function handler is an error even when `f` succeeds.
+    if handler.as_function().is_none() {
+        return Err(lua_err(format!(
+            "bad argument #2 to 'xpcall' (function expected, got {})",
+            arg_description(&args, 1)
+        )));
+    }
     let call_args = args.iter().skip(2).cloned().collect();
     match i.call_value(&f, call_args) {
         Ok(mut vals) => {
@@ -2280,7 +2418,7 @@ fn s_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
 // ---------------------------------------------------------------------------
 
 fn t_insert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let t = arg_table(&args, 0, "insert")?;
+    let t = arg_table(&args, 0, "table.insert")?;
     if t.borrow().readonly {
         return Err(lua_err("attempt to modify a readonly table"));
     }
@@ -2297,8 +2435,21 @@ fn t_insert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         // Lua accepts exactly table+value or table+position+value.
         return Err(lua_err("wrong number of arguments to 'insert'"));
     }
-    let pos = i.check_int(&args[1], "insert", 2)?;
+    let pos = i.check_int(&args[1], "table.insert", 2)?;
     let v = arg(&args, 2);
+    if i.luau {
+        // Luau truncates the position and only shifts when it names an
+        // existing slot; a negative or too-large position is stored directly
+        // and may leave a hole. Lua rejects it instead.
+        if pos >= 1 && pos <= n {
+            for k in (pos..=n).rev() {
+                let prev = t.borrow().get(&LuaKey::Int(k));
+                t.borrow_mut().set(LuaKey::Int(k + 1), prev);
+            }
+        }
+        t.borrow_mut().set(LuaKey::Int(pos), v);
+        return Ok(vec![]);
+    }
     if pos < 1 || pos > n + 1 {
         return Err(lua_err(
             "bad argument #2 to 'table.insert' (position out of bounds)",
@@ -2323,15 +2474,21 @@ fn t_remove(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let n = t.borrow().length();
     let pos = match args.get(1) {
         None | Some(Value::Nil) => n,
-        Some(v) => i.check_int(v, "remove", 2)?,
+        Some(v) => i.check_int(v, "table.remove", 2)?,
     };
-    if n == 0 && matches!(args.get(1), None | Some(Value::Nil)) {
-        return one(Value::Nil);
+    if i.luau {
+        // Luau returns no values for a position outside the array; Lua raises.
+        if pos < 1 || pos > n {
+            return Ok(vec![]);
+        }
+    } else if pos != n && (pos < 1 || pos > n + 1) {
+        // Lua 5.4 accepts `pos == size` without bounds checking, which makes
+        // `table.remove(t, 0)` legal for an empty table.
+        return Err(lua_err(
+            "bad argument #2 to 'table.remove' (position out of bounds)",
+        ));
     }
-    if pos < 1 || pos > n + 1 {
-        return Err(lua_err("bad argument #2 to 'table.remove' (position out of bounds)"));
-    }
-    if pos == n + 1 {
+    if !i.luau && pos == n + 1 {
         return one(Value::Nil);
     }
     let removed = t.borrow().get(&LuaKey::Int(pos));
@@ -2765,6 +2922,9 @@ macro_rules! math1 {
 math1!(m_sqrt, "sqrt", |n| n.sqrt());
 math1!(m_sin, "sin", |n| n.sin());
 math1!(m_cos, "cos", |n| n.cos());
+math1!(m_sinh, "sinh", |n| n.sinh());
+math1!(m_cosh, "cosh", |n| n.cosh());
+math1!(m_tanh, "tanh", |n| n.tanh());
 math1!(m_tan, "tan", |n| n.tan());
 math1!(m_asin, "asin", |n| n.asin());
 math1!(m_acos, "acos", |n| n.acos());
@@ -3104,12 +3264,11 @@ fn o_date(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         None | Some(Value::Nil) => EPOCH_BASE + i.world.clock as i64,
         Some(v) => i.check_int(v, "date", 2)?,
     };
-    let (format, utc) = match fmt.strip_prefix('!') {
+    let (format, _utc) = match fmt.strip_prefix('!') {
         Some(f) => (f.to_string(), true),
         None => (fmt, false),
     };
     // The sandbox has no timezone database; local time equals UTC.
-    let _ = utc;
     let (year, month, day, hour, minute, second, weekday, yday) = civil_from_unix(stamp);
     if format == "*t" || format == "!*t" {
         let mut t = Table::new();
@@ -3124,15 +3283,40 @@ fn o_date(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         t.set_str("isdst", Value::Bool(false));
         return one(Value::Table(Rc::new(RefCell::new(t))));
     }
+    // Lua validates the format itself against the specifiers its C library
+    // accepts, so an unsupported specifier is an argument error rather than
+    // literal text.
+    if let Some(bad) = first_invalid_date_specifier(&format) {
+        return Err(lua_err(format!(
+            "bad argument #1 to 'os.date' (invalid conversion specifier '{bad}')"
+        )));
+    }
     one(Value::string(format_time(&format, stamp)))
 }
 
-/// Formats a Unix timestamp with the `os.date` specifiers the sandbox
-/// implements. Local time equals UTC because there is no timezone database.
+/// The `os.date` conversions the Windows C runtime accepts. `e`, `g`, `n`,
+/// `r`, `t`, `u`, `v`, `D`, `F`, `G`, `R` and `T` are glibc extensions that
+/// Windows Lua rejects, so BAKA rejects them too.
+fn first_invalid_date_specifier(format: &str) -> Option<String> {
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some(spec) if "aAbBcdHIjmMpSUwWxXyYzZ%".contains(spec) => {}
+            Some(spec) => return Some(format!("%{spec}")),
+            None => return Some("%".to_string()),
+        }
+    }
+    None
+}
+
 pub(crate) fn format_time(format: &str, stamp: i64) -> String {
     let (year, month, day, hour, minute, second, weekday, yday) = civil_from_unix(stamp);
     let month_names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let day_names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
     let mut out = String::new();
     let mut chars = format.chars().peekable();
     while let Some(c) = chars.next() {
@@ -3146,6 +3330,7 @@ pub(crate) fn format_time(format: &str, stamp: i64) -> String {
             Some('m') => out.push_str(&format!("{month:02}")),
             Some('d') => out.push_str(&format!("{day:02}")),
             Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('I') => out.push_str(&format!("{hour12:02}")),
             Some('M') => out.push_str(&format!("{minute:02}")),
             Some('S') => out.push_str(&format!("{second:02}")),
             Some('j') => out.push_str(&format!("{:03}", yday + 1)),
@@ -3154,6 +3339,14 @@ pub(crate) fn format_time(format: &str, stamp: i64) -> String {
             Some('B') => out.push_str(month_names[(month - 1) as usize]),
             Some('b') => out.push_str(&month_names[(month - 1) as usize][..3]),
             Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            // Sunday is day zero for `%w`; `%U` counts Sunday-first weeks and
+            // `%W` Monday-first weeks, both from the first day of the year.
+            Some('w') => out.push_str(&format!("{weekday}")),
+            Some('U') => out.push_str(&format!("{}", (yday + 7 - weekday) / 7)),
+            Some('W') => {
+                let monday_first = (weekday + 6) % 7;
+                out.push_str(&format!("{}", (yday + 7 - monday_first) / 7));
+            }
             Some('c') => out.push_str(&format!(
                 "{} {} {:2} {:02}:{:02}:{:02} {year}",
                 &day_names[weekday as usize][..3],
@@ -3165,6 +3358,7 @@ pub(crate) fn format_time(format: &str, stamp: i64) -> String {
             )),
             Some('x') => out.push_str(&format!("{:02}/{:02}/{:02}", month, day, year % 100)),
             Some('X') => out.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
+            Some('z') => out.push_str("+0000"),
             Some('Z') => out.push_str("UTC"),
             Some('%') => out.push('%'),
             Some(other) => {
@@ -3228,9 +3422,16 @@ pub(crate) fn civil_from_unix(stamp: i64) -> (i64, u32, u32, u32, u32, u32, u32,
 // ---------------------------------------------------------------------------
 
 fn c_create(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    create_thread(i, args, "coroutine.create")
+}
+
+fn create_thread(i: &mut Interp, args: Vec<Value>, who: &str) -> LuaResult<Vec<Value>> {
     let f = arg(&args, 0);
     if f.as_function().is_none() {
-        return Err(lua_err("coroutine.create: function expected"));
+        return Err(lua_err(format!(
+            "bad argument #1 to '{who}' (function expected, got {})",
+            arg_description(&args, 0)
+        )));
     }
     let id = i.thread_seq;
     i.thread_seq += 1;
@@ -3296,7 +3497,7 @@ fn c_status(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn c_wrap(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let create = c_create(i, args)?;
+    let create = create_thread(i, args, "coroutine.wrap")?;
     let co = create.into_iter().next().unwrap_or(Value::Nil);
     one(builtin("coroutine.wrap", vec![co], wrap_body))
 }

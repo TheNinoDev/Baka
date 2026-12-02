@@ -12,7 +12,7 @@ a design can be promised.
 | Area | Status | Evidence |
 | --- | --- | --- |
 | Lua 5.1-5.4 + Luau parsing | DONE | `baka-parser` tests, union grammar |
-| Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas; ambiguous names documented |
+| Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist |
@@ -84,13 +84,30 @@ Still research:
 Until then BAKA preserves such scripts rather than guessing, and the capability
 matrix says exactly which subset is covered.
 
-### M4 - runtime fidelity (NEXT)
+### M4 - runtime fidelity (IN PROGRESS)
+
+Done: the executed library surface follows the detected dialect (Lua, Luau or
+the union for an undetected chunk), `os.date` validates Windows' specifier set,
+`tostring` honours a numeric `__tostring` and a string `__name`, protected
+calls type-check their handler, and `table.insert`/`table.remove` follow the
+Lua or Luau position rules. Differential probes of the reference interpreters
+found no other divergence outside the documented host spellings (NaN text,
+timezone, addresses).
+
+Next:
 
 - Suspend and resume coroutines instead of eager execution.
+- `debug.getmetatable`/`setmetatable`, userdata environments and
+  `upvalueid`/`upvaluejoin` exist as unsupported functions; implement the
+  metatable accessors so ordinary Lua debug code can verify.
 - Remaining Roblox surface: animation and physics beyond their documented
   deterministic results.
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.
 - Optional deterministic seed control in the API for reproducibility.
+- Detection still counts `math.atan2`, `math.frexp`, `math.ldexp`, `math.log10`
+  and `math.cosh`/`sinh`/`tanh` as Luau evidence even though Lua 5.1/5.2
+  provide them; a 5.1/5.2 script that uses them can be classified as Luau.
+  Decide whether detection should be version-aware or treat these as neutral.
 
 ### M5 - product polish (NEXT)
 

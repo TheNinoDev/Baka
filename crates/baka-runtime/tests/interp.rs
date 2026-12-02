@@ -29,6 +29,18 @@ fn luau_returns(source: &str) -> Vec<serde_json::Value> {
     result.returned_json()
 }
 
+fn lua_returns(source: &str) -> Vec<serde_json::Value> {
+    let result = execute_as(source, Language::Lua, &RuntimeConfig::default()).expect("parse");
+    assert!(
+        result.error.is_none(),
+        "unexpected error: {:?} (output: {:?}, unsupported: {:?})",
+        result.error,
+        result.output,
+        result.unsupported
+    );
+    result.returned_json()
+}
+
 #[test]
 fn arithmetic_and_strings() {
     let r = returns(r#"local a = 1 + 2 * 3; local s = "x" .. a; return s, a, 7 // 2, 7 % 2"#);
@@ -364,6 +376,49 @@ fn pcall_and_error() {
     assert_eq!(r[0], false);
     assert_eq!(r[1], true);
     assert_eq!(r[2], true);
+}
+
+#[test]
+fn pcall_and_xpcall_validate_their_arguments() {
+    let r = returns(
+        r#"local ok1, e1 = pcall(xpcall, function() return 1 end)
+           local ok2, e2 = pcall(xpcall, function() return 1 end, nil)
+           local ok3, e3 = pcall(xpcall, function() return 1 end, 7)
+           local ok4, e4 = pcall(pcall)
+           local ok5, e5 = pcall(coroutine.create, 1)
+           local ok6, e6 = pcall(coroutine.wrap, "x")
+           local ok7, e7 = xpcall(function() return 4, 5 end, print)
+           return ok1, e1, ok2, e2, ok3, e3, ok4, e4, ok5, e5, ok6, e6, ok7, e7"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(
+        r[1],
+        "bad argument #2 to 'xpcall' (function expected, got no value)"
+    );
+    assert_eq!(r[2], false);
+    assert_eq!(
+        r[3],
+        "bad argument #2 to 'xpcall' (function expected, got nil)"
+    );
+    assert_eq!(r[4], false);
+    assert_eq!(
+        r[5],
+        "bad argument #2 to 'xpcall' (function expected, got number)"
+    );
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "bad argument #1 to 'pcall' (value expected)");
+    assert_eq!(r[8], false);
+    assert_eq!(
+        r[9],
+        "bad argument #1 to 'coroutine.create' (function expected, got number)"
+    );
+    assert_eq!(r[10], false);
+    assert_eq!(
+        r[11],
+        "bad argument #1 to 'coroutine.wrap' (function expected, got string)"
+    );
+    assert_eq!(r[12], true);
+    assert_eq!(r[13], 4);
 }
 
 #[test]
@@ -2184,6 +2239,136 @@ fn string_split_returns_no_extra_values() {
     let r = returns(r##"local function count(...) return select("#", ...) end
                        return count(string.split("a,b", ","))"##);
     assert_eq!(r[0], 1);
+}
+
+#[test]
+fn tostring_metamethods_follow_lua() {
+    let r = returns(
+        r#"local numeric = setmetatable({}, { __tostring = function() return 42 end })
+           local named = setmetatable({}, { __name = "MyType" })
+           local both = setmetatable({}, { __name = "Ignored", __tostring = function() return "T" end })
+           local ok, err = pcall(tostring, setmetatable({}, { __tostring = function() return {} end }))
+           return tostring(numeric), tostring(named):sub(1, 8), tostring(both), ok, err"#,
+    );
+    // A numeric `__tostring` result is accepted and converted, matching
+    // `lua_isstring`; only a non-string, non-number result is an error.
+    assert_eq!(r[0], "42");
+    // `__name` prefixes the default rendering, `__tostring` wins over it.
+    assert_eq!(r[1], "MyType: ");
+    assert_eq!(r[2], "T");
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], "'__tostring' must return a string");
+}
+
+#[test]
+fn os_date_matches_the_windows_specifiers() {
+    let r = returns(
+        r#"local stamp = 1700000000
+           local ok, err = pcall(os.date, "!%Q", stamp)
+           local trailing = select(2, pcall(os.date, "!%", stamp))
+           return os.date("!%w %U %W %I %z %Z %j %p", stamp), ok, err, trailing"#,
+    );
+    // Local time is UTC, so `%z` is +0000 and `%Z` is UTC.
+    assert_eq!(r[0], "2 46 46 10 +0000 UTC 318 PM");
+    assert_eq!(r[1], false);
+    assert_eq!(
+        r[2],
+        "bad argument #1 to 'os.date' (invalid conversion specifier '%Q')"
+    );
+    assert_eq!(
+        r[3],
+        "bad argument #1 to 'os.date' (invalid conversion specifier '%')"
+    );
+}
+
+#[test]
+fn library_surface_follows_the_dialect() {
+    // A chunk proven to be plain Lua must not expose the Luau-only globals,
+    // members or the Roblox environment: environment probes are otherwise a
+    // reliable way for a script to branch between runtimes.
+    let lua = lua_returns(
+        r#"return type(math.round), type(math.type), type(table.freeze),
+                 type(table.concat), type(typeof), type(buffer), type(debug.info),
+                 type(debug.getmetatable), type(coroutine.finally), type(utf8.graphemes),
+                 type(os.execute), _VERSION, type(game), type(math.cosh)"#,
+    );
+    assert_eq!(lua[0], "nil");
+    assert_eq!(lua[1], "function");
+    assert_eq!(lua[2], "nil");
+    assert_eq!(lua[3], "function");
+    assert_eq!(lua[4], "nil");
+    assert_eq!(lua[5], "nil");
+    assert_eq!(lua[6], "nil");
+    assert_eq!(lua[7], "function");
+    assert_eq!(lua[8], "nil");
+    assert_eq!(lua[9], "nil");
+    assert_eq!(lua[10], "function");
+    assert_eq!(lua[11], "Lua 5.4");
+    assert_eq!(lua[12], "nil");
+    // Lua 5.1 had the hyperbolic functions, so the 5.1-5.4 union keeps them.
+    assert_eq!(lua[13], "function");
+
+    let luau = luau_returns(
+        r#"return type(math.type), type(table.freeze), type(typeof), type(buffer),
+                 type(debug.getinfo), type(debug.info), type(os.execute), type(io),
+                 _VERSION, type(math.cosh), type(math.nan), type(game)"#,
+    );
+    assert_eq!(luau[0], "nil");
+    assert_eq!(luau[1], "function");
+    assert_eq!(luau[2], "function");
+    assert_eq!(luau[3], "table");
+    assert_eq!(luau[4], "nil");
+    assert_eq!(luau[5], "function");
+    assert_eq!(luau[6], "nil");
+    assert_eq!(luau[7], "nil");
+    assert_eq!(luau[8], "Luau");
+    assert_eq!(luau[9], "function");
+    assert_eq!(luau[10], "number");
+    assert_eq!(luau[11], "userdata");
+}
+
+#[test]
+fn insert_and_remove_follow_the_dialect() {
+    // Luau truncates the position and only shifts inside the array, while an
+    // out-of-range remove returns no values instead of raising.
+    let luau = luau_returns(
+        r##"local ins = {10, 20}
+           table.insert(ins, 4, "x")
+           local rem = {10, 20, 30}
+           local gone = table.remove(rem, 5)
+           local empty = {}
+           local count = select("#", table.remove(empty))
+           local frac = table.remove({10, 20, 30}, 2.9)
+           local zero = {}
+           table.insert(zero, 0, "z")
+           return ins[4], ins[3], gone, count, #rem, frac, zero[0], #zero"##,
+    );
+    assert_eq!(luau[0], "x");
+    assert_eq!(luau[1], serde_json::Value::Null);
+    assert_eq!(luau[2], serde_json::Value::Null);
+    assert_eq!(luau[3], 0);
+    assert_eq!(luau[4], 3);
+    assert_eq!(luau[5], 20.0);
+    assert_eq!(luau[6], "z");
+    assert_eq!(luau[7], 0);
+
+    // Lua 5.4 rejects an out-of-range insertion, but accepts `pos == size`
+    // without a bounds check, which makes `table.remove({}, 0)` legal.
+    let lua = lua_returns(
+        r#"local ins = pcall(table.insert, {1, 2}, 4, "x")
+           local zero = pcall(table.remove, {}, 0)
+           local ok, err = pcall(table.remove, {1}, 2.5)
+           local done = table.remove({})
+           return ins, zero, ok, err, type(done)"#,
+    );
+    assert_eq!(lua[0], false);
+    assert_eq!(lua[1], true);
+    assert_eq!(lua[2], false);
+    assert_eq!(
+        lua[3],
+        "bad argument #2 to 'table.remove' (number has no integer representation)"
+    );
+    assert_eq!(lua[4], "nil");
 }
 
 #[test]

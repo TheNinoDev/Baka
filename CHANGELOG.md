@@ -140,6 +140,39 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **The executed library surface follows the detected dialect**: the sandbox
+  installs the union of the reference libraries so an undetected chunk can run,
+  but a chunk proven to be Lua loses the Luau-only globals and members
+  (`typeof`, `buffer`, `string.split`, `table.freeze/clone/clear/find/create/
+  isfrozen`, `math.round/sign/clamp/map/noise`, `debug.info`,
+  `coroutine.finally`, `utf8.graphemes`) and the whole Roblox layer (`game`,
+  `task`, `Instance`, ...). A chunk proven to be Luau loses the Lua-only ones
+  (`math.type/ult/tointeger/tofloat/maxinteger/mininteger`,
+  `debug.getinfo` and the hook/introspection entry points, `os.execute/exit/
+  getenv/remove/rename/setlocale/tmpname`, `io`, `package`, `load`,
+  `loadfile`, `dofile`). `Language::Unknown` keeps the union, and differential
+  verification now re-lowers and runs a reprinted undetected chunk as
+  undetected instead of forcing the Lua environment on one side.
+- **`os.date` validates its format**: an unsupported conversion specifier is
+  an argument error (`invalid conversion specifier '%Q'`), as Windows Lua
+  reports it, rather than being echoed to the output. `%I`, `%w`, `%U`, `%W`
+  and `%z` are implemented; `%z` is `+0000` because the sandbox has no
+  timezone database.
+- **`tostring` metamethods match `luaL_tolstring`**: a numeric `__tostring`
+  result is accepted and converted (only a non-string, non-number result is an
+  error), and a string `__name` prefixes the address-only rendering with the
+  metatable's name while a real `__tostring` still wins.
+- **Protected calls validate their arguments**: `pcall()` reports
+  `bad argument #1 to 'pcall' (value expected)`, `xpcall` type-checks its
+  handler before running the call, and `coroutine.create`/`coroutine.wrap`
+  name the expected function and the value they received, matching Lua's
+  message shape.
+- **`table.insert` and `table.remove` follow the dialect**: Lua keeps its
+  bounds rule (including the legal `table.remove(t, 0)` on an empty table and
+  the `number has no integer representation` error) and names the function
+  `table.insert`/`table.remove`; Luau truncates the position, shifts only
+  inside the array, stores an out-of-range insert directly (possibly leaving a
+  hole), and returns no values for an out-of-range remove instead of raising.
 - **Remote update installs**: `POST /update/apply` now checks the connection's
   peer address, not only the client-supplied `Host` header. A server started
   with `--bind 0.0.0.0` therefore refuses an install from another machine that

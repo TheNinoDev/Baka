@@ -54,8 +54,8 @@ pub fn matrix() -> Vec<Capability> {
         "dialect",
         "Dialect inference",
         Support::Supported,
-        "The dialect is inferred from unambiguous syntax, then from free global and library references read from the parsed tree with lexical scoping, then from masked source text and --!strict pragmas when the input does not parse. Luau-only members such as math.round, table.clear, string.split, debug.info and coroutine.finally, the Luau base globals typeof and gcinfo, member access on the Luau-only libraries buffer and vector, and Roblox member and method use select Luau; math.type, debug.getinfo, os.exit, io, package and load select Lua. Names both runtimes provide, including bit32, table.pack, table.unpack, string.gmatch, coroutine.wrap, setfenv and getfenv, are neutral, and a member read only counts when its base is a free global.",
-        Some("A plain-syntax chunk with no dialect-specific syntax and no dialect-specific library member is treated as Lua. There is no input-dialect override; adding one would be a new CLI and API surface."),
+        "The dialect is inferred from unambiguous syntax, then from free global and library references read from the parsed tree with lexical scoping, then from masked source text and --!strict pragmas when the input does not parse. Luau-only members such as math.round, table.clear, string.split, debug.info and coroutine.finally, the Luau base globals typeof and gcinfo, member access on the Luau-only libraries buffer and vector, and Roblox member and method use select Luau; math.type, debug.getinfo, os.exit, io, package and load select Lua. Names both runtimes provide, including bit32, table.pack, table.unpack, string.gmatch, coroutine.wrap, setfenv and getfenv, are neutral, and a member read only counts when its base is a free global. The sandbox then shapes the executed library tables to the proven dialect.",
+        Some("A plain-syntax chunk with no dialect-specific syntax and no dialect-specific library member is reported and printed as Lua while the sandbox keeps the union of the Lua and Luau libraries, because reflection through _G proves nothing statically. There is no input-dialect override; adding one would be a new CLI and API surface."),
     );
     add(
         "semantics",
@@ -180,8 +180,8 @@ pub fn matrix() -> Vec<Capability> {
         "runtime",
         "Sandboxed Lua runtime",
         Support::Supported,
-        "A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau buffers and bit32, metatables and a deterministic Roblox simulation. Number-to-text follows Lua's %.14g formatting, and bit32 follows Luau's unsigned 32-bit semantics. Every string shares one live metatable whose __index is the string library, so getmetatable(\"abc\"), custom string members and __metatable protection behave like Lua. <= and >= prefer __le and fall back to the swapped __lt comparison.",
-        Some("Coroutines are eager, so yield records a simulation note instead of suspending. Resource limits and unsupported host APIs are reported explicitly as budget, timeout or unsupported statuses."),
+        "A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau buffers and bit32, metatables and a deterministic Roblox simulation. The library tables are shaped to the detected dialect: a Lua chunk has no Luau-only member or global and no Roblox layer, a Luau chunk has no io, package, load, integer-only math helpers or Lua debug introspection, and an undetected chunk keeps the union. Number-to-text follows %.14g formatting, and bit32 follows Luau's unsigned 32-bit semantics. Every string shares one live metatable whose __index is the string library, so getmetatable(\"abc\"), custom string members and __metatable protection behave like Lua. <= and >= prefer __le and fall back to the swapped __lt comparison.",
+        Some("Coroutines are eager, so yield records a simulation note instead of suspending. debug.getmetatable/setmetatable, userdata environments and upvalueid/upvaluejoin exist as unsupported functions, as do host I/O entry points. Resource limits and unsupported APIs are reported explicitly as budget, timeout or unsupported statuses."),
     );
     add(
         "luau-buffer",

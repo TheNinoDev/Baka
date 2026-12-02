@@ -265,7 +265,12 @@ fn output_language(original: &Module, config: &VerifyConfig) -> baka_parser::Lan
             if original.language == baka_parser::Language::Luau {
                 baka_parser::Language::Luau
             } else {
-                baka_parser::Language::Lua
+                // Keep an undetected chunk undetected. The runtime maps
+                // `Unknown` to the union surface and Lua number semantics,
+                // which is exactly what the original run used; forcing `Lua`
+                // here would compare two different global environments and
+                // report a false mismatch.
+                original.language
             }
         }
         baka_codegen::Dialect::Lua => baka_parser::Language::Lua,

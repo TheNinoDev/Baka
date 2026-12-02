@@ -69,9 +69,12 @@ table named `math` is not the standard library and `math.round = f` is not a
 reference to the runtime's function.
 
 Limit: a plain-syntax chunk that uses no dialect-specific syntax and no
-dialect-specific library member is indistinguishable and is treated as Lua.
-There is no input-dialect override; making one available would be a new CLI and
-API surface.
+dialect-specific library member is indistinguishable. It is reported and
+printed as Lua, while the sandbox keeps the union surface (see *Sandboxed Lua
+runtime*) so an obfuscated chunk that reaches its APIs through reflection still
+runs; differential verification preserves that choice on both sides. There is
+no input-dialect override; making one available would be a new CLI and API
+surface.
 
 ### Lua semantics preservation - supported
 
@@ -497,6 +500,22 @@ string shares one live metatable whose `__index` is the string library, so
 `getmetatable("abc")`, members added to that table and `__metatable` protection
 behave like Lua. Ordering comparisons prefer `__le` for `<=`/`>=` and fall back
 to the swapped `__lt` comparison.
+
+The library tables are shaped to the detected dialect. A Lua chunk receives the
+Lua 5.1-5.4 union without any Luau-only member (`math.round`, `table.freeze`,
+`string.split`, `debug.info`, `coroutine.finally`) or global (`typeof`,
+`buffer`, and the whole Roblox layer), while a Luau chunk receives the Luau
+library without `io`, `package`, `load`, `loadfile`, `dofile`, the integer-only
+math helpers or Lua's `debug` introspection. An undetected chunk keeps the
+union, because it used no dialect-specific name to prove otherwise. Host I/O
+entry points (`os.execute`, `os.remove`, `os.rename`, `os.setlocale`,
+`os.tmpname`, `io.*`, `debug` hooks) exist as functions that record an
+unsupported note, so probing the library shape does not change the result but
+no host action is simulated. Integer argument conversion also follows the
+dialect: Lua rejects a fractional position and a `table.remove` outside
+`[0, size+1]`, while Luau truncates the position, stores an out-of-range
+`table.insert` directly and returns no values from an out-of-range
+`table.remove`.
 
 Limit: resource limits and unsupported host APIs are reported explicitly as
 budget, timeout or unsupported statuses. Error text raised by a library function
