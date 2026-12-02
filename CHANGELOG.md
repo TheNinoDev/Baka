@@ -16,6 +16,17 @@ semantic versioning once the engine leaves 0.x.
   common `setfenv(1, setmetatable({}, {__index = _G}))` sandbox pattern verifies
   instead of falling back to an unverified reprint. `_ENV` is still not
   synthesised and C-function environments are refused, as documented.
+- **Loader fidelity**: `load` executes reader functions the way Lua's
+  `generic_reader` does. The reader is called until it returns nil or an empty
+  string, numbers are converted to their source text, and a non-string return or
+  an error raised inside the reader becomes the loader's nil-plus-message result
+  (the sandbox abort still propagates). The `mode` argument distinguishes text
+  from binary, binary chunks are refused only after the mode check, numbers are
+  accepted as source, and invalid argument types raise with Lua's wording.
+  `load` without a fourth argument uses the global environment; `loadstring`
+  follows Lua 5.1 and Luau and uses the thread environment. A nested `load`
+  therefore no longer inherits the outer chunk's custom environment, which was
+  wrong for Lua 5.4, and an explicit nil environment is documented as refused.
 - **Luau reference-interpreter differential suite**: the runtime is now checked
   against a real Luau 0.748 binary, not just Lua 5.4. Nineteen curated programs
   cover the single-number model, `tostring` spelling, `string.format` with its
@@ -145,9 +156,10 @@ semantic versioning once the engine leaves 0.x.
   select Luau, while `math.type`/`ult`/`tointeger`,
   `debug.getinfo` and the hook/introspection entry points,
   `os.exit`/`getenv`/`remove`/`rename`/`execute`/`tmpname`, `io`, `package`,
-  `loadfile` and `dofile` select Lua. Markers that exist in both runtimes
-  (`bit32`, `table.pack`/`unpack`, `string.gmatch`, `coroutine.wrap`,
-  `setfenv`, `getfenv`, `warn`) no longer vote, a member read only counts when
+  `loadfile`, `dofile` and `load` select Lua. Markers that exist in both
+  runtimes (`bit32`, `table.pack`/`unpack`, `string.gmatch`, `coroutine.wrap`,
+  `setfenv`, `getfenv`, `loadstring`, `warn`) no longer vote, a member read only
+  counts when
   its base is a free global (a local named `math` is not the library), and a
   bare `game`, `vector`, `buffer` or `wait` stays neutral because an ordinary
   Lua chunk can use those names for its own globals; `game:GetService(...)`,

@@ -51,7 +51,7 @@ proven:
    `math.maxinteger`, `math.mininteger`, `debug.getinfo`, the debug hook and
    scope-introspection entry points, `os.exit`, `os.getenv`, `os.remove`,
    `os.rename`, `os.execute`, `os.tmpname`, `os.setlocale`) and the Lua-only
-   globals (`io`, `package`, `loadfile`, `dofile`, `module`) select Lua. Roblox
+   globals (`io`, `package`, `loadfile`, `dofile`, `module`, `load`) select Lua. Roblox
    evidence is read from member and method use only: `game:GetService(...)`,
    `workspace.Part` and `task.wait(...)` select Luau, while a bare
    `local z = game`, a bare `wait(1)` read or a bare `vector` table stays
@@ -275,17 +275,23 @@ faithful reprint.
 ### Dynamic text chunk execution - partial
 
 `load` and `loadstring` compile UTF-8 source text into a lazy chunk that runs in
-the same sandbox. Loaded chunks can define and return closures, write globals,
-recurse and call closures created by the host chunk. A chunk that inherits the
-caller's environment resolves the root global table when it is called, so a
-chunk kept alive by a script closure does not pin the interpreter's tables after
-the run; an explicit `load(..., env)` table is a real strong reference, exactly
-as Lua keeps its `_ENV`.
+the same sandbox. `load` accepts a source string, a number or a reader function;
+the reader is called until it returns nil or an empty string and its pieces are
+concatenated, like Lua's `generic_reader`. The `mode` argument is honoured
+(`t`/`b`, default `bt`) and `load(chunk, name, mode, env)` installs a table as
+the chunk's environment. Without a fourth argument `load` uses the global
+environment, exactly as Lua 5.2+ does, not the caller's custom environment;
+`loadstring` follows Lua 5.1 and Luau and uses the thread environment, which
+`setfenv(0, t)` replaces. A chunk whose environment is the root table resolves
+it when it is called, so a chunk kept alive by a script closure does not pin the
+interpreter's tables after the run; an explicit environment table is a strong
+reference, exactly as Lua keeps its `_ENV`.
 
-Limit: a custom environment must be a table; binary chunks, `loadfile` and
-`dofile` are refused.
-At most 64 distinct chunks are compiled per run; loaded-call nesting is bounded
-by that budget and the sandbox stack depth.
+Limit: a custom environment must be a table, and an explicit nil environment is
+refused because Lua's nil `_ENV` cannot be modelled; binary chunks are refused
+after the mode check, and `loadfile` and `dofile` are refused. At most 64
+distinct chunks are compiled per run; loaded-call nesting is bounded by that
+budget and the sandbox stack depth.
 
 ### Per-function environments - partial
 
@@ -565,13 +571,16 @@ The sandbox implements the following as real behaviour, not stubs:
   `UDim2`, `Enum`, `task`, signals and JSON encode/decode.
 
 `load` and `loadstring` compile UTF-8 text into a lazy chunk that shares the
-caller's globals, string library, RNG, identity counters and remaining step
-budget. A loaded chunk may return closures, define global functions, recurse and
-call closures created by the host chunk; those closures keep the compiled module
-alive. At most 64 distinct chunks are compiled per run; loaded-call nesting is
-bounded by that budget and the sandbox stack depth. `load` accepts a table as its
-fourth argument and the chunk resolves globals against that table; a non-table
-environment, binary chunks, `loadfile` and `dofile` are refused.
+interpreter's string library, RNG, identity counters and remaining step budget.
+`load` accepts a string, a number or a reader function, honours the `mode`
+argument and applies a table environment; without one the chunk resolves the
+global environment, while `loadstring` follows Lua 5.1/Luau and uses the thread
+environment. A loaded chunk may return closures, define global functions,
+recurse and call closures created by the host chunk; those closures keep the
+compiled module alive. At most 64 distinct chunks are compiled per run;
+loaded-call nesting is bounded by that budget and the sandbox stack depth. A
+non-table or explicit nil environment, binary chunks, `loadfile` and `dofile`
+are refused.
 
 `getfenv` and `setfenv` model Lua 5.1/Luau function environments. A closure
 inherits the environment of the function that creates it, `setfenv(1, t)`

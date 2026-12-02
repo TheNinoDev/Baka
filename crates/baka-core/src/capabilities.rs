@@ -54,7 +54,7 @@ pub fn matrix() -> Vec<Capability> {
         "dialect",
         "Dialect inference",
         Support::Supported,
-        "The dialect is inferred from unambiguous syntax, then from free global and library references read from the parsed tree with lexical scoping, then from masked source text and --!strict pragmas when the input does not parse. Luau-only members such as math.round, table.clear, string.split, debug.info and coroutine.finally, the Luau base globals typeof and gcinfo, member access on the Luau-only libraries buffer and vector, and Roblox member and method use select Luau; math.type, debug.getinfo, os.exit, io and package select Lua. Names both runtimes provide, including bit32, table.pack, table.unpack, string.gmatch, coroutine.wrap, setfenv and getfenv, are neutral, and a member read only counts when its base is a free global.",
+        "The dialect is inferred from unambiguous syntax, then from free global and library references read from the parsed tree with lexical scoping, then from masked source text and --!strict pragmas when the input does not parse. Luau-only members such as math.round, table.clear, string.split, debug.info and coroutine.finally, the Luau base globals typeof and gcinfo, member access on the Luau-only libraries buffer and vector, and Roblox member and method use select Luau; math.type, debug.getinfo, os.exit, io, package and load select Lua. Names both runtimes provide, including bit32, table.pack, table.unpack, string.gmatch, coroutine.wrap, setfenv and getfenv, are neutral, and a member read only counts when its base is a free global.",
         Some("A plain-syntax chunk with no dialect-specific syntax and no dialect-specific library member is treated as Lua. There is no input-dialect override; adding one would be a new CLI and API surface."),
     );
     add(
@@ -110,8 +110,8 @@ pub fn matrix() -> Vec<Capability> {
         "dynamic-loading",
         "Dynamic text chunk execution",
         Support::Partial,
-        "load and loadstring compile UTF-8 text in the shared sandbox. Loaded chunks can define and return closures, write globals, recurse and call closures from the host chunk.",
-        Some("A custom environment must be a table; binary chunks, loadfile and dofile are refused. At most 64 distinct chunks are compiled per run, and loaded-call nesting is bounded by the sandbox stack depth."),
+        "load and loadstring compile UTF-8 text in the shared sandbox. load accepts a reader function and concatenates its pieces until nil or an empty string, honours the text/binary mode, and installs a table environment; loadstring uses the thread environment. Loaded chunks can define and return closures, write globals, recurse and call closures from the host chunk.",
+        Some("A custom environment must be a table and an explicit nil environment is refused; binary chunks, loadfile and dofile are refused. At most 64 distinct chunks are compiled per run, and loaded-call nesting is bounded by the sandbox stack depth."),
     );
     add(
         "environments",

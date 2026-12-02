@@ -330,8 +330,9 @@ const ROBLOX_BASES: &[&str] = &[
     "DateTime",
 ];
 
-/// Free globals that only the Lua reference provides.
-const LUA_GLOBALS: &[&str] = &["io", "package", "loadfile", "dofile", "module"];
+/// Free globals that only the Lua reference provides. Luau deliberately lacks
+/// `load` (it has `loadstring`), `loadfile`, `dofile`, `io` and `package`.
+const LUA_GLOBALS: &[&str] = &["io", "package", "loadfile", "dofile", "module", "load"];
 
 /// Library members that a dialect added. The base library tables themselves
 /// (`math`, `table`, `string`, `os`, `debug`, `coroutine`, `utf8`, `bit32`)
@@ -998,6 +999,25 @@ mod dialect_tests {
         assert_eq!(detect_language("tick()"), Language::Unknown);
         assert_eq!(detect_language("local v = vector.new(1, 2, 3)"), Language::Luau);
         assert_eq!(detect_language("local b = buffer.create(8)"), Language::Luau);
+    }
+
+    #[test]
+    fn a_reader_load_is_lua_only() {
+        // Luau deliberately has no `load` global, only `loadstring`, so a free
+        // `load` call proves the Lua reference. `loadstring` exists in both
+        // runtimes and stays neutral.
+        assert_eq!(
+            detect_language("local f = load('return 1')\nprint(f())"),
+            Language::Lua
+        );
+        assert_eq!(
+            detect_language("print(loadstring('return 1'))"),
+            Language::Unknown
+        );
+        assert_eq!(
+            detect_language("local load = function() end\nprint(load())"),
+            Language::Unknown
+        );
     }
 
     #[test]

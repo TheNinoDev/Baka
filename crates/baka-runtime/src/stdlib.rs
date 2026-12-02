@@ -845,105 +845,171 @@ fn note_load_failure(i: &mut Interp, result: &LuaResult<Vec<Value>>) {
     }
 }
 
-/// The environment a loaded chunk inherits: the interpreter's root table when
-/// the caller is itself in the root environment, otherwise the caller's live
-/// environment table. Resolving the root case at call time keeps a chunk from
-/// pinning the standard library after the interpreter has finished.
-fn inherited_env(i: &Interp) -> LoadedEnv {
-    if Rc::ptr_eq(&i.globals, &i.root_globals) {
+/// The default environment of a loaded chunk.
+///
+/// `load` sets the new closure's `_ENV` upvalue to the global environment when
+/// the caller passes no fourth argument (Lua 5.2+ semantics); it does *not*
+/// copy the calling function's environment. `loadstring` follows Lua 5.1 and
+/// Luau instead: the chunk resolves against the thread environment, which
+/// `setfenv(0, t)` replaces. Resolving the root case at call time keeps a
+/// chunk from pinning the standard library after the interpreter has finished.
+fn default_load_env(i: &Interp, thread: bool) -> LoadedEnv {
+    let table = if thread {
+        i.thread_env.clone()
+    } else {
+        i.root_globals.clone()
+    };
+    if Rc::ptr_eq(&table, &i.root_globals) {
         LoadedEnv::Root
     } else {
-        LoadedEnv::Table(i.globals.clone())
+        LoadedEnv::Table(table)
     }
+}
+
+/// Result of collecting a `load` reader.
+enum ReaderSource {
+    Text(Vec<u8>),
+    /// `load` reports this as its second return value, not as an error.
+    Failed(String),
+}
+
+/// Collect the pieces a reader function returns, mirroring `generic_reader`.
+///
+/// The reader is called until it returns nil or an empty string; every other
+/// string is concatenated. A number becomes its string form, exactly as
+/// `lua_tolstring` converts it. A non-string return and an error raised inside
+/// the reader both make `load` return nil plus the message, while a sandbox
+/// abort (step or time limit) propagates.
+fn read_chunk_source(i: &mut Interp, reader: &Value) -> LuaResult<ReaderSource> {
+    let mut source = Vec::new();
+    loop {
+        let values = match i.call_value(reader, Vec::new()) {
+            Ok(values) => values,
+            Err(Flow::Error(error)) if error.fatal => return Err(Flow::Error(error)),
+            Err(Flow::Error(error)) => return Ok(ReaderSource::Failed(error.message)),
+            Err(other) => return Err(other),
+        };
+        let value = values.into_iter().next().unwrap_or(Value::Nil);
+        match &value {
+            Value::Nil => break,
+            Value::Str(text) => {
+                // An empty piece ends the chunk just like nil, as in luaZ_fill.
+                if text.is_empty() {
+                    break;
+                }
+                source.extend_from_slice(text);
+            }
+            Value::Int(_) | Value::Num(_) => {
+                source.extend_from_slice(tostring(&value, i.luau).as_bytes());
+            }
+            _ => {
+                return Ok(ReaderSource::Failed(
+                    "reader function must return a string".to_string(),
+                ));
+            }
+        }
+        if source.len() > i.config().max_string_len {
+            return Ok(ReaderSource::Failed(
+                "loaded chunk exceeds the sandbox string limit".to_string(),
+            ));
+        }
+    }
+    Ok(ReaderSource::Text(source))
+}
+
+/// The argument error `load`/`loadstring` raises for a value that is neither a
+/// source string nor (for `load`) a reader function.
+///
+/// `load` names the reader type because any non-string is treated as a reader;
+/// `loadstring` is Lua 5.1/Luau compatible, including their different wording.
+fn load_source_error(luau: bool, which: &str, got: Option<&str>) -> Flow {
+    if which == "load" {
+        let got = got.unwrap_or("no value");
+        return LuaError::new(format!(
+            "bad argument #1 to 'load' (function expected, got {got})"
+        ))
+        .into();
+    }
+    if luau {
+        return match got {
+            Some(got) => LuaError::new(format!(
+                "invalid argument #1 to 'loadstring' (string expected, got {got})"
+            ))
+            .into(),
+            None => LuaError::new("missing argument #1 to 'loadstring' (string expected)").into(),
+        };
+    }
+    let got = got.unwrap_or("no value");
+    LuaError::new(format!(
+        "bad argument #1 to 'loadstring' (string expected, got {got})"
+    ))
+    .into()
 }
 
 /// Create a callable value for a text chunk, mirroring Lua's load/loadstring.
 ///
 /// Validation happens here so a syntax error returns nil plus a message, as in
-/// Lua, instead of raising. A fourth argument on `load` selects the chunk's
-/// environment table; without one the chunk inherits the caller's current
-/// environment.
+/// Lua, instead of raising. `load` accepts a source string, a number or a
+/// reader function, honours the `mode` string and applies an optional
+/// environment table. `loadstring` mirrors Lua 5.1/Luau: string or number
+/// source only, no mode and no environment slot, extra arguments ignored.
 fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<Vec<Value>> {
-    let source = match args.first() {
-        Some(Value::Str(s)) => s.clone(),
-        Some(Value::Function(_)) | Some(Value::Native(_)) | Some(Value::Builtin(_)) => {
-            return Ok(vec![
-                Value::Nil,
-                Value::from_str("reader functions are not supported by the analysis runtime"),
-            ]);
-        }
-        Some(other) => {
-            return Ok(vec![
-                Value::Nil,
-                Value::string(format!(
-                    "bad argument #1 to '{}' (string expected, got {})",
-                    which,
-                    other.type_name()
-                )),
-            ]);
-        }
-        None => {
-            return Ok(vec![
-                Value::Nil,
-                Value::string(format!(
-                    "bad argument #1 to '{}' (string expected, got no value)",
-                    which
-                )),
-            ]);
-        }
-    };
-    // loadstring(chunk [, chunkname]) has no mode or environment slot; extra
-    // arguments are ignored, as in Lua 5.1. load(chunk [, chunkname [, mode
-    // [, env]]]) uses argument three as the mode and refuses a custom
-    // environment because the sandbox has exactly one global table.
-    if which == "load" {
-        let mode = match args.get(2) {
+    // Lua resolves the mode before it decides whether argument 1 is a string,
+    // a reader or invalid, so a bad mode wins over a bad source.
+    let mode = if which == "load" {
+        match args.get(2) {
             Some(Value::Str(m)) => String::from_utf8_lossy(m).into_owned(),
             Some(Value::Nil) | None => "bt".to_string(),
             Some(other) => {
-                return Ok(vec![
-                    Value::Nil,
-                    Value::string(format!(
-                        "bad argument #3 to '{}' (string expected, got {})",
-                        which,
-                        other.type_name()
-                    )),
-                ]);
-            }
-        };
-        if !mode.contains('t') {
-            // Lua's checkmode reports this exact syntax-error text; load
-            // returns it as the second result instead of raising.
-            return Ok(vec![
-                Value::Nil,
-                Value::string(format!(
-                    "attempt to load a text chunk (mode is '{mode}')"
-                )),
-            ]);
-        }
-    }
-    // load(chunk, name, mode, env) replaces the chunk's global environment.
-    // Only a table is accepted: cloning the interpreter's single global table
-    // for a non-table environment (or for an explicit nil) would claim a
-    // fidelity the runtime does not have.
-    let env = if which == "load" {
-        match args.get(3) {
-            None => inherited_env(i),
-            Some(Value::Table(t)) => LoadedEnv::Table(t.clone()),
-            Some(other) => {
-                return Ok(vec![
-                    Value::Nil,
-                    Value::string(format!(
-                        "bad argument #4 to '{}' (table expected, got {})",
-                        which,
-                        other.type_name()
-                    )),
-                ]);
+                return Err(lua_err(format!(
+                    "bad argument #3 to '{}' (string expected, got {})",
+                    which,
+                    other.type_name()
+                )));
             }
         }
     } else {
-        inherited_env(i)
+        "bt".to_string()
     };
+    let source = match args.first() {
+        Some(Value::Str(text)) => text.to_vec(),
+        Some(value @ (Value::Int(_) | Value::Num(_))) => tostring(value, i.luau).into_bytes(),
+        Some(reader @ (Value::Function(_) | Value::Native(_) | Value::Builtin(_)))
+            if which == "load" =>
+        {
+            match read_chunk_source(i, reader)? {
+                ReaderSource::Text(text) => text,
+                ReaderSource::Failed(message) => {
+                    return Ok(vec![Value::Nil, Value::string(message)]);
+                }
+            }
+        }
+        Some(other) => return Err(load_source_error(i.luau, which, Some(other.type_name()))),
+        None => return Err(load_source_error(i.luau, which, None)),
+    };
+    // Lua's checkmode inspects only the first byte of the chunk.
+    let binary = source.first() == Some(&0x1b);
+    if binary && !mode.contains('b') {
+        return Ok(vec![
+            Value::Nil,
+            Value::string(format!("attempt to load a binary chunk (mode is '{mode}')")),
+        ]);
+    }
+    if !binary && !mode.contains('t') {
+        return Ok(vec![
+            Value::Nil,
+            Value::string(format!("attempt to load a text chunk (mode is '{mode}')")),
+        ]);
+    }
+    if binary {
+        // Bytecode cannot be undumped by the sandbox; refuse it rather than
+        // parse the binary framing as text.
+        i.note_unsupported("binary chunks");
+        return Ok(vec![
+            Value::Nil,
+            Value::from_str("binary chunks are not supported in the analysis runtime"),
+        ]);
+    }
     let text = match std::str::from_utf8(&source) {
         Ok(t) => t,
         Err(_) => {
@@ -964,6 +1030,34 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         Err(e) => {
             return Ok(vec![Value::Nil, Value::string(e.message)]);
         }
+    };
+    // The environment is applied only after a successful load, as in Lua. An
+    // explicit nil or a non-table value cannot be modelled; the entry point
+    // reports it instead of silently substituting the root environment.
+    let env = if which == "load" {
+        match args.get(3) {
+            None => default_load_env(i, false),
+            Some(Value::Table(table)) => LoadedEnv::Table(table.clone()),
+            Some(Value::Nil) => {
+                return Ok(vec![
+                    Value::Nil,
+                    Value::from_str(
+                        "an explicit nil environment is not supported; omit the fourth argument to use the global environment",
+                    ),
+                ]);
+            }
+            Some(other) => {
+                return Ok(vec![
+                    Value::Nil,
+                    Value::string(format!(
+                        "bad argument #4 to '{which}' (table expected, got {})",
+                        other.type_name()
+                    )),
+                ]);
+            }
+        }
+    } else {
+        default_load_env(i, true)
     };
     if i.loaded_chunks >= i.config().max_loaded_chunks {
         return Ok(vec![

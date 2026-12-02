@@ -18,7 +18,7 @@ a design can be promised.
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay |
 | Closed-prefix evaluation | DONE | longest deterministic prefix of an impure chunk folds to literal locals; `prefix` benchmark |
-| Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks |
+| Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
 | Function environments (`getfenv`/`setfenv`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains; `_ENV` not synthesised |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
@@ -284,6 +284,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-051 | Expanding a multi-return helper rewrote its final returned expression with the single-value rule when that expression was itself another multi-return call, so all but the first nested result disappeared | fixed: spliced values before the last are truncated to one, while the last keeps the expanding adjustment; covered by a pipeline case and a randomized structural variant |
 | F-052 | Inlining moved a local argument into the helper body even when a closure captured that local, so a call inside the body could reassign it before the substituted read and change the result | fixed: an argument is movable only when it is a literal, closure, table of those or an uncaptured local; covered by a captured-write pipeline case |
 | F-053 | A script using `setfenv`/`getfenv` (the common obfuscator environment preamble) was reported unverified because environment mutation was refused as unsupported | fixed: closures carry the environment they inherit, `setfenv(1, t)` re-targets the calling function and returns it, `setfenv(0, t)` replaces the thread environment, stack levels count native frames, and reads honour `__index`; `_ENV` remains F-014 and C-function environments stay refused by contract |
+| F-054 | A nested `load` inherited the caller's custom environment, and a reader function was refused, so Lua 5.4 loader programs fell back to an unverified reprint | fixed: `load` without a fourth argument uses the global environment, `loadstring` uses the thread environment, reader functions concatenate until nil or an empty string, numbers convert to source text, reader failures become nil plus the message, and the mode checks both chunk kinds; an explicit nil environment is refused and documented |
 
 ## How to use this file
 

@@ -697,14 +697,202 @@ fn a_root_closure_called_from_a_custom_environment_sees_root_globals() {
 }
 
 #[test]
-fn a_nested_load_inherits_the_custom_environment() {
+fn a_nested_load_uses_the_global_environment() {
+    // Lua 5.4 `load` without a fourth argument sets the chunk's `_ENV` to the
+    // global environment, not to the calling function's environment. The
+    // oracle prints `nil 7`: the inner chunk cannot see `z` in the outer
+    // chunk's environment.
     let r = returns(
         r#"local env = { load = load }
            local f = load("local g = load('return z') z = 7 return g()", "outer", "t", env)
            return f(), env.z"#,
     );
-    assert_eq!(r[0], 7);
+    assert_eq!(r[0], serde_json::Value::Null);
     assert_eq!(r[1], 7);
+}
+
+#[test]
+fn load_concatenates_reader_pieces() {
+    // A reader function is called until it returns nil; numbers are converted
+    // to their string form, as lua_tolstring does (Lua 5.4 oracle: 3 4).
+    let r = returns(
+        r#"local parts = {"return ", "1 + ", "2"}
+           local n = 0
+           local f = load(function()
+             n = n + 1
+             return parts[n]
+           end)
+           return f(), n"#,
+    );
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], 4);
+}
+
+#[test]
+fn load_stops_at_an_empty_reader_piece() {
+    let r = returns(
+        r#"local n = 0
+           local f = load(function()
+             n = n + 1
+             if n == 1 then return "return 5" end
+             if n == 2 then return "" end
+             return "error('ran past the end')"
+           end)
+           return f(), n"#,
+    );
+    assert_eq!(r[0], 5);
+    assert_eq!(r[1], 2);
+}
+
+#[test]
+fn load_converts_a_numeric_reader_piece() {
+    let r = returns(
+        r#"local n = 0
+           local f = load(function()
+             n = n + 1
+             if n == 1 then return "return " end
+             if n == 2 then return 7 end
+           end)
+           return f(), n"#,
+    );
+    assert_eq!(r[0], 7);
+    assert_eq!(r[1], 3);
+}
+
+#[test]
+fn load_reports_a_reader_that_returns_a_non_string() {
+    // Lua catches the reader failure inside the loader: pcall succeeds and the
+    // loader returns nil plus the message (Lua 5.4 oracle).
+    let r = returns(
+        r#"local ok, f, err = pcall(load, function() return {} end)
+           return ok, f, err"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], serde_json::Value::Null);
+    assert_eq!(r[2], "reader function must return a string");
+}
+
+#[test]
+fn load_returns_an_error_raised_inside_the_reader() {
+    let r = returns(
+        r#"local ok, f, err = pcall(load, function() error("reader boom") end)
+           return ok, f, tostring(err):find("reader boom") ~= nil"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], serde_json::Value::Null);
+    assert_eq!(r[2], true);
+}
+
+#[test]
+fn load_reports_the_mode_mismatch_for_each_chunk_kind() {
+    // Lua's checkmode names the actual kind, read from the first byte.
+    let text = returns(r#"local f, err = load("return 1", nil, "b") return f, err"#);
+    assert_eq!(text[0], serde_json::Value::Null);
+    assert_eq!(text[1], "attempt to load a text chunk (mode is 'b')");
+    let binary = returns(
+        r#"local f, err = load(string.char(27) .. "Lua", nil, "t") return f, err"#,
+    );
+    assert_eq!(binary[0], serde_json::Value::Null);
+    assert_eq!(binary[1], "attempt to load a binary chunk (mode is 't')");
+}
+
+#[test]
+fn load_refuses_an_executable_binary_chunk() {
+    let result = run(r#"local f, err = load(string.char(27) .. "Lua") return f, err"#);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let r = result.returned_json();
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(
+        r[1],
+        "binary chunks are not supported in the analysis runtime"
+    );
+    assert!(result.unsupported.iter().any(|name| name == "binary chunks"));
+}
+
+#[test]
+fn load_refuses_an_explicit_nil_environment() {
+    // Lua 5.4 accepts nil and installs a nil `_ENV`; the sandbox cannot model
+    // that state, so it reports the gap instead of using the root table.
+    let r = returns(r#"local f, err = load("return 1", "x", "t", nil) return f, type(err)"#);
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], "string");
+}
+
+#[test]
+fn load_argument_errors_match_lua() {
+    let r = returns(
+        r#"local ok, err = pcall(load, {})
+           return ok, err"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(
+        r[1],
+        "bad argument #1 to 'load' (function expected, got table)"
+    );
+    let r = returns(r#"local ok, err = pcall(load) return ok, err"#);
+    assert_eq!(r[0], false);
+    assert_eq!(
+        r[1],
+        "bad argument #1 to 'load' (function expected, got no value)"
+    );
+}
+
+#[test]
+fn load_accepts_a_number_as_source() {
+    // lua_tolstring converts the number before compiling; the chunk is then a
+    // syntax error, not an argument error.
+    let r = returns(r#"local f, err = load(123) return f, type(err)"#);
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], "string");
+}
+
+#[test]
+fn luau_loadstring_uses_the_thread_environment() {
+    // Luau has no `load`; `loadstring` inherits the thread environment, which
+    // setfenv(0, t) replaces (Luau 0.748 oracle: 7).
+    let r = luau_returns(
+        r#"local env = { x = 7, loadstring = loadstring }
+           setfenv(0, env)
+           local f = loadstring("return x")
+           return f()"#,
+    );
+    assert_eq!(r[0], 7.0);
+}
+
+#[test]
+fn a_luau_loadstring_inside_a_custom_environment_still_uses_the_thread_environment() {
+    // The function's own setfenv(1, env) does not change the thread
+    // environment (Luau 0.748 oracle: nil).
+    let r = luau_returns(
+        r#"local env = { x = 7, loadstring = loadstring }
+           local function g()
+             setfenv(1, env)
+             local f = loadstring("return x")
+             return f()
+           end
+           return g()"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Null);
+}
+
+#[test]
+fn luau_loadstring_rejects_a_reader_function() {
+    let r = luau_returns(
+        r#"local ok, err = pcall(loadstring, function() return "return 1" end)
+           return ok, err"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(
+        r[1],
+        "invalid argument #1 to 'loadstring' (string expected, got function)"
+    );
+}
+
+#[test]
+fn luau_has_no_load() {
+    let r = luau_returns(r#"return type(load), type(loadstring)"#);
+    assert_eq!(r[0], "nil");
+    assert_eq!(r[1], "function");
 }
 
 #[test]

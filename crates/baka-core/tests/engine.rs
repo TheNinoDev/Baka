@@ -246,3 +246,35 @@ fn getfenv_reads_the_environment_of_a_rewritten_closure() {
     assert!(report.code.contains("setfenv(f, env)"), "{}", report.code);
     assert!(report.code.contains("getfenv(f)"), "{}", report.code);
 }
+
+#[test]
+fn a_reader_built_chunk_verifies() {
+    // Obfuscators split the payload into pieces and hand `load` a reader
+    // closure. The sandbox has to execute that loader, otherwise the run only
+    // agrees because both sides fail the same way.
+    let src = concat!(
+        "local parts = { \"local a = 6 * 7\\n\", \"return a\\n\" }\n",
+        "local n = 0\n",
+        "local f = load(function()\n",
+        "  n = n + 1\n",
+        "  return parts[n]\n",
+        "end)\n",
+        "print(f())\n",
+        "local m = 0\n",
+        "local g = load(function()\n",
+        "  m = m + 1\n",
+        "  if m == 1 then return \"return \" end\n",
+        "  if m == 2 then return 21 + 21 end\n",
+        "end)\n",
+        "print(g())\n",
+    );
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(report.code.contains("load(function()"), "{}", report.code);
+}

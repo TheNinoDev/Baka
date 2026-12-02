@@ -172,11 +172,15 @@ A new pass must:
 
 - VM bytecode interpretation is detected, not lifted. See `ROADMAP.md`.
 - Coroutines are eager: `yield` records a simulation note instead of suspending.
-- `load`/`loadstring` accept UTF-8 text only, support a table environment on
-  `load` (a non-table environment is refused), refuse binary chunks, and are
-  bounded to 64 chunks per run with nesting limited by the sandbox stack depth.
-- `loadfile` and `dofile` are refused; `require` returns an empty table with an
-  unsupported note. `getfenv`/`setfenv` model per-function and thread
+- `load`/`loadstring` accept UTF-8 text only. `load` also accepts a reader
+  function (pieces are concatenated until nil or an empty string) and the
+  `mode` argument; a table environment is applied, `load` without one uses the
+  global environment, `loadstring` uses the thread environment, and a non-table
+  or explicit nil environment is refused. Binary chunks, `loadfile` and
+  `dofile` are refused, and loading is bounded to 64 chunks per run with nesting
+  limited by the sandbox stack depth.
+- `require` returns an empty table with an unsupported note.
+  `getfenv`/`setfenv` model per-function and thread
   environments over live closures, but `_ENV` is not synthesised as an upvalue
   and changing the environment of a C function is refused.
 - Whole-program evaluation refuses direct table iteration because Lua and Luau
