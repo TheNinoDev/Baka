@@ -27,3 +27,6 @@ default = []
 # Builds the llama.cpp backend. Off by default so the release artefact stays
 # small and free of a C++ build step; the deterministic namer is always built.
 slm = ["dep:llama-cpp-2"]
+# The AI release variant: the backend plus the SmolLM2 GGUF concatenated from
+# models/smollm2-360m-instruct-q4_k_m by build.rs. Naming is then on by default.
+embedded-model = ["slm"]

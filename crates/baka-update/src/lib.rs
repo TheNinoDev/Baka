@@ -21,9 +21,11 @@
 //! A development build (`0.4.0-dev`) compares as the matching release
 //! (`0.4.0`) for update checks, but it refuses to install a release build:
 //! the development image carries commands that the release image does not, so
-//! replacing it would silently remove `serve` and `verify`. No update is
-//! installed without a checksum, and a failed download or a malformed archive
-//! leaves the current executable untouched.
+//! replacing it would silently remove `serve` and `verify`. An AI build
+//! (`0.4.0-ai`, `0.4.0-dev-ai`) refuses for the same reason: the normal archive
+//! has no embedded model. No update is installed without a checksum, and a
+//! failed download or a malformed archive leaves the current executable
+//! untouched.
 
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, USER_AGENT};
@@ -101,6 +103,7 @@ pub enum UpdateError {
     NoRelease,
     NotAvailable,
     DevelopmentBuild,
+    AiBuild,
     Busy { message: String },
     Network { message: String },
     Http { status: u16, url: String },
@@ -119,6 +122,10 @@ impl std::fmt::Display for UpdateError {
             UpdateError::DevelopmentBuild => write!(
                 f,
                 "self-update is disabled for development builds; install the release build manually"
+            ),
+            UpdateError::AiBuild => write!(
+                f,
+                "self-update is disabled for AI builds; install the matching AI archive manually"
             ),
             UpdateError::Busy { message } => write!(f, "{message}"),
             UpdateError::Network { message } => write!(f, "network error: {message}"),
@@ -268,6 +275,16 @@ fn expected_asset_name(tag: &str, version: &str, name: &str) -> bool {
 /// A development build carries commands that the matching release does not.
 fn is_development_version(version: &str) -> bool {
     version.trim().to_ascii_lowercase().ends_with("-dev")
+}
+
+/// An AI build carries an embedded model that the normal release archive lacks.
+fn is_ai_version(version: &str) -> bool {
+    version
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '+'])
+        .skip(1)
+        .any(|suffix| suffix == "ai")
 }
 
 fn read_limited(response: Response, limit: u64, url: &str) -> Result<Vec<u8>, UpdateError> {
@@ -716,6 +733,9 @@ pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
     }
     if is_development_version(&status.current) {
         return Err(UpdateError::DevelopmentBuild);
+    }
+    if is_ai_version(&status.current) {
+        return Err(UpdateError::AiBuild);
     }
     let release = status.release.as_ref().ok_or(UpdateError::NotAvailable)?;
     if !expected_asset_name(&release.tag, &release.version, &release.asset_name) {
@@ -1312,6 +1332,20 @@ mod tests {
             install(&status),
             Err(UpdateError::DevelopmentBuild)
         ));
+    }
+
+    #[test]
+    fn ai_builds_refuse_to_install_the_normal_release() {
+        for current in ["0.4.0-ai", "0.4.0-dev-ai"] {
+            let status = UpdateStatus {
+                current: current.into(),
+                latest: "9.9.9".into(),
+                available: true,
+                release: None,
+            };
+            assert!(matches!(install(&status), Err(UpdateError::AiBuild)));
+        }
+        assert!(!is_ai_version("0.4.0-main"));
     }
 
     #[test]

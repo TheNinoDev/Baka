@@ -16,3 +16,6 @@ desktop.ini
 # Local session logs and scratch files
 baka-lua-deobfuscation-engine.json
 *.log
+
+# Assembled naming model; only the split parts under models/ are tracked
+/models/*.gguf

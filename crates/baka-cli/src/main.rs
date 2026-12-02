@@ -15,9 +15,13 @@ const EXIT_FAIL: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
 const EXIT_USAGE: u8 = 3;
 
-#[cfg(feature = "dev")]
+#[cfg(all(feature = "slm-embedded", feature = "dev"))]
+const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev-ai");
+#[cfg(all(feature = "slm-embedded", not(feature = "dev")))]
+const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-ai");
+#[cfg(all(not(feature = "slm-embedded"), feature = "dev"))]
 const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
-#[cfg(not(feature = "dev"))]
+#[cfg(all(not(feature = "slm-embedded"), not(feature = "dev")))]
 const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser, Debug)]
@@ -204,7 +208,7 @@ struct EngineArgs {
     #[arg(long, help_heading = "Rewrite")]
     no_unroll: bool,
 
-    /// Ask a local GGUF model for readable names of obfuscated locals.
+    /// Use this GGUF model for naming instead of an embedded model.
     #[arg(long, value_name = "FILE", help_heading = "Naming")]
     slm_model: Option<PathBuf>,
     /// Device for the model: auto (prefer an accelerator), cpu or gpu.
@@ -213,6 +217,9 @@ struct EngineArgs {
     /// CPU threads for the model when it runs on the CPU.
     #[arg(long, value_name = "N", help_heading = "Naming")]
     slm_threads: Option<usize>,
+    /// Skip model-based naming, including a model embedded in this build.
+    #[arg(long, conflicts_with = "slm_model", help_heading = "Naming")]
+    no_slm: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -237,6 +244,7 @@ impl EngineArgs {
         options.transform.closed_prefix = !self.no_prefix;
         options.transform.unroll = !self.no_unroll;
         options.rename.model = self.slm_model.clone();
+        options.rename.disabled = self.no_slm;
         options.rename.device = match self.slm_device {
             SlmDevice::Auto => "auto",
             SlmDevice::Cpu => "cpu",

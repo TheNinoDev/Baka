@@ -10,6 +10,9 @@ default = []
 dev = ["baka-api/dev"]
 # Build the optional local-model naming backend (llama.cpp).
 slm = ["baka-core/slm"]
+# Build the AI release variant: backend plus the embedded SmolLM2 model, with
+# naming enabled by default.
+slm-embedded = ["slm", "baka-core/slm-embedded"]
 
 [[bin]]
 name = "BAKA"

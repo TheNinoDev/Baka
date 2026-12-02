@@ -22,19 +22,21 @@ pub use evidence::{collect_evidence, Evidence, MAX_EVIDENCE};
 /// Options for the naming step.
 #[derive(Clone, Debug, Default)]
 pub struct RenameOptions {
-    /// Path to a GGUF model; naming is enabled only when this is set and the
-    /// `slm` feature was compiled in.
+    /// Path to a GGUF model. Overrides a model embedded in the binary.
     pub model: Option<std::path::PathBuf>,
     /// Device preference: `auto`, `cpu` or `gpu`.
     pub device: String,
     /// CPU threads for the CPU path.
     pub threads: Option<usize>,
+    /// Turn naming off even when the binary embeds a model.
+    pub disabled: bool,
 }
 
 impl RenameOptions {
-    /// True when a model was requested.
+    /// True when naming should run: a model was requested, or the binary
+    /// embeds one, and naming was not explicitly disabled.
     pub fn enabled(&self) -> bool {
-        self.model.is_some()
+        !self.disabled && (self.model.is_some() || cfg!(feature = "embedded-model"))
     }
 }
 
@@ -85,8 +87,21 @@ pub fn run(options: &RenameOptions, module: &mut Module) -> RenameSummary {
     }
     #[cfg(feature = "slm")]
     {
+        let model = match options.model.clone() {
+            Some(path) => path,
+            #[cfg(feature = "embedded-model")]
+            None => match slm::embedded_model_path() {
+                Ok(path) => path,
+                Err(error) => {
+                    summary.unavailable = Some(error);
+                    return summary;
+                }
+            },
+            #[cfg(not(feature = "embedded-model"))]
+            None => std::path::PathBuf::new(),
+        };
         let cfg = slm::SlmConfig {
-            model: options.model.clone().unwrap_or_default(),
+            model,
             device: slm::Device::parse(&options.device).unwrap_or_default(),
             threads: options
                 .threads

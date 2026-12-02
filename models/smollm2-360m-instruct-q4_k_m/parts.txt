@@ -1,0 +1,6 @@
+smollm2-360m-instruct-q4_k_m.gguf.part01
+smollm2-360m-instruct-q4_k_m.gguf.part02
+smollm2-360m-instruct-q4_k_m.gguf.part03
+smollm2-360m-instruct-q4_k_m.gguf.part04
+smollm2-360m-instruct-q4_k_m.gguf.part05
+smollm2-360m-instruct-q4_k_m.gguf.part06

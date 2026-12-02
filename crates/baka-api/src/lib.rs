@@ -231,6 +231,8 @@ pub struct OptionsRequest {
     /// `auto`, `cpu` or `gpu`.
     pub slm_device: Option<String>,
     pub slm_threads: Option<usize>,
+    /// Set to false to skip model-based naming in a build that embeds a model.
+    pub slm_enabled: Option<bool>,
 }
 
 impl OptionsRequest {
@@ -281,6 +283,9 @@ impl OptionsRequest {
         }
         if let Some(v) = self.slm_threads {
             options.rename.threads = Some(v);
+        }
+        if let Some(v) = self.slm_enabled {
+            options.rename.disabled = !v;
         }
         if let Some(v) = self.differential {
             options.differential = v;
@@ -599,6 +604,11 @@ async fn update_apply(
             baka_update::UpdateError::DevelopmentBuild => (
                 StatusCode::CONFLICT,
                 "update/development-build",
+                e.to_string(),
+            ),
+            baka_update::UpdateError::AiBuild => (
+                StatusCode::CONFLICT,
+                "update/ai-build",
                 e.to_string(),
             ),
             _ => (

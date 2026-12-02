@@ -21,6 +21,8 @@ serde = { workspace = true }
 default = []
 # Forward the llama.cpp naming backend.
 slm = ["baka-rename/slm"]
+# Forward the embedded-model AI build; naming is enabled by default.
+slm-embedded = ["slm", "baka-rename/embedded-model"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

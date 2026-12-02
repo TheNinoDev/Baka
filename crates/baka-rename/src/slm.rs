@@ -97,6 +97,57 @@ impl SlmConfig {
     }
 }
 
+/// Extract the compiled-in model to a cache file and return its path.
+///
+/// `llama.cpp` loads from a path, so the embedded bytes are written once to a
+/// per-user temporary directory. Later runs reuse the cached file when its size
+/// matches. The cache is a model copy, not user data; deleting it is safe.
+#[cfg(feature = "embedded-model")]
+pub fn embedded_model_path() -> Result<PathBuf, String> {
+    static MODEL: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/smollm2-360m-instruct-q4_k_m.gguf"));
+    const CACHE_ID: &str = "smollm2-360m-instruct-q4_k_m-v1";
+
+    let directory = std::env::temp_dir().join("baka-naming-model");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("create {}: {error}", directory.display()))?;
+    let target = directory.join(format!("{CACHE_ID}.gguf"));
+    if let Ok(metadata) = std::fs::metadata(&target) {
+        if metadata.is_file() && metadata.len() == MODEL.len() as u64 {
+            return Ok(target);
+        }
+    }
+
+    let temporary = directory.join(format!(
+        "{CACHE_ID}-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    if let Err(error) = std::fs::write(&temporary, MODEL) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("write embedded model: {error}"));
+    }
+    if let Err(error) = std::fs::rename(&temporary, &target) {
+        let _ = std::fs::remove_file(&temporary);
+        // A concurrent run may have extracted the same model first.
+        if target
+            .metadata()
+            .map(|m| m.is_file() && m.len() == MODEL.len() as u64)
+            .unwrap_or(false)
+        {
+            return Ok(target);
+        }
+        return Err(format!(
+            "place embedded model at {}: {error}",
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
 /// A loaded model. Loading is the expensive step; it happens once per run.
 pub struct SlmNamer {
     backend: LlamaBackend,
