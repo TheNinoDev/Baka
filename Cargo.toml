@@ -11,6 +11,7 @@ members = [
   "crates/baka-codegen",
   "crates/baka-verify",
   "crates/baka-diagnostics",
+  "crates/baka-rename",
   "crates/baka-core",
   "crates/baka-api",
   "crates/baka-cli",

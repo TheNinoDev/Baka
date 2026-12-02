@@ -201,8 +201,8 @@ pub fn matrix() -> Vec<Capability> {
         "ai",
         "AI-assisted reconstruction",
         Support::Unsupported,
-        "BAKA is fully local and deterministic. It does not call any language model or cloud service.",
-        None,
+        "Reconstruction never calls a language model or cloud service; every rewrite is proven on the IR. An optional local GGUF model can suggest readable names for obfuscated locals (`--slm-model`); names are cosmetic, off by default and verified like any other output.",
+        Some("Model naming requires a build with the `slm` feature and a model file on the machine. Nothing is uploaded."),
     );
     out
 }

@@ -72,6 +72,10 @@ pub struct EngineOptions {
     pub fallback_on_mismatch: bool,
     /// Collect findings and metrics before transforming.
     pub analysis: bool,
+    /// Ask a local model for readable names for obfuscated locals. Off by
+    /// default: reconstruction never depends on it and the default build does
+    /// not contain the model backend.
+    pub rename: baka_rename::RenameOptions,
 }
 
 impl Default for EngineOptions {
@@ -90,6 +94,7 @@ impl Default for EngineOptions {
             max_source_bytes: 32 * 1024 * 1024,
             fallback_on_mismatch: true,
             analysis: true,
+            rename: baka_rename::RenameOptions::default(),
         }
     }
 }
@@ -123,6 +128,7 @@ pub struct Timings {
     pub analyze_ms: f64,
     pub transform_ms: f64,
     pub codegen_ms: f64,
+    pub rename_ms: f64,
     pub verify_ms: f64,
     pub total_ms: f64,
 }
@@ -187,6 +193,8 @@ pub struct DeobfuscateReport {
     pub metrics_before: Option<baka_analysis::ProgramMetrics>,
     pub metrics_after: Option<baka_analysis::ProgramMetrics>,
     pub transform: TransformSummary,
+    /// Naming suggestions; `None` when no model was configured.
+    pub rename: Option<baka_rename::RenameSummary>,
     pub verification: Option<VerificationReport>,
     pub fallback_used: bool,
     pub timings: Timings,
@@ -312,6 +320,7 @@ fn panicked_report(source: &str, options: &EngineOptions, message: String) -> De
         metrics_before: None,
         metrics_after: None,
         transform: TransformSummary::default(),
+        rename: None,
         verification: None,
         fallback_used: false,
         timings: Timings::default(),
@@ -344,6 +353,7 @@ fn deobfuscate_impl(
         metrics_before: None,
         metrics_after: None,
         transform: TransformSummary::default(),
+        rename: None,
         verification: None,
         fallback_used: false,
         timings,
@@ -442,6 +452,27 @@ fn deobfuscate_impl(
         fraction: 0.55,
         detail: format!("{} changes", report.transform.total_changes),
     });
+
+    // -- 5b. naming suggestions ---------------------------------------------
+    // Names are cosmetic to the printer: a hint is sanitised and checked for
+    // scope collisions, and the output is verified exactly like any other.
+    // Reconstruction never depends on this step.
+    if options.rename.enabled() {
+        let t = Instant::now();
+        let summary = baka_rename::run(&options.rename, &mut module);
+        timings.rename_ms = t.elapsed().as_secs_f64() * 1000.0;
+        if let Some(w) = summary.unavailable.as_deref() {
+            diagnostics.push(
+                Diagnostic::warning("rename/unavailable", w.to_string()).stage("rename"),
+            );
+        }
+        progress(&Progress {
+            stage: "rename",
+            fraction: 0.65,
+            detail: summary.detail(),
+        });
+        report.rename = Some(summary);
+    }
 
     // -- 6. code generation --------------------------------------------------
     let t = Instant::now();

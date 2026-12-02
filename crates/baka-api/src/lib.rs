@@ -226,6 +226,11 @@ pub struct OptionsRequest {
     pub fallback_on_mismatch: Option<bool>,
     pub compare_profiles: Option<usize>,
     pub max_steps: Option<u64>,
+    /// Path to a local GGUF model for naming suggestions (server-local file).
+    pub slm_model: Option<String>,
+    /// `auto`, `cpu` or `gpu`.
+    pub slm_device: Option<String>,
+    pub slm_threads: Option<usize>,
 }
 
 impl OptionsRequest {
@@ -260,6 +265,22 @@ impl OptionsRequest {
         }
         if let Some(v) = self.verify {
             options.verify = v;
+        }
+        if let Some(model) = &self.slm_model {
+            options.rename.model = Some(std::path::PathBuf::from(model));
+        }
+        if let Some(d) = &self.slm_device {
+            let d = d.to_ascii_lowercase();
+            if !matches!(d.as_str(), "auto" | "cpu" | "gpu") {
+                return Err(ApiError::bad_request(
+                    "options/slm_device",
+                    format!("unknown device '{d}'; expected auto, cpu or gpu"),
+                ));
+            }
+            options.rename.device = d;
+        }
+        if let Some(v) = self.slm_threads {
+            options.rename.threads = Some(v);
         }
         if let Some(v) = self.differential {
             options.differential = v;

@@ -1900,7 +1900,10 @@ fn is_obfuscated_name(name: &str) -> bool {
     false
 }
 
-const BUILTINS: &[&str] = &[
+/// Names the printer reserves because they are Lua or Roblox globals. A hint
+/// may never take one of these spellings, so a naming pass can reject them
+/// before the printer has to resolve a collision.
+pub const BUILTINS: &[&str] = &[
     "_G", "_VERSION", "_ENV", "assert", "collectgarbage", "dofile", "error", "getfenv", "getmetatable",
     "ipairs", "load", "loadfile", "loadstring", "next", "pairs", "pcall", "print", "rawequal", "rawget",
     "rawlen", "rawset", "require", "select", "setfenv", "setmetatable", "tonumber", "tostring", "type",

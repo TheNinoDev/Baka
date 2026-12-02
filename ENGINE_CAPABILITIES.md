@@ -576,8 +576,17 @@ members resolve to nil with a simulation note, never a fabricated value.
 
 ### AI-assisted reconstruction - unsupported
 
-BAKA is fully local and deterministic. It does not call any language model or
-cloud service.
+Reconstruction never calls a language model or cloud service: every rewrite is
+proven on the IR, and the output is verified by executing original and result in
+the sandbox.
+
+What exists is an optional naming layer. With a build that enables the `slm`
+feature and `--slm-model <gguf>` on the command line, a local quantised model
+may suggest a readable name for a local whose spelling carries no meaning. The
+suggestion only sets a printer hint: it is sanitised, checked against keywords,
+globals, builtins and every other visible name, and it never changes program
+behaviour. The step is off by default, needs a model file on the machine and
+nothing is uploaded. Without the feature the option is refused with a note.
 
 ## Runtime library coverage
 

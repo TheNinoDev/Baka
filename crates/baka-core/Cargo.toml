@@ -14,7 +14,13 @@ baka-codegen = { path = "../baka-codegen" }
 baka-runtime = { path = "../baka-runtime" }
 baka-verify = { path = "../baka-verify" }
 baka-diagnostics = { path = "../baka-diagnostics" }
+baka-rename = { path = "../baka-rename" }
 serde = { workspace = true }
+
+[features]
+default = []
+# Forward the llama.cpp naming backend.
+slm = ["baka-rename/slm"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

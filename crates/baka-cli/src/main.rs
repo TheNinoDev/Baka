@@ -203,6 +203,23 @@ struct EngineArgs {
     /// Keep short numeric loops instead of unrolling them.
     #[arg(long, help_heading = "Rewrite")]
     no_unroll: bool,
+
+    /// Ask a local GGUF model for readable names of obfuscated locals.
+    #[arg(long, value_name = "FILE", help_heading = "Naming")]
+    slm_model: Option<PathBuf>,
+    /// Device for the model: auto (prefer an accelerator), cpu or gpu.
+    #[arg(long, value_name = "DEVICE", default_value = "auto", help_heading = "Naming")]
+    slm_device: SlmDevice,
+    /// CPU threads for the model when it runs on the CPU.
+    #[arg(long, value_name = "N", help_heading = "Naming")]
+    slm_threads: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SlmDevice {
+    Auto,
+    Cpu,
+    Gpu,
 }
 
 impl EngineArgs {
@@ -219,6 +236,14 @@ impl EngineArgs {
         options.transform.whole_program = !self.no_whole_program;
         options.transform.closed_prefix = !self.no_prefix;
         options.transform.unroll = !self.no_unroll;
+        options.rename.model = self.slm_model.clone();
+        options.rename.device = match self.slm_device {
+            SlmDevice::Auto => "auto",
+            SlmDevice::Cpu => "cpu",
+            SlmDevice::Gpu => "gpu",
+        }
+        .to_string();
+        options.rename.threads = self.slm_threads;
         options
     }
 }
@@ -689,9 +714,12 @@ fn print_report_stderr(report: &baka_core::DeobfuscateReport, stats: bool) {
         let t = &report.timings;
         let _ = writeln!(
             err,
-            "stages: parse {:.2} ms, analyze {:.2} ms, transform {:.2} ms, codegen {:.2} ms, verify {:.2} ms",
-            t.parse_ms, t.analyze_ms, t.transform_ms, t.codegen_ms, t.verify_ms
+            "stages: parse {:.2} ms, analyze {:.2} ms, transform {:.2} ms, rename {:.2} ms, codegen {:.2} ms, verify {:.2} ms",
+            t.parse_ms, t.analyze_ms, t.transform_ms, t.rename_ms, t.codegen_ms, t.verify_ms
         );
+        if let Some(r) = &report.rename {
+            let _ = writeln!(err, "  rename ({}): {}", r.namer, r.detail());
+        }
         for (kind, changes) in &report.transform.passes {
             let _ = writeln!(err, "  {kind}: {changes}");
         }

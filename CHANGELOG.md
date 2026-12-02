@@ -7,6 +7,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Optional local naming (`baka-rename`, `slm` feature)**: an opt-in step
+  between transform and codegen asks a local quantised GGUF model for a
+  readable name for each local whose spelling carries no meaning. Suggestions
+  become printer hints only; they are sanitised, checked against keywords,
+  module globals, builtins and every other visible name, and the output is
+  verified exactly like before. The step is off by default, the default build
+  does not contain llama.cpp, and `--slm-device` selects `auto` (prefer an
+  accelerator), `cpu` or `gpu`. Enabled with `--slm-model <file.gguf>` and the
+  `slm` cargo feature.
+
 - **Roblox value types**: `NumberSequence`, `NumberSequenceKeypoint`,
   `ColorSequence`, `ColorSequenceKeypoint`, `Rect`, `Font`,
   `PhysicalProperties`, `TweenInfo`, `DateTime`, `Faces`, `Axes`,

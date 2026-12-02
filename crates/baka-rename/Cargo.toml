@@ -1,0 +1,29 @@
+[package]
+name = "baka-rename"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional local-model naming suggestions for the BAKA engine"
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+baka-ir = { path = "../baka-ir" }
+baka-analysis = { path = "../baka-analysis" }
+baka-codegen = { path = "../baka-codegen" }
+serde = { workspace = true }
+
+[dependencies.llama-cpp-2]
+version = "0.1"
+optional = true
+
+[dev-dependencies]
+baka-parser = { path = "../baka-parser" }
+
+[features]
+default = []
+# Builds the llama.cpp backend. Off by default so the release artefact stays
+# small and free of a C++ build step; the deterministic namer is always built.
+slm = ["dep:llama-cpp-2"]
