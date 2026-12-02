@@ -1,5 +1,6 @@
 //! Roblox data types: Vector3, Vector2, CFrame, Color3, UDim, UDim2,
-//! Random, NumberRange and BrickColor.
+//! Random, NumberRange, BrickColor, NumberSequence, ColorSequence, Rect,
+//! Font, PhysicalProperties and TweenInfo.
 //!
 //! The implementation follows Roblox's documented arithmetic closely enough
 //! for behavioral analysis: results are deterministic and use the same
@@ -44,6 +45,98 @@ pub(crate) fn mk_udim(i: &Interp, scale: f64, offset: f64) -> Value {
 
 pub(crate) fn mk_udim2(i: &Interp, xs: f64, xo: f64, ys: f64, yo: f64) -> Value {
     udv(i, UserDataKind::UDim2([xs, xo], [ys, yo]), "UDim2")
+}
+
+pub(crate) fn mk_number_range_value(i: &Interp, a: f64, b: f64) -> Value {
+    udv(i, UserDataKind::NumberRange(a, b), "NumberRange")
+}
+
+fn mk_number_keypoint(i: &Interp, time: f64, value: f64, envelope: f64) -> Value {
+    udv(
+        i,
+        UserDataKind::NumberSequenceKeypoint {
+            time,
+            value,
+            envelope,
+        },
+        "NumberSequenceKeypoint",
+    )
+}
+
+pub(crate) fn mk_number_sequence(i: &Interp, points: Vec<(f64, f64, f64)>) -> Value {
+    udv(i, UserDataKind::NumberSequence(points), "NumberSequence")
+}
+
+fn mk_color_keypoint(i: &Interp, time: f64, color: (f64, f64, f64)) -> Value {
+    udv(
+        i,
+        UserDataKind::ColorSequenceKeypoint { time, color },
+        "ColorSequenceKeypoint",
+    )
+}
+
+pub(crate) fn mk_color_sequence(i: &Interp, points: Vec<(f64, (f64, f64, f64))>) -> Value {
+    udv(i, UserDataKind::ColorSequence(points), "ColorSequence")
+}
+
+pub(crate) fn mk_rect(i: &Interp, min: (f64, f64), max: (f64, f64)) -> Value {
+    udv(i, UserDataKind::Rect { min, max }, "Rect")
+}
+
+pub(crate) fn mk_font(i: &Interp, family: String, weight: i64, style: i64) -> Value {
+    udv(
+        i,
+        UserDataKind::Font {
+            family,
+            weight,
+            style,
+        },
+        "Font",
+    )
+}
+
+pub(crate) fn mk_physical_properties(
+    i: &Interp,
+    density: f64,
+    friction: f64,
+    elasticity: f64,
+    friction_weight: f64,
+    elasticity_weight: f64,
+) -> Value {
+    udv(
+        i,
+        UserDataKind::PhysicalProperties {
+            density,
+            friction,
+            elasticity,
+            friction_weight,
+            elasticity_weight,
+        },
+        "PhysicalProperties",
+    )
+}
+
+pub(crate) fn mk_tween_info(
+    i: &Interp,
+    time: f64,
+    easing_style: i64,
+    easing_direction: i64,
+    repeat_count: i64,
+    reverses: bool,
+    delay_time: f64,
+) -> Value {
+    udv(
+        i,
+        UserDataKind::TweenInfo {
+            time,
+            easing_style,
+            easing_direction,
+            repeat_count,
+            reverses,
+            delay_time,
+        },
+        "TweenInfo",
+    )
 }
 
 fn mk_random(i: &Interp, seed: u64) -> Value {
@@ -187,6 +280,50 @@ pub fn install(i: &mut Interp) {
     let nr = table_ctor(i, "NumberRange", &[("new", rb_numberrange_new)]);
     i.set_global("NumberRange", Value::Table(nr));
 
+    let nskp = table_ctor(
+        i,
+        "NumberSequenceKeypoint",
+        &[("new", rb_number_keypoint_new)],
+    );
+    i.set_global("NumberSequenceKeypoint", Value::Table(nskp));
+
+    let ns = table_ctor(i, "NumberSequence", &[("new", rb_number_sequence_new)]);
+    i.set_global("NumberSequence", Value::Table(ns));
+
+    let cskp = table_ctor(
+        i,
+        "ColorSequenceKeypoint",
+        &[("new", rb_color_keypoint_new)],
+    );
+    i.set_global("ColorSequenceKeypoint", Value::Table(cskp));
+
+    let cs = table_ctor(i, "ColorSequence", &[("new", rb_color_sequence_new)]);
+    i.set_global("ColorSequence", Value::Table(cs));
+
+    let rect = table_ctor(i, "Rect", &[("new", rb_rect_new)]);
+    i.set_global("Rect", Value::Table(rect));
+
+    let font = table_ctor(
+        i,
+        "Font",
+        &[
+            ("new", rb_font_new),
+            ("fromEnum", rb_font_from_enum),
+            ("fromName", rb_font_from_name),
+        ],
+    );
+    i.set_global("Font", Value::Table(font));
+
+    let physical = table_ctor(
+        i,
+        "PhysicalProperties",
+        &[("new", rb_physical_properties_new)],
+    );
+    i.set_global("PhysicalProperties", Value::Table(physical));
+
+    let tween_info = table_ctor(i, "TweenInfo", &[("new", rb_tween_info_new)]);
+    i.set_global("TweenInfo", Value::Table(tween_info));
+
     let bc = table_ctor(i, "BrickColor", &[
         ("new", rb_brickcolor_new),
         ("palette", rb_brickcolor_palette),
@@ -251,6 +388,22 @@ fn install_metatables(i: &mut Interp) {
     i.register_in(&nr, "__eq", nr_eq);
     i.register_in(&nr, "__tostring", nr_tostring);
     i.world.mts.insert("NumberRange".into(), nr);
+
+    for name in [
+        "NumberSequenceKeypoint",
+        "NumberSequence",
+        "ColorSequenceKeypoint",
+        "ColorSequence",
+        "Rect",
+        "Font",
+        "PhysicalProperties",
+        "TweenInfo",
+    ] {
+        let mt = i.table_ref(vec![]);
+        i.register_in(&mt, "__eq", ud_eq);
+        i.register_in(&mt, "__tostring", ud_tostring);
+        i.world.mts.insert(name.into(), mt);
+    }
 
     let rand = i.table_ref(vec![]);
     i.register_in(&rand, "__tostring", random_tostring);
@@ -508,6 +661,351 @@ fn rb_numberrange_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>>
     one(udv(i, UserDataKind::NumberRange(a.min(b), a.max(b)), "NumberRange"))
 }
 
+fn sequence_time(time: f64, fname: &str) -> LuaResult<f64> {
+    if !(0.0..=1.0).contains(&time) {
+        return Err(lua_err(format!(
+            "{fname}: Time must be between 0 and 1, got {time}"
+        )));
+    }
+    Ok(time)
+}
+
+fn number_keypoint_from(v: &Value) -> Option<(f64, f64, f64)> {
+    match v {
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::NumberSequenceKeypoint {
+                time,
+                value,
+                envelope,
+            } => Some((*time, *value, *envelope)),
+            _ => None,
+        },
+        Value::Table(t) => {
+            let t = t.borrow();
+            let value = t.get_str("Value").as_f64()?;
+            let time = t.get_str("Time").as_f64().unwrap_or(0.0);
+            let envelope = t.get_str("Envelope").as_f64().unwrap_or(0.0);
+            Some((time, value, envelope))
+        }
+        _ => None,
+    }
+}
+
+fn color_keypoint_from(v: &Value) -> Option<(f64, (f64, f64, f64))> {
+    match v {
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::ColorSequenceKeypoint { time, color } => Some((*time, *color)),
+            _ => as_color3(v).map(|c| (0.0, c)),
+        },
+        Value::Table(t) => {
+            let t = t.borrow();
+            let color = t.get_str("Value");
+            let color = as_color3(&color)?;
+            let time = t.get_str("Time").as_f64().unwrap_or(0.0);
+            Some((time, color))
+        }
+        _ => None,
+    }
+}
+
+fn rb_number_keypoint_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let time = sequence_time(num(&args, 0, "NumberSequenceKeypoint.new")?, "NumberSequenceKeypoint.new")?;
+    let value = num(&args, 1, "NumberSequenceKeypoint.new")?;
+    let envelope = opt_num(&args, 2, "NumberSequenceKeypoint.new", 0.0)?;
+    if envelope < 0.0 {
+        return Err(lua_err(
+            "NumberSequenceKeypoint.new: Envelope must not be negative",
+        ));
+    }
+    one(mk_number_keypoint(i, time, value, envelope))
+}
+
+fn rb_number_sequence_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let points = if args.len() >= 2 {
+        let first = num(&args, 0, "NumberSequence.new")?;
+        let last = num(&args, 1, "NumberSequence.new")?;
+        vec![(0.0, first, 0.0), (1.0, last, 0.0)]
+    } else if let Some(value) = args.first().and_then(|v| v.as_f64()) {
+        vec![(0.0, value, 0.0), (1.0, value, 0.0)]
+    } else if let Some(table) = args.first().and_then(|v| v.as_table()) {
+        let count = table.borrow().length() as i64;
+        let mut points = Vec::new();
+        for index in 1..=count {
+            let entry = table.borrow().get(&LuaKey::Int(index));
+            let point = number_keypoint_from(&entry).ok_or_else(|| {
+                lua_err(format!(
+                    "NumberSequence.new: keypoint {index} must be a NumberSequenceKeypoint or a table with Time, Value and Envelope"
+                ))
+            })?;
+            sequence_time(point.0, "NumberSequence.new")?;
+            if point.2 < 0.0 {
+                return Err(lua_err(format!(
+                    "NumberSequence.new: keypoint {index} has a negative envelope"
+                )));
+            }
+            points.push(point);
+        }
+        points
+    } else {
+        return Err(lua_err(
+            "NumberSequence.new: number, pair of numbers or keypoint table expected",
+        ));
+    };
+    if points.len() < 2 {
+        return Err(lua_err(
+            "NumberSequence.new: at least two keypoints are required",
+        ));
+    }
+    one(mk_number_sequence(i, points))
+}
+
+fn rb_color_keypoint_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let time = sequence_time(num(&args, 0, "ColorSequenceKeypoint.new")?, "ColorSequenceKeypoint.new")?;
+    let color = args
+        .get(1)
+        .and_then(as_color3)
+        .ok_or_else(|| lua_err("ColorSequenceKeypoint.new: Color3 expected"))?;
+    one(mk_color_keypoint(i, time, color))
+}
+
+fn rb_color_sequence_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let points = if args.len() >= 2 {
+        let first = as_color3(&args[0])
+            .ok_or_else(|| lua_err("ColorSequence.new: Color3 expected"))?;
+        let last = as_color3(&args[1])
+            .ok_or_else(|| lua_err("ColorSequence.new: Color3 expected"))?;
+        vec![(0.0, first), (1.0, last)]
+    } else if let Some(color) = args.first().and_then(as_color3) {
+        vec![(0.0, color), (1.0, color)]
+    } else if let Some(table) = args.first().and_then(|v| v.as_table()) {
+        let count = table.borrow().length() as i64;
+        let mut points = Vec::new();
+        for index in 1..=count {
+            let entry = table.borrow().get(&LuaKey::Int(index));
+            let point = color_keypoint_from(&entry).ok_or_else(|| {
+                lua_err(format!(
+                    "ColorSequence.new: entry {index} must be a Color3 or ColorSequenceKeypoint"
+                ))
+            })?;
+            let time = if matches!(
+                entry,
+                Value::UserData(ref u) if matches!(u.kind, UserDataKind::ColorSequenceKeypoint { .. })
+            ) {
+                sequence_time(point.0, "ColorSequence.new")?
+            } else if count <= 1 {
+                0.0
+            } else {
+                (index - 1) as f64 / (count - 1) as f64
+            };
+            points.push((time, point.1));
+        }
+        points
+    } else {
+        return Err(lua_err(
+            "ColorSequence.new: Color3, pair of colors or keypoint table expected",
+        ));
+    };
+    if points.len() < 2 {
+        return Err(lua_err(
+            "ColorSequence.new: at least two keypoints are required",
+        ));
+    }
+    one(mk_color_sequence(i, points))
+}
+
+fn rb_rect_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        return one(mk_rect(i, (0.0, 0.0), (0.0, 0.0)));
+    }
+    if args.len() == 1 {
+        if let Value::UserData(u) = &args[0] {
+            if let UserDataKind::Rect { min, max } = &u.kind {
+                return one(mk_rect(i, *min, *max));
+            }
+        }
+    }
+    if args.len() == 2 {
+        if let (Some(min), Some(max)) = (as_vec2(&args[0]), as_vec2(&args[1])) {
+            return one(mk_rect(i, min, max));
+        }
+    }
+    if args.len() >= 4 {
+        let min = (
+            num(&args, 0, "Rect.new")?,
+            num(&args, 1, "Rect.new")?,
+        );
+        let max = (
+            num(&args, 2, "Rect.new")?,
+            num(&args, 3, "Rect.new")?,
+        );
+        return one(mk_rect(i, min, max));
+    }
+    Err(lua_err(
+        "Rect.new: (minX, minY, maxX, maxY) or (Vector2, Vector2) expected",
+    ))
+}
+
+fn enum_i64_arg(
+    args: &[Value],
+    index: usize,
+    category: &str,
+    default: i64,
+    fname: &str,
+) -> LuaResult<i64> {
+    match args.get(index) {
+        None | Some(Value::Nil) => Ok(default),
+        Some(Value::UserData(u)) => match &u.kind {
+            UserDataKind::EnumItem {
+                enum_name, value, ..
+            } if enum_name == category => Ok(*value),
+            _ => Err(lua_err(format!(
+                "{fname}: Enum.{category} expected for argument #{}",
+                index + 1
+            ))),
+        },
+        Some(Value::Int(value)) => Ok(*value),
+        Some(Value::Num(value)) => Ok(*value as i64),
+        Some(_) => Err(lua_err(format!(
+            "{fname}: Enum.{category} expected for argument #{}",
+            index + 1
+        ))),
+    }
+}
+
+fn legacy_font_parts(item: &str) -> (String, i64, i64) {
+    let weight = if let Some(base) = item.strip_suffix("Black") {
+        (base.to_string(), 900, 0)
+    } else if let Some(base) = item.strip_suffix("ExtraBold") {
+        (base.to_string(), 800, 0)
+    } else if let Some(base) = item.strip_suffix("Bold") {
+        (base.to_string(), 700, 0)
+    } else if let Some(base) = item.strip_suffix("Medium") {
+        (base.to_string(), 500, 0)
+    } else if let Some(base) = item.strip_suffix("Light") {
+        (base.to_string(), 300, 0)
+    } else if let Some(base) = item.strip_suffix("Italic") {
+        (base.to_string(), 400, 1)
+    } else {
+        return (item.to_string(), 400, 0);
+    };
+    (weight.0, weight.1, weight.2)
+}
+
+fn rb_font_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let family = args
+        .first()
+        .map(|v| expect_string(v, "Font.new", 1))
+        .transpose()?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    if family.is_empty() {
+        return Err(lua_err("Font.new: family must be a non-empty string"));
+    }
+    let weight = enum_i64_arg(&args, 1, "FontWeight", 400, "Font.new")?;
+    let style = enum_i64_arg(&args, 2, "FontStyle", 0, "Font.new")?;
+    one(mk_font(i, family, weight, style))
+}
+
+fn rb_font_from_enum(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (family, weight, style) = match args.first() {
+        Some(Value::UserData(u)) => match &u.kind {
+            UserDataKind::EnumItem {
+                enum_name, item, ..
+            } if enum_name == "Font" => legacy_font_parts(item),
+            _ => return Err(lua_err("Font.fromEnum: Enum.Font expected")),
+        },
+        _ => return Err(lua_err("Font.fromEnum: Enum.Font expected")),
+    };
+    one(mk_font(i, family, weight, style))
+}
+
+fn rb_font_from_name(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let family = args
+        .first()
+        .map(|v| expect_string(v, "Font.fromName", 1))
+        .transpose()?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    if family.is_empty() {
+        return Err(lua_err("Font.fromName: family must be a non-empty string"));
+    }
+    let weight = enum_i64_arg(&args, 1, "FontWeight", 400, "Font.fromName")?;
+    let style = enum_i64_arg(&args, 2, "FontStyle", 0, "Font.fromName")?;
+    one(mk_font(i, family, weight, style))
+}
+
+fn rb_physical_properties_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if let Some(Value::UserData(u)) = args.first() {
+        if let UserDataKind::EnumItem {
+            enum_name, item, ..
+        } = &u.kind
+        {
+            if enum_name == "Material" {
+                // Only the plastic defaults are documented as concrete
+                // numbers; every material keeps them and records the
+                // approximation instead of inventing engine constants.
+                i.note_simulated(&format!(
+                    "PhysicalProperties.new(Enum.Material.{item}) uses plastic defaults"
+                ));
+                return one(mk_physical_properties(i, 0.7, 0.3, 0.5, 1.0, 1.0));
+            }
+        }
+    }
+    let density = num(&args, 0, "PhysicalProperties.new")?;
+    let friction = num(&args, 1, "PhysicalProperties.new")?;
+    let elasticity = num(&args, 2, "PhysicalProperties.new")?;
+    let friction_weight = opt_num(&args, 3, "PhysicalProperties.new", 1.0)?;
+    let elasticity_weight = opt_num(&args, 4, "PhysicalProperties.new", 1.0)?;
+    if density < 0.0 || friction < 0.0 || elasticity < 0.0 {
+        return Err(lua_err(
+            "PhysicalProperties.new: density, friction and elasticity must not be negative",
+        ));
+    }
+    if friction_weight <= 0.0 || elasticity_weight <= 0.0 {
+        return Err(lua_err(
+            "PhysicalProperties.new: friction and elasticity weights must be positive",
+        ));
+    }
+    one(mk_physical_properties(
+        i,
+        density,
+        friction,
+        elasticity,
+        friction_weight,
+        elasticity_weight,
+    ))
+}
+
+fn rb_tween_info_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let time = opt_num(&args, 0, "TweenInfo.new", 1.0)?;
+    let easing_style = enum_i64_arg(&args, 1, "EasingStyle", 3, "TweenInfo.new")?;
+    let easing_direction = enum_i64_arg(&args, 2, "EasingDirection", 1, "TweenInfo.new")?;
+    let repeat_count = match args.get(3) {
+        None | Some(Value::Nil) => 0,
+        Some(v) => expect_int(v, "TweenInfo.new", 4)?,
+    };
+    let reverses = match args.get(4) {
+        None | Some(Value::Nil) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(lua_err("TweenInfo.new: boolean expected for argument #5")),
+    };
+    let delay_time = opt_num(&args, 5, "TweenInfo.new", 0.0)?;
+    if time < 0.0 || repeat_count < 0 || delay_time < 0.0 {
+        return Err(lua_err(
+            "TweenInfo.new: Time, RepeatCount and DelayTime must not be negative",
+        ));
+    }
+    one(mk_tween_info(
+        i,
+        time,
+        easing_style,
+        easing_direction,
+        repeat_count,
+        reverses,
+        delay_time,
+    ))
+}
+
 fn brick_color(i: &Interp, number: i64, name: &str, r: f64, g: f64, b: f64) -> Value {
     let mut fields = BTreeMap::new();
     fields.insert("Number".to_string(), Value::Int(number));
@@ -693,6 +1191,106 @@ pub fn index_userdata(i: &mut Interp, u: &UserData, key: &str) -> Option<Value> 
             "Max" => Some(Value::Num(*b)),
             _ => None,
         },
+        UserDataKind::NumberSequenceKeypoint {
+            time,
+            value,
+            envelope,
+        } => match key {
+            "Time" => Some(Value::Num(*time)),
+            "Value" => Some(Value::Num(*value)),
+            "Envelope" => Some(Value::Num(*envelope)),
+            _ => None,
+        },
+        UserDataKind::NumberSequence(points) => match key {
+            "Keypoints" => {
+                let table = i.table_ref(vec![]);
+                {
+                    let mut table = table.borrow_mut();
+                    for (index, (time, value, envelope)) in points.iter().enumerate() {
+                        table.set_int(
+                            index as i64 + 1,
+                            mk_number_keypoint(i, *time, *value, *envelope),
+                        );
+                    }
+                }
+                Some(Value::Table(table))
+            }
+            _ => None,
+        },
+        UserDataKind::ColorSequenceKeypoint { time, color } => match key {
+            "Time" => Some(Value::Num(*time)),
+            "Value" => Some(mk_color3(i, color.0, color.1, color.2)),
+            _ => None,
+        },
+        UserDataKind::ColorSequence(points) => match key {
+            "Keypoints" => {
+                let table = i.table_ref(vec![]);
+                {
+                    let mut table = table.borrow_mut();
+                    for (index, (time, color)) in points.iter().enumerate() {
+                        table.set_int(
+                            index as i64 + 1,
+                            mk_color_keypoint(i, *time, *color),
+                        );
+                    }
+                }
+                Some(Value::Table(table))
+            }
+            _ => None,
+        },
+        UserDataKind::Rect { min, max } => match key {
+            "Min" => Some(mk_vec2(i, min.0, min.1)),
+            "Max" => Some(mk_vec2(i, max.0, max.1)),
+            "Width" => Some(Value::Num(max.0 - min.0)),
+            "Height" => Some(Value::Num(max.1 - min.1)),
+            "Contains" => Some(bind(key)),
+            _ => None,
+        },
+        UserDataKind::Font {
+            family,
+            weight,
+            style,
+        } => match key {
+            "Family" => Some(Value::from_str(family)),
+            "Weight" => Some(crate::roblox::enum_from_int(i, "FontWeight", *weight)),
+            "Style" => Some(crate::roblox::enum_from_int(i, "FontStyle", *style)),
+            "Bold" => Some(Value::Bool(*weight >= 600)),
+            _ => None,
+        },
+        UserDataKind::PhysicalProperties {
+            density,
+            friction,
+            elasticity,
+            friction_weight,
+            elasticity_weight,
+        } => match key {
+            "Density" => Some(Value::Num(*density)),
+            "Friction" => Some(Value::Num(*friction)),
+            "Elasticity" => Some(Value::Num(*elasticity)),
+            "FrictionWeight" => Some(Value::Num(*friction_weight)),
+            "ElasticityWeight" => Some(Value::Num(*elasticity_weight)),
+            _ => None,
+        },
+        UserDataKind::TweenInfo {
+            time,
+            easing_style,
+            easing_direction,
+            repeat_count,
+            reverses,
+            delay_time,
+        } => match key {
+            "Time" => Some(Value::Num(*time)),
+            "EasingStyle" => Some(crate::roblox::enum_from_int(i, "EasingStyle", *easing_style)),
+            "EasingDirection" => Some(crate::roblox::enum_from_int(
+                i,
+                "EasingDirection",
+                *easing_direction,
+            )),
+            "RepeatCount" => Some(Value::Int(*repeat_count)),
+            "Reverses" => Some(Value::Bool(*reverses)),
+            "DelayTime" => Some(Value::Num(*delay_time)),
+            _ => None,
+        },
         UserDataKind::Random(_) => match key {
             "NextInteger" | "NextNumber" | "NextUnitVector" | "NextUnitVector2" | "Clone" => Some(bind(key)),
             _ => None,
@@ -734,6 +1332,21 @@ pub fn method(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaRe
             UserDataKind::CFrame { pos, rot } => cframe_method(i, name.as_str(), *pos, *rot, rest),
             UserDataKind::Color3(r, g, b) => color3_method(i, name.as_str(), (*r, *g, *b), rest),
             UserDataKind::Random(state_cell) => random_method(i, name.as_str(), state_cell, rest),
+            UserDataKind::Rect { min, max } => match name.as_str() {
+                "Contains" => {
+                    let point = rest
+                        .first()
+                        .and_then(as_vec2)
+                        .ok_or_else(|| lua_err("Rect:Contains: Vector2 expected"))?;
+                    one(Value::Bool(
+                        point.0 >= min.0
+                            && point.0 <= max.0
+                            && point.1 >= min.1
+                            && point.1 <= max.1,
+                    ))
+                }
+                _ => Err(lua_err(format!("Rect:{name} is not implemented"))),
+            },
             _ => Err(lua_err(format!("{name}: unsupported receiver"))),
         },
         _ => Err(lua_err(format!("{name}: method requires a Roblox data type"))),
@@ -1195,6 +1808,161 @@ fn nr_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
     }
     Err(lua_err("NumberRange expected"))
+}
+
+fn ud_eq(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let (a, b) = binary_operands(&args);
+    let equal = match (&a, &b) {
+        (Value::UserData(a), Value::UserData(b)) => match (&a.kind, &b.kind) {
+            (
+                UserDataKind::NumberSequenceKeypoint { time: at, value: av, envelope: ae },
+                UserDataKind::NumberSequenceKeypoint { time: bt, value: bv, envelope: be },
+            ) => at == bt && av == bv && ae == be,
+            (UserDataKind::NumberSequence(a), UserDataKind::NumberSequence(b)) => a == b,
+            (
+                UserDataKind::ColorSequenceKeypoint { time: at, color: ac },
+                UserDataKind::ColorSequenceKeypoint { time: bt, color: bc },
+            ) => at == bt && ac == bc,
+            (UserDataKind::ColorSequence(a), UserDataKind::ColorSequence(b)) => a == b,
+            (
+                UserDataKind::Rect { min: amin, max: amax },
+                UserDataKind::Rect { min: bmin, max: bmax },
+            ) => amin == bmin && amax == bmax,
+            (
+                UserDataKind::Font { family: af, weight: aw, style: ast },
+                UserDataKind::Font { family: bf, weight: bw, style: bst },
+            ) => af == bf && aw == bw && ast == bst,
+            (
+                UserDataKind::PhysicalProperties {
+                    density: ad,
+                    friction: af,
+                    elasticity: ae,
+                    friction_weight: afw,
+                    elasticity_weight: aew,
+                },
+                UserDataKind::PhysicalProperties {
+                    density: bd,
+                    friction: bf,
+                    elasticity: be,
+                    friction_weight: bfw,
+                    elasticity_weight: bew,
+                },
+            ) => ad == bd && af == bf && ae == be && afw == bfw && aew == bew,
+            (
+                UserDataKind::TweenInfo {
+                    time: at,
+                    easing_style: as_,
+                    easing_direction: ad,
+                    repeat_count: ar,
+                    reverses: av,
+                    delay_time: adt,
+                },
+                UserDataKind::TweenInfo {
+                    time: bt,
+                    easing_style: bs,
+                    easing_direction: bd,
+                    repeat_count: br,
+                    reverses: bv,
+                    delay_time: bdt,
+                },
+            ) => at == bt && as_ == bs && ad == bd && ar == br && av == bv && adt == bdt,
+            _ => false,
+        },
+        _ => false,
+    };
+    Ok(vec![Value::Bool(equal)])
+}
+
+fn ud_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let Some(Value::UserData(u)) = args.first() else {
+        return Err(lua_err("Roblox data type expected"));
+    };
+    let text = match &u.kind {
+        UserDataKind::NumberSequenceKeypoint { time, value, envelope } => format!(
+            "NumberSequenceKeypoint({}, {}, {})",
+            format_number(*time),
+            format_number(*value),
+            format_number(*envelope)
+        ),
+        UserDataKind::NumberSequence(points) => {
+            let parts: Vec<String> = points
+                .iter()
+                .map(|(time, value, envelope)| {
+                    format!(
+                        "{} {} {}",
+                        format_number(*time),
+                        format_number(*value),
+                        format_number(*envelope)
+                    )
+                })
+                .collect();
+            format!("NumberSequence({})", parts.join(", "))
+        }
+        UserDataKind::ColorSequenceKeypoint { time, color } => format!(
+            "ColorSequenceKeypoint({}, {}, {}, {})",
+            format_number(*time),
+            format_number(color.0),
+            format_number(color.1),
+            format_number(color.2)
+        ),
+        UserDataKind::ColorSequence(points) => {
+            let parts: Vec<String> = points
+                .iter()
+                .map(|(time, color)| {
+                    format!(
+                        "{} {} {} {}",
+                        format_number(*time),
+                        format_number(color.0),
+                        format_number(color.1),
+                        format_number(color.2)
+                    )
+                })
+                .collect();
+            format!("ColorSequence({})", parts.join(", "))
+        }
+        UserDataKind::Rect { min, max } => format!(
+            "{}, {}, {}, {}",
+            format_number(min.0),
+            format_number(min.1),
+            format_number(max.0),
+            format_number(max.1)
+        ),
+        UserDataKind::Font { family, weight, style } => {
+            format!("Font({family}, {weight}, {style})")
+        }
+        UserDataKind::PhysicalProperties {
+            density,
+            friction,
+            elasticity,
+            friction_weight,
+            elasticity_weight,
+        } => format!(
+            "PhysicalProperties({}, {}, {}, {}, {})",
+            format_number(*density),
+            format_number(*friction),
+            format_number(*elasticity),
+            format_number(*friction_weight),
+            format_number(*elasticity_weight)
+        ),
+        UserDataKind::TweenInfo {
+            time,
+            easing_style,
+            easing_direction,
+            repeat_count,
+            reverses,
+            delay_time,
+        } => format!(
+            "TweenInfo({}, {}, {}, {}, {}, {})",
+            format_number(*time),
+            easing_style,
+            easing_direction,
+            repeat_count,
+            reverses,
+            format_number(*delay_time)
+        ),
+        _ => return Err(lua_err("Roblox data type expected")),
+    };
+    Ok(vec![Value::string(text)])
 }
 
 fn random_tostring(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {

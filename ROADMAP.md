@@ -87,8 +87,8 @@ matrix says exactly which subset is covered.
 ### M4 - runtime fidelity (NEXT)
 
 - Suspend and resume coroutines instead of eager execution.
-- More of the Roblox surface: typed property tables, attributes, tags,
-  CollectionService, TweenService-shaped stubs with documented results.
+- Remaining Roblox surface: `Ray` and `Region3` value types, animation and
+  physics beyond their documented deterministic results.
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.
 - Optional deterministic seed control in the API for reproducibility.
 

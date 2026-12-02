@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Roblox value types**: `NumberSequence`, `NumberSequenceKeypoint`,
+  `ColorSequence`, `ColorSequenceKeypoint`, `Rect`, `Font`,
+  `PhysicalProperties` and `TweenInfo` are real values with documented
+  constructors, fields, equality and `tostring`; `Rect:Contains` is executed.
+  `TweenService:Create` validates its `TweenInfo`, tweens expose `PlaybackState`
+  and `TweenInfo`, `Pause`/`Cancel` update that state, and `Completed` receives
+  `Enum.PlaybackState.Completed`. Beam, Trail and ParticleEmitter sequence
+  properties, TextLabel `FontFace`, ImageLabel `SliceCenter` and
+  `BasePart.CustomPhysicalProperties` use the typed values instead of opaque
+  numbers or booleans. Playback is deterministic: `Play` applies the goal and
+  completes in the same step rather than simulating wall-clock time.
 - **Self-update**: `BAKA update` downloads the published portable Windows
   archive, verifies the attached SHA-256, extracts the single `BAKA.exe` member
   and switches the running image, keeping the previous one as `BAKA.exe.old`

@@ -524,7 +524,16 @@ order exactly as Luau does.
 ### Roblox environment simulation - partial
 
 Instances, properties, signals, vectors, CFrames, task scheduling, JSON and
-deterministic geometry stubs are available to analysis.
+deterministic geometry stubs are available to analysis. The value types
+`NumberSequence`, `NumberSequenceKeypoint`, `ColorSequence`,
+`ColorSequenceKeypoint`, `Rect`, `Font`, `PhysicalProperties` and `TweenInfo`
+are modelled with their documented constructors, fields and equality, and the
+sequence, font and slice properties of Beam, Trail, ParticleEmitter and GUI
+objects carry them. `TweenService:Create` validates the `TweenInfo` and a tween
+runs synchronously: `Play` applies every goal field once, moves through
+`Playing` to `Completed`, and fires `Completed` with
+`Enum.PlaybackState.Completed`; `Pause` and `Cancel` update `PlaybackState`
+without inventing a time model.
 
 Limit: raycasts, terrain and physics return documented empty results. Unknown
 members resolve to nil with a simulation note, never a fabricated value.
@@ -579,7 +588,10 @@ The sandbox implements the following as real behaviour, not stubs:
 - Luau: `buffer` including create, fromstring, tostring, len, copy, fill,
   string and bit-field access, and the fixed-width integer and float accessors;
 - Roblox: `Instance`, `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim`,
-  `UDim2`, `Enum`, `task`, signals and JSON encode/decode.
+  `UDim2`, `BrickColor`, `NumberRange`, `NumberSequence`,
+  `NumberSequenceKeypoint`, `ColorSequence`, `ColorSequenceKeypoint`, `Rect`,
+  `Font`, `PhysicalProperties`, `TweenInfo`, `Enum`, `task`, signals and JSON
+  encode/decode.
 
 `load` and `loadstring` compile UTF-8 text into a lazy chunk that shares the
 interpreter's string library, RNG, identity counters and remaining step budget.

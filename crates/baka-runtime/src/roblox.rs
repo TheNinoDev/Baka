@@ -406,7 +406,8 @@ fn prop_kind(class: &str, name: &str) -> &'static str {
             "CFrame" => return "CFrame",
             "Color" => return "Color3",
             "Anchored" | "CanCollide" | "CanTouch" | "CanQuery" | "CastShadow" | "Locked"
-            | "Massless" | "CustomPhysicalProperties" => return "boolean",
+            | "Massless" => return "boolean",
+            "CustomPhysicalProperties" => return "PhysicalProperties",
             "Transparency" | "Reflectance" => return "number",
             "Material" => return "EnumMaterial",
             "BrickColor" => return "BrickColor",
@@ -423,10 +424,29 @@ fn prop_kind(class: &str, name: &str) -> &'static str {
             | "Rotation" | "BorderSizePixel" | "ZIndex" | "LayoutOrder" => return "number",
             "Text" | "Image" => return "string",
             "Font" => return "EnumFont",
+            "FontFace" => return "Font",
+            "SliceCenter" => return "Rect",
+            "ImageRectOffset" | "ImageRectSize" => return "Vector2",
+            "SliceScale" => return "number",
             _ => {}
         }
         if is_a(class, "GuiButton") && name == "AutoButtonColor" {
             return "boolean";
+        }
+    }
+    if class == "Beam" || class == "Trail" {
+        match name {
+            "Color" => return "ColorSequence",
+            "Transparency" => return "NumberSequence",
+            _ => {}
+        }
+    }
+    if class == "ParticleEmitter" {
+        match name {
+            "Color" => return "ColorSequence",
+            "Size" | "Transparency" | "Squash" => return "NumberSequence",
+            "Lifetime" | "Rotation" | "Speed" => return "NumberRange",
+            _ => {}
         }
     }
     match name {
@@ -469,6 +489,13 @@ fn type_ok(kind: &str, value: &Value, i: &Interp) -> bool {
         "BrickColor" => matches!(&value, Value::UserData(u) if matches!(&u.kind, UserDataKind::Opaque { kind, .. } if kind == "BrickColor")),
         "EnumMaterial" => matches!(&value, Value::UserData(u) if matches!(&u.kind, UserDataKind::EnumItem { enum_name, .. } if enum_name == "Material")),
         "EnumFont" => matches!(&value, Value::UserData(u) if matches!(&u.kind, UserDataKind::EnumItem { enum_name, .. } if enum_name == "Font")),
+        "NumberRange" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::NumberRange(..))),
+        "NumberSequence" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::NumberSequence(..))),
+        "ColorSequence" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::ColorSequence(..))),
+        "Rect" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::Rect { .. })),
+        "Font" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::Font { .. })),
+        "PhysicalProperties" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::PhysicalProperties { .. })),
+        "TweenInfo" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::TweenInfo { .. })),
         "Instance" => matches!(&value, Value::UserData(u) if matches!(u.kind, UserDataKind::Instance(_))),
         _ => {
             let _ = i;
@@ -766,7 +793,7 @@ pub(crate) fn index_userdata(i: &mut Interp, u: &UserData, key: &Value) -> LuaRe
             if kind == "Enum" {
                 return Ok(Some(enum_category(i, &name)));
             }
-            if matches!(kind.as_str(), "Tween" | "DataStore" | "Path" | "AnimationTrack" | "Ray" | "Rect") {
+            if matches!(kind.as_str(), "Tween" | "DataStore" | "Path" | "AnimationTrack" | "Ray") {
                 let is_method = match kind.as_str() {
                     "Tween" => matches!(name.as_str(), "Play" | "Cancel" | "Pause"),
                     "DataStore" => matches!(
@@ -777,7 +804,6 @@ pub(crate) fn index_userdata(i: &mut Interp, u: &UserData, key: &Value) -> LuaRe
                     "Path" => matches!(name.as_str(), "ComputeAsync" | "GetWaypoints" | "Destroy"),
                     "AnimationTrack" => matches!(name.as_str(), "Play" | "Stop" | "AdjustSpeed" | "GetTimeOfKeyframe"),
                     "Ray" => matches!(name.as_str(), "ClosestPoint" | "Distance"),
-                    "Rect" => matches!(name.as_str(), "Contains" | "Min" | "Max"),
                     _ => false,
                 };
                 if is_method {
@@ -1106,6 +1132,19 @@ const ENUM_FONT: &[(&str, i64)] = &[
     ("TitilliumWeb", 43), ("Ubuntu", 44),
 ];
 
+const ENUM_FONT_WEIGHT: &[(&str, i64)] = &[
+    ("Thin", 100), ("ExtraLight", 200), ("Light", 300), ("Regular", 400),
+    ("Medium", 500), ("SemiBold", 600), ("Bold", 700), ("ExtraBold", 800),
+    ("Heavy", 900),
+];
+
+const ENUM_FONT_STYLE: &[(&str, i64)] = &[("Normal", 0), ("Italic", 1)];
+
+const ENUM_PLAYBACK_STATE: &[(&str, i64)] = &[
+    ("Begin", 0), ("Delayed", 1), ("Playing", 2), ("Paused", 3),
+    ("Completed", 4), ("Cancelled", 5),
+];
+
 const ENUM_HUMANOID_STATE: &[(&str, i64)] = &[
     ("FallingDown", 0), ("Running", 1), ("RunningNoPhysics", 2), ("Climbing", 3),
     ("StrafingNoPhysics", 4), ("Ragdoll", 5), ("GettingUp", 6), ("Jumping", 7),
@@ -1119,6 +1158,8 @@ const ENUM_EASING_STYLE: &[(&str, i64)] = &[
     ("Quint", 5), ("Bounce", 6), ("Elastic", 7), ("Exponential", 8),
     ("Circular", 9), ("Cubic", 10),
 ];
+
+const ENUM_EASING_DIRECTION: &[(&str, i64)] = &[("In", 0), ("Out", 1), ("InOut", 2)];
 
 const ENUM_USER_INPUT: &[(&str, i64)] = &[
     ("MouseButton1", 0), ("MouseButton2", 1), ("MouseButton3", 2), ("MouseWheel", 3),
@@ -1230,8 +1271,12 @@ fn enum_items(cat: &str) -> Option<&'static [(&'static str, i64)]> {
     Some(match cat {
         "Material" => ENUM_MATERIAL,
         "Font" => ENUM_FONT,
+        "FontWeight" => ENUM_FONT_WEIGHT,
+        "FontStyle" => ENUM_FONT_STYLE,
+        "PlaybackState" => ENUM_PLAYBACK_STATE,
         "HumanoidStateType" => ENUM_HUMANOID_STATE,
         "EasingStyle" => ENUM_EASING_STYLE,
+        "EasingDirection" => ENUM_EASING_DIRECTION,
         "UserInputType" => ENUM_USER_INPUT,
         "CameraType" => ENUM_CAMERA_TYPE,
         "NormalId" => ENUM_NORMAL_ID,
@@ -1260,9 +1305,6 @@ fn enum_items(cat: &str) -> Option<&'static [(&'static str, i64)]> {
         "TeamColor" => ENUM_TEAM_COLOR,
         "AnimationPriority" => ENUM_ANIMATION_PRIORITY,
         "KeyCode" => ENUM_KEYCODE,
-        "EasingDirection" => {
-            return Some(&[("In", 0), ("Out", 1), ("InOut", 2)]);
-        }
         "BorderMode" => {
             return Some(&[("Outline", 0), ("Middle", 1)]);
         }
@@ -1329,6 +1371,15 @@ fn enum_item(i: &mut Interp, cat: &str, item: &str) -> Value {
     }));
     i.world.enum_values.insert(key, u.clone());
     u
+}
+
+pub(crate) fn enum_from_int(i: &mut Interp, cat: &str, value: i64) -> Value {
+    let item = enum_items(cat)
+        .and_then(|items| items.iter().find(|(_, v)| *v == value).map(|(name, _)| *name));
+    match item {
+        Some(name) => enum_item(i, cat, name),
+        None => Value::Nil,
+    }
 }
 
 fn enum_root(i: &mut Interp) -> Value {
@@ -1431,6 +1482,16 @@ fn default_prop(i: &mut Interp, class: &str, name: &str) -> Option<Value> {
             }
             "ImageColor3" => return Some(crate::roblox_data::mk_color3(i, 1.0, 1.0, 1.0)),
             "Font" => return Some(enum_item(i, "Font", "Legacy")),
+            "FontFace" => {
+                return Some(crate::roblox_data::mk_font(i, "Legacy".to_string(), 400, 0))
+            }
+            "SliceCenter" => {
+                return Some(crate::roblox_data::mk_rect(i, (0.0, 0.0), (0.0, 0.0)))
+            }
+            "ImageRectOffset" | "ImageRectSize" => {
+                return Some(crate::roblox_data::mk_vec2(i, 0.0, 0.0))
+            }
+            "SliceScale" => return Some(Value::Num(1.0)),
             "TextXAlignment" => return Some(enum_item(i, "TextXAlignment", "Center")),
             "TextYAlignment" => return Some(enum_item(i, "TextYAlignment", "Center")),
             "TextTruncate" => return Some(enum_item(i, "TextTruncate", "None")),
@@ -1631,11 +1692,20 @@ fn default_prop(i: &mut Interp, class: &str, name: &str) -> Option<Value> {
         },
         "Beam" => match name {
             "Enabled" => return Some(Value::Bool(true)),
-            "Color" => return Some(crate::roblox_data::mk_color3(i, 1.0, 1.0, 1.0)),
-            "Width0" | "Width1" | "TextureLength" => return Some(Value::Num(1.0)),
-            "Transparency" | "LightEmission" | "CurveSize0" | "CurveSize1" => {
-                return Some(Value::Num(0.0))
+            "Color" => {
+                return Some(crate::roblox_data::mk_color_sequence(
+                    i,
+                    vec![(0.0, (1.0, 1.0, 1.0)), (1.0, (1.0, 1.0, 1.0))],
+                ))
             }
+            "Transparency" => {
+                return Some(crate::roblox_data::mk_number_sequence(
+                    i,
+                    vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+                ))
+            }
+            "Width0" | "Width1" | "TextureLength" => return Some(Value::Num(1.0)),
+            "LightEmission" | "CurveSize0" | "CurveSize1" => return Some(Value::Num(0.0)),
             "Texture" => return Some(Value::string(String::new())),
             "FaceCamera" => return Some(Value::Bool(true)),
             "Segments" => return Some(Value::Int(10)),
@@ -1644,8 +1714,19 @@ fn default_prop(i: &mut Interp, class: &str, name: &str) -> Option<Value> {
         },
         "Trail" => match name {
             "Enabled" => return Some(Value::Bool(true)),
-            "Color" => return Some(crate::roblox_data::mk_color3(i, 1.0, 1.0, 1.0)),
-            "Transparency" | "LightEmission" => return Some(Value::Num(0.0)),
+            "Color" => {
+                return Some(crate::roblox_data::mk_color_sequence(
+                    i,
+                    vec![(0.0, (1.0, 1.0, 1.0)), (1.0, (1.0, 1.0, 1.0))],
+                ))
+            }
+            "Transparency" => {
+                return Some(crate::roblox_data::mk_number_sequence(
+                    i,
+                    vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+                ))
+            }
+            "LightEmission" => return Some(Value::Num(0.0)),
             "Lifetime" => return Some(Value::Num(2.0)),
             "MinLength" => return Some(Value::Num(0.1)),
             "WidthScale" => return Some(Value::Num(1.0)),
@@ -1663,6 +1744,31 @@ fn default_prop(i: &mut Interp, class: &str, name: &str) -> Option<Value> {
             "Drag" => return Some(Value::Num(0.0)),
             "Acceleration" => return Some(crate::roblox_data::mk_vec3(i, 0.0, 0.0, 0.0)),
             "SpreadAngle" => return Some(crate::roblox_data::mk_vec2(i, 0.0, 0.0)),
+            "Color" => {
+                return Some(crate::roblox_data::mk_color_sequence(
+                    i,
+                    vec![(0.0, (1.0, 1.0, 1.0)), (1.0, (1.0, 1.0, 1.0))],
+                ))
+            }
+            "Size" => {
+                return Some(crate::roblox_data::mk_number_sequence(
+                    i,
+                    vec![(0.0, 1.0, 0.0), (1.0, 1.0, 0.0)],
+                ))
+            }
+            "Transparency" | "Squash" => {
+                return Some(crate::roblox_data::mk_number_sequence(
+                    i,
+                    vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+                ))
+            }
+            "Lifetime" => {
+                return Some(crate::roblox_data::mk_number_range_value(i, 2.0, 2.0))
+            }
+            "Rotation" => {
+                return Some(crate::roblox_data::mk_number_range_value(i, 0.0, 0.0))
+            }
+            "Speed" => return Some(crate::roblox_data::mk_number_range_value(i, 1.0, 1.0)),
             _ => {}
         },
         "ScreenGui" | "SurfaceGui" | "BillboardGui" => match name {
@@ -2004,7 +2110,7 @@ fn method(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaResult
             UserDataKind::Opaque { kind, fields } => {
                 if matches!(
                     kind.as_str(),
-                    "Tween" | "DataStore" | "Path" | "AnimationTrack" | "Ray" | "Rect"
+                    "Tween" | "DataStore" | "Path" | "AnimationTrack" | "Ray"
                         | "DataStorePage" | "Mouse"
                 ) {
                     opaque_method(i, kind, fields, &name, &rest)
@@ -2373,7 +2479,15 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
             }
             let target = as_instance(&arg(args, 0))
                 .ok_or_else(|| lua_err("TweenService:Create: Instance expected"))?;
-            let _info = arg(args, 1);
+            let info = arg(args, 1);
+            match &info {
+                Value::UserData(u) => {
+                    if !matches!(u.kind, UserDataKind::TweenInfo { .. }) {
+                        return Err(lua_err("TweenService:Create: TweenInfo expected"));
+                    }
+                }
+                _ => return Err(lua_err("TweenService:Create: TweenInfo expected")),
+            }
             let goal = match arg(args, 2) {
                 Value::Table(t) => t,
                 _ => return Err(lua_err("TweenService:Create: goal table expected")),
@@ -2382,6 +2496,11 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
             let mut fields = BTreeMap::new();
             fields.insert("Instance".to_string(), instance_value(i, &target));
             fields.insert("Goal".to_string(), Value::Table(goal));
+            fields.insert("TweenInfo".to_string(), info);
+            fields.insert(
+                "PlaybackState".to_string(),
+                enum_item(i, "PlaybackState", "Begin"),
+            );
             fields.insert("Completed".to_string(), completed);
             Ok(vec![opaque_value(i, "Tween", fields)])
         }
@@ -2601,31 +2720,63 @@ fn opaque_method(
     match kind {
         "Tween" => match name {
             "Play" => {
+                fields
+                    .borrow_mut()
+                    .insert("PlaybackState".into(), enum_item(i, "PlaybackState", "Playing"));
                 let target = fields.borrow().get("Instance").cloned().and_then(|v| as_instance(&v));
-                let goal = fields.borrow().get("Goal").cloned().and_then(|v| v.as_table());
-                if let (Some(target), Some(goal)) = (target, goal) {
+                let goal_entries = fields
+                    .borrow()
+                    .get("Goal")
+                    .cloned()
+                    .and_then(|v| v.as_table())
+                    .map(|t| t.borrow().entries());
+                if let (Some(target), Some(entries)) = (target, goal_entries) {
                     let mut applied = Vec::new();
-                    for (k, v) in goal.borrow().entries() {
+                    for (k, v) in entries {
                         if let Value::Str(key) = k {
                             let key = String::from_utf8_lossy(&key).into_owned();
                             if key != "Parent" && key != "Name" {
-                                set_instance_prop(i, &target, &key, v.clone())?;
+                                set_instance_prop(i, &target, &key, v)?;
                                 applied.push(key);
                             }
                         }
                     }
                     i.trace.push(TraceKind::Signal, 0, format!("Tween applied {} properties", applied.len()), None);
                 }
-                if let Some(sig) = fields.borrow().get("Completed").cloned() {
+                let completed_state = enum_item(i, "PlaybackState", "Completed");
+                fields
+                    .borrow_mut()
+                    .insert("PlaybackState".into(), completed_state.clone());
+                let completed_signal = fields.borrow().get("Completed").cloned();
+                if let Some(sig) = completed_signal {
                     if let Value::UserData(u) = &sig {
                         if let UserDataKind::Signal(s) = &u.kind {
-                            fire_signal(i, s, vec![]);
+                            fire_signal(i, s, vec![completed_state]);
                         }
                     }
                 }
                 Ok(vec![])
             }
-            "Cancel" | "Pause" => Ok(vec![]),
+            "Pause" => {
+                let playing = matches!(
+                    fields.borrow().get("PlaybackState"),
+                    Some(Value::UserData(u))
+                        if matches!(&u.kind, UserDataKind::EnumItem { enum_name, item, .. }
+                            if enum_name == "PlaybackState" && item == "Playing")
+                );
+                if playing {
+                    fields
+                        .borrow_mut()
+                        .insert("PlaybackState".into(), enum_item(i, "PlaybackState", "Paused"));
+                }
+                Ok(vec![])
+            }
+            "Cancel" => {
+                fields
+                    .borrow_mut()
+                    .insert("PlaybackState".into(), enum_item(i, "PlaybackState", "Cancelled"));
+                Ok(vec![])
+            }
             _ => Err(lua_err(format!("Tween:{name} is not implemented"))),
         },
         "AnimationTrack" => match name {
@@ -2653,11 +2804,6 @@ fn opaque_method(
             "ClosestPoint" => Ok(vec![fields.borrow().get("Origin").cloned().unwrap_or(Value::Nil)]),
             "Distance" => Ok(vec![Value::Num(0.0)]),
             _ => Err(lua_err(format!("Ray:{name} is not implemented"))),
-        },
-        "Rect" => match name {
-            "Contains" => Ok(vec![Value::Bool(false)]),
-            "Min" | "Max" => Ok(vec![fields.borrow().get(name).cloned().unwrap_or(Value::Nil)]),
-            _ => Err(lua_err(format!("Rect:{name} is not implemented"))),
         },
         "Mouse" => match name {
             "GetMouse" => Ok(vec![Value::Nil]),

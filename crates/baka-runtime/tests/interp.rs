@@ -554,6 +554,147 @@ fn vector_math() {
 }
 
 #[test]
+fn roblox_sequences_and_rect() {
+    let r = returns(
+        r#"local ns = NumberSequence.new(0, 2)
+           local ns2 = NumberSequence.new({
+             NumberSequenceKeypoint.new(0, 0),
+             NumberSequenceKeypoint.new(1, 2),
+           })
+           local cs = ColorSequence.new({
+             ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 0, 0)),
+             ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 0, 255)),
+           })
+           local cs2 = ColorSequence.new(Color3.fromRGB(255, 0, 0), Color3.fromRGB(0, 0, 255))
+           local rect = Rect.new(0, 0, 10, 20)
+           return ns.Keypoints[2].Value, #ns.Keypoints, ns == ns2,
+                  cs.Keypoints[2].Value.B, cs == cs2,
+                  rect.Width, rect.Height,
+                  rect:Contains(Vector2.new(5, 10)), rect:Contains(Vector2.new(11, 10)),
+                  typeof(ns), typeof(rect), tostring(rect)"#,
+    );
+    assert_eq!(r[0], 2.0);
+    assert_eq!(r[1], 2);
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], 1.0);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], 10.0);
+    assert_eq!(r[6], 20.0);
+    assert_eq!(r[7], true);
+    assert_eq!(r[8], false);
+    assert_eq!(r[9], "NumberSequence");
+    assert_eq!(r[10], "Rect");
+    assert_eq!(r[11], "0, 0, 10, 20");
+}
+
+#[test]
+fn roblox_tween_info_font_and_physical_properties() {
+    let r = returns(
+        r#"local font = Font.new("SourceSans", Enum.FontWeight.Bold, Enum.FontStyle.Italic)
+           local props = PhysicalProperties.new(0.7, 0.3, 0.5, 1, 0.5)
+           local label = Instance.new("TextLabel")
+           local image = Instance.new("ImageLabel")
+           label.FontFace = font
+           image.SliceCenter = Rect.new(0, 0, 32, 32)
+           return font.Family, font.Weight.Name, font.Bold, font.Style.Name,
+                  props.Density, props.FrictionWeight,
+                  typeof(label.FontFace), label.FontFace.Weight.Name,
+                  image.SliceCenter.Width, image.SliceCenter:Contains(Vector2.new(5, 5)),
+                  font == Font.new("SourceSans", Enum.FontWeight.Bold, Enum.FontStyle.Italic)"#,
+    );
+    assert_eq!(r[0], "SourceSans");
+    assert_eq!(r[1], "Bold");
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], "Italic");
+    assert_eq!(r[4], 0.7);
+    assert_eq!(r[5], 1.0);
+    assert_eq!(r[6], "Font");
+    assert_eq!(r[7], "Bold");
+    assert_eq!(r[8], 32.0);
+    assert_eq!(r[9], true);
+    assert_eq!(r[10], true);
+}
+
+#[test]
+fn roblox_tween_info_fields_and_playback() {
+    let r = returns(
+        r#"local part = Instance.new("Part")
+           local info = TweenInfo.new(2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 3, true, 0.5)
+           local tween = game:GetService("TweenService"):Create(part, info, {
+             Transparency = 1,
+             Anchored = true,
+           })
+           local before = tween.PlaybackState.Name
+           local fired = "none"
+           tween.Completed:Connect(function(state) fired = state.Name end)
+           tween:Play()
+           return info.Time, info.EasingStyle.Name, info.EasingDirection.Name,
+                  info.RepeatCount, info.Reverses, info.DelayTime,
+                  typeof(tween.TweenInfo), tween.TweenInfo.Time,
+                  part.Transparency, part.Anchored,
+                  before, tween.PlaybackState.Name, fired"#,
+    );
+    assert_eq!(r[0], 2.0);
+    assert_eq!(r[1], "Quad");
+    assert_eq!(r[2], "Out");
+    assert_eq!(r[3], 3);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], 0.5);
+    assert_eq!(r[6], "TweenInfo");
+    assert_eq!(r[7], 2.0);
+    assert_eq!(r[8], 1.0);
+    assert_eq!(r[9], true);
+    assert_eq!(r[10], "Begin");
+    assert_eq!(r[11], "Completed");
+    assert_eq!(r[12], "Completed");
+}
+
+#[test]
+fn roblox_tween_create_requires_a_tween_info() {
+    let r = returns(
+        r#"local part = Instance.new("Part")
+           local ok, err = pcall(function()
+             game:GetService("TweenService"):Create(part, {}, { Transparency = 1 })
+           end)
+           return ok, type(err), pcall(function()
+             game:GetService("TweenService"):Create(part, TweenInfo.new(), "nope")
+           end)"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "string");
+    assert_eq!(r[2], false);
+}
+
+#[test]
+fn roblox_sequence_properties_and_custom_physical_properties() {
+    let r = returns(
+        r#"local beam = Instance.new("Beam")
+           local emitter = Instance.new("ParticleEmitter")
+           emitter.Speed = NumberRange.new(4, 8)
+           emitter.Size = NumberSequence.new(2)
+           local part = Instance.new("Part")
+           part.CustomPhysicalProperties = PhysicalProperties.new(1, 2, 3, 1, 1)
+           local bad, err = pcall(function() part.CustomPhysicalProperties = true end)
+           return typeof(beam.Color), typeof(beam.Transparency), #beam.Color.Keypoints,
+                  beam.Transparency.Keypoints[2].Value,
+                  typeof(emitter.Color), emitter.Speed.Min, emitter.Speed.Max,
+                  emitter.Size.Keypoints[1].Value,
+                  part.CustomPhysicalProperties.Density, bad, type(err)"#,
+    );
+    assert_eq!(r[0], "ColorSequence");
+    assert_eq!(r[1], "NumberSequence");
+    assert_eq!(r[2], 2);
+    assert_eq!(r[3], 0.0);
+    assert_eq!(r[4], "ColorSequence");
+    assert_eq!(r[5], 4.0);
+    assert_eq!(r[6], 8.0);
+    assert_eq!(r[7], 2.0);
+    assert_eq!(r[8], 1.0);
+    assert_eq!(r[9], false);
+    assert_eq!(r[10], "string");
+}
+
+#[test]
 fn load_executes_text_chunks() {
     let r = returns(r#"local f = load("return 1 + 2") return f()"#);
     assert_eq!(r[0], 3);
