@@ -2036,3 +2036,120 @@ fn environment_errors_match_the_reference_contract() {
     assert_eq!(r[1], false);
     assert_eq!(r[2], false);
 }
+
+// -- Lua 5.2+ `_ENV` -------------------------------------------------------
+
+#[test]
+fn env_local_redirects_free_names() {
+    let r = returns(
+        r#"local _ENV = { x = 41 }
+           local function bump() x = x + 1 return x end
+           return bump(), x, _ENV.x"#,
+    );
+    assert_eq!(r[0], 42);
+    assert_eq!(r[1], 42);
+    assert_eq!(r[2], 42);
+}
+
+#[test]
+fn env_local_can_fall_back_to_the_globals() {
+    let r = returns(
+        r#"local _ENV = setmetatable({ x = 1 }, { __index = _G })
+           return type(string), x, _ENV == _G"#,
+    );
+    assert_eq!(r[0], "table");
+    assert_eq!(r[1], 1);
+    assert_eq!(r[2], false);
+}
+
+#[test]
+fn env_local_is_captured_by_nested_closures() {
+    let r = returns(
+        r#"local _ENV = { x = 7 }
+           local function outer()
+             local function inner() return x end
+             return inner()
+           end
+           return outer()"#,
+    );
+    assert_eq!(r[0], 7);
+}
+
+#[test]
+fn env_assignment_rebinds_the_shared_chunk_cell() {
+    // Lua 5.4 oracle: a closure created before the assignment sees the new
+    // table because both close over the same `_ENV` cell.
+    let r = returns(
+        r#"local function read() return x end
+           _ENV = { x = 9 }
+           return read(), _ENV.x"#,
+    );
+    assert_eq!(r[0], 9);
+    assert_eq!(r[1], 9);
+}
+
+#[test]
+fn a_local_env_shadows_the_chunk_cell() {
+    let result = run(
+        r#"local _ENV = { x = 1, print = print }
+           do
+             local _ENV = { x = 2, print = print }
+             print(x)
+           end
+           return x"#,
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.output, vec!["2".to_string()]);
+    assert_eq!(result.returned_json()[0], 1);
+}
+
+#[test]
+fn env_read_is_the_active_environment() {
+    let r = returns(
+        r#"local f = load("return _ENV")
+           return _ENV == _G, f() == _ENV, f() == _G"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], true);
+}
+
+#[test]
+fn a_free_env_field_write_lands_in_the_global_table() {
+    let r = returns(r#"_ENV.baka_env_probe = 3 return baka_env_probe, _G.baka_env_probe"#);
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], 3);
+}
+
+#[test]
+fn env_local_without_a_table_errors_on_use() {
+    let result = run("local _ENV = nil\nreturn x");
+    assert!(result.error.is_some(), "indexing a nil environment must raise");
+}
+
+#[test]
+fn luau_treats_env_as_an_ordinary_local() {
+    // Luau has no implicit `_ENV`: a local named `_ENV` does not redirect free
+    // names (Luau 0.748 oracle: nil, 5).
+    let r = luau_returns("local _ENV = { x = 5 }\nreturn x, _ENV.x");
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], 5.0);
+}
+
+/// `_ENV` is a genuine upvalue of a loaded chunk, not a per-call local:
+/// rebinding it persists across calls and every closure the chunk returns
+/// shares the same cell (Lua 5.4.6 oracle: 1, 2 and then 2, 2).
+#[test]
+fn a_loaded_chunk_env_upvalue_persists_across_calls() {
+    let r = returns(
+        r#"local f = load("_ENV = { x = (_ENV.x or 0) + 1 }; return _ENV.x")
+           local a, b = f(), f()
+           local g = load("_ENV = { x = (_ENV.x or 0) + 1 }; return function() return _ENV.x end")
+           local h1, h2 = g(), g()
+           return a, b, h1(), h2()"#,
+    );
+    assert_eq!(r[0], 1);
+    assert_eq!(r[1], 2);
+    assert_eq!(r[2], 2);
+    assert_eq!(r[3], 2);
+}

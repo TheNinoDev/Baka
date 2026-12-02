@@ -278,3 +278,81 @@ fn a_reader_built_chunk_verifies() {
     );
     assert!(report.code.contains("load(function()"), "{}", report.code);
 }
+
+#[test]
+fn an_env_sandbox_wrapper_verifies() {
+    // Lua 5.2+ redirects free names through a lexical `_ENV`. The common
+    // sandbox preamble must execute and verify instead of being refused.
+    let src = concat!(
+        "local _ENV = setmetatable({ print = print }, { __index = _G })\n",
+        "local function add(a, b) return a + b end\n",
+        "print(add(6, 7))\n",
+    );
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(report.code.contains("add(6, 7)") || report.code.contains("13"), "{}", report.code);
+}
+
+#[test]
+fn an_env_redirected_computation_folds_and_verifies() {
+    let src = "local _ENV = { x = 6, y = 7 }\nreturn x * y\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(report.code.contains("42"), "{}", report.code);
+}
+
+/// Every `_ENV` shape BAKA claims to model must survive the whole pipeline:
+/// lowering, transformation, printing, reparse, re-lower, printer fixed point
+/// and differential execution. A regression here means either semantics or the
+/// round trip broke, so the cases are checked as a table.
+#[test]
+fn env_semantics_survive_the_full_pipeline() {
+    let cases = [
+        // The implicit upvalue is shared with closures created before the write.
+        "local f = function() return x end\n_ENV = { x = 9, print = print }\nprint(f())\n",
+        // Nested `local _ENV` shadows and restores.
+        "local _ENV = { x = 1, print = print }\ndo local _ENV = { x = 2, print = print } print(x) end\nprint(x)\n",
+        // A free read and `_ENV` agree on the active environment table.
+        "print(_ENV == _G)\n",
+        // The value of the old environment is readable while rebinding.
+        "local _ENV = _ENV\nprint(_ENV == _G)\n",
+        // A lexical `_ENV` is captured by nested closures like any upvalue.
+        "local _ENV = { x = 5, print = print }\nlocal function get() return x end\nprint(get())\n",
+        // Reads before the implicit rebinding see the global environment, not
+        // the constructor that is assigned later.
+        "print(x)\n_ENV = { x = 1 }\nreturn x\n",
+        // Rebinding through a metatable falls back to the previous environment.
+        "local base = { print = print }\n_ENV = setmetatable({ x = 3 }, { __index = base })\nprint(x)\n",
+        // A loaded chunk owns its `_ENV` cell across calls.
+        "local f = load(\"_ENV = { x = (_ENV.x or 0) + 1 }; return _ENV.x\")\nprint(f(), f())\n",
+        // Closures returned by different calls share that cell.
+        "local g = load(\"_ENV = { x = (_ENV.x or 0) + 1 }; return function() return _ENV.x end\")\nlocal a, b = g(), g()\nprint(a(), b())\n",
+        // A bare function declaration of `_ENV` writes the implicit upvalue.
+        "local old = _ENV\nfunction _ENV() end\nprint(type(_ENV), type(old))\n",
+        // Chunks that never mention `_ENV` keep the plain global path.
+        "local t = { print = print }\nprint(t.print == print)\n",
+    ];
+    for src in cases {
+        let report = deobfuscate(src, &opts());
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "{src}\n{:#?}\n{}",
+            report.diagnostics,
+            report.code
+        );
+        assert!(report.ok, "{src}\n{}", report.code);
+    }
+}

@@ -117,8 +117,8 @@ pub fn matrix() -> Vec<Capability> {
         "environments",
         "Per-function environments",
         Support::Partial,
-        "getfenv and setfenv model Lua 5.1/Luau function environments. A closure inherits the environment of the function that creates it, setfenv(1, t) replaces the calling function's globals and returns that function, setfenv(0, t) replaces the thread environment that C functions resolve against, and stack levels include native call frames. Global reads and writes then go through the active environment, including __index chains, so the common setfenv(1, setmetatable({}, {__index = _G})) pattern runs faithfully.",
-        Some("_ENV is not synthesised as an upvalue, and changing the environment of a C function is refused with the same contract as Luau."),
+        "getfenv and setfenv model Lua 5.1/Luau function environments. A closure inherits the environment of the function that creates it, setfenv(1, t) replaces the calling function's globals and returns that function, setfenv(0, t) replaces the thread environment that C functions resolve against, and stack levels include native call frames. Global reads and writes then go through the active environment, including __index chains, so the common setfenv(1, setmetatable({}, {__index = _G})) pattern runs faithfully. Lua 5.2+ _ENV is a lexical binding: local _ENV = t routes every unqualified free name through t, a free read yields the active environment table, and a write to the implicit upvalue rebinds the shared chunk cell for closures created before it. A loaded chunk keeps its _ENV cell as a real upvalue across calls.",
+        Some("Changing the environment of a C function is refused with the same contract as Luau. Luau has no implicit _ENV, so there the name is an ordinary variable."),
     );
     add(
         "control-flow",

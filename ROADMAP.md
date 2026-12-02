@@ -19,7 +19,7 @@ a design can be promised.
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay |
 | Closed-prefix evaluation | DONE | longest deterministic prefix of an impure chunk folds to literal locals; `prefix` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
-| Function environments (`getfenv`/`setfenv`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains; `_ENV` not synthesised |
+| Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
@@ -241,7 +241,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-008 | `yield` does not suspend | open (documented) |
 | F-009 | VM bytecode is not lifted | open (research): closed deterministic VMs now fold to their primitive result; opcode semantics are still not lifted |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
-| F-014 | `_ENV` is not synthesised as an upvalue | open (documented): direct `_ENV` access resolves as a normal global |
+| F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |
 | F-011 | Direct table iteration refuses whole-program folding | open by design: iteration order is unspecified; an order-independent integer fold over a confined table is certified by its `Int` result in whole-program, prefix and helper-call evaluation, including `pairs`, `next` and Luau generalized iteration, while every other direct-iteration shape stays refused |
 | F-013 | A second table dispatcher sharing a state table is refused | fixed: read accounting is per loop and a literal cell store re-establishes the state |
 | F-015 | A repeat/until dispatcher could execute the exit state's branch | fixed: the until test is evaluated after the body, before the next branch |

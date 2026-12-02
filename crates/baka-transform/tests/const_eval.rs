@@ -10,7 +10,7 @@ use baka_ir::{lower_chunk, Expr, Literal, Module, StmtKind};
 use baka_parser::parse;
 use baka_transform::const_eval::eval_with;
 use baka_transform::library::LibraryKnowledge;
-use baka_transform::{simplify, tables};
+use baka_transform::{simplify, tables, TransformConfig};
 
 fn lower(src: &str) -> Module {
     let chunk = parse(src).expect("parse");
@@ -162,4 +162,62 @@ fn empty_if_with_a_pure_condition_is_removed() {
     simplify::run(&mut module);
     let output = code(&module);
     assert!(!output.contains("if"), "the empty if survived: {output}");
+}
+
+#[test]
+fn a_stateful_loaded_chunk_is_not_folded_per_call() {
+    // `_ENV = ...` rebinds the loaded chunk's persistent upvalue: the first
+    // call returns 1 and the second 2. Folding compiles the source afresh for
+    // each call site, which would produce 1 twice, so this shape is refused.
+    let mut module = lower(
+        "local f = load(\"_ENV = { x = (_ENV.x or 0) + 1 }; return _ENV.x\") return f() + f() * 10",
+    );
+    let report = baka_transform::transform(&mut module, &TransformConfig::default());
+    assert_eq!(report.evaluated_calls, 0, "{report:?}");
+    assert_eq!(report.evaluated_programs, 0, "{report:?}");
+    let output = code(&module);
+    assert!(output.contains("load("), "{output}");
+    assert!(output.contains("f()"), "{output}");
+}
+
+#[test]
+fn a_pure_loaded_chunk_still_folds() {
+    let mut module = lower("local f = load(\"return 2 + 3\") return f()");
+    let report = baka_transform::transform(&mut module, &TransformConfig::default());
+    assert!(report.evaluated_calls > 0 || report.evaluated_programs > 0, "{report:?}");
+    let output = code(&module);
+    assert!(output.contains('5'), "{output}");
+    assert!(!output.contains("load("), "{output}");
+}
+
+#[test]
+fn implicit_env_rebinding_is_not_whole_program_folded() {
+    // `_ENV = _ENV` keeps the real global table, so `x = 1` below writes a
+    // global. Replaying the return value alone would erase that write.
+    let mut module = lower("_ENV = _ENV\nx = 1\nreturn x");
+    let report = baka_transform::transform(&mut module, &TransformConfig::default());
+    assert_eq!(report.evaluated_programs, 0, "{report:?}");
+    assert!(code(&module).contains('x'), "{:?}", code(&module));
+}
+
+#[test]
+fn an_implicit_env_computation_is_not_whole_program_folded() {
+    // The assignment itself is local, but the cell starts as the real global
+    // table and may be read before the assignment. Only a dataflow proof could
+    // separate that case, so whole-program evaluation declines.
+    let mut module = lower("_ENV = { x = 6, y = 7 }\nreturn x * y");
+    let report = baka_transform::transform(&mut module, &TransformConfig::default());
+    assert_eq!(report.evaluated_programs, 0, "{report:?}");
+}
+
+#[test]
+fn table_folding_does_not_assume_the_env_constructor_runs_first() {
+    // `print(x)` executes before `_ENV = { x = 1 }`, so it sees the implicit
+    // global environment (and prints nil). The synthetic cell's constructor
+    // must not be treated as the cell's value from the start of the chunk.
+    let mut module = lower("print(x)\n_ENV = { x = 1 }\nreturn x");
+    baka_transform::transform(&mut module, &TransformConfig::default());
+    let output = code(&module);
+    assert!(!output.contains("(nil)(1)"), "{output}");
+    assert!(output.contains("_ENV"), "{output}");
 }

@@ -76,6 +76,12 @@ fn collect_candidates(module: &Module) -> BTreeMap<VarId, LiteralTable> {
         if writes.len() != 1 {
             continue;
         }
+        // `_ENV` is seeded with the global table before the chunk runs, so a
+        // read before its single assignment does not observe the constructor.
+        // Do not treat the implicit cell as a literal table at all.
+        if module.env == Some(*var) {
+            continue;
+        }
         let Some(Some(value)) = writes.first() else {
             continue;
         };

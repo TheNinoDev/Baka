@@ -1066,6 +1066,17 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         ]);
     }
     let map = baka_parser::SourceMap::new(text);
+    // When the chunk assigns `_ENV`, the implicit environment is a genuine
+    // upvalue of its main closure: create the cell once here so every call
+    // shares it. A chunk that rebinds `_ENV` then keeps the new table across
+    // calls, and every closure it returns resolves through the same cell.
+    let env_capture = module.env.map(|env_var| {
+        let table = match &env {
+            LoadedEnv::Root => i.root_globals.clone(),
+            LoadedEnv::Table(table) => table.clone(),
+        };
+        (env_var, Rc::new(RefCell::new(Value::Table(table))))
+    });
     let loaded = Rc::new(LoadedChunk {
         ops: RefCell::new(Default::default()),
         module: Box::new(module),
@@ -1081,7 +1092,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         func: loaded.module.main,
         env: Frame::root(),
         global_env: RefCell::new(None),
-        captures: Vec::new(),
+        captures: env_capture.into_iter().collect(),
         name: Some("loaded chunk".to_string()),
         chunk: Some(loaded),
     }))])

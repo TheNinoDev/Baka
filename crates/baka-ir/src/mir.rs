@@ -136,6 +136,13 @@ pub struct Module {
     pub globals: BTreeMap<String, u32>,
     pub warnings: Vec<LowerWarning>,
     pub source_len: usize,
+    /// The cell that holds the Lua 5.2+ implicit `_ENV` upvalue, when the
+    /// chunk assigns it. Free names lower to indexes on this cell and nested
+    /// functions capture it, so `_ENV = t` rebinds the environment for the
+    /// whole chunk exactly as the reference compiler does. The runtime seeds
+    /// the cell with the active environment before the main chunk runs; the
+    /// cell is implicit and never printed as a declaration.
+    pub env: Option<VarId>,
 }
 
 impl Module {

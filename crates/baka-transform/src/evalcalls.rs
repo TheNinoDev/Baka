@@ -1986,6 +1986,15 @@ pub(crate) fn pure_load_source(source: &[u8]) -> bool {
 /// the program environment. Otherwise its result at compile time would not be
 /// the result at run time.
 fn pure_loaded_module(module: &Module) -> bool {
+    // `_ENV = t` rebinds the implicit upvalue of the chunk's main closure. That
+    // cell is seeded once when `load` creates the closure, so its state
+    // persists across calls: `load("_ENV = { n = n + 1 }; return n")` returns
+    // 1 and then 2, not 1 twice. Evaluating the chunk afresh for every call
+    // site would reset the cell and fold a wrong constant, so a source that
+    // assigns the implicit environment is never a per-call candidate.
+    if module.env.is_some() {
+        return false;
+    }
     let libs = crate::library::LibraryKnowledge::analyze(module);
     let aliases: BTreeSet<VarId> = libs.aliases.keys().copied().collect();
     for f in &module.functions {

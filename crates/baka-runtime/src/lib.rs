@@ -192,6 +192,7 @@ pub fn call_library_function(path: &[String], args: Vec<Value>, luau: bool) -> O
         globals: Default::default(),
         warnings: Vec::new(),
         source_len: 0,
+        env: None,
     };
     let config = RuntimeConfig {
         max_steps: 2_000_000,

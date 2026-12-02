@@ -264,6 +264,14 @@ fn pure_module(module: &Module, depth: u32, outer: bool) -> bool {
     if depth > 8 {
         return false;
     }
+    // A chunk that assigns the implicit `_ENV` upvalue can route unqualified
+    // names through the new table. `_ENV = _ENV` in particular keeps the real
+    // global table, so a later `x = 1` would be a global write that the replay
+    // erases. Proving which table reaches the cell at every point is a dataflow
+    // question this pass does not answer; decline instead of guessing.
+    if module.env.is_some() {
+        return false;
+    }
     let libs = LibraryKnowledge::analyze(module);
     if !libs.pristine || !libs.environment_plain {
         return false;

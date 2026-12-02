@@ -604,6 +604,13 @@ impl<'a> Interp<'a> {
     }
 
     pub fn get_global(&mut self, name: &str) -> LuaResult<Value> {
+        // In the Lua dialect `_ENV` is the implicit environment upvalue, not a
+        // key in the global table: reading it yields the active environment.
+        // A chunk that assigns `_ENV` gets a cell seeded directly by the
+        // runtime, so this path serves plain reads such as `print(_ENV)`.
+        if !self.luau && name == "_ENV" {
+            return Ok(Value::Table(self.current_globals()));
+        }
         let env = self.current_globals();
         let v = env.borrow().get_str(name);
         if !v.is_nil() {
@@ -948,6 +955,12 @@ impl<'a> Interp<'a> {
 
     pub fn run_main_with_args(&mut self, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         self.frame = Frame::root_with_args(args);
+        // Seed the implicit Lua `_ENV` cell, when the chunk assigns it, with
+        // the module environment: the root/thread table, or the table passed
+        // to `load`.
+        if let Some(env) = self.module.env {
+            self.frame.declare(env, Value::Table(self.globals.clone()));
+        }
         self.call_stack.clear();
         self.call_stack.push(CallInfo { name: "main chunk".into(), line: 0 });
         let main = self.module.main;
@@ -1757,6 +1770,18 @@ impl<'a> Interp<'a> {
         // Bind the exact cells captured when the closure was created.
         for (id, cell) in &lf.captures {
             frame.slots.borrow_mut().insert(*id, cell.clone());
+        }
+        // A loaded chunk's main function has no closure captures, so its
+        // implicit `_ENV` cell starts from the chunk environment instead.
+        // A cell already bound by the closure is the persistent upvalue and
+        // must not be replaced: every call of a loaded chunk shares it.
+        if lf.func == self.module.main {
+            if let Some(env) = self.module.env {
+                let bound = frame.slots.borrow().contains_key(&env);
+                if !bound {
+                    frame.declare(env, Value::Table(self.globals.clone()));
+                }
+            }
         }
         for (i, p) in func.params.iter().enumerate() {
             frame.declare(*p, args.get(i).cloned().unwrap_or(Value::Nil));

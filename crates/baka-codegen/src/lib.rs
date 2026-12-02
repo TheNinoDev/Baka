@@ -1592,6 +1592,15 @@ impl<'a> Namer<'a> {
             self.scopes.last_mut().expect("scope").insert(existing);
             return;
         }
+        // `_ENV` is load-bearing in Lua 5.2+ source: free names in the scope of
+        // a local `_ENV` resolve through it. Preserve the spelling even when
+        // another `_ENV` binding is visible, because a second `local _ENV`
+        // shadows the first exactly as the input did.
+        if self.module.var(var).name == "_ENV" {
+            self.names[var as usize] = "_ENV".to_string();
+            self.scopes.last_mut().expect("scope").insert("_ENV".to_string());
+            return;
+        }
         let mut base = candidate_name(self.module.var(var));
         if base.is_empty() {
             base = "value".to_string();
@@ -1786,6 +1795,16 @@ impl<'a> Namer<'a> {
             .collect();
         for var in &self.module.vars {
             if !self.names[var.id as usize].is_empty() {
+                continue;
+            }
+            // The synthetic `_ENV` cell has no declaration statement, so this
+            // fallback is the only place that names it. It must keep the exact
+            // spelling: in Lua 5.2+ source `_ENV` is the implicit upvalue every
+            // free name resolves through, and a renamed cell would turn into an
+            // ordinary global.
+            if var.name == "_ENV" {
+                self.names[var.id as usize] = "_ENV".to_string();
+                used.insert("_ENV".to_string());
                 continue;
             }
             let mut base = candidate_name(var);

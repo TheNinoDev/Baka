@@ -14,8 +14,17 @@ semantic versioning once the engine leaves 0.x.
   resolve against, and stack levels count native call frames like Luau. Global
   reads and writes go through the live environment with `__index` chains, so the
   common `setfenv(1, setmetatable({}, {__index = _G}))` sandbox pattern verifies
-  instead of falling back to an unverified reprint. `_ENV` is still not
-  synthesised and C-function environments are refused, as documented.
+  instead of falling back to an unverified reprint. C-function environments are
+  refused, as documented.
+- **Lua 5.2+ `_ENV`**: a lexical `_ENV` now redirects unqualified free names
+  (`local _ENV = setmetatable({}, {__index = _G})` is compiled to `_ENV.name`),
+  a free read yields the active environment table, and a write to the implicit
+  upvalue rebinds a shared chunk cell so closures created before the write see
+  the new table. A loaded chunk keeps its `_ENV` cell as a real upvalue: the
+  binding persists across calls and closures returned by different calls share
+  it, matching Lua 5.4. The printer keeps every `_ENV` spelling, so the
+  parse/lower/print round trip is a fixed point. Luau is unchanged: it has no
+  implicit `_ENV` and the name stays an ordinary variable.
 - **Loader fidelity**: `load` executes reader functions the way Lua's
   `generic_reader` does. The reader is called until it returns nil or an empty
   string, numbers are converted to their source text, and a non-string return or

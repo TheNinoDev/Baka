@@ -180,9 +180,11 @@ A new pass must:
   `dofile` are refused, and loading is bounded to 64 chunks per run with nesting
   limited by the sandbox stack depth.
 - `require` returns an empty table with an unsupported note.
-  `getfenv`/`setfenv` model per-function and thread
-  environments over live closures, but `_ENV` is not synthesised as an upvalue
-  and changing the environment of a C function is refused.
+  `getfenv`/`setfenv` model per-function and thread environments over live
+  closures, and Lua 5.2+ `_ENV` is a lexical binding: `local _ENV` redirects
+  free names, an implicit `_ENV = t` rebinds the shared chunk cell, and a loaded
+  chunk keeps that cell as a real upvalue across calls. Luau has no implicit
+  `_ENV`. Changing the environment of a C function is refused.
 - Whole-program evaluation refuses direct table iteration because Lua and Luau
   leave iteration order unspecified.
 - Verification is path-based evidence, not a formal proof.

@@ -46,6 +46,14 @@ pub fn run(module: &mut Module) -> TableStats {
         if writes.len() != 1 {
             continue;
         }
+        // The synthetic `_ENV` cell exists before its first write: at chunk
+        // entry it holds the real global table. A read that precedes the
+        // assignment therefore sees globals, not the literal table. The
+        // immutable pass has no flow position, so it must not treat the cell as
+        // that table.
+        if module.env == Some(*v) {
+            continue;
+        }
         let value = match writes.first() {
             Some(Some(e)) => e,
             _ => continue,

@@ -306,8 +306,19 @@ environment, including `__index` chains, so the common
 `setfenv(1, setmetatable({}, {__index = _G}))` sandbox pattern runs and
 verifies.
 
-Limit: `_ENV` is not synthesised as an upvalue, and changing the environment of
-a C function is refused with the same contract as Luau.
+Lua 5.2+ `_ENV` is modelled as a lexical binding, not as a global. An explicit
+`local _ENV = t` redirects every unqualified free name in its scope to `t.name`,
+nested closures capture that variable like any other upvalue, and a read of
+`_ENV` yields the active environment table. A write to the *implicit* upvalue
+(`_ENV = t` with no visible `_ENV` binding) allocates a chunk-level cell that
+every free name resolves through, so closures created before the write observe
+the new table, exactly as the reference compiler compiles them. A loaded chunk
+owns its `_ENV` as a genuine upvalue: rebinding it persists across calls and
+every closure the chunk returns shares the same cell.
+
+Limit: Luau has no implicit `_ENV`, so there the name remains an ordinary
+variable. Changing the environment of a C function is refused with the same
+contract as Luau.
 
 ### Flattened dispatch reconstruction - partial
 
@@ -591,9 +602,16 @@ reads and writes then go through the active environment, honouring `__index`
 chains, so the common `setfenv(1, setmetatable({}, {__index = _G}))` sandbox
 pattern executes faithfully; `getfenv(f)` reads back a closure's environment.
 
-Limit: `_ENV` is not synthesised as an upvalue, and changing the environment of a
-C function is refused exactly as Luau refuses it. `require` never loads a host
-module: it returns an empty table and records an unsupported note.
+Lua 5.2+ `_ENV` is a lexical binding in the lowered shape. `local _ENV = t`
+routes every unqualified free name in scope through `t`, a free read yields the
+active environment table, and an assignment to the implicit upvalue rebinds a
+shared chunk cell that earlier closures captured. The cell of a loaded chunk is
+a real upvalue, so it survives across calls. Luau has no implicit `_ENV`; a
+variable with that spelling stays ordinary there.
+
+Limit: changing the environment of a C function is refused exactly as Luau
+refuses it. `require` never loads a host module: it returns an empty table and
+records an unsupported note.
 `collectgarbage` is a deterministic no-op. `io` never touches the host
 filesystem.
 
@@ -610,8 +628,10 @@ Documented limitations inside the runtime:
 - Loaded chunks with a non-table environment or binary bytecode are refused.
 - Buffers use native byte order, exactly like Luau; a multi-byte value written
   on one architecture and read as a different integer type is not portable.
-- `_ENV` is not synthesised as an upvalue; a script that reads or writes `_ENV`
-  directly sees it as an ordinary global in the selected environment.
+- `_ENV` follows Lua 5.2+ semantics: an explicit `local _ENV` redirects free
+  names, an implicit `_ENV = t` rebinds the chunk cell, and a loaded chunk's
+  cell persists across calls. Luau has no implicit `_ENV`; a variable with that
+  spelling is ordinary there.
 - Whole-program evaluation refuses direct table iteration because Lua and Luau
   leave iteration order unspecified.
 - Raycasts, terrain, physics and real DataModel services return empty results.

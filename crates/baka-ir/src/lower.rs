@@ -2,99 +2,132 @@ use crate::mir::*;
 use baka_parser::{ast, Chunk, Language, Span};
 use std::collections::{BTreeMap, HashMap};
 
-/// Locate the first reference to `_ENV`, either as a name expression or as a
-/// declaration. Field names such as `t._ENV` are ordinary keys and do not
-/// count.
-fn environment_reference(block: &ast::Block) -> Option<Span> {
-    fn in_body(body: &ast::FuncBody) -> Option<Span> {
-        body.params
-            .iter()
-            .find(|p| p.name == "_ENV")
-            .map(|p| p.span)
-            .or_else(|| in_block(&body.body))
-    }
-    fn in_block(block: &ast::Block) -> Option<Span> {
-        block.stmts.iter().find_map(in_stmt)
-    }
-    fn in_stmt(stmt: &ast::Stmt) -> Option<Span> {
-        use ast::StmtKind::*;
-        match &stmt.kind {
-            Local { names, values } => names
-                .iter()
-                .find(|n| n.name == "_ENV")
-                .map(|n| n.span)
-                .or_else(|| values.iter().find_map(in_expr)),
-            Assign { targets, values } => {
-                targets.iter().find_map(in_expr).or_else(|| values.iter().find_map(in_expr))
-            }
-            CompoundAssign { target, value, .. } => in_expr(target).or_else(|| in_expr(value)),
-            Call(e) => in_expr(e),
-            Do(b) => in_block(b),
-            While { cond, body } => in_expr(cond).or_else(|| in_block(body)),
-            Repeat { body, cond } => in_block(body).or_else(|| in_expr(cond)),
-            If { branches, else_block } => branches
-                .iter()
-                .find_map(|(c, b)| in_expr(c).or_else(|| in_block(b)))
-                .or_else(|| else_block.as_ref().and_then(in_block)),
-            NumericFor { name, start, limit, step, body } => {
-                if name.name == "_ENV" {
-                    return Some(name.span);
+/// Does the chunk assign the implicit Lua 5.2+ `_ENV` upvalue?
+///
+/// Every function of a chunk shares one `_ENV` upvalue, and `_ENV = t` rebinds
+/// it for the whole chunk. Lowering models that shared binding as a chunk-level
+/// cell only when such a write exists: a plain read, or a `local _ENV`
+/// declaration, needs no synthetic cell. Field keys that happen to be spelled
+/// `_ENV` are ordinary names and never count.
+fn implicit_env_assignment(block: &ast::Block) -> bool {
+    // Scan statements in order. The second result reports whether an `_ENV`
+    // binding is visible after the last statement of the block.
+    fn in_block(block: &ast::Block, mut bound: bool) -> (bool, bool) {
+        let mut found = false;
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                ast::StmtKind::Local { names, values } => {
+                    found |= values.iter().any(|v| in_expr(v, bound));
+                    if names.iter().any(|n| n.name == "_ENV") {
+                        bound = true;
+                    }
                 }
-                in_expr(start)
-                    .or_else(|| in_expr(limit))
-                    .or_else(|| step.as_ref().and_then(in_expr))
-                    .or_else(|| in_block(body))
-            }
-            GenericFor { names, exprs, body } => names
-                .iter()
-                .find(|n| n.name == "_ENV")
-                .map(|n| n.span)
-                .or_else(|| exprs.iter().find_map(in_expr))
-                .or_else(|| in_block(body)),
-            FunctionDecl { target, body } => {
-                if target.base == "_ENV" {
-                    return Some(target.span);
+                ast::StmtKind::Assign { targets, values } => {
+                    for t in targets {
+                        if !bound && matches!(&t.kind, ast::ExprKind::Name(n) if n == "_ENV") {
+                            found = true;
+                        }
+                        found |= in_expr(t, bound);
+                    }
+                    found |= values.iter().any(|v| in_expr(v, bound));
                 }
-                in_body(body)
-            }
-            LocalFunction { name, body } => {
-                if name.name == "_ENV" {
-                    return Some(name.span);
+                ast::StmtKind::CompoundAssign { target, value, .. } => {
+                    if !bound && matches!(&target.kind, ast::ExprKind::Name(n) if n == "_ENV") {
+                        found = true;
+                    }
+                    found |= in_expr(target, bound) | in_expr(value, bound);
                 }
-                in_body(body)
+                ast::StmtKind::Call(e) => found |= in_expr(e, bound),
+                ast::StmtKind::Do(b) => found |= in_block(b, bound).0,
+                ast::StmtKind::While { cond, body } => {
+                    found |= in_expr(cond, bound);
+                    found |= in_block(body, bound).0;
+                }
+                ast::StmtKind::Repeat { body, cond } => {
+                    let (f, after) = in_block(body, bound);
+                    found |= f | in_expr(cond, after);
+                }
+                ast::StmtKind::If { branches, else_block } => {
+                    for (c, b) in branches {
+                        found |= in_expr(c, bound);
+                        found |= in_block(b, bound).0;
+                    }
+                    if let Some(b) = else_block {
+                        found |= in_block(b, bound).0;
+                    }
+                }
+                ast::StmtKind::NumericFor { name, start, limit, step, body } => {
+                    found |= in_expr(start, bound) | in_expr(limit, bound);
+                    if let Some(s) = step {
+                        found |= in_expr(s, bound);
+                    }
+                    found |= in_block(body, bound || name.name == "_ENV").0;
+                }
+                ast::StmtKind::GenericFor { names, exprs, body } => {
+                    found |= exprs.iter().any(|e| in_expr(e, bound));
+                    found |= in_block(body, bound || names.iter().any(|n| n.name == "_ENV")).0;
+                }
+                ast::StmtKind::FunctionDecl { target, body } => {
+                    // `function _ENV() end` has no field path: it assigns the
+                    // implicit upvalue itself. `function _ENV.f() end` only
+                    // indexes the environment table and needs no cell.
+                    if !bound
+                        && target.base == "_ENV"
+                        && target.fields.is_empty()
+                        && target.method.is_none()
+                    {
+                        found = true;
+                    }
+                    found |= in_body(body, bound);
+                }
+                ast::StmtKind::LocalFunction { name, body } => {
+                    // `local function _ENV` binds the name in its own body too.
+                    found |= in_body(body, bound || name.name == "_ENV");
+                    if name.name == "_ENV" {
+                        bound = true;
+                    }
+                }
+                ast::StmtKind::Return { values } => found |= values.iter().any(|v| in_expr(v, bound)),
+                ast::StmtKind::Break
+                | ast::StmtKind::Continue
+                | ast::StmtKind::Goto(_)
+                | ast::StmtKind::Label(_)
+                | ast::StmtKind::TypeAlias { .. } => {}
             }
-            Return { values } => values.iter().find_map(in_expr),
-            _ => None,
         }
+        (found, bound)
     }
-    fn in_expr(expr: &ast::Expr) -> Option<Span> {
+    fn in_body(body: &ast::FuncBody, bound: bool) -> bool {
+        let bound = bound || body.params.iter().any(|p| p.name == "_ENV");
+        in_block(&body.body, bound).0
+    }
+    fn in_expr(expr: &ast::Expr, bound: bool) -> bool {
         use ast::ExprKind::*;
         match &expr.kind {
-            Name(n) => (n == "_ENV").then_some(expr.span),
-            Index { obj, key } => in_expr(obj).or_else(|| in_expr(key)),
-            Field { obj, .. } => in_expr(obj),
-            Call { func, args, .. } => in_expr(func).or_else(|| args.iter().find_map(in_expr)),
-            Closure(f) => in_body(f),
-            Table { fields } => fields.iter().find_map(|f| match f {
-                ast::TableField::Value(v) => in_expr(v),
-                ast::TableField::Named { value, .. } => in_expr(value),
-                ast::TableField::Indexed { key, value } => in_expr(key).or_else(|| in_expr(value)),
+            Name(_) | Nil | Bool(_) | Number { .. } | Str(_) | Vararg => false,
+            Index { obj, key } => in_expr(obj, bound) || in_expr(key, bound),
+            Field { obj, .. } => in_expr(obj, bound),
+            Call { func, args, .. } => in_expr(func, bound) || args.iter().any(|a| in_expr(a, bound)),
+            Closure(f) => in_body(f, bound),
+            Table { fields } => fields.iter().any(|f| match f {
+                ast::TableField::Value(v) => in_expr(v, bound),
+                ast::TableField::Named { value, .. } => in_expr(value, bound),
+                ast::TableField::Indexed { key, value } => in_expr(key, bound) || in_expr(value, bound),
             }),
-            Binary { lhs, rhs, .. } => in_expr(lhs).or_else(|| in_expr(rhs)),
-            Unary { operand, .. } => in_expr(operand),
-            Paren(inner) => in_expr(inner),
+            Binary { lhs, rhs, .. } => in_expr(lhs, bound) || in_expr(rhs, bound),
+            Unary { operand, .. } => in_expr(operand, bound),
+            Paren(inner) => in_expr(inner, bound),
             IfExpr { cond, then_body, else_body } => {
-                in_expr(cond).or_else(|| in_expr(then_body)).or_else(|| in_expr(else_body))
+                in_expr(cond, bound) || in_expr(then_body, bound) || in_expr(else_body, bound)
             }
-            TypeAssert { expr, .. } => in_expr(expr),
-            Interp { parts } => parts.iter().find_map(|p| match p {
-                ast::InterpPartAst::Expr(e) => in_expr(e),
-                ast::InterpPartAst::Str(_) => None,
+            TypeAssert { expr, .. } => in_expr(expr, bound),
+            Interp { parts } => parts.iter().any(|p| match p {
+                ast::InterpPartAst::Expr(e) => in_expr(e, bound),
+                ast::InterpPartAst::Str(_) => false,
             }),
-            _ => None,
         }
     }
-    in_block(block)
+    in_block(block, false).0
 }
 
 pub fn lower_chunk(chunk: &Chunk) -> Result<Module, LowerError> {
@@ -105,18 +138,15 @@ pub fn lower_chunk(chunk: &Chunk) -> Result<Module, LowerError> {
 /// both dialects, so verification of generated Luau must force Luau semantics
 /// instead of re-detecting them from comments the printer does not emit.
 pub fn lower_chunk_as(chunk: &Chunk, language: baka_parser::Language) -> Result<Module, LowerError> {
-    // Lua 5.2+ resolves free names through the implicit `_ENV` upvalue. The
-    // engine models a global table instead, so a script that mentions `_ENV`
-    // would silently change meaning. Refusing is the honest behaviour; the
-    // alternative is a `verified` result that is wrong in the reference
-    // interpreter.
-    if let Some(span) = environment_reference(&chunk.block) {
-        return Err(LowerError {
-            message: "scripts that use the Lua 5.2+ environment variable '_ENV' are not supported".into(),
-            span,
-        });
-    }
+    // Lua 5.2+ compiles every free name to `_ENV.name`, where `_ENV` is a
+    // lexical binding. A `local _ENV` is an ordinary variable and needs no
+    // special machinery; only a write to the *implicit* upvalue (`_ENV = t`
+    // with no visible `_ENV` binding) requires a shared chunk-level cell, so
+    // that closures created before the write observe the new table. Luau has
+    // no implicit `_ENV`, so there the name is an ordinary variable.
+    let env_mode = language != Language::Luau && implicit_env_assignment(&chunk.block);
     let mut l = Lowerer::new(language, chunk.span.end as usize);
+    l.env_mode = env_mode;
     let body = l.lower_top(&chunk.block)?;
     l.finish_main(body, chunk.span);
     crate::luau_pow::classify(&mut l.module);
@@ -130,6 +160,11 @@ struct Lowerer {
     vararg_stack: Vec<bool>,
     loop_depth: u32,
     temp_counter: u32,
+    /// The language has Lua 5.2+ `_ENV` semantics: a lexical `_ENV` redirects
+    /// every unqualified free name.
+    lua_env: bool,
+    /// Compile free names through a synthetic chunk-level `_ENV` cell.
+    env_mode: bool,
 }
 
 impl Lowerer {
@@ -142,6 +177,7 @@ impl Lowerer {
             globals: BTreeMap::new(),
             warnings: Vec::new(),
             source_len,
+            env: None,
         };
         Self {
             module,
@@ -150,11 +186,23 @@ impl Lowerer {
             vararg_stack: vec![true],
             loop_depth: 0,
             temp_counter: 0,
+            lua_env: language != Language::Luau,
+            env_mode: false,
         }
     }
 
     fn lower_top(&mut self, block: &ast::Block) -> Result<Block, LowerError> {
         self.push_scope();
+        let span = block.stmts.first().map(|s| s.span).unwrap_or_default();
+        if self.env_mode {
+            // The implicit `_ENV` upvalue of the main chunk. It stays in the
+            // chunk's top scope so every free name below resolves through it
+            // and closures capture it like any other upvalue. The runtime
+            // seeds the cell with the active environment; nothing is printed
+            // for the declaration because `_ENV` is implicit in Lua source.
+            let env = self.add_var("_ENV", None, false, span);
+            self.module.env = Some(env);
+        }
         let out = self.lower_block_scoped(block)?;
         self.pop_scope();
         Ok(out)
@@ -224,23 +272,46 @@ impl Lowerer {
         id
     }
 
-    fn resolve_name(&mut self, name: &str, span: Span) -> Expr {
-        let found = self
-            .scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name).copied());
-        if let Some(id) = found {
-            let cur = self.current_func();
-            if self.module.vars[id as usize].func != cur {
-                let f = &mut self.module.functions[cur as usize];
-                if !f.upvalues.contains(&id) {
-                    f.upvalues.push(id);
-                }
+    /// Bind a visible variable in the current function, recording the capture
+    /// when the binding lives in an enclosing function.
+    fn bind_var(&mut self, id: VarId) -> Expr {
+        let cur = self.current_func();
+        if self.module.vars[id as usize].func != cur {
+            let f = &mut self.module.functions[cur as usize];
+            if !f.upvalues.contains(&id) {
+                f.upvalues.push(id);
             }
-            return Expr::Var(id);
         }
-        // Implicit Lua 5.2+ _ENV lookup: treat as a global reference.
+        Expr::Var(id)
+    }
+
+    fn lookup_name(&self, name: &str) -> Option<VarId> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name).copied())
+    }
+
+    fn resolve_name(&mut self, name: &str, span: Span) -> Expr {
+        if let Some(id) = self.lookup_name(name) {
+            return self.bind_var(id);
+        }
+        if name == "_ENV" {
+            // No lexical `_ENV` is visible: reading the implicit upvalue yields
+            // the active environment table, which the runtime provides.
+            let _ = span;
+            self.note_global(name);
+            return Expr::Global("_ENV".to_string());
+        }
+        // A visible `_ENV` binding redirects free names in the Lua dialect:
+        // either an explicit `local _ENV` or the synthetic cell of a chunk that
+        // assigns the implicit upvalue. Luau has no such rule; there `_ENV` is
+        // an ordinary local. The global counter still records the spelling so
+        // capability analysis sees a possible library use through `__index`.
+        if self.lua_env {
+            if let Some(env) = self.lookup_name("_ENV") {
+                self.note_global(name);
+                let base = self.bind_var(env);
+                return Expr::Index(Box::new(base), Box::new(Expr::str(name.to_string())));
+            }
+        }
         let _ = span;
         self.note_global(name);
         Expr::Global(name.to_string())
@@ -468,7 +539,17 @@ impl Lowerer {
                 let resolved = self.resolve_name(name, target.span);
                 Ok(match resolved {
                     Expr::Var(v) => Place::Var(v),
+                    // Writing `_ENV` with no visible binding is a write to the
+                    // implicit upvalue; the pre-pass always allocates a cell for
+                    // it, so reaching here means the chunk shape was not proven.
+                    Expr::Global(g) if g == "_ENV" => {
+                        return Err(self.err(
+                            target.span,
+                            "cannot assign to the implicit Lua environment '_ENV'",
+                        ));
+                    }
                     Expr::Global(g) => Place::Global(g),
+                    Expr::Index(obj, key) => Place::Index { obj: *obj, key: *key },
                     _ => unreachable!(),
                 })
             }
@@ -496,6 +577,10 @@ impl Lowerer {
         }
         match e {
             Expr::Var(v) => Ok(Place::Var(v)),
+            Expr::Global(g) if g == "_ENV" => Err(self.err(
+                target.span,
+                "cannot assign to the implicit Lua environment '_ENV'",
+            )),
             Expr::Global(g) => Ok(Place::Global(g)),
             Expr::Index(obj, key) => Ok(Place::Index { obj: *obj, key: *key }),
             _ => Err(self.err(target.span, "invalid function declaration target")),
