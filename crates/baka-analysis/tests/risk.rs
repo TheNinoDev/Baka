@@ -117,6 +117,85 @@ fn load_is_dynamic_code() {
 }
 
 #[test]
+fn literal_load_chunk_is_assessed() {
+    let r = report("load(\"os.execute('x')\")\n");
+    assert_eq!(r.loaded.len(), 1);
+    assert_eq!(r.loaded[0].line, 1);
+    assert_eq!(r.loaded[0].bytes, "os.execute('x')".len());
+    assert!(
+        r.loaded[0].capabilities.iter().any(|c| c.api == "os.execute"),
+        "{:#?}",
+        r.loaded[0].capabilities
+    );
+    assert!(r.loaded[0].level >= RiskLevel::Medium);
+    assert!(r
+        .notes
+        .iter()
+        .any(|n| n.contains("assessed separately")));
+}
+
+#[test]
+fn aliased_loadstring_chunk_is_assessed() {
+    let src = "local f = loadstring\nf(\"io.open('x')\")\n";
+    let r = report(src);
+    assert_eq!(r.loaded.len(), 1);
+    assert!(
+        r.loaded[0].capabilities.iter().any(|c| c.api == "io.open"),
+        "{:#?}",
+        r.loaded[0].capabilities
+    );
+}
+
+#[test]
+fn stable_string_local_is_followed() {
+    let r = report("local payload = \"os.execute('x')\"\nload(payload)\n");
+    assert_eq!(r.loaded.len(), 1);
+    assert_eq!(r.loaded[0].line, 2);
+    assert!(r.loaded[0]
+        .capabilities
+        .iter()
+        .any(|c| c.api == "os.execute"));
+}
+
+#[test]
+fn reassigned_string_local_is_not_followed() {
+    let r = report("local payload = \"return 1\"\npayload = \"os.execute('x')\"\nload(payload)\n");
+    assert!(r.loaded.is_empty());
+    assert!(r.notes.iter().any(|n| n.contains("literal chunk text")));
+}
+
+#[test]
+fn non_literal_load_is_not_followed() {
+    let r = report("local s = \"return \" .. 1\nload(s)\n");
+    assert!(r.loaded.is_empty());
+    assert!(r.notes.iter().any(|n| n.contains("literal chunk text")));
+}
+
+#[test]
+fn malformed_literal_chunk_is_ignored() {
+    let r = report("load(\"not lua(\")\n");
+    assert!(r.loaded.is_empty());
+    assert_eq!(r.level, RiskLevel::Low);
+}
+
+#[test]
+fn nested_literal_chunks_are_followed() {
+    let r = report("load([=[load([[os.execute('x')]])]=])\n");
+    assert_eq!(r.loaded.len(), 1);
+    assert_eq!(r.loaded[0].loaded.len(), 1);
+    assert!(r.loaded[0].loaded[0]
+        .capabilities
+        .iter()
+        .any(|c| c.api == "os.execute"));
+}
+
+#[test]
+fn duplicate_literal_chunks_are_assessed_once() {
+    let r = report("load(\"return 1\")\nload(\"return 1\")\n");
+    assert_eq!(r.loaded.len(), 1);
+}
+
+#[test]
 fn debug_getinfo_is_anti_analysis() {
     let r = report("debug.getinfo(1)\n");
     let use_ = capability(&r, "debug.getinfo").expect("debug.getinfo");

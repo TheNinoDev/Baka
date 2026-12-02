@@ -100,7 +100,10 @@ A resolved path counts when it is called and when it is passed to another
 function, so `pcall(os.execute, ...)` is a process capability; a path that is
 only tested (`if os.execute then`) is not counted. Endpoints are read from
 individual string literals, so a URL assembled by concatenation is reported as
-its literal fragments.
+its literal fragments. A chunk passed literally to `load` or `loadstring` is
+parsed, lowered and assessed separately, including nested chunks, bounded to 8
+chunks, 256 KiB and 3 levels; a local holding one string literal counts as
+literal, a reassigned or computed one does not.
 
 Limit: the 0-100 score measures capability breadth, not intent. Runtime-computed
 API targets, API paths behind reassigned or captured aliases and APIs outside

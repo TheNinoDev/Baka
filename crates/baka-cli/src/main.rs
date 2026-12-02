@@ -770,6 +770,10 @@ fn run_analyze(args: SourceArgs) -> u8 {
             let _ = writeln!(out, "  {} {}{}", ep.kind, ep.value, line);
         }
     }
+    if !risk.loaded.is_empty() {
+        let _ = writeln!(out, "\nloaded chunks");
+        print_loaded_chunks(&mut out, &risk.loaded, 1);
+    }
     if !report.globals.is_empty() {
         let _ = writeln!(out, "\nglobals       {}", report.globals.join(", "));
     }
@@ -786,8 +790,60 @@ fn run_analyze(args: SourceArgs) -> u8 {
     EXIT_OK
 }
 
-#[cfg(feature = "dev")]
-#[cfg(feature = "dev")]
+/// Print a literal chunk tree. Indentation encodes nesting depth, so a chunk
+/// loaded by a chunk is visibly subordinate to its parent.
+fn print_loaded_chunks(
+    out: &mut impl std::io::Write,
+    chunks: &[baka_analysis::LoadedChunk],
+    depth: usize,
+) {
+    for chunk in chunks {
+        let line = if chunk.line > 0 {
+            format!(" line {}", chunk.line)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{}chunk {} bytes{} — {} / 100 ({:?})",
+            "  ".repeat(depth),
+            chunk.bytes,
+            line,
+            chunk.score,
+            chunk.level
+        );
+        for cap in &chunk.capabilities {
+            let _ = writeln!(
+                out,
+                "{}  [{:?}] {}{}",
+                "  ".repeat(depth),
+                cap.category,
+                cap.api,
+                if cap.line > 0 {
+                    format!(" line {}", cap.line)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        for ep in &chunk.endpoints {
+            let _ = writeln!(
+                out,
+                "{}  {} {}{}",
+                "  ".repeat(depth),
+                ep.kind,
+                ep.value,
+                if ep.line > 0 {
+                    format!(" line {}", ep.line)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        print_loaded_chunks(out, &chunk.loaded, depth + 1);
+    }
+}
+
 #[cfg(feature = "dev")]
 fn run_verify(args: VerifyArgs) -> u8 {
     let original = match std::fs::read_to_string(&args.original) {

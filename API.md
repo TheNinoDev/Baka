@@ -201,7 +201,13 @@ Same request shape. Response: `AnalysisOutcome`.
       ],
       "endpoints": [{ "kind": "webhook", "value": "https://…", "line": 7 }],
       "summary": ["Network access through HttpService."],
-      "notes": ["Runtime-computed API targets are not resolved."]
+      "notes": ["Runtime-computed API targets are not resolved."],
+      "loaded": [
+        { "line": 9, "bytes": 18, "score": 15, "level": "low",
+          "capabilities": [{ "category": "dynamic_code", "api": "load", "severity": "low",
+            "line": 1, "count": 1, "detail": "…" }],
+          "endpoints": [], "loaded": [] }
+      ]
     },
     "metrics": { "statements": 9, "cyclomatic": 3, "obfuscation_score": 41 },
     "notes": []
@@ -225,6 +231,7 @@ into the categories `process`, `network`, `filesystem`, `dynamic_code`,
 | `level` | `none`, `low`, `medium`, `high`, `critical` |
 | `capabilities` | one entry per resolved API path, with line and reference count |
 | `endpoints` | literal URLs and webhook endpoints found in the source |
+| `loaded` | literal `load`/`loadstring` chunks, assessed recursively |
 | `summary` | one sentence per present category |
 | `notes` | the honest limits of the assessment |
 
@@ -240,6 +247,14 @@ only tested (`if os.execute then`) is not counted, because the argument rule
 never treats a bare reference as a call. Endpoints come from individual string
 literals: a URL assembled by concatenation is reported as its literal
 fragments. The `notes` array repeats these limits in the response.
+
+`loaded` follows a chunk passed literally to `load` or `loadstring`: the text is
+parsed, lowered and assessed like a top-level module, including chunks loaded by
+that chunk. A local whose only definition is one string literal counts as
+literal; a reassigned local or a computed expression does not. The walk is
+bounded to 8 chunks, 256 KiB of chunk text and 3 nesting levels. Chunk line
+numbers are relative to the chunk text, and the outer `line` is the load call.
+A chunk that does not parse is skipped, not reported as safe.
 
 ## POST /api/v1/verify
 

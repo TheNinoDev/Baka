@@ -107,6 +107,64 @@ pub struct RiskReport {
     pub summary: Vec<String>,
     /// Honest limits of the assessment.
     pub notes: Vec<String>,
+    /// Literal chunks passed to `load`/`loadstring`, assessed separately.
+    /// Line numbers inside a chunk are relative to the chunk text.
+    pub loaded: Vec<LoadedChunk>,
+}
+
+/// A literal `load`/`loadstring` payload that was parsed and assessed.
+#[derive(Clone, Debug, Serialize)]
+pub struct LoadedChunk {
+    /// 1-based line of the load call in the outer source, or 0 without source.
+    pub line: u32,
+    /// Size of the chunk text in bytes.
+    pub bytes: usize,
+    pub score: u8,
+    pub level: RiskLevel,
+    pub capabilities: Vec<CapabilityUse>,
+    pub endpoints: Vec<Endpoint>,
+    /// Chunks loaded by this chunk.
+    pub loaded: Vec<LoadedChunk>,
+}
+
+/// Locals whose single definition is one string literal. A `load` of such a
+/// binding is as literal as `load("...")`: no assignment can replace the value
+/// and no closure can capture a write. The map is only a reading aid; the load
+/// itself is still assessed as runtime-built code because the binding could be
+/// observed through a debug hook in a way the analysis does not model.
+fn string_locals(module: &Module, facts: &ModuleFacts) -> BTreeMap<VarId, Vec<u8>> {
+    let defs = crate::facts::collect_defs(module);
+    let mut found = BTreeMap::new();
+    for (var, writes) in defs {
+        let Some(vf) = facts.vars.get(var as usize) else {
+            continue;
+        };
+        if vf.defs != 1 || vf.is_param || vf.captured || vf.captured_write {
+            continue;
+        }
+        let [Some(Expr::Const(Literal::Str(bytes)))] = writes.as_slice() else {
+            continue;
+        };
+        found.insert(var, bytes.clone());
+    }
+    found
+}
+
+/// Bounds for following literal load chunks.
+struct LoadBudget {
+    chunks: usize,
+    bytes: usize,
+    depth: usize,
+}
+
+impl Default for LoadBudget {
+    fn default() -> Self {
+        LoadBudget {
+            chunks: 8,
+            bytes: 256 * 1024,
+            depth: 3,
+        }
+    }
 }
 
 /// Assess a module without source text. Line fields are 0 because the module
@@ -121,19 +179,74 @@ pub fn assess_with_source(module: &Module, source: &str) -> RiskReport {
 }
 
 fn run(module: &Module, source: Option<&str>) -> RiskReport {
+    let mut budget = LoadBudget::default();
+    run_with_budget(module, source, &mut budget)
+}
+
+fn run_with_budget(module: &Module, source: Option<&str>, budget: &mut LoadBudget) -> RiskReport {
     let facts = facts::collect(module);
     let aliases = resolve_aliases(module, &facts);
+    let literal_vars = string_locals(module, &facts);
     let map = source.map(SourceMap::new);
     let mut scan = Scan {
         lines: map.as_ref(),
         hits: Vec::new(),
         endpoints: Vec::new(),
         uses_load: false,
+        payloads: Vec::new(),
+        literal_vars,
     };
     for function in &module.functions {
         scan.block(&function.body, &aliases);
     }
-    build(scan, source.is_some())
+    let payloads = std::mem::take(&mut scan.payloads);
+    let mut report = build(scan, source.is_some());
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (bytes, line) in payloads {
+        if budget.chunks == 0 || budget.depth == 0 || bytes.len() > budget.bytes {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes.clone()) else {
+            continue;
+        };
+        if !seen.insert(text.clone()) {
+            continue;
+        }
+        let Ok(chunk) = baka_parser::parse(&text) else {
+            continue;
+        };
+        let Ok(nested_module) = baka_ir::lower_chunk(&chunk) else {
+            continue;
+        };
+        budget.chunks -= 1;
+        budget.bytes -= bytes.len();
+        budget.depth -= 1;
+        let nested = run_with_budget(&nested_module, Some(&text), budget);
+        budget.depth += 1;
+        report.loaded.push(LoadedChunk {
+            line,
+            bytes: bytes.len(),
+            score: nested.score,
+            level: nested.level,
+            capabilities: nested.capabilities,
+            endpoints: nested.endpoints,
+            loaded: nested.loaded,
+        });
+    }
+    if !report.loaded.is_empty() {
+        let capabilities: usize = report.loaded.iter().map(count_loaded).sum();
+        report.notes.push(format!(
+            "{} literal chunk(s) passed to load or loadstring were assessed separately; their {} capability reference(s) are listed under 'loaded'.",
+            report.loaded.len(),
+            capabilities
+        ));
+    }
+    report
+}
+
+fn count_loaded(chunk: &LoadedChunk) -> usize {
+    chunk.capabilities.len() + chunk.loaded.iter().map(count_loaded).sum::<usize>()
 }
 
 #[derive(Clone)]
@@ -150,9 +263,22 @@ struct Scan<'a> {
     hits: Vec<Hit>,
     endpoints: Vec<(String, String, u32)>,
     uses_load: bool,
+    /// Literal chunk text and the line of the load call that passes it.
+    payloads: Vec<(Vec<u8>, u32)>,
+    /// Locals whose only definition is a single string literal.
+    literal_vars: BTreeMap<VarId, Vec<u8>>,
 }
 
 impl<'a> Scan<'a> {
+    /// The literal text behind an expression, following a stable string local.
+    fn literal_text(&self, expr: &Expr) -> Option<Vec<u8>> {
+        match expr {
+            Expr::Const(Literal::Str(bytes)) => Some(bytes.clone()),
+            Expr::Var(var) => self.literal_vars.get(var).cloned(),
+            _ => None,
+        }
+    }
+
     fn line(&self, span: baka_parser::Span) -> Option<u32> {
         self.lines.map(|map| map.line_col(span.start).0)
     }
@@ -274,6 +400,11 @@ impl<'a> Scan<'a> {
             }
             Expr::Call { func, args } => {
                 if let Some(path) = resolve_path(func, aliases) {
+                    if path == "load" || path == "loadstring" {
+                        if let Some(bytes) = args.first().and_then(|arg| self.literal_text(arg)) {
+                            self.payloads.push((bytes, line.unwrap_or(0)));
+                        }
+                    }
                     self.call(&path, args, line, aliases);
                 }
                 self.referenced_args(args, line, aliases);
@@ -1013,7 +1144,7 @@ fn build(scan: Scan, source: bool) -> RiskReport {
     ];
     if uses_load {
         notes.push(
-            "Code loaded with load or loadstring is not analyzed; its capabilities are unknown."
+            "Only literal chunk text passed to load or loadstring is followed; a chunk built at runtime, read from a reader function or fetched from the network stays unknown."
                 .to_string(),
         );
     }
@@ -1028,6 +1159,7 @@ fn build(scan: Scan, source: bool) -> RiskReport {
         endpoints,
         summary,
         notes,
+        loaded: Vec::new(),
     }
 }
 

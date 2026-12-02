@@ -909,6 +909,29 @@
     dl.appendChild(dd);
   }
 
+  function appendLoadedRows(tbody, chunks, depth) {
+    chunks.forEach(function (chunk) {
+      var tr = document.createElement("tr");
+      var label = document.createElement("td");
+      label.className = "name";
+      label.style.paddingLeft = (10 + depth * 16) + "px";
+      label.textContent = depth === 0 ? "load" : "nested load";
+      tr.appendChild(label);
+      [String(chunk.bytes), chunk.line ? String(chunk.line) : "—",
+       chunk.score + " / 100", String(chunk.capabilities ? chunk.capabilities.length : 0)].forEach(function (text, index) {
+        var td = document.createElement("td");
+        if (index >= 1) td.className = "num";
+        td.textContent = text;
+        if (index === 2 && chunk.level) td.title = "Risk level: " + chunk.level;
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+      if (chunk.loaded && chunk.loaded.length) {
+        appendLoadedRows(tbody, chunk.loaded, depth + 1);
+      }
+    });
+  }
+
   function riskSection(risk) {
     if (!risk) return null;
     var s = section("Behavior");
@@ -981,6 +1004,23 @@
         more.textContent = "…and " + (risk.endpoints.length - 40) + " more endpoint(s).";
         s.appendChild(more);
       }
+    }
+
+    if (risk.loaded && risk.loaded.length) {
+      var loadedTitle = document.createElement("div");
+      loadedTitle.className = "risk-sub";
+      loadedTitle.style.marginTop = "12px";
+      loadedTitle.textContent = "Literal load/loadstring chunks";
+      s.appendChild(loadedTitle);
+      var loadedWrap = document.createElement("div");
+      loadedWrap.className = "table-wrap";
+      var loadedTable = document.createElement("table");
+      loadedTable.innerHTML = "<thead><tr><th>Chunk</th><th>Bytes</th><th>Line</th><th>Risk</th><th>Capabilities</th></tr></thead>";
+      var loadedBody = document.createElement("tbody");
+      appendLoadedRows(loadedBody, risk.loaded, 0);
+      loadedTable.appendChild(loadedBody);
+      loadedWrap.appendChild(loadedTable);
+      s.appendChild(loadedWrap);
     }
 
     if (risk.notes && risk.notes.length) {

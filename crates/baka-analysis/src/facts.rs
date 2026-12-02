@@ -191,7 +191,7 @@ fn collect_table_closure_aliases(module: &Module, f: &mut ModuleFacts) {
     }
 }
 
-fn collect_defs(module: &Module) -> BTreeMap<VarId, Vec<Option<Expr>>> {
+pub(crate) fn collect_defs(module: &Module) -> BTreeMap<VarId, Vec<Option<Expr>>> {
     let mut defs: BTreeMap<VarId, Vec<Option<Expr>>> = BTreeMap::new();
     for function in &module.functions {
         for param in &function.params {

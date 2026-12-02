@@ -18,6 +18,7 @@ tauri-winres = "0.3"
 
 [dependencies]
 baka-core = { path = "../baka-core" }
+baka-analysis = { path = "../baka-analysis" }
 baka-codegen = { path = "../baka-codegen" }
 baka-verify = { path = "../baka-verify" }
 baka-fetch = { path = "../baka-fetch" }

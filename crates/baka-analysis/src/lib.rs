@@ -21,7 +21,8 @@ pub use facts::{
 };
 pub use metrics::{measure, FuncMetrics, ProgramMetrics};
 pub use risk::{
-    assess, assess_with_source, CapabilityUse, Category, Endpoint, RiskLevel, RiskReport,
+    assess, assess_with_source, CapabilityUse, Category, Endpoint, LoadedChunk, RiskLevel,
+    RiskReport,
 };
 pub use walk::{each_block, each_block_expr, each_block_mut, each_expr, each_expr_mut,
     each_stmt_expr_mut};

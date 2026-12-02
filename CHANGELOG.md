@@ -130,6 +130,13 @@ semantic versioning once the engine leaves 0.x.
   helper for each concrete state, so the transition remains a proven fact.
   Missing branches or map keys, cycles, computed updates and non-literal exit
   tests keep the helper and the outer loop untouched.
+- **Literal load-chunk analysis**: behavioral risk assessment follows a chunk
+  passed literally to `load` or `loadstring`. The chunk is parsed, lowered and
+  assessed with its own capabilities, endpoints and nested loads, and the CLI
+  and workspace show the chunk tree. A local whose only definition is one
+  string literal counts as literal; a reassigned or computed value does not.
+  The walk is bounded to 8 chunks, 256 KiB and 3 nesting levels, and a chunk
+  that does not parse is skipped rather than reported as safe.
 
 ### Fixed
 

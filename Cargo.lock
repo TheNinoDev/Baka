@@ -250,6 +250,7 @@ dependencies = [
 name = "baka-cli"
 version = "0.4.0"
 dependencies = [
+ "baka-analysis",
  "baka-api",
  "baka-codegen",
  "baka-core",
