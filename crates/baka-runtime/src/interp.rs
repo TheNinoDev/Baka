@@ -417,10 +417,13 @@ pub struct Interp<'a> {
     /// chunk with a custom environment.
     pub(crate) root_globals: TableRef,
     pub(crate) string_lib: TableRef,
-    /// The shared metatable of every string value. Lua installs it when the
-    /// string library opens and exposes it through `getmetatable("")`; user
-    /// code may read or replace its fields, so it has to be one live table.
-    pub(crate) string_metatable: TableRef,
+    /// The metatables shared by every value of a primitive type. Lua keeps one
+    /// metatable per type for numbers, booleans, functions, threads and nil,
+    /// and one for every string. The string metatable is installed when the
+    /// string library opens, so `getmetatable("")` reaches exactly the same
+    /// live table that method lookup uses; user code may replace it through
+    /// `debug.setmetatable`.
+    pub(crate) type_metatables: std::cell::RefCell<std::collections::BTreeMap<&'static str, TableRef>>,
     pub(crate) frame: Rc<Frame>,
     /// The global environment table of every active frame, innermost last.
     /// The main chunk and each function invocation push one entry, so
@@ -498,6 +501,8 @@ impl<'a> Interp<'a> {
         string_metatable
             .borrow_mut()
             .set_str("__index", Value::Table(string_lib.clone()));
+        let mut type_metatables = std::collections::BTreeMap::new();
+        type_metatables.insert("string", string_metatable);
         let world = crate::roblox::World::new();
         let source_rc = Rc::new(source.to_string());
         let map = SourceMap::new(source);
@@ -508,7 +513,7 @@ impl<'a> Interp<'a> {
             root_globals: globals.clone(),
             thread_env: globals,
             string_lib,
-            string_metatable,
+            type_metatables: std::cell::RefCell::new(type_metatables),
             frame: Frame::root(),
             frame_envs: Vec::new(),
             active_funcs: Vec::new(),
@@ -774,18 +779,47 @@ impl<'a> Interp<'a> {
                 }
                 None
             }
-            // Every string shares one metatable, installed with the string
-            // library. It normally only carries `__index`, but user code can
-            // reach it through `getmetatable("")` and add any metamethod.
-            Value::Str(_) => {
-                let mm = self.string_metatable.borrow().get_str(name);
+            // Every value of a primitive type shares one metatable, which is
+            // normally installed with the library (`string`) or by
+            // `debug.setmetatable` (numbers, booleans, functions, threads, nil).
+            // User code can reach it through `getmetatable` and add any
+            // metamethod, so it has to be consulted for every operation.
+            other => {
+                let table = other.type_name();
+                let mt = self.type_metatables.borrow().get(table).cloned()?;
+                let mm = mt.borrow().get_str(name);
                 if mm.is_nil() {
                     None
                 } else {
                     Some(mm)
                 }
             }
-            _ => None,
+        }
+    }
+
+    /// The metatable of a value without honouring `__metatable`. This is what
+    /// `getmetatable` reads before applying the protection, and what
+    /// `debug.getmetatable` returns unconditionally.
+    pub fn raw_metatable(&self, v: &Value) -> Option<TableRef> {
+        match v {
+            Value::Table(t) => t.borrow().metatable.clone(),
+            Value::UserData(u) => u.metatable.borrow().clone(),
+            other => self.type_metatables.borrow().get(other.type_name()).cloned(),
+        }
+    }
+
+    /// Install a metatable for a whole primitive type, or drop it when `mt` is
+    /// `None`. Tables and userdata carry their own metatable and are handled by
+    /// the caller.
+    pub fn set_type_metatable(&mut self, table: &'static str, mt: Option<TableRef>) {
+        let mut map = self.type_metatables.borrow_mut();
+        match mt {
+            Some(mt) => {
+                map.insert(table, mt);
+            }
+            None => {
+                map.remove(table);
+            }
         }
     }
 

@@ -83,14 +83,17 @@ fn run_reference(lua: &Path, dir: &Path, index: usize, source: &str) -> String {
 
 /// Host-specific NaN spellings are not semantics.
 ///
-/// The Windows CRT prints an indefinite NaN as `-nan(ind)`, the sandbox prints
-/// the portable `-nan` and marks the run as approximated. The same value must
-/// still compare equal here, so the oracle folds every spelling to one token.
+/// The Windows CRT prints an indefinite NaN as `-nan(ind)` or `-nan`; the
+/// sandbox prints the portable `nan` and marks the run as approximated. The
+/// value is the same indeterminate NaN, so the oracle folds every spelling -
+/// including the sign bit, which the sandbox does not model - to one token.
 fn normalise(text: &str) -> String {
     text.replace("-nan(ind)", "-nan")
         .replace("nan(ind)", "nan")
         .replace("-NAN(IND)", "-nan")
         .replace("NAN(IND)", "nan")
+        .replace("-nan", "nan")
+        .replace("-NAN", "NAN")
 }
 
 fn sandbox_output(source: &str) -> String {

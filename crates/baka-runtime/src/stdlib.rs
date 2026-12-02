@@ -13,6 +13,8 @@ use crate::interp::Interp;
 use baka_parser::Language;
 use std::cell::RefCell;
 use std::rc::Rc;
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
 
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
@@ -277,6 +279,8 @@ pub fn install(interp: &mut Interp) {
     interp.register_in(&debug_lib, "getupvalue", d_unsupported);
     interp.register_in(&debug_lib, "setupvalue", d_unsupported);
     interp.register_in(&debug_lib, "getregistry", d_getregistry);
+    interp.register_in(&debug_lib, "getmetatable", d_getmetatable);
+    interp.register_in(&debug_lib, "setmetatable", d_setmetatable);
     interp.set_global("debug", Value::Table(debug_lib));
 
     let io_lib = interp.table_ref(vec![]);
@@ -345,10 +349,8 @@ fn install_lua_surface(interp: &mut Interp) {
         debug.borrow_mut().set_str("info", Value::Nil);
         for name in [
             "debug",
-            "getmetatable",
             "getuservalue",
             "setcstacklimit",
-            "setmetatable",
             "setuservalue",
             "upvalueid",
             "upvaluejoin",
@@ -422,8 +424,17 @@ fn install_luau_surface(interp: &mut Interp) {
     }
 
     if let Some(utf8) = global_table(interp, "utf8") {
-        // Luau implements the Lua 5.4 utf8 API minus the grapheme iterator.
-        utf8.borrow_mut().set_str("graphemes", Value::Nil);
+        if interp.config.roblox {
+            // Roblox extends `utf8` with grapheme iteration and the two
+            // normalization helpers. They are installed here, after the base
+            // library, because the Roblox layer runs before surface shaping.
+            interp.register_in(&utf8, "graphemes", u_graphemes);
+            interp.register_in(&utf8, "nfcnormalize", u_nfcnormalize);
+            interp.register_in(&utf8, "nfdnormalize", u_nfdnormalize);
+        } else {
+            // Standalone Luau implements the Lua 5.4 byte-oriented API only.
+            utf8.borrow_mut().set_str("graphemes", Value::Nil);
+        }
     }
 
     if let Some(table) = global_table(interp, "table") {
@@ -728,20 +739,19 @@ fn l_setmetatable(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     match mt {
         Value::Nil => t.borrow_mut().metatable = None,
         Value::Table(mt) => t.borrow_mut().metatable = Some(mt),
-        other => return Err(lua_err(format!("setmetatable: nil or table expected, got {}", other.type_name()))),
+        other => {
+            return Err(lua_err(format!(
+                "bad argument #2 to 'setmetatable' (nil or table expected, got {})",
+                other.type_name()
+            )))
+        }
     }
     one(Value::Table(t))
 }
 
 fn l_getmetatable(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let v = arg(&args, 0);
-    let mt = match &v {
-        Value::Table(t) => t.borrow().metatable.clone(),
-        Value::UserData(u) => u.metatable.borrow().clone(),
-        Value::Str(_) => Some(i.string_metatable.clone()),
-        _ => None,
-    };
-    match mt {
+    match i.raw_metatable(&v) {
         Some(mt) => {
             let protected = mt.borrow().get_str("__metatable");
             if !protected.is_nil() {
@@ -1410,6 +1420,18 @@ pub fn format_values(
             k += 1;
             continue;
         }
+        // Luau's `%*` formats any value like `tostring` and accepts no flags,
+        // width or precision. A form such as `%5*` is rejected below.
+        if luau && k < fmt.len() && fmt[k] == b'*' {
+            k += 1;
+            if argi >= args.len() {
+                return Err(lua_err(format!("missing argument #{}", argi + 1)));
+            }
+            let v = arg(&args, argi);
+            argi += 1;
+            out.extend_from_slice(&render(&v)?);
+            continue;
+        }
         if argi >= args.len() {
             return Err(lua_err(format!(
                 "bad argument #{} to 'string.format' (no value)",
@@ -1750,6 +1772,10 @@ pub fn format_values(
                 check_format_spec(form, b"-", false)?;
                 notes.push("pointer text".to_string());
                 pointer_text(&v)
+            }
+            b'*' if luau => {
+                // Only a bare `%*` is accepted; the parser above handles it.
+                return Err(lua_err("'%*' does not take a form"));
             }
             _ => {
                 // Lua reports the whole unconsumed specification, including
@@ -3065,10 +3091,15 @@ fn m_clamp(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let n = arg_num(&args, 0, "clamp")?;
     let lo = arg_num(&args, 1, "clamp")?;
     let hi = arg_num(&args, 2, "clamp")?;
-    if i.luau && lo > hi {
+    // Luau demands `min <= max`; a NaN bound fails that comparison and raises.
+    if i.luau && !(lo <= hi) {
         return Err(lua_err("invalid argument #3 to 'clamp' (max must be greater than or equal to min)"));
     }
-    one(num_value(i, n.max(lo).min(hi)))
+    // Comparisons, not `f64::max`/`min`: a NaN value has to pass through, and
+    // the Rust helpers would replace it with a bound.
+    let mut r = if n < lo { lo } else { n };
+    r = if r > hi { hi } else { r };
+    one(num_value(i, r))
 }
 
 fn m_map(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -3092,21 +3123,115 @@ fn m_lerp(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     one(Value::Num(r))
 }
 
-fn m_noise(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    // A stable hash of the inputs, not Roblox's Perlin stream: the same point
-    // always produces the same value, which is the determinism a script can
-    // rely on. The number itself is reported as simulated.
-    i.note_simulated("math.noise value");
+/// Luau's Perlin permutation and gradient tables. `math.noise` is a pure,
+/// deterministic function of its coordinates, so the sandbox reproduces the
+/// reference stream exactly instead of hashing the inputs.
+const PERLIN_HASH: [u8; 257] = [
+    151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225,
+    140, 36, 103, 30, 69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148,
+    247, 120, 234, 75, 0, 26, 197, 62, 94, 252, 219, 203, 117, 35, 11, 32,
+    57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136, 171, 168, 68, 175,
+    74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122,
+    60, 211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54,
+    65, 25, 63, 161, 1, 216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169,
+    200, 196, 135, 130, 116, 188, 159, 86, 164, 100, 109, 198, 173, 186, 3, 64,
+    52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118, 126, 255, 82, 85, 212,
+    207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170, 213,
+    119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9,
+    129, 22, 39, 253, 19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104,
+    218, 246, 97, 228, 251, 34, 242, 193, 238, 210, 144, 12, 191, 179, 162, 241,
+    81, 51, 145, 235, 249, 14, 239, 107, 49, 192, 214, 31, 181, 199, 106, 157,
+    184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254, 138, 236, 205, 93,
+    222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180,
+    151,
+];
+
+const PERLIN_GRAD: [[f32; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, -1.0],
+];
+
+fn perlin_fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn perlin_lerp(t: f32, a: f32, b: f32) -> f32 {
+    a + t * (b - a)
+}
+
+fn perlin_grad(hash: u8, x: f32, y: f32, z: f32) -> f32 {
+    let g = &PERLIN_GRAD[(hash & 15) as usize];
+    g[0] * x + g[1] * y + g[2] * z
+}
+
+/// The interpolated Perlin value Luau's `math.noise` returns, computed in
+/// single precision exactly like the reference implementation.
+fn perlin(x: f32, y: f32, z: f32) -> f32 {
+    let xflr = x.floor();
+    let yflr = y.floor();
+    let zflr = z.floor();
+    let xi = (xflr as i32 & 255) as usize;
+    let yi = (yflr as i32 & 255) as usize;
+    let zi = (zflr as i32 & 255) as usize;
+    let xf = x - xflr;
+    let yf = y - yflr;
+    let zf = z - zflr;
+    let u = perlin_fade(xf);
+    let v = perlin_fade(yf);
+    let w = perlin_fade(zf);
+    let p = &PERLIN_HASH;
+    let a = (p[xi] as usize + yi) & 255;
+    let aa = (p[a] as usize + zi) & 255;
+    let ab = (p[a + 1] as usize + zi) & 255;
+    let b = (p[xi + 1] as usize + yi) & 255;
+    let ba = (p[b] as usize + zi) & 255;
+    let bb = (p[b + 1] as usize + zi) & 255;
+    let la = perlin_lerp(u, perlin_grad(p[aa], xf, yf, zf), perlin_grad(p[ba], xf - 1.0, yf, zf));
+    let lb = perlin_lerp(
+        u,
+        perlin_grad(p[ab], xf, yf - 1.0, zf),
+        perlin_grad(p[bb], xf - 1.0, yf - 1.0, zf),
+    );
+    let la1 = perlin_lerp(
+        u,
+        perlin_grad(p[aa + 1], xf, yf, zf - 1.0),
+        perlin_grad(p[ba + 1], xf - 1.0, yf, zf - 1.0),
+    );
+    let lb1 = perlin_lerp(
+        u,
+        perlin_grad(p[ab + 1], xf, yf - 1.0, zf - 1.0),
+        perlin_grad(p[bb + 1], xf - 1.0, yf - 1.0, zf - 1.0),
+    );
+    perlin_lerp(w, perlin_lerp(v, la, lb), perlin_lerp(v, la1, lb1))
+}
+
+fn m_noise(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let x = arg_num(&args, 0, "noise")?;
-    let y = arg_num(&args, 1, "noise")?;
-    let z = arg_num(&args, 2, "noise")?;
-    let mut h = (x.to_bits() as u64).rotate_left(13) ^ (y.to_bits() as u64).rotate_left(29) ^ (z.to_bits() as u64).rotate_left(47);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51afd7ed558ccd);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
-    h ^= h >> 33;
-    one(Value::Num((h & 0xffffff) as f64 / 0xffffff as f64))
+    // `math.noise(x)` is a 2D slice of the same 3D field: an absent or nil y
+    // and z are zero, matching Luau's `lua_tonumberx`.
+    let y = match args.get(1) {
+        None | Some(Value::Nil) => 0.0,
+        Some(_) => arg_num(&args, 1, "noise")?,
+    };
+    let z = match args.get(2) {
+        None | Some(Value::Nil) => 0.0,
+        Some(_) => arg_num(&args, 2, "noise")?,
+    };
+    one(Value::Num(perlin(x as f32, y as f32, z as f32) as f64))
 }
 
 fn m_rad(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -3164,21 +3289,74 @@ fn m_ult(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     one(Value::Bool(a < b))
 }
 
-fn m_frexp(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+/// Portable `frexp`: split a finite number into a mantissa in `[0.5, 1)` and a
+/// binary exponent without relying on the host C library. Subnormals are
+/// scaled into the normal range first, so the result is exact for every finite
+/// input, including powers of two.
+fn frexp_parts(n: f64) -> (f64, i64) {
+    if n == 0.0 {
+        return (n, 0);
+    }
+    let (value, adjust) = if n.abs() < f64::MIN_POSITIVE { (n * 2f64.powi(64), 64) } else { (n, 0) };
+    let bits = value.to_bits();
+    let sign = bits & (1u64 << 63);
+    let exp_raw = ((bits >> 52) & 0x7ff) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    let mantissa = f64::from_bits(sign | (1022u64 << 52) | frac);
+    (mantissa, exp_raw - 1022 - adjust)
+}
+
+fn m_frexp(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let n = arg_num(&args, 0, "frexp")?;
-    if n == 0.0 || !n.is_finite() {
+    if !n.is_finite() {
+        // C leaves the exponent of a non-finite value unspecified; the host
+        // library returns an arbitrary value here, so the sandbox fixes it at
+        // zero and reports the difference instead of inventing a stream.
+        i.note_simulated("math.frexp exponent of a non-finite value");
         return Ok(vec![Value::Num(n), Value::Int(0)]);
     }
-    let mut e = 0i32;
-    let m = n.abs().log2().floor() as i32 + 1;
-    e += m;
-    Ok(vec![Value::Num(n / 2f64.powi(e)), Value::Int(e as i64)])
+    let (m, e) = frexp_parts(n);
+    Ok(vec![Value::Num(m), Value::Int(e)])
+}
+
+/// Portable `ldexp`, scaled in representable steps. Multiplying by a power of
+/// two is exact except for the single final rounding into the subnormal range,
+/// which is the same rounding C performs.
+fn ldexp_value(m: f64, e: i64) -> f64 {
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    // Far outside the binary64 range for any possible mantissa; clamp so a
+    // hostile exponent cannot force a long loop.
+    if e > 5000 {
+        return if m.is_sign_negative() { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    if e < -5000 {
+        return if m.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    let mut x = m;
+    let mut e = e;
+    while e > 1023 {
+        x *= 2f64.powi(1023);
+        e -= 1023;
+        if x.is_infinite() {
+            return x;
+        }
+    }
+    while e < -1022 {
+        x *= 2f64.powi(-1022);
+        e += 1022;
+        if x == 0.0 {
+            return x;
+        }
+    }
+    x * 2f64.powi(e as i32)
 }
 
 fn m_ldexp(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let m = arg_num(&args, 0, "ldexp")?;
     let e = arg_int(i, &args, 1, "ldexp")?;
-    one(Value::Num(m * 2f64.powi(e as i32)))
+    one(Value::Num(ldexp_value(m, e)))
 }
 
 fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -3813,41 +3991,62 @@ fn codes_iter(_i: &mut Interp, state: &mut Vec<Value>, _args: Vec<Value>) -> Lua
     }
 }
 
-fn u_graphemes(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn u_graphemes(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let s = arg_str(&args, 0, "graphemes")?;
-    let iter = builtin("utf8.graphemes", vec![Value::Str(s), Value::Int(0)], graphemes_iter);
+    let len = s.len();
+    let i0 = match arg(&args, 1) {
+        Value::Nil => 1,
+        v => i.check_int(&v, "graphemes", 2)?,
+    };
+    let posi = utf8_posrelat(i0, len);
+    if posi < 1 || posi > len as i64 + 1 {
+        return Err(lua_err("bad argument #2 to 'utf8.graphemes' (initial position out of bounds)"));
+    }
+    let j0 = match arg(&args, 2) {
+        Value::Nil => -1,
+        v => i.check_int(&v, "graphemes", 3)?,
+    };
+    let pose = utf8_posrelat(j0, len);
+    if pose > len as i64 {
+        return Err(lua_err("bad argument #3 to 'utf8.graphemes' (final position out of bounds)"));
+    }
+    // Byte offsets are zero-based internally and inclusive on both ends in the
+    // API; an empty or reversed range simply yields nothing.
+    let start = (posi - 1) as usize;
+    let stop = pose.max(posi - 1) as usize;
+    let state = vec![Value::Str(s), Value::Int(start as i64), Value::Int(stop as i64)];
+    let iter = builtin("utf8.graphemes", state, graphemes_iter);
     Ok(vec![iter, Value::Nil, Value::Nil])
 }
 
 fn graphemes_iter(_i: &mut Interp, state: &mut Vec<Value>, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let s = state.first().cloned().unwrap_or(Value::Nil).as_bytes().unwrap_or_else(|| Rc::from(Vec::new().into_boxed_slice()));
     let pos = state.get(1).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
-    if pos >= s.len() {
+    let stop = state.get(2).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+    if pos >= stop || pos >= s.len() {
         return one(Value::Nil);
     }
-    let start = pos;
-    let mut p = pos;
-    let mut count = 0;
-    while p < s.len() {
-        match decode_utf8(&s, p, true) {
-            Some((_cp, next)) => {
-                p = next;
-                count += 1;
-                // Approximate grapheme clusters: stop after one codepoint unless
-                // the next is a combining mark.
-                if count >= 1 && (p >= s.len() || decode_utf8(&s, p, true).map(|(c, _)| !is_combining(c)).unwrap_or(true)) {
-                    break;
-                }
-            }
-            None => break,
-        }
-    }
-    state[1] = Value::Int(p as i64);
-    Ok(vec![Value::Int(start as i64 + 1), Value::Int(p as i64)])
+    // Grapheme clusters are defined over a well-formed UTF-8 stream; an
+    // invalid byte sequence is the same error the other `utf8` functions raise.
+    let text = std::str::from_utf8(&s[pos..stop]).map_err(|_| lua_err("invalid UTF-8 code"))?;
+    let cluster = text.graphemes(true).next().unwrap_or("");
+    let end = pos + cluster.len();
+    state[1] = Value::Int(end as i64);
+    Ok(vec![Value::Int(pos as i64 + 1), Value::Int(end as i64)])
 }
 
-fn is_combining(cp: u32) -> bool {
-    (0x0300..=0x036F).contains(&cp) || (0x1AB0..=0x1AFF).contains(&cp) || (0x20D0..=0x20FF).contains(&cp)
+/// Roblox's `utf8.nfcnormalize`: canonical composition.
+fn u_nfcnormalize(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "nfcnormalize")?;
+    let text = std::str::from_utf8(&s).map_err(|_| lua_err("invalid UTF-8 code"))?;
+    one(Value::string(text.nfc().collect()))
+}
+
+/// Roblox's `utf8.nfdnormalize`: canonical decomposition.
+fn u_nfdnormalize(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let s = arg_str(&args, 0, "nfdnormalize")?;
+    let text = std::str::from_utf8(&s).map_err(|_| lua_err("invalid UTF-8 code"))?;
+    one(Value::string(text.nfd().collect()))
 }
 
 // ---------------------------------------------------------------------------
@@ -4151,6 +4350,40 @@ fn d_info(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
     }
     Ok(out)
+}
+
+/// `debug.getmetatable(v)`: the raw metatable of any value, ignoring a
+/// `__metatable` guard. Unlike the base `getmetatable`, it also exposes the
+/// shared metatable of a primitive type.
+fn d_getmetatable(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match i.raw_metatable(&arg(&args, 0)) {
+        Some(mt) => one(Value::Table(mt)),
+        None => one(Value::Nil),
+    }
+}
+
+/// `debug.setmetatable(v, mt)`: installs or removes a metatable without
+/// honouring `__metatable`. Tables and userdata keep a per-value metatable;
+/// every other value shares one per type, exactly like the reference
+/// interpreter, so setting it for `1` also affects `2.5`.
+fn d_setmetatable(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let v = arg(&args, 0);
+    let mt = match arg(&args, 1) {
+        Value::Nil => None,
+        Value::Table(t) => Some(t),
+        other => {
+            return Err(lua_err(format!(
+                "bad argument #2 to 'setmetatable' (nil or table expected, got {})",
+                other.type_name()
+            )))
+        }
+    };
+    match &v {
+        Value::Table(t) => t.borrow_mut().metatable = mt,
+        Value::UserData(u) => *u.metatable.borrow_mut() = mt,
+        other => i.set_type_metatable(other.type_name(), mt),
+    }
+    one(v)
 }
 
 fn d_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {

@@ -90,24 +90,28 @@ Done: the executed library surface follows the detected dialect (Lua, Luau or
 the union for an undetected chunk), `os.date` validates Windows' specifier set,
 `tostring` honours a numeric `__tostring` and a string `__name`, protected
 calls type-check their handler, and `table.insert`/`table.remove` follow the
-Lua or Luau position rules. Differential probes of the reference interpreters
-found no other divergence outside the documented host spellings (NaN text,
-timezone, addresses).
+Lua or Luau position rules. `debug.getmetatable`/`debug.setmetatable` read and
+replace the per-type metatable of any value, `math.noise` reproduces Luau's
+Perlin field bit for bit, `math.frexp`/`ldexp` are portable and exact across
+the subnormal range, `math.clamp` matches Luau's NaN behaviour, `string.format`
+implements Luau's `%*`, and Roblox `utf8.graphemes`/`nfcnormalize`/
+`nfdnormalize` use real grapheme clusters and canonical normalization.
+Dialect inference treats the `math` names Luau inherits from Lua 5.1/5.2
+(`atan2`, `frexp`, `ldexp`, `log10`, `cosh`, `sinh`, `tanh`, `pow`) as neutral
+evidence instead of proof of Luau. Differential probes of the reference
+interpreters found no other divergence outside the documented host spellings
+(NaN text, timezone, addresses, the location prefix of a caught error message
+and the identity text of an object).
 
 Next:
 
 - Suspend and resume coroutines instead of eager execution.
-- `debug.getmetatable`/`setmetatable`, userdata environments and
-  `upvalueid`/`upvaluejoin` exist as unsupported functions; implement the
-  metatable accessors so ordinary Lua debug code can verify.
+- Userdata environments and `upvalueid`/`upvaluejoin` exist as unsupported
+  functions; implement them so ordinary Lua debug code can verify.
 - Remaining Roblox surface: animation and physics beyond their documented
   deterministic results.
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.
 - Optional deterministic seed control in the API for reproducibility.
-- Detection still counts `math.atan2`, `math.frexp`, `math.ldexp`, `math.log10`
-  and `math.cosh`/`sinh`/`tanh` as Luau evidence even though Lua 5.1/5.2
-  provide them; a 5.1/5.2 script that uses them can be classified as Luau.
-  Decide whether detection should be version-aware or treat these as neutral.
 
 ### M5 - product polish (NEXT)
 
@@ -256,7 +260,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-005 | `repeat/until` dispatchers | fixed: traced like while dispatchers |
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
-| F-008 | `yield` does not suspend | open (documented) |
+| F-008 | `yield` does not suspend | open (documented): `yield` returns its arguments, the first `resume` runs the body to completion, `status` is then `dead` and a second `resume` answers `cannot resume dead coroutine`; the run is marked simulated |
 | F-009 | VM bytecode is not lifted | open (research): closed deterministic VMs now fold to their primitive result; opcode semantics are still not lifted |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |

@@ -41,8 +41,7 @@ proven:
 2. Free global and library references from the parsed tree, with lexical
    scoping. Luau-only members (`math.round`, `math.clamp`, `math.sign`,
    `math.map`, `math.lerp`, `math.isnan`, `math.isinf`, `math.isfinite`,
-   `math.noise`, `math.atan2`, `math.frexp`, `math.ldexp`, `math.log10`,
-   `table.clear`, `table.clone`, `table.freeze`, `table.isfrozen`,
+   `math.noise`, `table.clear`, `table.clone`, `table.freeze`, `table.isfrozen`,
    `table.find`, `table.create`, `string.split`, `debug.info`,
    `coroutine.finally`), reads of the Luau base globals (`typeof`, `gcinfo`)
    and member access on the Luau-only libraries (`buffer`, `vector`) select
@@ -64,9 +63,12 @@ proven:
 A name that both runtimes provide is never evidence: `bit32`, `table.pack`,
 `table.unpack`, `table.move`, `string.gmatch`, `coroutine.wrap`, `coroutine.close`,
 `setfenv`, `getfenv`, `unpack`, `loadstring`, `warn` and `utf8.*` all stay
-neutral. A member read only counts when its base is a free global, so a local
-table named `math` is not the standard library and `math.round = f` is not a
-reference to the runtime's function.
+neutral, and so do the `math` names Luau inherits from Lua 5.1/5.2
+(`math.atan2`, `math.frexp`, `math.ldexp`, `math.log10`, `math.cosh`,
+`math.sinh`, `math.tanh`, `math.pow`): a script that uses only them is equally
+likely a Lua 5.1/5.2 script or a Luau script. A member read only counts when its
+base is a free global, so a local table named `math` is not the standard library
+and `math.round = f` is not a reference to the runtime's function.
 
 Limit: a plain-syntax chunk that uses no dialect-specific syntax and no
 dialect-specific library member is indistinguishable. It is reported and
@@ -498,7 +500,11 @@ A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau
 buffers, coroutines, metatables and a deterministic Roblox simulation. Every
 string shares one live metatable whose `__index` is the string library, so
 `getmetatable("abc")`, members added to that table and `__metatable` protection
-behave like Lua. Ordering comparisons prefer `__le` for `<=`/`>=` and fall back
+behave like Lua. Numbers, booleans, functions, threads and nil each share one
+metatable too, and `debug.getmetatable`/`debug.setmetatable` read and replace
+them without honouring a `__metatable` guard, so a metamethod installed on a
+primitive type applies to every value of it exactly as in the reference
+interpreter. Ordering comparisons prefer `__le` for `<=`/`>=` and fall back
 to the swapped `__lt` comparison.
 
 The library tables are shaped to the detected dialect. A Lua chunk receives the
@@ -506,7 +512,10 @@ Lua 5.1-5.4 union without any Luau-only member (`math.round`, `table.freeze`,
 `string.split`, `debug.info`, `coroutine.finally`) or global (`typeof`,
 `buffer`, and the whole Roblox layer), while a Luau chunk receives the Luau
 library without `io`, `package`, `load`, `loadfile`, `dofile`, the integer-only
-math helpers or Lua's `debug` introspection. An undetected chunk keeps the
+math helpers or Lua's `debug` introspection. A Roblox chunk additionally gets
+the Roblox `utf8` extensions (`utf8.graphemes`, `utf8.nfcnormalize`,
+`utf8.nfdnormalize`); standalone Luau keeps the byte-oriented 5.4 set without
+them. An undetected chunk keeps the
 union, because it used no dialect-specific name to prove otherwise. Host I/O
 entry points (`os.execute`, `os.remove`, `os.rename`, `os.setlocale`,
 `os.tmpname`, `io.*`, `debug` hooks) exist as functions that record an
@@ -584,10 +593,17 @@ The sandbox implements the following as real behaviour, not stubs:
   `I[n]`, `f`, `d`, `n`, `s[n]`, `c[n]`, `z`, `x`);
 - `table` including concat, insert, remove, sort, pack, unpack;
 - `math` including integer/float helpers, min/max, floor/ceil, abs, sqrt,
-  random with a deterministic per-sandbox generator;
+  random with a deterministic per-sandbox generator, a portable bit-exact
+  `frexp`/`ldexp` pair that also covers subnormals and the range edges, a
+  `clamp` that passes a NaN value through while a NaN bound raises, and Luau's
+  exact Perlin `noise` field (single precision, the reference permutation and
+  gradient tables);
 - `os` with deterministic clock/date/time and no host process access;
 - `io` with no host filesystem access;
-- `coroutine` (see limitation), `utf8`, `bit32`, `debug` (limited). `bit32`
+- `coroutine` (see limitation), `utf8` (plus `graphemes`, `nfcnormalize` and
+  `nfdnormalize` for Roblox, computed with real UAX #29 grapheme clusters and
+  canonical normalization), `bit32`, and `debug` with `info`/`getinfo`,
+  `traceback` and the raw `getmetatable`/`setmetatable` accessors. `bit32`
   follows Luau's `lbitlib`: results are unsigned 32-bit numbers, arguments are
   truncated to 32 bits, and band/bor/bxor/btest are variadic;
 - number-to-text uses C `%.14g` like Lua (`tostring(1.0)` is `1.0` in Lua and
@@ -600,8 +616,9 @@ The sandbox implements the following as real behaviour, not stubs:
   subnormals print with a normalised leading `1` (`0x1p-1074`), a bare `%.`
   means precision zero, `#` keeps the radix point when the precision removes
   every fractional digit, and zero padding after a sign or a space follows C.
-  `%p` prints the sandbox identity and is marked simulated, so it is never
-  folded;
+  Luau's `%*` formats any value like `tostring` and rejects a flag, width or
+  precision. `%p` prints the sandbox identity and is marked simulated, so it is
+  never folded;
 - Luau's single number type also follows the reference compiler's constant
   power shortcut: a constant exponent of 2, 3 or 0.5 uses `x * x`, `x * x * x`
   or `sqrt(x)` (`LOP_POWK`), while a power whose two operands are both
@@ -661,8 +678,13 @@ iterator triple.
 
 Documented limitations inside the runtime:
 
-- Coroutines are eager: `coroutine.yield` does not suspend, and the engine records
-  a simulation note instead of pretending it resumed correctly.
+- Coroutines are eager: `coroutine.yield` does not suspend. It returns its own
+  arguments to the running body, records a simulation note, and the first
+  `coroutine.resume` runs the body to completion, so `coroutine.status` reports
+  `dead` when that resume returns and a second resume answers
+  `cannot resume dead coroutine`. Code whose observable result depends on
+  suspension (a producer driven by repeated resume, or a state machine that
+  continues after a yield) is marked simulated instead of being replayed.
 - `os.time` and `os.clock` return deterministic sandbox values.
 - `io` and `require` of host modules do not touch the filesystem or network.
 - Loaded chunks with a non-table environment or binary bytecode are refused.

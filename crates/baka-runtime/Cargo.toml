@@ -10,3 +10,8 @@ baka-parser = { path = "../baka-parser" }
 baka-ir = { path = "../baka-ir" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Roblox's `utf8` extends the reference library with grapheme clusters and
+# Unicode normalization. Both are table-driven Unicode algorithms, so the
+# crates provide the data instead of a hand-rolled approximation.
+unicode-normalization = "0.1"
+unicode-segmentation = "1"

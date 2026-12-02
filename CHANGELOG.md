@@ -146,7 +146,8 @@ semantic versioning once the engine leaves 0.x.
   (`typeof`, `buffer`, `string.split`, `table.freeze/clone/clear/find/create/
   isfrozen`, `math.round/sign/clamp/map/noise`, `debug.info`,
   `coroutine.finally`, `utf8.graphemes`) and the whole Roblox layer (`game`,
-  `task`, `Instance`, ...). A chunk proven to be Luau loses the Lua-only ones
+  `task`, `Instance`, ...); a Roblox chunk keeps `utf8.graphemes` and gains
+  `utf8.nfcnormalize`/`nfdnormalize`. A chunk proven to be Luau loses the Lua-only ones
   (`math.type/ult/tointeger/tofloat/maxinteger/mininteger`,
   `debug.getinfo` and the hook/introspection entry points, `os.execute/exit/
   getenv/remove/rename/setlocale/tmpname`, `io`, `package`, `load`,
@@ -167,6 +168,12 @@ semantic versioning once the engine leaves 0.x.
   handler before running the call, and `coroutine.create`/`coroutine.wrap`
   name the expected function and the value they received, matching Lua's
   message shape.
+- **The eager coroutine contract is documented and pinned**: `coroutine.yield`
+  returns its own arguments, the first `resume` runs the body to completion,
+  `coroutine.status` then reports `dead` and a second `resume` answers
+  `cannot resume dead coroutine`. `ENGINE_CAPABILITIES.md`, the capability
+  matrix and `ROADMAP.md` F-008 now state that exact divergence, and a runtime
+  test pins it so true suspension cannot be added without updating them.
 - **`table.insert` and `table.remove` follow the dialect**: Lua keeps its
   bounds rule (including the legal `table.remove(t, 0)` on an empty table and
   the `number has no integer representation` error) and names the function
@@ -241,7 +248,7 @@ semantic versioning once the engine leaves 0.x.
   script was read as Lua unless it contained Luau-only syntax. Detection now
   also reads free global and library references from the parsed tree with
   lexical scoping. `math.round`/`clamp`/`sign`/`map`/`lerp`/`isnan`/`isinf`/
-  `isfinite`/`noise`/`atan2`/`frexp`/`ldexp`/`log10`, `table.clear`/`clone`/
+  `isfinite`/`noise`, `table.clear`/`clone`/
   `freeze`/`isfrozen`/`find`/`create`, `string.split`, `debug.info`,
   `coroutine.finally`, the Luau base globals `typeof` and `gcinfo`, member use
   on the Luau-only `buffer`/`vector` libraries, and Roblox member/method use
@@ -250,7 +257,9 @@ semantic versioning once the engine leaves 0.x.
   `os.exit`/`getenv`/`remove`/`rename`/`execute`/`tmpname`, `io`, `package`,
   `loadfile`, `dofile` and `load` select Lua. Markers that exist in both
   runtimes (`bit32`, `table.pack`/`unpack`, `string.gmatch`, `coroutine.wrap`,
-  `setfenv`, `getfenv`, `loadstring`, `warn`) no longer vote, a member read only
+  `setfenv`, `getfenv`, `loadstring`, `warn`, and the Lua 5.1/5.2 math names
+  Luau inherited: `atan2`, `frexp`, `ldexp`, `log10`, `cosh`, `sinh`, `tanh`,
+  `pow`) no longer vote, a member read only
   counts when
   its base is a free global (a local named `math` is not the library), and a
   bare `game`, `vector`, `buffer` or `wait` stays neutral because an ordinary

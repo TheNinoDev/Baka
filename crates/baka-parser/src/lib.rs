@@ -336,12 +336,15 @@ const LUA_GLOBALS: &[&str] = &["io", "package", "loadfile", "dofile", "module", 
 
 /// Library members that a dialect added. The base library tables themselves
 /// (`math`, `table`, `string`, `os`, `debug`, `coroutine`, `utf8`, `bit32`)
-/// exist in both runtimes, so only the member can be evidence.
+/// exist in both runtimes, so only the member can be evidence. Names that
+/// Luau inherits from Lua 5.1/5.2 (`math.atan2`, `math.frexp`, `math.ldexp`,
+/// `math.log10`, `math.cosh`, `math.sinh`, `math.tanh`, `math.pow`) are
+/// neutral: a Lua 5.1/5.2 script is indistinguishable from Luau by them.
 const LUAU_MEMBERS: &[(&str, &[&str])] = &[
     (
         "math",
         &[
-            "atan2", "frexp", "ldexp", "log10", "noise", "clamp", "sign", "round", "map", "lerp",
+            "noise", "clamp", "sign", "round", "map", "lerp",
             "isnan", "isinf", "isfinite", "nan", "phi", "sqrt2", "tau",
         ],
     ),
@@ -789,10 +792,6 @@ fn detect_language_hints(source: &str) -> (i32, i32) {
         "gcinfo(",
         "buffer.",
         "vector.",
-        "math.atan2(",
-        "math.frexp(",
-        "math.ldexp(",
-        "math.log10(",
         "math.noise(",
         "math.clamp(",
         "math.sign(",
@@ -951,6 +950,21 @@ mod dialect_tests {
             Language::Unknown
         );
         assert_eq!(detect_language("::again:: goto again"), Language::Lua);
+        // Luau inherits the Lua 5.1/5.2 math names, and Lua 5.3/5.4 dropped
+        // them. A script that uses only these is equally likely a 5.1/5.2
+        // script or a Luau script, so it stays undetected.
+        for src in [
+            "print(math.atan2(1, 2))",
+            "print(math.frexp(1))",
+            "print(math.ldexp(1, 2))",
+            "print(math.log10(2))",
+            "print(math.cosh(1))",
+            "print(math.sinh(1))",
+            "print(math.tanh(1))",
+            "print(math.pow(2, 3))",
+        ] {
+            assert_eq!(detect_language(src), Language::Unknown, "{src}");
+        }
     }
 
     #[test]

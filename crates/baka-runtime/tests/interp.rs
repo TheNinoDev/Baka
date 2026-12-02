@@ -379,6 +379,51 @@ fn pcall_and_error() {
 }
 
 #[test]
+fn coroutines_are_eager_and_the_status_reflects_a_finished_body() {
+    // `yield` is a scheduling hint, not a suspension point: the body runs to
+    // completion during the first resume, so the thread is already dead when
+    // resume returns. This test pins the documented approximation so a future
+    // change to the runtime cannot alter it silently.
+    let r = returns(
+        r#"local co = coroutine.create(function(a)
+             local b = coroutine.yield(a + 1, a + 2)
+             return b
+           end)
+           local ok1, y1, y2 = coroutine.resume(co, 10)
+           local st = coroutine.status(co)
+           local ok2, err2 = coroutine.resume(co, 99)
+           local w = coroutine.wrap(function(a)
+             local b = coroutine.yield(a * 2)
+             return b
+           end)
+           local w1 = w(4)
+           local wok, werr = pcall(w, 99)
+           local running, main = coroutine.running()
+           return ok1, y1, y2, st, ok2, err2, w1, wok, werr,
+                  coroutine.isyieldable(), running, main"#,
+    );
+    assert_eq!(r[0], true);
+    // The yield arguments return to the body (`b` is 11), so the body's own
+    // return value is what the first resume reports. A real interpreter would
+    // report the yielded 11 and 12 instead and leave the thread suspended.
+    assert_eq!(r[1], 11);
+    assert!(r[2].is_null());
+    assert_eq!(r[3], "dead");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "cannot resume dead coroutine");
+    assert_eq!(r[6], 8);
+    assert_eq!(r[7], false);
+    let werr = r[8].as_str().unwrap_or_default();
+    assert!(
+        werr.contains("cannot resume dead coroutine"),
+        "unexpected wrap error: {werr:?}"
+    );
+    assert_eq!(r[9], true);
+    assert!(r[10].is_null());
+    assert_eq!(r[11], true);
+}
+
+#[test]
 fn pcall_and_xpcall_validate_their_arguments() {
     let r = returns(
         r#"local ok1, e1 = pcall(xpcall, function() return 1 end)
@@ -441,6 +486,55 @@ fn strings_share_a_mutable_metatable() {
     assert_eq!(r[3], true);
     assert_eq!(r[4], "hi!");
     assert_eq!(r[5], "locked");
+}
+
+#[test]
+fn debug_metatable_access_is_raw_and_per_type() {
+    // `debug.getmetatable`/`setmetatable` ignore the `__metatable` guard, and
+    // a metatable installed for a primitive type is shared by every value of
+    // that type, so indexing a number consults it.
+    let r = returns(
+        r#"local locked = { __metatable = "locked" }
+           local t = setmetatable({}, locked)
+           local raw = debug.getmetatable(t)
+           local ok, err = pcall(setmetatable, t, {})
+           local plain = {}
+           debug.setmetatable(t, plain)
+           local after = getmetatable(t) == plain
+           debug.setmetatable(t, nil)
+           local removed = getmetatable(t) == nil
+
+           local nmt = { __index = function(_, k) return "num:" .. k end }
+           local ret = debug.setmetatable(1, nmt)
+           local same = debug.getmetatable(1) == debug.getmetatable(2.5)
+           local n = 5
+           local indexed = n.foo
+           local bad = select(2, pcall(debug.setmetatable, t, 3))
+           debug.setmetatable(1, nil)
+           return raw == locked, ok, err, after, removed, ret, same, indexed, bad,
+                  debug.getmetatable(1)"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], "cannot change a protected metatable");
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], 1);
+    assert_eq!(r[6], true);
+    assert_eq!(r[7], "num:foo");
+    assert_eq!(
+        r[8],
+        "bad argument #2 to 'setmetatable' (nil or table expected, got number)"
+    );
+    assert_eq!(r[9], serde_json::Value::Null);
+}
+
+#[test]
+fn luau_has_no_raw_metatable_access() {
+    // Luau's debug library is only `info` and `traceback`, even under Roblox.
+    let r = luau_returns(r#"return type(debug.getmetatable), type(debug.setmetatable)"#);
+    assert_eq!(r[0], "nil");
+    assert_eq!(r[1], "nil");
 }
 
 #[test]
@@ -591,6 +685,78 @@ fn roblox_json() {
     assert_eq!(r[1], true);
     assert_eq!(r[2], false);
     assert_eq!(r[3], "table");
+}
+
+#[test]
+fn roblox_utf8_graphemes_and_normalization() {
+    // Roblox extends the Luau surface with UAX #29 grapheme clusters and
+    // canonical normalization. The cluster boundaries are byte positions and
+    // stay inclusive on both ends.
+    let r = luau_returns(
+        r##"local function clusters(s, i, j)
+             local out = {}
+             for first, last in utf8.graphemes(s, i, j) do
+               out[#out + 1] = first .. "," .. last
+             end
+             return table.concat(out, " ")
+           end
+           local combining = "ae\u{0301}b"
+           local crlf = "a\r\nb"
+           local family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}"
+           local flag = "\u{1F1E9}\u{1F1EA}"
+           local composed = "\u{00E9}"
+           local decomposed = "e\u{0301}"
+           local ok_i, err_i = pcall(utf8.graphemes, "abc", 5)
+           local ok_j, err_j = pcall(utf8.graphemes, "abc", 1, 4)
+           local ok_u, err_u = pcall(function()
+             for _ in utf8.graphemes("\xFF") do end
+           end)
+           return clusters(combining), clusters(crlf), clusters(family), clusters(flag),
+                  clusters("abc", 2, 3), clusters("", 1, -1),
+                  utf8.nfcnormalize(decomposed) == composed,
+                  utf8.nfdnormalize(composed) == decomposed,
+                  #utf8.nfdnormalize(composed), #utf8.nfcnormalize(decomposed),
+                  utf8.char(utf8.codepoint(composed)),
+                  ok_i, err_i, ok_j, err_j, ok_u, err_u"##,
+    );
+    assert_eq!(r[0], "1,1 2,4 5,5");
+    assert_eq!(r[1], "1,1 2,3 4,4");
+    assert_eq!(r[2], "1,25");
+    assert_eq!(r[3], "1,8");
+    assert_eq!(r[4], "2,2 3,3");
+    assert_eq!(r[5], "");
+    assert_eq!(r[6], true);
+    assert_eq!(r[7], true);
+    assert_eq!(r[8], 3);
+    assert_eq!(r[9], 2);
+    assert_eq!(r[10], "\u{00E9}");
+    assert_eq!(r[11], false);
+    assert_eq!(
+        r[12],
+        "bad argument #2 to 'utf8.graphemes' (initial position out of bounds)"
+    );
+    assert_eq!(r[13], false);
+    assert_eq!(
+        r[14],
+        "bad argument #3 to 'utf8.graphemes' (final position out of bounds)"
+    );
+    assert_eq!(r[15], false);
+    assert_eq!(r[16], "invalid UTF-8 code");
+
+    // Standalone Luau has no grapheme or normalization extensions at all; the
+    // Roblox layer is what adds them.
+    let plain = RuntimeConfig { roblox: false, ..RuntimeConfig::default() };
+    let result = execute_as(
+        "return type(utf8.graphemes), type(utf8.nfcnormalize), type(utf8.nfdnormalize)",
+        Language::Luau,
+        &plain,
+    )
+    .expect("parse");
+    assert!(result.error.is_none(), "unexpected error: {:?}", result.error);
+    let values = result.returned_json();
+    for value in &values {
+        assert_eq!(value, "nil");
+    }
 }
 
 #[test]
@@ -2369,6 +2535,84 @@ fn insert_and_remove_follow_the_dialect() {
         "bad argument #2 to 'table.remove' (number has no integer representation)"
     );
     assert_eq!(lua[4], "nil");
+}
+
+#[test]
+fn luau_format_star_formats_any_value() {
+    // Luau's `%*` is a tostring conversion for any value. It takes exactly
+    // one argument and no flags, width or precision.
+    let r = luau_returns(
+        r#"local ok1, e1 = pcall(string.format, "%5*", 3)
+           local ok2, e2 = pcall(string.format, "%*")
+           return string.format("%*", 5), string.format("%*|%*", "a", 1.5),
+                  string.format("%*", true), string.format("%*", nil),
+                  ok1, e1, ok2, e2"#,
+    );
+    assert_eq!(r[0], "5");
+    assert_eq!(r[1], "a|1.5");
+    assert_eq!(r[2], "true");
+    assert_eq!(r[3], "nil");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "'%*' does not take a form");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "missing argument #2");
+}
+
+#[test]
+fn lua_format_rejects_the_star_conversion() {
+    let r = lua_returns(
+        r#"local ok, err = pcall(string.format, "%*", 5)
+           return ok, err"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "invalid conversion '%*' to 'format'");
+}
+
+#[test]
+fn luau_math_noise_matches_the_reference_stream() {
+    // `math.noise` is pure and deterministic: the sandbox reproduces Luau's
+    // Perlin field exactly instead of hashing the coordinates.
+    let r = luau_returns(
+        r#"return math.noise(0.5), math.noise(1.5, 2.5, 3.5),
+                  math.noise(-0.25, 0.75, 0), math.noise(300.5, 0, 0),
+                  pcall(math.noise, nil)"#,
+    );
+    assert_eq!(r[0], 0.0);
+    assert_eq!(r[1], 0.125);
+    assert_eq!(r[2], -0.4018421173095703);
+    assert_eq!(r[3], 0.5);
+    assert_eq!(r[4], false);
+}
+
+#[test]
+fn frexp_and_ldexp_are_exact_at_the_range_edges() {
+    let r = luau_returns(
+        r#"local m1, e1 = math.frexp(1.5)
+           local m2, e2 = math.frexp(0.5)
+           local tiny = 4.9406564584124654e-324
+           local m3, e3 = math.frexp(tiny)
+           local m4, e4 = math.frexp(1.7976931348623157e308)
+           local z, ze = math.frexp(-0.0)
+           return m1, e1, m2, e2, m3, e3, m4, e4,
+                  math.ldexp(0.5, -1073) == tiny,
+                  tostring(math.ldexp(1, 5000)),
+                  math.ldexp(1, -5000) == 0.0,
+                  math.ldexp(-1, 5000) < 0, z, ze"#,
+    );
+    assert_eq!(r[0], 0.75);
+    assert_eq!(r[1], 1);
+    assert_eq!(r[2], 0.5);
+    assert_eq!(r[3], 0);
+    assert_eq!(r[4], 0.5);
+    assert_eq!(r[5], -1073);
+    assert_eq!(r[6], 0.9999999999999999);
+    assert_eq!(r[7], 1024);
+    assert_eq!(r[8], true);
+    assert_eq!(r[9], "inf");
+    assert_eq!(r[10], true);
+    assert_eq!(r[11], true);
+    assert_eq!(r[12], -0.0);
+    assert_eq!(r[13], 0);
 }
 
 #[test]
