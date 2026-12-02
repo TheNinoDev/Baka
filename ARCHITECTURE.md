@@ -251,7 +251,8 @@ rejects binary content.
   `result` or `failed` event.
 - `GET /api/v1/update` reports the latest release and `POST /api/v1/update/apply`
   installs it, then restarts the same front end. The apply route requires a
-  JSON content type and refuses concurrent installs.
+  same-origin request (loopback, IP literal or `BAKA_ALLOWED_HOST`), a JSON
+  content type and the install lock; it refuses concurrent installs.
 - The UI is static HTML/CSS/JS compiled with `include_str!`. It never talks to a
   third party; the only requests it makes are to the local engine, which in turn
   may ask GitHub for release metadata when the update check runs.
@@ -271,12 +272,18 @@ success (verified), 1 failure, 2 unverified output, 3 usage/input error.
 
 `baka-update` is independent of the engine. It reads
 `https://api.github.com/repos/TheNinoDev/Baka/releases/latest`, accepts only the
-portable `BAKA-vX.Y.Z-win64.zip` asset from that repository, downloads the
+portable `BAKA-vX.Y.Z-win64.zip` asset from that exact tag, downloads the
 published `.sha256` beside it, verifies the digest, and extracts exactly one
-`BAKA.exe` member that must start with the DOS executable signature. The running
-image is renamed to `BAKA.exe.old`, the verified image is moved into place with
-retries, and the old name is restored if the switch fails. The next start
-removes the stale `.old` file.
+`BAKA.exe` member that must start with the DOS executable signature. Asset and
+checksum URLs must equal the canonical URLs for the release tag, not merely sit
+under the repository. The image is flushed to disk, the running image is renamed
+to `BAKA.exe.old`, the verified image is moved into place with retries, and the
+old name is restored if the switch fails. A `.update` marker is written last;
+the next start removes `.old` only after the new build has parsed its command
+line. An interrupted switch leaves the previous image at `BAKA.exe.old` so it can
+be renamed back. Installs hold an on-disk `BAKA.exe.lock`, which serialises a CLI
+update and a running server; a lock older than fifteen minutes is treated as
+stale. Development builds refuse to install a release.
 
 Checks are cached for six hours, including failures, so interactive commands do
 not wait on the network repeatedly. `BAKA version`, `BAKA --version` and every
@@ -286,7 +293,9 @@ refreshes as soon as it is asked again. `BAKA update` installs after confirmatio
 (`--check` and `--json` only report). The desktop workspace checks at startup and
 the About dialog installs from the same API endpoint. The new process starts
 with the old command line, so a server rebinds its port and a double-clicked
-window reopens as `BAKA ui`.
+window reopens as `BAKA ui`. It reports that its command line parsed before the
+parent exits; a child that fails or never reports is killed, and the parent stays
+alive with an honest restart error.
 
 ## Packaging
 

@@ -17,6 +17,7 @@ use baka_core::{EngineOptions, Progress};
 use baka_fetch::{FetchConfig, FetchError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,6 +26,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use jobs::{JobRequest, JobStore};
 
+#[cfg(feature = "dev")]
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+#[cfg(not(feature = "dev"))]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 
@@ -384,8 +388,9 @@ async fn update_check(
     Ok(Json(status))
 }
 
-/// Serialises installs so two workspace windows cannot download and swap the
-/// executable at the same time.
+/// Serialises installs within this server process. The install itself also
+/// takes an on-disk lock, so a concurrent `BAKA update` in a terminal cannot
+/// swap the same image.
 static UPDATE_APPLYING: AtomicBool = AtomicBool::new(false);
 
 struct UpdateGuard;
@@ -396,7 +401,80 @@ impl Drop for UpdateGuard {
     }
 }
 
+/// Extract the host from an `authority` (`host`, `host:port`, `[v6]:port`).
+fn authority_host(authority: &str) -> Option<&str> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(&rest[..end]);
+    }
+    Some(authority.split(':').next().unwrap_or(authority))
+}
+
+/// A Host header is accepted for loopback names, IP literals, and explicit
+/// host names from `BAKA_ALLOWED_HOST`.
+///
+/// This is what stops DNS rebinding: after a hostile name resolves to
+/// 127.0.0.1 the browser still sends `Host: hostile.test`, and no CORS
+/// preflight is involved because the page believes it is same-origin.
+fn host_is_allowed(authority: &str) -> bool {
+    let Some(host) = authority_host(authority) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    std::env::var("BAKA_ALLOWED_HOST")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|allowed| !allowed.is_empty())
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+}
+
+fn origin_matches(origin: &str, host_header: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let authority = authority.split('/').next().unwrap_or(authority);
+    authority.eq_ignore_ascii_case(host_header.trim())
+}
+
 async fn update_apply(headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    // The endpoint replaces the running binary, so it is restricted to the
+    // local machine and to same-origin callers. Browsers always send `Host`;
+    // a request without one is refused rather than guessed at.
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    if !host_is_allowed(host_header) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "update/forbidden-host",
+            "update installation is restricted to localhost, IP literals, or BAKA_ALLOWED_HOST",
+        ));
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !origin_matches(origin, host_header) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "update/forbidden-origin",
+                "the Origin header does not match the requested host",
+            ));
+        }
+    }
+
     // The endpoint changes the running binary, so it accepts only a JSON
     // request. A cross-origin HTML form cannot set that content type without a
     // CORS preflight, which this server never grants.
@@ -426,57 +504,77 @@ async fn update_apply(headers: HeaderMap) -> Result<Json<serde_json::Value>, Api
             "another update is already being installed",
         ));
     }
-    let _guard = UpdateGuard;
 
-    // A cached answer is good enough for a prompt but never for installing a
-    // release that may have been withdrawn.
-    let status = tokio::task::spawn_blocking(|| baka_update::check(VERSION))
-        .await
-        .map_err(|e| ApiError::internal(format!("update worker failed: {e}")))?
-        .map_err(|e| {
-            ApiError::new(
+    // Everything network-bound or blocking runs in one closure that owns the
+    // guard: `spawn_blocking` is not cancelled when the client disconnects, so
+    // releasing the flag in the async handler would allow a second install
+    // while the first one is still writing files.
+    let worker = tokio::task::spawn_blocking(move || {
+        let _guard = UpdateGuard;
+        // A cached answer is good enough for a prompt but never for installing
+        // a release that may have been withdrawn.
+        let status = baka_update::check(VERSION).map_err(|e| {
+            (
                 StatusCode::BAD_GATEWAY,
                 "update/unavailable",
                 e.to_string(),
             )
         })?;
-    if !status.available {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "update/up-to-date",
-            "the running version is already the latest release",
-        ));
-    }
-
-    let installed = tokio::task::spawn_blocking(move || baka_update::install(&status))
-        .await
-        .map_err(|e| ApiError::internal(format!("update worker failed: {e}")))?
-        .map_err(|e| {
-            ApiError::new(
+        if !status.available {
+            return Err((
+                StatusCode::CONFLICT,
+                "update/up-to-date",
+                "the running version is already the latest release".to_string(),
+            ));
+        }
+        let installed = baka_update::install(&status).map_err(|e| match &e {
+            baka_update::UpdateError::Busy { .. } => (
+                StatusCode::CONFLICT,
+                "update/in-progress",
+                e.to_string(),
+            ),
+            baka_update::UpdateError::DevelopmentBuild => (
+                StatusCode::CONFLICT,
+                "update/development-build",
+                e.to_string(),
+            ),
+            _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "update/install-failed",
                 e.to_string(),
+            ),
+        })?;
+        let args = baka_update::restart_arguments();
+        baka_update::restart(&args).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "update/restart-failed",
+                e.to_string(),
             )
         })?;
+        Ok::<String, (StatusCode, &'static str, String)>(installed)
+    });
+    let worker = match worker.await {
+        Ok(result) => result,
+        Err(e) => {
+            // A panic or a cancelled worker may have dropped the guard before
+            // it ran; never leave the process-wide flag stuck.
+            UPDATE_APPLYING.store(false, Ordering::SeqCst);
+            return Err(ApiError::internal(format!("update worker failed: {e}")));
+        }
+    }
+    .map_err(|(status, code, message)| ApiError::new(status, code, message))?;
 
-    let args = baka_update::restart_arguments();
-    baka_update::restart(&args).map_err(|e| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "update/restart-failed",
-            e.to_string(),
-        )
-    })?;
-
-    // Give the response time to leave the socket, then exit. The freshly
-    // spawned process reopens the same front end (window or headless server).
+    // The child has parsed its command line and waits for this process to
+    // release the port and the image. Give the response time to leave the
+    // socket, then exit.
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
         std::process::exit(0);
     });
 
     Ok(Json(json!({
-        "installed": installed,
+        "installed": worker,
         "restarting": true,
     })))
 }

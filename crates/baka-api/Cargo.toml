@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Headless HTTP API for the BAKA engine"
 
+[features]
+default = []
+dev = []
+
 [dependencies]
 baka-core = { path = "../baka-core" }
 baka-codegen = { path = "../baka-codegen" }

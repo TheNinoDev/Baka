@@ -7,7 +7,7 @@ description = "BAKA command line interface and desktop launcher"
 
 [features]
 default = []
-dev = []
+dev = ["baka-api/dev"]
 
 [[bin]]
 name = "BAKA"

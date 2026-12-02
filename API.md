@@ -84,17 +84,22 @@ When the running version is current, `available` is `false` and `release` is
 
 Downloads the archive, verifies its published SHA-256, extracts the single
 `BAKA.exe` member and replaces the running executable. The previous image is
-kept as `BAKA.exe.old` and removed on the next start. The process then exits and
-restarts the same front end (the desktop window or the headless server). The
-request must send `Content-Type: application/json`; the header is what keeps a
-cross-origin form from triggering an install.
+kept as `BAKA.exe.old` until the updated build has parsed its command line. The
+process then exits and restarts the same front end (the desktop window or the
+headless server). The request must send `Content-Type: application/json`, and
+its `Host` header must be `localhost`, an IP literal, or a name listed in
+`BAKA_ALLOWED_HOST`; a present `Origin` header must match that host. This
+rejects DNS-rebinding pages and cross-origin forms. Development builds return
+`409 update/development-build` instead of replacing themselves with a release
+image that lacks their commands.
 
 ```json
 { "installed": "0.5.0", "restarting": true }
 ```
 
-Failures return `409 update/up-to-date` or `update/in-progress`,
-`415 update/unsupported-media-type`, `502 update/unavailable`, or
+Failures return `409 update/up-to-date`, `update/in-progress` or
+`update/development-build`, `415 update/unsupported-media-type`, `403
+update/forbidden-host` / `update/forbidden-origin`, `502 update/unavailable`, or
 `500 update/install-failed` / `update/restart-failed`. The running executable is
 left untouched unless the checksum matches and extraction succeeds. Installing
 requires write access to the directory that contains `BAKA.exe`.

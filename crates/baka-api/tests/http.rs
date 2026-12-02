@@ -60,6 +60,39 @@ async fn update_apply_requires_json_content_type() {
 }
 
 #[tokio::test]
+async fn update_apply_refuses_foreign_hosts_and_origins() {
+    let base = spawn().await;
+    let client = reqwest::Client::new();
+
+    // A DNS-rebinding page keeps its own host name in the Host header even
+    // after it resolves to 127.0.0.1.
+    let response = client
+        .post(format!("{base}/api/v1/update/apply"))
+        .header("Host", "evil.test:8787")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "update/forbidden-host");
+
+    // A cross-origin form or script cannot borrow the local host either.
+    let response = client
+        .post(format!("{base}/api/v1/update/apply"))
+        .header("Origin", "http://evil.test")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "update/forbidden-origin");
+}
+
+#[tokio::test]
 async fn deobfuscates_and_verifies() {
     let base = spawn().await;
     let (status, body) = post(

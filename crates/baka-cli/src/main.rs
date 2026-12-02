@@ -260,15 +260,6 @@ impl From<DialectArg> for Dialect {
 }
 
 fn main() -> ExitCode {
-    // An update restart hands the previous process id to the new image. Wait
-    // for it to exit so a server can bind the same port and the old executable
-    // is no longer mapped.
-    wait_for_relaunch();
-
-    // A previous update renamed the running image aside. It can be removed
-    // once no process maps it any more.
-    baka_update::cleanup_old_executable();
-
     let matches = match Cli::command().version(BUILD_VERSION).try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -299,6 +290,22 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+
+    // Tell an update's parent that this image accepts its command line before
+    // waiting for the parent to exit. This keeps a bad restart from leaving
+    // both processes stuck.
+    baka_update::signal_relaunch_ready();
+
+    // An update restart hands the previous process id to the new image. Wait
+    // for it to exit so a server can bind the same port and the old executable
+    // is no longer mapped.
+    wait_for_relaunch();
+
+    // A previous update renamed the running image aside. It is removed only
+    // after this build has parsed its command line, so an interrupted or
+    // manually restored image keeps its backup.
+    baka_update::confirm_started();
+
     let launched_from_shell = cli.file.is_none() && launched_by_explorer();
 
     // Suggest an available update after interactive commands. Long-running

@@ -7,11 +7,20 @@
 //! * the archive is accepted only when its SHA-256 matches the published
 //!   `.sha256` asset,
 //! * exactly one `BAKA.exe` member is extracted next to the running image,
-//! * switching renames the running image and places the verified archive at the
-//!   original path, so an interrupted switch can be retried.
+//! * the new image is flushed to disk before the switch, and the previous image
+//!   stays as `BAKA.exe.old` until the new build has parsed its command line.
+//!
+//! The switch is two renames. A crash between them leaves `BAKA.exe.old` and
+//! `BAKA.exe.new` beside a missing `BAKA.exe`; renaming the `.old` file back
+//! restores the previous build. The marker file written after a successful
+//! switch lets the next start distinguish that case from a completed update.
+//! Installs are serialised with an on-disk lock, so a CLI update and a running
+//! server cannot download and swap the executable at the same time.
 //!
 //! A development build (`0.4.0-dev`) compares as the matching release
-//! (`0.4.0`); it is never reported as newer than its own release. No update is
+//! (`0.4.0`) for update checks, but it refuses to install a release build:
+//! the development image carries commands that the release image does not, so
+//! replacing it would silently remove `serve` and `verify`. No update is
 //! installed without a checksum, and a failed download or a malformed archive
 //! leaves the current executable untouched.
 
@@ -19,10 +28,11 @@ use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// GitHub repository that publishes BAKA releases.
 pub const REPOSITORY: &str = "TheNinoDev/Baka";
@@ -88,6 +98,8 @@ pub struct UpdateStatus {
 pub enum UpdateError {
     NoRelease,
     NotAvailable,
+    DevelopmentBuild,
+    Busy { message: String },
     Network { message: String },
     Http { status: u16, url: String },
     Protocol { message: String },
@@ -102,6 +114,11 @@ impl std::fmt::Display for UpdateError {
         match self {
             UpdateError::NoRelease => write!(f, "the repository has no published release"),
             UpdateError::NotAvailable => write!(f, "the running version is already the latest"),
+            UpdateError::DevelopmentBuild => write!(
+                f,
+                "self-update is disabled for development builds; install the release build manually"
+            ),
+            UpdateError::Busy { message } => write!(f, "{message}"),
             UpdateError::Network { message } => write!(f, "network error: {message}"),
             UpdateError::Http { status, url } => write!(f, "HTTP {status} for {url}"),
             UpdateError::Protocol { message } => {
@@ -236,6 +253,21 @@ fn is_release_asset(url: &str) -> bool {
     url.starts_with(RELEASE_ASSET_PREFIX) && url.len() > RELEASE_ASSET_PREFIX.len()
 }
 
+/// Canonical download URL for an asset of one exact tag. GitHub returns this
+/// form; anything that merely sits inside the repository is refused.
+fn expected_asset_url(tag: &str, name: &str) -> String {
+    format!("{RELEASE_ASSET_PREFIX}{tag}/{name}")
+}
+
+fn expected_asset_name(tag: &str, version: &str, name: &str) -> bool {
+    name == format!("BAKA-{tag}-win64.zip") || name == format!("BAKA-{version}-win64.zip")
+}
+
+/// A development build carries commands that the matching release does not.
+fn is_development_version(version: &str) -> bool {
+    version.trim().to_ascii_lowercase().ends_with("-dev")
+}
+
 fn read_limited(response: Response, limit: u64, url: &str) -> Result<Vec<u8>, UpdateError> {
     if !response.status().is_success() {
         return Err(UpdateError::Http {
@@ -296,13 +328,39 @@ fn select_release(api: ApiRelease) -> Result<UpdateStatus, UpdateError> {
         .iter()
         .find(|asset| expected_names.contains(&asset.name));
 
-    let checksum = asset.and_then(|asset| {
+    let checksum = if let Some(asset) = asset {
+        let expected = expected_asset_url(&api.tag_name, &asset.name);
+        if asset.browser_download_url != expected {
+            return Err(UpdateError::Protocol {
+                message: format!(
+                    "archive URL '{}' does not match tag '{}' and asset '{}'",
+                    asset.browser_download_url, api.tag_name, asset.name
+                ),
+            });
+        }
         let checksum_name = format!("{}.sha256", asset.name);
-        api.assets
+        match api
+            .assets
             .iter()
             .find(|candidate| candidate.name == checksum_name)
-            .map(|candidate| candidate.browser_download_url.clone())
-    });
+        {
+            Some(candidate) => {
+                let expected_checksum = format!("{expected}.sha256");
+                if candidate.browser_download_url != expected_checksum {
+                    return Err(UpdateError::Protocol {
+                        message: format!(
+                            "checksum URL '{}' does not match '{}'",
+                            candidate.browser_download_url, expected_checksum
+                        ),
+                    });
+                }
+                Some(candidate.browser_download_url.clone())
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     if let Some(asset) = asset {
         if !is_release_asset(&asset.browser_download_url) {
@@ -639,7 +697,27 @@ pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
     if !status.available {
         return Err(UpdateError::NotAvailable);
     }
+    if is_development_version(&status.current) {
+        return Err(UpdateError::DevelopmentBuild);
+    }
     let release = status.release.as_ref().ok_or(UpdateError::NotAvailable)?;
+    if !expected_asset_name(&release.tag, &release.version, &release.asset_name) {
+        return Err(UpdateError::Protocol {
+            message: format!(
+                "asset '{}' does not belong to release {}",
+                release.asset_name, release.tag
+            ),
+        });
+    }
+    let expected_url = expected_asset_url(&release.tag, &release.asset_name);
+    if release.asset_url != expected_url {
+        return Err(UpdateError::Protocol {
+            message: format!(
+                "archive URL '{}' does not match '{}'",
+                release.asset_url, expected_url
+            ),
+        });
+    }
     let checksum_url = release
         .checksum_url
         .as_deref()
@@ -649,6 +727,14 @@ pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
                 release.tag, release.asset_name
             ),
         })?;
+    let expected_checksum = format!("{expected_url}.sha256");
+    if checksum_url != expected_checksum {
+        return Err(UpdateError::Protocol {
+            message: format!(
+                "checksum URL '{checksum_url}' does not match '{expected_checksum}'"
+            ),
+        });
+    }
     if !is_release_asset(&release.asset_url) || !release.asset_url.ends_with(".zip") {
         return Err(UpdateError::Protocol {
             message: format!("archive URL '{}' is not a release asset", release.asset_url),
@@ -659,6 +745,10 @@ pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
             message: format!("checksum URL '{checksum_url}' is not a release asset"),
         });
     }
+
+    // The lock is taken before the first download, so two front ends never
+    // write the same `.new` file. It is released when the guard is dropped.
+    let _lock = InstallLock::acquire()?;
 
     let client = download_client(Duration::from_secs(300))?;
     // Fetch and parse the small checksum file first, so a missing or malformed
@@ -692,17 +782,98 @@ pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
 }
 
 /// Replace the running executable with `bytes`, keeping the previous image as
-/// `BAKA.exe.old` until the next start can remove it.
+/// `BAKA.exe.old` until the next start confirms that the new build works.
 pub fn replace_running_executable(bytes: &[u8]) -> Result<(), UpdateError> {
     let current = std::env::current_exe()?;
     replace_executable_at(&current, bytes)
 }
 
+/// On-disk lock held for the duration of an install.
+///
+/// A process-wide atomic in a single server is not enough: `BAKA update` in a
+/// terminal and a running workspace can both try to install. The file is
+/// created atomically and removed by the guard. A lock older than
+/// [`LOCK_STALE_AFTER`] is treated as left behind by a crashed process.
+pub struct InstallLock {
+    path: PathBuf,
+}
+
+/// A lock file older than this is assumed to belong to a crashed install.
+pub const LOCK_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+impl InstallLock {
+    pub fn acquire() -> Result<Self, UpdateError> {
+        let current = std::env::current_exe()?;
+        Self::acquire_at(&sidecar(&current, ".lock"))
+    }
+
+    fn acquire_at(path: &Path) -> Result<Self, UpdateError> {
+        for attempt in 0..2 {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{} {}", std::process::id(), now());
+                    let _ = file.sync_all();
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt == 0 && lock_is_stale(path, LOCK_STALE_AFTER) {
+                        let _ = std::fs::remove_file(path);
+                        continue;
+                    }
+                    let owner = std::fs::read_to_string(path).unwrap_or_default();
+                    let owner = owner.trim();
+                    return Err(UpdateError::Busy {
+                        message: if owner.is_empty() {
+                            "another BAKA process is installing an update; retry when it finishes"
+                                .to_string()
+                        } else {
+                            format!(
+                                "another BAKA process is installing an update (pid/time {owner}); retry when it finishes"
+                            )
+                        },
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(UpdateError::Busy {
+            message: "another BAKA process is installing an update; retry when it finishes".into(),
+        })
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn lock_is_stale(path: &Path, max_age: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .map(|age| age > max_age)
+        .unwrap_or(false)
+}
+
 fn replace_executable_at(current: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
     let new_path = sidecar(current, ".new");
     let old_path = sidecar(current, ".old");
+    let marker = sidecar(current, ".update");
 
-    std::fs::write(&new_path, bytes)?;
+    // Flush the complete image before any rename, so a power loss cannot leave
+    // a truncated BAKA.exe at the final path.
+    let mut file = File::create(&new_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    // The marker is written last: it tells the next start that the image below
+    // came from an update and that `.old` is safe to delete after parsing.
+    let _ = std::fs::remove_file(&marker);
     let _ = std::fs::remove_file(&old_path);
     std::fs::rename(current, &old_path).map_err(|e| UpdateError::Io {
         message: format!(
@@ -729,6 +900,7 @@ fn replace_executable_at(current: &Path, bytes: &[u8]) -> Result<(), UpdateError
             ),
         });
     }
+    let _ = std::fs::write(&marker, b"updated\n");
     Ok(())
 }
 
@@ -757,14 +929,34 @@ fn copy_retry(from: &Path, to: &Path) -> bool {
     false
 }
 
-/// Remove the previous image left behind by an update. Safe to call at every
-/// start: the file may still be mapped by the previous process, in which case
-/// the removal is simply retried on the next start.
-pub fn cleanup_old_executable() {
+/// Remove the previous image after the new build has started.
+///
+/// Only an image installed by [`install`] leaves the `.update` marker. A
+/// manually restored `.old` file and an interrupted switch are therefore left
+/// alone instead of being deleted on the next start.
+pub fn confirm_started() {
     if let Ok(current) = std::env::current_exe() {
-        let _ = std::fs::remove_file(sidecar(&current, ".old"));
+        confirm_started_at(&current);
     }
 }
+
+fn confirm_started_at(current: &Path) {
+    let marker = sidecar(current, ".update");
+    if !marker.exists() {
+        return;
+    }
+    let old = sidecar(current, ".old");
+    if !old.exists() || std::fs::remove_file(&old).is_ok() {
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+/// Environment variable set on the child started by [`restart`].
+pub const RELAUNCH_READY_ENV: &str = "BAKA_RELAUNCH_READY";
+/// Environment variable that tells the child which process to wait for.
+pub const RELAUNCH_WAIT_ENV: &str = "BAKA_RELAUNCH_WAIT_PID";
+/// How long [`restart`] waits for the child to accept its command line.
+pub const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Arguments that reopen the same front end after an update.
 pub fn restart_arguments() -> Vec<String> {
@@ -777,22 +969,80 @@ pub fn restart_arguments() -> Vec<String> {
     args
 }
 
+/// Tell the process that started us that the new image and its arguments work.
+///
+/// The CLI calls this after parsing its command line, before waiting for the
+/// predecessor to exit, so the parent never has to guess whether `restart`
+/// produced a runnable process.
+pub fn signal_relaunch_ready() {
+    if let Some(path) = std::env::var_os(RELAUNCH_READY_ENV) {
+        let _ = std::fs::write(PathBuf::from(path), b"ready\n");
+    }
+}
+
 /// Spawn the updated executable with the given arguments.
 ///
-/// The child waits for this process to exit before it runs. That matters for
-/// the headless server, whose replacement has to bind the same port: spawning
-/// it early and exiting late would otherwise make the new server fail with
-/// "address already in use".
+/// The child waits for this process to exit before it starts working; that
+/// matters for the headless server, whose replacement has to bind the same
+/// port. The parent waits (without blocking the caller forever) until the
+/// child reports that its command line parsed. A child that exits or never
+/// reports is killed, so the running process stays alive and can report the
+/// failure instead of exiting into nothing.
 pub fn restart(args: &[String]) -> Result<(), UpdateError> {
     let current = std::env::current_exe()?;
-    Command::new(&current)
+    let ready = std::env::temp_dir().join(format!(
+        "baka-relaunch-{}-{}.ready",
+        std::process::id(),
+        now()
+    ));
+    let _ = std::fs::remove_file(&ready);
+    let mut child = Command::new(&current)
         .args(args)
-        .env("BAKA_RELAUNCH_WAIT_PID", std::process::id().to_string())
+        .env(RELAUNCH_WAIT_ENV, std::process::id().to_string())
+        .env(RELAUNCH_READY_ENV, &ready)
         .spawn()
-        .map(|_| ())
         .map_err(|e| UpdateError::Io {
             message: format!("could not restart {}: {e}", current.display()),
-        })
+        })?;
+
+    let deadline = Instant::now() + RELAUNCH_TIMEOUT;
+    loop {
+        if ready.exists() {
+            let _ = std::fs::remove_file(&ready);
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = std::fs::remove_file(&ready);
+                return Err(UpdateError::Io {
+                    message: format!(
+                        "the updated BAKA exited during startup ({status}); the new image is installed and starts on the next launch"
+                    ),
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&ready);
+                return Err(UpdateError::Io {
+                    message: format!("could not observe the updated BAKA: {e}"),
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&ready);
+            return Err(UpdateError::Io {
+                message: format!(
+                    "the updated BAKA did not start within {} seconds; the new image is installed and starts on the next launch",
+                    RELAUNCH_TIMEOUT.as_secs()
+                ),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(test)]
@@ -978,6 +1228,34 @@ mod tests {
             select_release(api),
             Err(UpdateError::Protocol { .. })
         ));
+
+        // The archive name matches but its URL points at another tag; the
+        // version in the metadata must not be able to borrow that image.
+        let wrong_tag = r#"{
+            "tag_name": "v0.5.0",
+            "assets": [
+                {"name": "BAKA-v0.5.0-win64.zip", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.4.0/BAKA-v0.5.0-win64.zip", "size": 1}
+            ]
+        }"#;
+        let api: ApiRelease = serde_json::from_str(wrong_tag).expect("release json");
+        assert!(matches!(
+            select_release(api),
+            Err(UpdateError::Protocol { .. })
+        ));
+    }
+
+    #[test]
+    fn development_builds_refuse_to_install_a_release() {
+        let status = UpdateStatus {
+            current: "0.4.0-dev".into(),
+            latest: "9.9.9".into(),
+            available: true,
+            release: None,
+        };
+        assert!(matches!(
+            install(&status),
+            Err(UpdateError::DevelopmentBuild)
+        ));
     }
 
     #[test]
@@ -1056,6 +1334,58 @@ mod tests {
             b"old image"
         );
         assert!(!sidecar(&exe, ".new").exists());
+        assert!(sidecar(&exe, ".update").exists());
+
+        // Confirming the start removes the backup and the marker. Without the
+        // marker the backup is left alone, so a manual restore is never lost.
+        confirm_started_at(&exe);
+        assert!(!sidecar(&exe, ".old").exists());
+        assert!(!sidecar(&exe, ".update").exists());
+
+        std::fs::write(sidecar(&exe, ".old"), b"manual backup").expect("manual backup");
+        confirm_started_at(&exe);
+        assert_eq!(
+            std::fs::read(sidecar(&exe, ".old")).expect("manual backup kept"),
+            b"manual backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_lock_is_exclusive_and_recovers_from_a_stale_file() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "baka-update-lock-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("BAKA.exe.lock");
+
+        let first = InstallLock::acquire_at(&path).expect("first lock");
+        assert!(matches!(
+            InstallLock::acquire_at(&path),
+            Err(UpdateError::Busy { .. })
+        ));
+        drop(first);
+        assert!(!path.exists());
+
+        // A lock left by a crashed install does not block forever.
+        File::create(&path).expect("stale lock");
+        let old = SystemTime::now() - LOCK_STALE_AFTER - Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(&path)
+            .expect("open stale lock")
+            .set_modified(old)
+            .expect("backdate lock");
+        let recovered = InstallLock::acquire_at(&path).expect("stale lock recovered");
+        drop(recovered);
+        assert!(!path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
