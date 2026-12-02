@@ -201,8 +201,8 @@ pub fn matrix() -> Vec<Capability> {
         "ai",
         "AI-assisted reconstruction",
         Support::Unsupported,
-        "Reconstruction never calls a language model or cloud service; every rewrite is proven on the IR. An optional local GGUF model can suggest readable names for obfuscated locals (`--slm-model`); names are cosmetic, off by default and verified like any other output.",
-        Some("Model naming requires a build with the `slm` feature and a model file on the machine. Nothing is uploaded."),
+        "Reconstruction never calls a language model or cloud service; every rewrite is proven on the IR. An optional local GGUF model can suggest readable names for obfuscated locals (`--slm-model`); names are cosmetic, off by default except in the AI archives, and verified like any other output.",
+        Some("Model naming requires a build with the `slm` feature and either a model file or the embedded model of an AI archive. Nothing is uploaded."),
     );
     out
 }

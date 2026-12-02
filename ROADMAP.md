@@ -7,7 +7,7 @@ Legend: DONE = implemented and tested; PARTIAL = implemented with documented
 limits; NEXT = planned and actionable; RESEARCH = requires investigation before
 a design can be promised.
 
-## Current state (v0.4.0)
+## Current state (v0.4.1)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
