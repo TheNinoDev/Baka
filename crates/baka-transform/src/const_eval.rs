@@ -144,7 +144,7 @@ pub fn eval_values_with(op: BinOp, a: Literal, b: Literal, luau: bool) -> Option
     use Literal::*;
     match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::IDiv | BinOp::Mod
-        | BinOp::Pow => arith(op, a, b),
+        | BinOp::Pow => arith(op, a, b, luau),
         BinOp::Concat => {
             if matches!(a, Str(_) | Int(_) | Num(_)) && matches!(b, Str(_) | Int(_) | Num(_)) {
                 let sa = tostring_with(&a, luau);
@@ -191,8 +191,16 @@ fn num(value: f64) -> Option<Literal> {
     }
 }
 
-fn arith(op: BinOp, a: Literal, b: Literal) -> Option<Literal> {
+fn arith(op: BinOp, a: Literal, b: Literal, luau: bool) -> Option<Literal> {
     use Literal::*;
+    // In Luau every literal is a double, so even an integer-shaped literal
+    // (a `#` result folded earlier, for example) must follow double
+    // arithmetic rather than Lua's 64-bit wrapping integer rules.
+    let (a, b) = if luau {
+        (Num(num_of(&a)?), Num(num_of(&b)?))
+    } else {
+        (a, b)
+    };
     match (&a, &b) {
         (Int(x), Int(y)) => {
             let (x, y) = (*x, *y);
@@ -237,16 +245,20 @@ fn arith(op: BinOp, a: Literal, b: Literal) -> Option<Literal> {
                 BinOp::IDiv => {
                     if y == 0.0 {
                         None
+                    } else if luau {
+                        num(baka_ir::num::luau_float_idiv(x, y))
                     } else {
                         num((x / y).floor())
                     }
                 }
                 BinOp::Mod => {
-                    // Integer % 0 is an error and stays refused; float modulo
-                    // follows Lua's fmod + sign fix-up, which keeps
-                    // `5 % math.huge` equal to 5 instead of NaN.
+                    // Integer % 0 is an error and stays refused. Lua's float
+                    // modulo keeps `5 % math.huge` equal to 5; Luau computes
+                    // `a - floor(a / b) * b`, which is NaN there.
                     if y == 0.0 {
                         None
+                    } else if luau {
+                        num(baka_ir::num::luau_float_mod(x, y))
                     } else {
                         num(baka_ir::num::float_mod(x, y))
                     }
@@ -861,70 +873,7 @@ pub fn tostring_with(l: &Literal, luau: bool) -> String {
 /// C `printf("%.*g", precision, n)`, the format Lua and Luau use for
 /// numbers. Mirrors the runtime implementation so folded output is identical
 /// to what the sandbox prints.
-pub fn format_g(n: f64, precision: usize, alt: bool, upper: bool) -> String {
-    if n.is_nan() {
-        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
-    }
-    if n.is_infinite() {
-        return if n < 0.0 { "-inf".into() } else { "inf".into() };
-    }
-    let p = precision.max(1);
-    let neg = n.is_sign_negative();
-    if n == 0.0 {
-        let sign = if neg { "-" } else { "" };
-        if !alt {
-            return format!("{sign}0");
-        }
-        let mut out = String::from(sign);
-        out.push('0');
-        if p > 1 {
-            out.push('.');
-            out.push_str(&"0".repeat(p - 1));
-        }
-        return out;
-    }
-    let abs = n.abs();
-    let sci = format!("{:.*e}", p - 1, abs);
-    let (mantissa, exp_text) = sci.split_once('e').expect("scientific format");
-    let exp: i32 = exp_text.parse().expect("exponent");
-    let body = if exp < -4 || exp >= p as i32 {
-        let mut m = mantissa.to_string();
-        if !alt {
-            while m.contains('.') && m.ends_with('0') {
-                m.pop();
-            }
-            if m.ends_with('.') {
-                m.pop();
-            }
-        }
-        let e = if upper { 'E' } else { 'e' };
-        format!("{m}{e}{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
-    } else {
-        let decimals = (p as i32 - 1 - exp).max(0) as usize;
-        let mut f = format!("{:.*}", decimals, abs);
-        if !alt {
-            if f.contains('.') {
-                while f.ends_with('0') {
-                    f.pop();
-                }
-                if f.ends_with('.') {
-                    f.pop();
-                }
-            }
-        }
-        f
-    };
-    if neg { format!("-{body}") } else { body }
-}
+/// Number formatting is the runtime's, so compile-time folding and sandbox
+/// execution can never disagree about a number's textual form.
+pub use baka_runtime::{format_g, format_number, format_number_lua};
 
-pub fn format_number(n: f64) -> String {
-    format_g(n, 14, false, false)
-}
-
-pub fn format_number_lua(n: f64) -> String {
-    let mut s = format_number(n);
-    if s.bytes().all(|b| b == b'-' || b.is_ascii_digit()) {
-        s.push_str(".0");
-    }
-    s
-}

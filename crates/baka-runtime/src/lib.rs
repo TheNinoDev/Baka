@@ -19,10 +19,11 @@ pub mod value;
 
 pub use error::{ErrorKind, Flow, LuaError, LuaResult, RuntimeError};
 pub use interp::{ExecResult, Interp, RuntimeConfig, RunStatus};
+pub use baka_parser::Language;
 pub use trace::{Trace, TraceCounters, TraceEvent, TraceKind, TraceLevel};
 pub use value::{
-    Frame, Instance, InstanceRef, LuaFunction, LuaKey, NativeFunction, Signal, Table, TableRef,
-    Thread, UserData, UserDataKind, Value,
+    format_g, format_number, format_number_lua, Frame, Instance, InstanceRef, LuaFunction, LuaKey,
+    NativeFunction, Signal, Table, TableRef, Thread, UserData, UserDataKind, Value,
 };
 
 use baka_parser::parse;
@@ -36,9 +37,34 @@ pub fn execute(source: &str, config: &RuntimeConfig) -> Result<ExecResult, baka_
     Ok(execute_chunk(&chunk, source, config))
 }
 
+/// Parse, lower and execute a source string under an explicit dialect.
+///
+/// The union parser accepts both dialects, and a chunk that uses no
+/// dialect-specific syntax is detected as Lua. A caller that already knows the
+/// dialect, such as verification of a generated Luau chunk, must be able to say
+/// so instead of depending on re-detection.
+pub fn execute_as(
+    source: &str,
+    language: baka_parser::Language,
+    config: &RuntimeConfig,
+) -> Result<ExecResult, baka_parser::ParseError> {
+    let chunk = parse(source)?;
+    Ok(execute_chunk_as(&chunk, source, language, config))
+}
+
 /// Execute an already parsed chunk in a fresh sandbox.
 pub fn execute_chunk(chunk: &baka_parser::Chunk, source: &str, config: &RuntimeConfig) -> ExecResult {
-    match baka_ir::lower_chunk(chunk) {
+    execute_chunk_as(chunk, source, chunk.language, config)
+}
+
+/// Execute an already parsed chunk under an explicit dialect.
+pub fn execute_chunk_as(
+    chunk: &baka_parser::Chunk,
+    source: &str,
+    language: baka_parser::Language,
+    config: &RuntimeConfig,
+) -> ExecResult {
+    match baka_ir::lower_chunk_as(chunk, language) {
         Ok(module) => execute_module(&module, source, config),
         Err(e) => ExecResult {
             status: RunStatus::Error,
@@ -56,6 +82,7 @@ pub fn execute_chunk(chunk: &baka_parser::Chunk, source: &str, config: &RuntimeC
             unsupported: BTreeSet::new(),
             simulated: BTreeSet::new(),
             watched: std::collections::BTreeMap::new(),
+            watched_monotone: std::collections::BTreeSet::new(),
         },
     }
 }

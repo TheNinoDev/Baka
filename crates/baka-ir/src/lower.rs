@@ -548,10 +548,19 @@ impl Lowerer {
         Ok(match &e.kind {
             ast::ExprKind::Nil => Expr::nil(),
             ast::ExprKind::Bool(b) => Expr::bool_(*b),
-            ast::ExprKind::Number { value, int_value, .. } => match int_value {
-                Some(i) => Expr::int(*i),
-                None => Expr::num(*value),
-            },
+            ast::ExprKind::Number { value, int_value, raw, .. } => {
+                if self.module.language == Language::Luau {
+                    // Luau has a single number type. The lexer keeps Lua 5.4's
+                    // exact integer payload, so a numeral is re-read as a
+                    // double instead of being wrapped from that payload.
+                    Expr::num(luau_number(*value, raw))
+                } else {
+                    match int_value {
+                        Some(i) => Expr::int(*i),
+                        None => Expr::num(*value),
+                    }
+                }
+            }
             ast::ExprKind::Str(s) => Expr::str(s.clone()),
             ast::ExprKind::Vararg => {
                 if !self.vararg_stack.last().copied().unwrap_or(false) {
@@ -655,4 +664,57 @@ impl Lowerer {
             }
         })
     }
+}
+
+/// Read a numeral as Luau does: every literal is a double, so the value comes
+/// from the source spelling rather than from Lua 5.4's wrapped integer payload.
+fn luau_number(lua_value: f64, raw: &str) -> f64 {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("0x") {
+        if hex.contains('.') || hex.contains('p') {
+            // A hexadecimal float is Lua 5.4 syntax that the union parser
+            // accepts. Luau rejects it, so the Lua value stays authoritative.
+            return lua_value;
+        }
+        return radix_to_f64(hex, 16).unwrap_or(lua_value);
+    }
+    if let Some(binary) = lower.strip_prefix("0b") {
+        return radix_to_f64(binary, 2).unwrap_or(lua_value);
+    }
+    raw.replace('_', "").parse::<f64>().unwrap_or(lua_value)
+}
+
+/// Exact integer value of a radix literal, rounded once to the nearest double.
+/// A literal wider than 128 bits falls back to accumulation in double
+/// precision, which is the same lossy path a host `strtod` takes.
+fn radix_to_f64(digits: &str, radix: u32) -> Option<f64> {
+    let mut exact: u128 = 0;
+    let mut overflowed = false;
+    for c in digits.chars() {
+        if c == '_' {
+            continue;
+        }
+        let digit = c.to_digit(radix)? as u128;
+        match exact
+            .checked_mul(radix as u128)
+            .and_then(|value| value.checked_add(digit))
+        {
+            Some(value) => exact = value,
+            None => {
+                overflowed = true;
+                break;
+            }
+        }
+    }
+    if !overflowed {
+        return Some(exact as f64);
+    }
+    let mut approximate = 0f64;
+    for c in digits.chars() {
+        if c == '_' {
+            continue;
+        }
+        approximate = approximate * radix as f64 + c.to_digit(radix)? as f64;
+    }
+    Some(approximate)
 }

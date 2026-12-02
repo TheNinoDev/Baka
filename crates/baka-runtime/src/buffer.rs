@@ -26,13 +26,13 @@ fn buffer_arg(args: &[Value], i: usize, fname: &str) -> LuaResult<BufferRef> {
 }
 
 fn int_arg(args: &[Value], i: usize, fname: &str) -> LuaResult<i64> {
-    expect_int(&arg(args, i), fname, i + 1)
+    expect_int_luau(&arg(args, i), fname, i + 1)
 }
 
 fn opt_int(args: &[Value], i: usize, fname: &str, default: i64) -> LuaResult<i64> {
     match args.get(i) {
         None | Some(Value::Nil) => Ok(default),
-        Some(v) => expect_int(v, fname, i + 1),
+        Some(v) => expect_int_luau(v, fname, i + 1),
     }
 }
 

@@ -149,13 +149,19 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
     {
         return stats;
     }
-    // Every sanctioned reduction the prefix ran must have ended as an integer:
-    // an integer fold never widens to a float, so this certifies that every
-    // addend was an exact integer and the fold is the same in every order.
-    if !executed
-        .iter()
-        .all(|accumulator| matches!(result.watched.get(accumulator), Some(Value::Int(_))))
-    {
+    // Every sanctioned reduction the prefix ran must still carry a runtime
+    // certificate: an integer accumulator, or a Luau sum whose every observed
+    // value was an exact non-negative integer and never decreased.
+    if !executed.iter().all(|accumulator| {
+        sanctioned.get(accumulator).is_some_and(|op| {
+            crate::reduction::certified_value(
+                result.watched.get(accumulator),
+                *op,
+                *accumulator,
+                &result.watched_monotone,
+            )
+        })
+    }) {
         return stats;
     }
     if result.returns.len() != live.len() {
@@ -372,16 +378,17 @@ fn contains_closure(e: &Expr) -> bool {
 ///
 /// This mirrors the whole-program gate: the loop shape must be recognised, and
 /// the subject must have no use other than indexing over the whole module. The
-/// runtime certificate (an `Int` accumulator) is still required after the probe,
-/// because only then is every addend known to be an exact integer.
+/// runtime certificate (an integer sum, or a monotone exact Luau sum) is still
+/// required after the probe, because only then is every addend known to be an
+/// exact integer.
 fn sanctioned_reductions(
     module: &Module,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     captured: &BTreeSet<VarId>,
-) -> BTreeSet<VarId> {
+) -> BTreeMap<VarId, BinOp> {
     let shapes = crate::reduction::shapes(module, defs);
     if shapes.is_empty() {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     let subjects: BTreeSet<VarId> = shapes.iter().map(|shape| shape.subject).collect();
     let mut scan = module.clone();
@@ -391,7 +398,7 @@ fn sanctioned_reductions(
     shapes
         .iter()
         .filter(|shape| !escaped.contains(&shape.subject))
-        .map(|shape| shape.accumulator)
+        .map(|shape| (shape.accumulator, shape.op))
         .collect()
 }
 
@@ -403,7 +410,7 @@ struct Check<'a> {
     /// shape proof.
     captured: &'a BTreeSet<VarId>,
     /// Accumulators whose `pairs` reduction may execute in the probe.
-    sanctioned: &'a BTreeSet<VarId>,
+    sanctioned: &'a BTreeMap<VarId, BinOp>,
     /// Sanctioned accumulators that occur in the statements accepted so far.
     /// Each must have an `Int` value after the probe, or the prefix is refused.
     executed: BTreeSet<VarId>,
@@ -539,7 +546,7 @@ impl<'a> Check<'a> {
                 // only in the main chunk: a helper frame is not certified.
                 let reduction = if fn_depth == 0 {
                     crate::reduction::recognize(exprs, body, self.captured, self.defs)
-                        .filter(|reduction| self.sanctioned.contains(&reduction.accumulator))
+                        .filter(|reduction| self.sanctioned.contains_key(&reduction.accumulator))
                 } else {
                     None
                 };

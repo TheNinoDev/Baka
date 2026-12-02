@@ -3038,7 +3038,7 @@ fn folds_tostring_with_luau_float_text() {
     );
     assert!(code.contains("\"1\""), "{code}");
     assert!(code.contains("\"1x\""), "{code}");
-    assert!(code.contains("\"0.33333333333333\""), "{code}");
+    assert!(code.contains("\"0.3333333333333333\""), "{code}");
 }
 
 #[test]

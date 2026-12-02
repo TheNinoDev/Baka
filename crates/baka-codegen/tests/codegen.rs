@@ -226,7 +226,7 @@ fn lua_multiple_continues_share_one_label() {
     let out = roundtrip(src, cfg);
     assert_eq!(out.matches("::__baka_continue_1::").count(), 1, "{out}");
     assert_eq!(out.matches("goto __baka_continue_1").count(), 2, "{out}");
-    assert!(out.contains("for i = 1, 4 do\n  local x\n"), "{out}");
+    assert!(out.contains("for i = 1.0, 4.0 do\n  local x\n"), "{out}");
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn lua_if_expression_in_table_forces_multiline_and_is_stable() {
 fn unary_minus_through_type_assertion_never_forms_a_comment() {
     let src = "--!strict\nif x then y() elseif (-0xFFFFFFFFFFFFFFFF :: number) then z() end";
     let out = gen(src, CodegenConfig::default());
-    assert!(out.contains("-(-1)"), "{out}");
+    assert!(out.contains("elseif -1.8446744073709552e19 then"), "{out}");
     assert!(!out.contains("--1"), "{out}");
     let second = gen(&out, CodegenConfig::default());
     assert_eq!(out, second);

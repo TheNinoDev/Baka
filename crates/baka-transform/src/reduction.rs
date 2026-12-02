@@ -46,12 +46,50 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct PairsReduction {
     pub accumulator: VarId,
     pub subject: VarId,
+    pub op: BinOp,
 }
 
 impl PairsReduction {
-    /// Whether the final accumulator type proves every element was an integer.
-    fn certified(&self, value: Option<&Value>) -> bool {
-        matches!(value, Some(Value::Int(_)))
+    /// Whether the final accumulator value proves the fold is independent of
+    /// iteration order.
+    fn certified(
+        &self,
+        value: Option<&Value>,
+        monotone: &BTreeSet<VarId>,
+    ) -> bool {
+        certified_value(value, self.op, self.accumulator, monotone)
+    }
+}
+
+/// The runtime certificate for one recognised reduction.
+///
+/// A Lua integer result proves every addend was an integer, because integer
+/// arithmetic never widens to a float and wraps modulo 2^64 associatively. A
+/// Luau accumulator is a double even when every entry is an integer, so the
+/// runtime also records whether every value written to the accumulator was a
+/// non-negative exact integer and the value never decreased. Under that
+/// witness the fold is a sum of non-negative integers whose every partial
+/// result is exact, hence commutative despite floating-point addition not
+/// being associative in general. Multiplication is not covered: a different
+/// order can overflow the exact range at an intermediate step even when the
+/// observed order stayed inside it.
+pub(crate) fn certified_value(
+    value: Option<&Value>,
+    op: BinOp,
+    accumulator: VarId,
+    monotone: &BTreeSet<VarId>,
+) -> bool {
+    match value {
+        Some(Value::Int(_)) => true,
+        Some(Value::Num(n)) => {
+            op == BinOp::Add
+                && monotone.contains(&accumulator)
+                && *n >= 0.0
+                && n.is_finite()
+                && n.fract() == 0.0
+                && *n <= 9_007_199_254_740_992.0
+        }
+        _ => false,
     }
 }
 
@@ -144,6 +182,11 @@ fn recognize_with(
     }
     match writes.first()? {
         Some(Expr::Const(Literal::Int(_))) => {}
+        // In Luau every numeral lowers to a double, so an integer-shaped
+        // initializer is a `Num` there. Certification still happens at runtime;
+        // acceptance here only means the shape can be a reduction.
+        Some(Expr::Const(Literal::Num(n)))
+            if n.is_finite() && n.fract() == 0.0 => {}
         _ => return None,
     }
     if !subject_ok(subject) {
@@ -158,6 +201,7 @@ fn recognize_with(
     Some(PairsReduction {
         accumulator: *accumulator,
         subject,
+        op: *op,
     })
 }
 
@@ -167,6 +211,10 @@ pub(crate) struct HelperReduction {
     /// The body with the sanctioned iterator expression cleared, for the
     /// remaining purity scans. The executed module keeps the real loop.
     pub sanitized: Block,
+    /// The reduction the helper performs, used to read and validate the
+    /// runtime certificate of the evaluated return value.
+    pub accumulator: VarId,
+    pub op: BinOp,
 }
 
 /// Prove that `fid` is a decoder helper of the shape
@@ -204,21 +252,27 @@ pub(crate) fn helper_reduction(
     };
     // Exactly one top-level iterator, and it must be the sanctioned shape.
     let mut loop_index = None;
+    let mut reduction = None;
     for (index, statement) in function.body.stmts.iter().enumerate() {
         if let StmtKind::GenericFor { exprs, body, .. } = &statement.kind {
-            let reduction =
-                recognize_parameter(exprs, body, captured, defs, &function.params)?;
-            if reduction.accumulator != *accumulator || loop_index.replace(index).is_some() {
+            let found = recognize_parameter(exprs, body, captured, defs, &function.params)?;
+            if found.accumulator != *accumulator || loop_index.replace(index).is_some() {
                 return None;
             }
+            reduction = Some(found);
         }
     }
     let loop_index = loop_index?;
+    let reduction = reduction?;
     let mut sanitized = function.body.clone();
     if let StmtKind::GenericFor { exprs, .. } = &mut sanitized.stmts[loop_index].kind {
         exprs.clear();
     }
-    Some(HelperReduction { sanitized })
+    Some(HelperReduction {
+        sanitized,
+        accumulator: reduction.accumulator,
+        op: reduction.op,
+    })
 }
 
 /// `pairs(t)`, its desugared `next, t` form, or Luau generalized iteration
@@ -418,9 +472,10 @@ pub(crate) fn escaped_subjects(
 /// Every reduction's runtime certificate must be present and integral.
 pub(crate) fn certified(
     watched: &BTreeMap<VarId, Value>,
+    monotone: &BTreeSet<VarId>,
     reductions: &[PairsReduction],
 ) -> bool {
-    reductions
-        .iter()
-        .all(|reduction| reduction.certified(watched.get(&reduction.accumulator)))
+    reductions.iter().all(|reduction| {
+        reduction.certified(watched.get(&reduction.accumulator), monotone)
+    })
 }

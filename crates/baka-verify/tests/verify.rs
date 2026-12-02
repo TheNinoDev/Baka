@@ -81,9 +81,12 @@ fn nondeterministic_program_is_not_claimed_verified() {
 fn luau_output_is_relowered_as_luau() {
     // Regression: the printer drops `--!strict` and type annotations, and an
     // if-expression is not a detection marker, so reintroducing the generated
-    // text used to re-detect Luau as plain Lua. `print(1.0)` prints "1" in
-    // Luau but "1.0" in Lua, which turned correct output into a false mismatch.
-    let src = "--!strict\nprint(1.0)\n";
+    // text used to re-detect Luau as plain Lua. `print(1 / 3)` prints sixteen
+    // significant digits in Luau and fourteen in Lua, which turned correct
+    // output into a false mismatch. The fixture must stay dialect-neutral in
+    // its spelling: an integral literal like `1.0` would now print as `1` and
+    // no longer distinguish the two runtimes.
+    let src = "--!strict\nprint(1 / 3)\n";
     let chunk = parse(src).expect("parse");
     assert_eq!(
         chunk.language,
@@ -99,8 +102,8 @@ fn luau_output_is_relowered_as_luau() {
     };
     let code = baka_codegen::generate(&module, &codegen).code;
     assert!(
-        code.contains("1.0"),
-        "printer should keep the float literal: {code:?}"
+        code.contains("1 / 3"),
+        "printer should keep the division: {code:?}"
     );
     assert!(
         !code.contains("--!strict"),

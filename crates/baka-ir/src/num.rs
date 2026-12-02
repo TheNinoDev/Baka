@@ -78,6 +78,19 @@ pub fn float_mod(a: f64, b: f64) -> f64 {
     m
 }
 
+/// Luau's float modulus: `a - floor(a / b) * b`, which is what
+/// `luai_nummod` expands to in Luau. It differs from Lua 5.4 at signed zero
+/// (`-4 % 1` is `0` rather than `-0`) and for an infinite divisor (`5 %
+/// math.huge` is NaN rather than 5), so the dialect must choose.
+pub fn luau_float_mod(a: f64, b: f64) -> f64 {
+    a - (a / b).floor() * b
+}
+
+/// Luau's floor division is `floor(a / b)`, so `-5 // math.huge` is `-0`.
+pub fn luau_float_idiv(a: f64, b: f64) -> f64 {
+    (a / b).floor()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

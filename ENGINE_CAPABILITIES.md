@@ -100,14 +100,17 @@ that cannot reach a standard library or the global environment no longer
 disables evaluation.
 
 A helper whose body is one order-independent table reduction and whose last
-statement returns the integer accumulator is evaluated against its literal table
+statement returns the accumulator is evaluated against its literal table
 argument. The loop may use `pairs(t)`, the desugared `next, t` form, or Luau
-generalized iteration (`for k, v in t`). The returned `Int` is the certificate:
-every entry was an exact integer, so the fold is identical in every iteration
-order. The parameter must be bound only by the call, the loop must be the
-helper's only iterator, and the returned value must be the accumulator itself; a
-float entry, a transformed result, a reassigned parameter or a second loop
-refuses the fold.
+generalized iteration (`for k, v in t`). In Lua the returned `Int` is the
+certificate: every entry was an exact integer, so the fold is identical in every
+iteration order. In Luau the accumulator is a double even when every entry is an
+integer, so the sandbox also records whether every value written to it was a
+non-negative exact integer and never decreased; under that witness every partial
+sum is exact and the addition is commutative in any order. The parameter must be
+bound only by the call, the loop must be the helper's only iterator, and the
+returned value must be the accumulator itself; a float entry, a transformed
+result, a reassigned parameter or a second loop refuses the fold.
 
 Limit: only closures whose captures are literals or pristine library aliases,
 with no global writes and whitelisted deterministic library calls. A closure
@@ -128,18 +131,25 @@ constructor when its contents are literal and its geometry is exact, including
 nested tables.
 
 An order-independent table reduction is sanctioned as well: a loop over a fresh
-local constructor table that folds every entry into one integer accumulator with
+local constructor table that folds every entry into one accumulator with
 `+`, `*`, `&`, `|` or `~` has the same result in every iteration order, because
 integer arithmetic modulo 2^64 is associative and commutative. The loop may use
 `pairs(t)`, the desugared `next, t` form, or Luau generalized iteration
 (`for k, v in t`); the last is a single expression and still requires the
-subject to be a fresh literal table or a parameter bound to one. The runtime type
-of the accumulator is the certificate: an `Int` final value proves every addend
-was an exact integer, since an integer operation never widens to a float. The
-subject must have one constructor definition, must not be captured by a closure
-and must not escape to a call (so no helper can attach a metatable or a `__iter`
-metamethod), and the accumulator must have exactly the initializer and the loop
-update as writes. Every other iteration shape is refused.
+subject to be a fresh literal table or a parameter bound to one. In Lua the
+runtime type of the accumulator is the certificate: an `Int` final value proves
+every addend was an exact integer, since an integer operation never widens to a
+float. In Luau every number is one double, so the sandbox instead records the
+write history: the fold is certified only when every value written to the
+accumulator was a non-negative exact integer (at most 2^53) and the value never
+decreased. Under that witness every partial sum is exact, so the addition
+commutes in every order. Multiplication has no Luau certificate yet, because a
+different order can overflow the exact range at an intermediate step even when
+the observed order stayed inside it. The subject must have one constructor
+definition, must not be captured by a closure and must not escape to a call (so
+no helper can attach a metatable or a `__iter` metamethod), and the accumulator
+must have exactly the initializer and the loop update as writes. Every other
+iteration shape is refused.
 
 String conversion of a primitive is deterministic. `tostring` and
 `string.format` are therefore admitted during whole-program evaluation, but the
@@ -193,12 +203,14 @@ assert form is the one-argument global, so a decoder that wraps its dynamic load
 in `assert` still folds.
 
 A table reduction inside the prefix is admitted only under the same
-order-independence proof whole-program evaluation uses: one integer accumulator,
-one associative and commutative operation, a confined subject and an `Int`
+order-independence proof whole-program evaluation uses: one accumulator, one
+commutative and associative operation, a confined subject and a runtime
 certificate after the probe. The loop may use `pairs`, `next` or Luau
-generalized iteration. The prefix probe watches the accumulator and keeps the
-fold only when the final runtime value is an exact integer, so a float entry or
-another uncertified loop leaves the prefix intact.
+generalized iteration. In Lua the certificate is an `Int` final value; in Luau
+it is the monotone exact non-negative write history described above. Any write
+that is not an exact non-negative integer, any decrease and any later invalid
+value permanently invalidates that witness, so a float entry or another
+uncertified loop leaves the prefix intact.
 
 Limit: a prefix ends before the first statement that writes a global or a
 library, reads an unknown global, calls `setmetatable`/`getmetatable`/

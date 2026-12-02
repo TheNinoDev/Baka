@@ -283,21 +283,25 @@ fn run_case(
     config: &VerifyConfig,
 ) -> DifferentialCase {
     let inputs = RunInputs { varargs: varargs.clone(), globals: Vec::new() };
+    // In Luau every number is one double type, so an internal integer-shaped
+    // value and the same value as a float are observationally equal. Lua 5.4
+    // keeps them distinct, so the comparison is dialect-aware.
+    let luau = transformed.language == baka_parser::Language::Luau;
     let first = run_sandbox(original, original_source, &inputs, config);
-    let mut original_outcome = summarize(&first);
+    let mut original_outcome = summarize(&first, luau);
     let mut verdict = CaseVerdict::Match;
     let mut detail = None;
 
     if config.check_determinism {
         let again = run_sandbox(original, original_source, &inputs, config);
-        if outcome_key(&original_outcome) != outcome_key(&summarize(&again)) {
+        if outcome_key(&original_outcome) != outcome_key(&summarize(&again, luau)) {
             verdict = CaseVerdict::Nondeterministic;
             detail = Some("The input program does not behave deterministically on this profile.".into());
         }
     }
 
     let transformed_run = run_sandbox(transformed, generated, &inputs, config);
-    let transformed_outcome = summarize(&transformed_run);
+    let transformed_outcome = summarize(&transformed_run, luau);
 
     if verdict == CaseVerdict::Match {
         let a = outcome_key(&original_outcome);
@@ -324,7 +328,7 @@ fn run_case(
     cap_outcome(&mut original_outcome);
     DifferentialCase {
         profile: if index == 0 { "default".into() } else { format!("varargs-{index}") },
-        varargs: varargs.iter().map(value_text).collect(),
+        varargs: varargs.iter().map(|value| value_text(value, luau)).collect(),
         original: original_outcome,
         transformed: transformed_outcome,
         verdict,
@@ -342,7 +346,7 @@ fn run_sandbox(module: &Module, source: &str, inputs: &RunInputs, config: &Verif
     execute_module_with_inputs(module, source, &runtime, inputs)
 }
 
-fn summarize(r: &baka_runtime::ExecResult) -> CaseOutcome {
+fn summarize(r: &baka_runtime::ExecResult, luau: bool) -> CaseOutcome {
     CaseOutcome {
         status: match r.status {
             RunStatus::Completed => "completed",
@@ -353,7 +357,7 @@ fn summarize(r: &baka_runtime::ExecResult) -> CaseOutcome {
             RunStatus::Cancelled => "cancelled",
         }
         .into(),
-        returns: r.returns.iter().map(value_text).collect(),
+        returns: r.returns.iter().map(|value| value_text(value, luau)).collect(),
         output: r.output.clone(),
         error: r.error.as_ref().map(|e| format!("{:?}: {}", e.kind, normalize_error(&e.message))),
         steps: r.steps,
@@ -409,8 +413,8 @@ fn cap_outcome(o: &mut CaseOutcome) {
     }
 }
 
-fn value_text(v: &Value) -> String {
-    render_value(v, 0, &mut Vec::new())
+fn value_text(v: &Value, luau: bool) -> String {
+    render_value(v, 0, &mut Vec::new(), luau)
 }
 
 /// Render a value so two runs can be compared by content, not identity.
@@ -420,14 +424,23 @@ fn value_text(v: &Value) -> String {
 /// "matched". The renderer walks the array and hash parts, includes the length
 /// border, and refuses to compare a table whose keys carry identity (a table,
 /// function or userdata key cannot be equal across two runs).
-fn render_value(v: &Value, depth: u32, seen: &mut Vec<usize>) -> String {
+fn render_value(v: &Value, depth: u32, seen: &mut Vec<usize>, luau: bool) -> String {
     match v {
         Value::Nil => "nil".into(),
         Value::Bool(b) => format!("bool:{b}"),
-        Value::Int(i) => format!("int:{i}"),
+        // One number type in Luau: the same arithmetic value must render
+        // identically whether an internal operation produced an integer or a
+        // float representation.
+        Value::Int(i) => {
+            if luau {
+                format!("num:{:016x}", (*i as f64).to_bits())
+            } else {
+                format!("int:{i}")
+            }
+        }
         Value::Num(n) => format!("num:{:016x}", n.to_bits()),
         Value::Str(s) => format!("str:{}", string_text(s)),
-        Value::Table(t) => render_table(t, depth, seen),
+        Value::Table(t) => render_table(t, depth, seen, luau),
         Value::Function(_) | Value::Native(_) | Value::Builtin(_) => "function".into(),
         Value::UserData(u) => format!("userdata:{}", u.type_name()),
         Value::Buffer(_) => "buffer".into(),
@@ -451,7 +464,7 @@ fn string_text(bytes: &[u8]) -> String {
     }
 }
 
-fn render_table(table: &baka_runtime::TableRef, depth: u32, seen: &mut Vec<usize>) -> String {
+fn render_table(table: &baka_runtime::TableRef, depth: u32, seen: &mut Vec<usize>, luau: bool) -> String {
     let pointer = std::rc::Rc::as_ptr(table) as usize;
     if seen.contains(&pointer) {
         return "table:<cycle>".into();
@@ -469,7 +482,7 @@ fn render_table(table: &baka_runtime::TableRef, depth: u32, seen: &mut Vec<usize
     let length = table.length();
     let mut parts: Vec<String> = Vec::new();
     for (index, item) in table.array.iter().enumerate().take(64) {
-        parts.push(format!("{}:{}", index + 1, render_value(item, depth + 1, seen)));
+        parts.push(format!("{}:{}", index + 1, render_value(item, depth + 1, seen, luau)));
     }
     for (key, value) in table.hash.iter().take(64) {
         if value.is_nil() {
@@ -477,8 +490,8 @@ fn render_table(table: &baka_runtime::TableRef, depth: u32, seen: &mut Vec<usize
         }
         parts.push(format!(
             "{}:{}",
-            render_value(&key.to_value(), depth + 1, seen),
-            render_value(value, depth + 1, seen)
+            render_value(&key.to_value(), depth + 1, seen, luau),
+            render_value(value, depth + 1, seen, luau)
         ));
     }
     if table.array.len() > 64 || table.hash.len() > 64 {

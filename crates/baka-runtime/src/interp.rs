@@ -101,6 +101,12 @@ pub struct ExecResult {
     /// Final value of every variable listed in [`RuntimeConfig::watch`] in the
     /// main chunk's frame. Empty for a run that never entered the main chunk.
     pub watched: std::collections::BTreeMap<VarId, Value>,
+    /// Watched locals whose every observed write was a non-negative exact
+    /// integer and whose value never decreased. Addition and bitwise-or over
+    /// such doubles is order-independent because every partial result stays
+    /// inside the exact-integer range, so the transform can read the final
+    /// value as a certificate for a reduction over an unordered table.
+    pub watched_monotone: std::collections::BTreeSet<VarId>,
 }
 
 impl ExecResult {
@@ -442,6 +448,10 @@ pub struct Interp<'a> {
     pub(crate) loaded_chunks: u32,
     /// Snapshot of watched main-chunk locals, taken when the main chunk ends.
     pub(crate) observed: std::collections::BTreeMap<VarId, Value>,
+    /// Last exact non-negative integer written to each watched local, and the
+    /// watched locals whose history already failed the monotone-exact test.
+    watch_last: std::collections::BTreeMap<VarId, i64>,
+    watch_broken: std::collections::BTreeSet<VarId>,
 }
 
 impl<'a> Interp<'a> {
@@ -497,6 +507,8 @@ impl<'a> Interp<'a> {
             chunk: None,
             loaded_chunks: 0,
             observed: std::collections::BTreeMap::new(),
+            watch_last: std::collections::BTreeMap::new(),
+            watch_broken: std::collections::BTreeSet::new(),
         }
     }
 
@@ -570,6 +582,17 @@ impl<'a> Interp<'a> {
     /// Install a native function into the global table.
     pub fn register(&mut self, name: &str, f: fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>) {
         self.set_global(name, native(name, f));
+    }
+
+    /// `luaL_checkinteger` under this dialect. Lua 5.4 rejects a number that
+    /// has no exact integer representation; Luau's integer API is a C cast, so
+    /// it truncates toward zero and accepts any number.
+    pub fn check_int(&self, v: &Value, fname: &str, arg: usize) -> LuaResult<i64> {
+        if self.luau {
+            expect_int_luau(v, fname, arg)
+        } else {
+            expect_int(v, fname, arg)
+        }
     }
 
     /// Install a native function into a table.
@@ -795,6 +818,12 @@ impl<'a> Interp<'a> {
             unsupported: self.unsupported.clone(),
             simulated: self.simulated.clone(),
             watched: std::mem::take(&mut self.observed),
+            watched_monotone: self
+                .watch_last
+                .keys()
+                .filter(|var| !self.watch_broken.contains(var))
+                .copied()
+                .collect(),
         }
     }
 
@@ -817,6 +846,37 @@ impl<'a> Interp<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Track the integer history of a watched local. Only a value that is an
+    /// exact non-negative integer within 2^53 can keep the witness; a decrease
+    /// or any other value invalidates it permanently. A reduction whose writes
+    /// all satisfy this is a sum of non-negative integers every partial result
+    /// of which is exact, so the final value is independent of iteration
+    /// order even in the single-double number model.
+    fn note_watched_write(&mut self, var: VarId, value: &Value) {
+        if !self.config.watch.contains(&var) {
+            return;
+        }
+        let n = match value {
+            Value::Int(n) if *n >= 0 => *n,
+            Value::Num(n)
+                if *n >= 0.0
+                    && n.is_finite()
+                    && n.fract() == 0.0
+                    && *n <= 9_007_199_254_740_992.0 =>
+            {
+                *n as i64
+            }
+            _ => {
+                self.watch_broken.insert(var);
+                return;
+            }
+        };
+        if self.watch_last.get(&var).is_some_and(|previous| n < *previous) {
+            self.watch_broken.insert(var);
+        }
+        self.watch_last.insert(var, n);
     }
 
     pub fn run_main(&mut self) -> LuaResult<Vec<Value>> {
@@ -942,6 +1002,7 @@ impl<'a> Interp<'a> {
                 let vals = self.eval_list(values)?;
                 for (i, v) in vars.iter().enumerate() {
                     let val = vals.get(i).cloned().unwrap_or(Value::Nil);
+                    self.note_watched_write(*v, &val);
                     if let Some(cell) = self.frame.slots.borrow().get(v) {
                         *cell.borrow_mut() = val;
                     } else {
@@ -962,7 +1023,7 @@ impl<'a> Interp<'a> {
                                 Some(c) => c,
                                 None => self.frame.declare(*v, Value::Nil),
                             };
-                            prepared.push(Target::Cell(cell));
+                            prepared.push(Target::Cell(*v, cell));
                         }
                         Place::Global(g) => prepared.push(Target::Global(g.clone())),
                         Place::Index { obj, key } => {
@@ -976,7 +1037,10 @@ impl<'a> Interp<'a> {
                 for (i, target) in prepared.into_iter().enumerate() {
                     let val = vals.get(i).cloned().unwrap_or(Value::Nil);
                     match target {
-                        Target::Cell(c) => *c.borrow_mut() = val,
+                        Target::Cell(v, c) => {
+                            self.note_watched_write(v, &val);
+                            *c.borrow_mut() = val;
+                        }
                         Target::Global(name) => self.set_global(&name, val),
                         Target::Index(o, k) => self.set_index(&o, &k, val)?,
                     }
@@ -1623,6 +1687,11 @@ impl<'a> Interp<'a> {
         out
     }
 
+    /// Active call frames, innermost first, for Luau's `debug.info`.
+    pub(crate) fn frames_innermost_first(&self) -> Vec<(String, u32)> {
+        self.call_stack.iter().rev().map(|frame| (frame.name.clone(), frame.line)).collect()
+    }
+
     // -- indexing -----------------------------------------------------------
 
     pub(crate) fn get_index(&mut self, obj: &Value, key: &Value) -> LuaResult<Value> {
@@ -1907,16 +1976,20 @@ impl<'a> Interp<'a> {
 
     fn arith(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
         if let (Some(x), Some(y)) = (self.coerce_number(a), self.coerce_number(b)) {
-            if let (Number::Int(_), Number::Int(0)) = (x, y) {
-                if matches!(op, BinOp::IDiv | BinOp::Mod) {
-                    return Err(lua_err(if op == BinOp::IDiv {
-                        "attempt to divide by zero"
-                    } else {
-                        "attempt to perform 'n%0'"
-                    }));
+            // Luau has no integer type, so division and modulo by zero are
+            // infinity or NaN rather than an error.
+            if !self.luau {
+                if let (Number::Int(_), Number::Int(0)) = (x, y) {
+                    if matches!(op, BinOp::IDiv | BinOp::Mod) {
+                        return Err(lua_err(if op == BinOp::IDiv {
+                            "attempt to divide by zero"
+                        } else {
+                            "attempt to perform 'n%0'"
+                        }));
+                    }
                 }
             }
-            return Ok(arith_numbers(op, x, y).to_value());
+            return Ok(arith_numbers(op, x, y, self.luau).to_value());
         }
         let name = match op {
             BinOp::Add => "__add",
@@ -2059,7 +2132,7 @@ impl<'a> Interp<'a> {
 }
 
 enum Target {
-    Cell(Cell),
+    Cell(VarId, Cell),
     Global(String),
     Index(Value, Value),
 }
@@ -2106,7 +2179,23 @@ fn shift_right(a: i64, b: i64) -> i64 {
     }
 }
 
-fn arith_numbers(op: BinOp, a: Number, b: Number) -> Number {
+fn arith_numbers(op: BinOp, a: Number, b: Number, luau: bool) -> Number {
+    if luau {
+        // Luau has a single number type: every arithmetic operation is IEEE
+        // double arithmetic, including `//` and `%`, which use floor and
+        // `a - floor(a / b) * b` rather than the Lua 5.4 fmod fix-up.
+        let (x, y) = (a.as_f64(), b.as_f64());
+        return match op {
+            BinOp::Add => Number::Num(x + y),
+            BinOp::Sub => Number::Num(x - y),
+            BinOp::Mul => Number::Num(x * y),
+            BinOp::Div => Number::Num(x / y),
+            BinOp::IDiv => Number::Num(baka_ir::num::luau_float_idiv(x, y)),
+            BinOp::Mod => Number::Num(baka_ir::num::luau_float_mod(x, y)),
+            BinOp::Pow => Number::Num(x.powf(y)),
+            _ => Number::Num(f64::NAN),
+        };
+    }
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => match op {
             BinOp::Add => Number::Int(x.wrapping_add(y)),

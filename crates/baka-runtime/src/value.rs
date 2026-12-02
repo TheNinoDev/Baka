@@ -963,15 +963,98 @@ pub fn format_g(n: f64, precision: usize, alt: bool, upper: bool) -> String {
     if neg { format!("-{body}") } else { body }
 }
 
-/// Luau number-to-string: `%.14g` with no artificial `.0` suffix.
+/// Luau number-to-string, matching `luai_num2str` in `VM/src/lnumprint.cpp`.
+///
+/// Luau prints the shortest decimal that round-trips (Schubfach), uses fixed
+/// point while the decimal point falls in `[-5, 21]` and scientific notation
+/// otherwise, prints every NaN as `nan` without a sign, and keeps the sign of
+/// infinity and negative zero. This is not `%.14g`: `tostring(1e15)` is
+/// `1000000000000000`, not `1e+15`.
 pub fn format_number(n: f64) -> String {
-    format_g(n, 14, false, false)
+    if n.is_nan() {
+        return "nan".into();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_negative() { "-inf".into() } else { "inf".into() };
+    }
+    let negative = n.is_sign_negative();
+    let mut out = luau_finite_number(n.abs());
+    if negative {
+        out.insert(0, '-');
+    }
+    out
+}
+
+/// One finite, non-negative Luau number.
+fn luau_finite_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let (mut digits, mut scale) = shortest_digits(value);
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+        scale += 1;
+    }
+    let dot = digits.len() as i32 + scale;
+    if (-5..=21).contains(&dot) {
+        if dot <= 0 {
+            let mut out = String::from("0.");
+            out.extend(std::iter::repeat('0').take((-dot) as usize));
+            out.push_str(&digits);
+            out
+        } else if dot as usize >= digits.len() {
+            let mut out = digits;
+            out.extend(std::iter::repeat('0').take(dot as usize - out.len()));
+            out
+        } else {
+            let at = dot as usize;
+            format!("{}.{}", &digits[..at], &digits[at..])
+        }
+    } else {
+        let mut out = String::new();
+        out.push(digits.as_bytes()[0] as char);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let exponent = dot - 1;
+        out.push('e');
+        out.push(if exponent < 0 { '-' } else { '+' });
+        let magnitude = exponent.unsigned_abs();
+        out.push_str(&format!("{magnitude:02}"));
+        out
+    }
+}
+
+/// Shortest decimal digits of a finite positive double and the power of ten
+/// that scales them into the value. Rust's `Display` already emits the
+/// shortest representation that round-trips, so only the layout is ours.
+fn shortest_digits(value: f64) -> (String, i32) {
+    let text = format!("{value}");
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => (&text[..at], text[at + 1..].parse::<i32>().unwrap_or(0)),
+        None => (text.as_str(), 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mantissa, ""),
+    };
+    let mut digits = String::from(int_part);
+    digits.push_str(frac_part);
+    let mut point = int_part.len() as i32 + exponent;
+    let leading = digits.bytes().take_while(|b| *b == b'0').count();
+    if leading > 0 {
+        digits.drain(..leading);
+        point -= leading as i32;
+    }
+    let scale = point - digits.len() as i32;
+    (digits, scale)
 }
 
 /// Lua 5.4 number-to-string: `%.14g` plus `.0` when the result looks like an
 /// integer, so a float stays visibly a float (`tostring(1.0) == "1.0"`).
 pub fn format_number_lua(n: f64) -> String {
-    let mut s = format_number(n);
+    let mut s = format_g(n, 14, false, false);
     if s.bytes().all(|b| b == b'-' || b.is_ascii_digit()) {
         s.push_str(".0");
     }
@@ -1140,6 +1223,8 @@ pub struct Thread {
     pub started: bool,
     pub dead: bool,
     pub resumed: bool,
+    /// `coroutine.finally` handler, run once when the body finishes.
+    pub finally: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1152,7 +1237,7 @@ pub enum ThreadStatus {
 
 impl Thread {
     pub fn new(id: u64, func: Value) -> Thread {
-        Thread { id, status: ThreadStatus::Suspended, func, started: false, dead: false, resumed: false }
+        Thread { id, status: ThreadStatus::Suspended, func, started: false, dead: false, resumed: false, finally: None }
     }
 }
 
@@ -1164,7 +1249,16 @@ pub fn tostring(v: &Value, luau: bool) -> String {
     match v {
         Value::Nil => "nil".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Int(i) => i.to_string(),
+        // A Luau integer-shaped value came from a double, so it must be shown
+        // with Luau's double layout; `Int(i64::MAX)` in Lua would print all 19
+        // digits, which no Luau number can hold.
+        Value::Int(i) => {
+            if luau {
+                format_number(*i as f64)
+            } else {
+                i.to_string()
+            }
+        }
         Value::Num(n) => {
             if luau {
                 format_number(*n)
@@ -1217,6 +1311,41 @@ pub fn expect_buffer(v: &Value, fname: &str, arg: usize) -> LuaResult<BufferRef>
         Value::Buffer(b) => Ok(b.clone()),
         other => Err(lua_err(format!(
             "bad argument #{arg} to '{fname}' (buffer expected, got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+/// C's `(int64_t)` cast of a double as Luau performs it: truncation toward
+/// zero, and the indefinite value for NaN and anything outside the range.
+pub fn luau_number_to_int(n: f64) -> i64 {
+    // 2^63 is exactly representable; -2^63 is in range, +2^63 is not.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if !n.is_finite() || n >= LIMIT || n < -LIMIT {
+        i64::MIN
+    } else {
+        n.trunc() as i64
+    }
+}
+
+/// Luau's `luaL_checkinteger`: every number is truncated toward zero, and a
+/// string that parses as a number is accepted. The message names the expected
+/// type instead of demanding an exact integer representation.
+pub fn expect_int_luau(v: &Value, fname: &str, arg: usize) -> LuaResult<i64> {
+    match v {
+        Value::Int(n) => Ok(*n),
+        Value::Num(n) => Ok(luau_number_to_int(*n)),
+        Value::Str(s) => match parse_number_bytes(s) {
+            Some(n) => Ok(luau_number_to_int(n.as_f64())),
+            None => Err(lua_err(format!(
+                "invalid argument #{} to '{}' (number expected, got string)",
+                arg, fname
+            ))),
+        },
+        other => Err(lua_err(format!(
+            "invalid argument #{} to '{}' (number expected, got {})",
+            arg,
+            fname,
             other.type_name()
         ))),
     }

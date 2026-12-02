@@ -101,7 +101,7 @@ pub fn run(module: &mut Module) -> ProgramStats {
     {
         return stats;
     }
-    if !crate::reduction::certified(&result.watched, &reductions) {
+    if !crate::reduction::certified(&result.watched, &result.watched_monotone, &reductions) {
         return stats;
     }
     let mut values = Vec::new();

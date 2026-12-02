@@ -19,6 +19,7 @@
 
 use baka_analysis::collect;
 use baka_ir::*;
+use baka_parser::BinOp;
 use crate::library::LibraryKnowledge;
 use baka_runtime::{LuaKey, Table, Value};
 use std::cell::RefCell;
@@ -98,10 +99,31 @@ struct Candidate {
     /// `s:gsub(...)` is known to be `string.gsub` and not a table method
     /// that could retain the callback.
     string_params: BTreeSet<usize>,
-    /// The closure returns a certified integer reduction accumulator. The
-    /// evaluated result must be an `Int`; any other type means an entry was
-    /// not an exact integer and the fold is refused.
-    int_certificate: bool,
+    /// The closure returns a certified reduction accumulator: the accumulator
+    /// local and the operation. The evaluated result must be an `Int`, or a
+    /// Luau `Num` whose runtime history was a monotone exact non-negative sum.
+    int_certificate: Option<(VarId, BinOp)>,
+}
+
+/// A successful compile-time call and the runtime witness that came with it.
+struct Evaluated {
+    values: Vec<Literal>,
+    monotone: BTreeSet<VarId>,
+}
+
+fn certified_returns(candidate: &Candidate, evaluated: &Evaluated) -> bool {
+    let Some((accumulator, op)) = candidate.int_certificate else {
+        return true;
+    };
+    match evaluated.values.as_slice() {
+        [value] => crate::reduction::certified_value(
+            Some(&literal_value(value)),
+            op,
+            accumulator,
+            &evaluated.monotone,
+        ),
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -182,7 +204,7 @@ pub fn run(module: &mut Module) -> EvalStats {
                         Candidate {
                             kind: CandidateKind::Closure { fid: *fid, captures },
                             string_params,
-                            int_certificate: helper.is_some(),
+                            int_certificate: helper.as_ref().map(|helper| (helper.accumulator, helper.op)),
                         },
                     ))
                 })
@@ -194,7 +216,7 @@ pub fn run(module: &mut Module) -> EvalStats {
             Candidate {
                 kind: CandidateKind::Chunk { source },
                 string_params: BTreeSet::new(),
-                int_certificate: false,
+                int_certificate: None,
             },
         );
     }
@@ -246,7 +268,7 @@ pub fn run(module: &mut Module) -> EvalStats {
                     Candidate {
                         kind: CandidateKind::Closure { fid, captures },
                         string_params,
-                        int_certificate: helper.is_some(),
+                        int_certificate: helper.as_ref().map(|helper| (helper.accumulator, helper.op)),
                     },
                 );
             }
@@ -493,17 +515,24 @@ fn fold_call_values(
         let v = if cache.len() >= MAX_EVALUATIONS {
             None
         } else {
-            match &candidate.kind {
-                CandidateKind::Closure { fid, captures } => {
-                    evaluate(module, *fid, &literals, captures, cfg)
-                }
+            let evaluated = match &candidate.kind {
+                CandidateKind::Closure { fid, captures } => evaluate(
+                    module,
+                    *fid,
+                    &literals,
+                    captures,
+                    cfg,
+                    candidate.int_certificate.map(|(accumulator, _)| accumulator),
+                ),
                 CandidateKind::Chunk { source } => evaluate_chunk(source, &literals),
-            }
-        }
-        .filter(|values| {
-            !candidate.int_certificate
-                || matches!(values.as_slice(), [Literal::Int(_)])
-        });
+            };
+            evaluated.and_then(|evaluated| {
+                if !certified_returns(candidate, &evaluated) {
+                    return None;
+                }
+                Some(evaluated.values)
+            })
+        };
         if cache.len() < MAX_EVALUATIONS {
             cache.insert(key, v.clone());
         }
@@ -965,7 +994,8 @@ fn evaluate(
     args: &[ArgValue],
     captures: &[Capture],
     _cfg: &baka_codegen::CodegenConfig,
-) -> Option<Vec<Literal>> {
+    watch: Option<VarId>,
+) -> Option<Evaluated> {
     let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
     let mut captured: Vec<(VarId, Value)> = Vec::new();
     let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
@@ -981,6 +1011,7 @@ fn evaluate(
         trace: baka_runtime::TraceLevel::Off,
         capture_output: false,
         roblox: false,
+        watch: watch.into_iter().collect(),
         ..Default::default()
     };
     let result = baka_runtime::call_module_function_with_captures(
@@ -991,7 +1022,10 @@ fn evaluate(
         &libraries,
         &config,
     );
-    all_literals(&result)
+    all_literals(&result).map(|values| Evaluated {
+        values,
+        monotone: result.watched_monotone,
+    })
 }
 
 /// Evaluate a proven-pure loaded chunk with literal call arguments.
@@ -999,11 +1033,14 @@ fn evaluate(
 /// The chunk runs as a main chunk with the arguments as varargs, which is what
 /// calling the function returned by load does. Only a single primitive return
 /// is folded: a multi-value chunk could be observed through the call position.
-fn evaluate_chunk(source: &[u8], args: &[ArgValue]) -> Option<Vec<Literal>> {
+fn evaluate_chunk(source: &[u8], args: &[ArgValue]) -> Option<Evaluated> {
     let text = std::str::from_utf8(source).ok()?;
     let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
     let result = baka_runtime::call_chunk_with_args(text, values, &runtime_config())?;
-    all_literals(&result)
+    all_literals(&result).map(|values| Evaluated {
+        values,
+        monotone: BTreeSet::new(),
+    })
 }
 
 fn runtime_config() -> baka_runtime::RuntimeConfig {

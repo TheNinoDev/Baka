@@ -924,8 +924,8 @@ fn color3_method(i: &mut Interp, name: &str, a: (f64, f64, f64), args: &[Value])
 fn random_method(i: &mut Interp, name: &str, cell: &RefCell<u64>, args: &[Value]) -> LuaResult<Vec<Value>> {
     match name {
         "NextInteger" => {
-            let lo = expect_int(&args.first().cloned().unwrap_or(Value::Nil), "NextInteger", 1)?;
-            let hi = expect_int(&args.get(1).cloned().unwrap_or(Value::Nil), "NextInteger", 2)?;
+            let lo = expect_int_luau(&args.first().cloned().unwrap_or(Value::Nil), "NextInteger", 1)?;
+            let hi = expect_int_luau(&args.get(1).cloned().unwrap_or(Value::Nil), "NextInteger", 2)?;
             if lo > hi {
                 return Err(lua_err("NextInteger: interval is empty"));
             }

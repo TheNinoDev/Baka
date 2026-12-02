@@ -415,7 +415,7 @@ fn luau_uses_the_lt_fallback_for_le() {
            local d = setmetatable({ v = 2 }, only_lt)
            return counter, c <= d, d <= c"#,
     );
-    assert_eq!(r[0], 1);
+    assert_eq!(r[0], 1.0);
     assert_eq!(r[1], true);
     assert_eq!(r[2], false);
 }
@@ -464,7 +464,7 @@ fn luau_continue() {
            end
            return sum"#,
     );
-    assert_eq!(r[0], 9);
+    assert_eq!(r[0], 9.0);
 }
 
 #[test]
@@ -494,7 +494,7 @@ fn roblox_signals() {
            ev:Fire(7)
            return got"#,
     );
-    assert_eq!(r[0], 42);
+    assert_eq!(r[0], 42.0);
 }
 
 #[test]
@@ -508,8 +508,8 @@ fn roblox_tasks() {
            task.wait(0.2)
            return x, y, math.floor(time() * 1000)"#,
     );
-    assert_eq!(r[0], 5);
-    assert_eq!(r[1], 9);
+    assert_eq!(r[0], 5.0);
+    assert_eq!(r[1], 9.0);
 }
 
 #[test]
@@ -520,7 +520,7 @@ fn roblox_json() {
            local back = http:JSONDecode(text)
            return back.a, back.b[1], back.b[2], typeof(back)"#,
     );
-    assert_eq!(r[0], 1);
+    assert_eq!(r[0], 1.0);
     assert_eq!(r[1], true);
     assert_eq!(r[2], false);
     assert_eq!(r[3], "table");
@@ -767,7 +767,7 @@ fn luau_generalized_table_iteration() {
            end
            return sum"#,
     );
-    assert_eq!(r[0], 66);
+    assert_eq!(r[0], 66.0);
 }
 
 #[test]
@@ -786,7 +786,7 @@ fn luau_iter_metamethod_supplies_an_iterator() {
            for k, v in t do sum += k + v end
            return sum"#,
     );
-    assert_eq!(r[0], 18);
+    assert_eq!(r[0], 18.0);
 }
 
 #[test]
@@ -870,7 +870,7 @@ fn luau_floats_print_without_the_float_suffix() {
     assert_eq!(r[0], "1");
     assert_eq!(r[1], "-0");
     assert_eq!(r[2], "1x");
-    assert_eq!(r[3], "0.33333333333333");
+    assert_eq!(r[3], "0.3333333333333333");
 }
 
 #[test]

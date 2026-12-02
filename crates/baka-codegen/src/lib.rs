@@ -1035,6 +1035,16 @@ impl<'a> Emitter<'a> {
                     } else {
                         self.push("-1e9999");
                     }
+                } else if self.dialect == Language::Luau {
+                    // Luau has one number type, so `5.0` and `5` are the same
+                    // value. Rust's shortest round-trip spelling already
+                    // re-parses to the identical double; dropping the trailing
+                    // `.0` gives the spelling Luau source and `tostring` use.
+                    let mut s = format!("{n:?}");
+                    if let Some(stem) = s.strip_suffix(".0") {
+                        s.truncate(stem.len());
+                    }
+                    self.push(&s);
                 } else {
                     let s = format!("{n:?}");
                     if s.contains('.') || s.contains('e') || s.contains('E') {

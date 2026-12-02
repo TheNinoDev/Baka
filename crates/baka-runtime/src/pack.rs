@@ -76,7 +76,7 @@ fn base_align(kind: &Kind, size: usize) -> usize {
     }
 }
 
-fn parse_option(fmt: &[u8], at: &mut usize) -> Result<Opt, String> {
+fn parse_option(fmt: &[u8], at: &mut usize, luau: bool) -> Result<Opt, String> {
     let c = fmt[*at];
     *at += 1;
     let opt = match c {
@@ -89,11 +89,21 @@ fn parse_option(fmt: &[u8], at: &mut usize) -> Result<Opt, String> {
         b'B' => Opt::Item(Kind::Int { signed: false }, 1),
         b'h' => Opt::Item(Kind::Int { signed: true }, std::mem::size_of::<i16>()),
         b'H' => Opt::Item(Kind::Int { signed: false }, std::mem::size_of::<u16>()),
-        b'l' => Opt::Item(Kind::Int { signed: true }, std::mem::size_of::<std::ffi::c_long>()),
-        b'L' => Opt::Item(Kind::Int { signed: false }, std::mem::size_of::<std::ffi::c_ulong>()),
-        b'j' => Opt::Item(Kind::Int { signed: true }, 8),
-        b'J' => Opt::Item(Kind::Int { signed: false }, 8),
-        b'T' => Opt::Item(Kind::Int { signed: false }, std::mem::size_of::<usize>()),
+        b'l' => Opt::Item(
+            Kind::Int { signed: true },
+            if luau { 8 } else { std::mem::size_of::<std::ffi::c_long>() },
+        ),
+        b'L' => Opt::Item(
+            Kind::Int { signed: false },
+            if luau { 8 } else { std::mem::size_of::<std::ffi::c_ulong>() },
+        ),
+        // Luau pins `j`/`J`/`T` to four bytes regardless of the host.
+        b'j' => Opt::Item(Kind::Int { signed: true }, if luau { 4 } else { 8 }),
+        b'J' => Opt::Item(Kind::Int { signed: false }, if luau { 4 } else { 8 }),
+        b'T' => Opt::Item(
+            Kind::Int { signed: false },
+            if luau { 4 } else { std::mem::size_of::<usize>() },
+        ),
         b'i' => {
             let n = read_num(fmt, at).unwrap_or(std::mem::size_of::<i32>());
             check_int_size(n)?;
@@ -108,7 +118,9 @@ fn parse_option(fmt: &[u8], at: &mut usize) -> Result<Opt, String> {
         b'd' => Opt::Item(Kind::Float { size: 8 }, 8),
         b'n' => Opt::Item(Kind::Float { size: 8 }, 8),
         b's' => {
-            let n = read_num(fmt, at).unwrap_or(std::mem::size_of::<usize>());
+            // Luau's default length prefix is four bytes; Lua 5.4 uses size_t.
+            let n = read_num(fmt, at)
+                .unwrap_or(if luau { 4 } else { std::mem::size_of::<usize>() });
             check_int_size(n)?;
             Opt::Item(Kind::Sized { len: n }, 0)
         }
@@ -160,12 +172,12 @@ fn read_num(fmt: &[u8], at: &mut usize) -> Option<usize> {
 
 /// Parse a format string into fixed items. Alignment is resolved here, so
 /// pack, unpack and packsize walk the same representation.
-fn parse_format(fmt: &[u8]) -> Result<Vec<Item>, String> {
+fn parse_format(fmt: &[u8], luau: bool) -> Result<Vec<Item>, String> {
     let mut h = Header::new();
     let mut items = Vec::new();
     let mut at = 0usize;
     while at < fmt.len() {
-        match parse_option(fmt, &mut at)? {
+        match parse_option(fmt, &mut at, luau)? {
             Opt::Space => {}
             Opt::Endian(little) => h.little = little,
             Opt::MaxAlign(n) => {
@@ -182,7 +194,7 @@ fn parse_format(fmt: &[u8]) -> Result<Vec<Item>, String> {
                 if at >= fmt.len() {
                     return Err("invalid next option for option 'X'".to_string());
                 }
-                let (kind, size) = match parse_option(fmt, &mut at)? {
+                let (kind, size) = match parse_option(fmt, &mut at, luau)? {
                     Opt::Item(kind, size) => (kind, size),
                     _ => return Err("invalid next option for option 'X'".to_string()),
                 };
@@ -291,10 +303,10 @@ fn check_unsigned_range(value: i64, size: usize) -> bool {
     }
 }
 
-pub fn s_pack(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+pub fn s_pack(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let fmt = expect_string(&arg(&args, 0), "pack", 1)?;
     // Lua raises format errors with luaL_error, not as an argument error.
-    let items = parse_format(&fmt).map_err(lua_err)?;
+    let items = parse_format(&fmt, i.luau).map_err(lua_err)?;
     let mut out: Vec<u8> = Vec::new();
     let mut argi = 1usize;
     for item in &items {
@@ -302,7 +314,14 @@ pub fn s_pack(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         match item.kind {
             Kind::Align => {}
             Kind::Int { signed } => {
-                let value = expect_int(&arg(&args, argi), "pack", argi + 1)?;
+                let value = if i.luau {
+                    // Luau reads every integer option with `luaL_checknumber`
+                    // and casts to `long long`, so a fractional argument is
+                    // truncated instead of rejected.
+                    crate::value::luau_number_to_int(expect_number(&arg(&args, argi), "pack", argi + 1)?)
+                } else {
+                    expect_int(&arg(&args, argi), "pack", argi + 1)?
+                };
                 argi += 1;
                 let ok = if signed {
                     check_signed_range(value, item.size)
@@ -377,9 +396,9 @@ pub fn s_pack(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(vec![Value::str(out)])
 }
 
-pub fn s_packsize(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+pub fn s_packsize(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let fmt = expect_string(&arg(&args, 0), "packsize", 1)?;
-    let items = parse_format(&fmt).map_err(lua_err)?;
+    let items = parse_format(&fmt, i.luau).map_err(lua_err)?;
     let mut size = 0usize;
     for item in &items {
         size += pad_for(size, item.align);
@@ -395,10 +414,10 @@ pub fn s_packsize(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(vec![Value::Int(size as i64)])
 }
 
-pub fn s_unpack(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+pub fn s_unpack(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let fmt = expect_string(&arg(&args, 0), "unpack", 1)?;
     let data = expect_string(&arg(&args, 1), "unpack", 2)?;
-    let items = parse_format(&fmt).map_err(lua_err)?;
+    let items = parse_format(&fmt, i.luau).map_err(lua_err)?;
     let start = match args.get(2) {
         None | Some(Value::Nil) => 1i64,
         Some(v) => expect_int(v, "unpack", 3)?,

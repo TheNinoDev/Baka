@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Luau reference-interpreter differential suite**: the runtime is now checked
+  against a real Luau 0.748 binary, not just Lua 5.4. Seventeen curated programs
+  cover the single-number model, `tostring` spelling, `string.format` with its
+  truncating integer conversions, `%q` quoting, `string.pack` sizes, `bit32`,
+  `buffer`, `utf8`, metatables, generalized iteration, interpolated strings,
+  `typeof`, `loadstring` and `math` (including `lerp`, `clamp`, `map`, `round`,
+  `sign`, `isnan`, `isinf`, `isfinite`, `nan`, `phi` and `sqrt2`). A
+  grammar-directed generator then builds randomized programs from fifteen
+  families and requires byte-identical `print` output. `BAKA_LUAU` or a `luau`
+  binary on `PATH` enables it; without one the suite reports a skip, never a
+  pass. Stress-verified at 2000 generated cases.
 - **Multi-return helper inlining**: a helper whose body returns several
   expressions is inlined where Lua adjusts its call to one value, such as a
   single assignment target, an operand or a parenthesised call. The dropped
@@ -49,6 +60,23 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Luau is a different runtime, not Lua with extra syntax**: the sandbox now
+  models the dialect the script actually uses. Luau numerals lower to doubles;
+  `tostring` uses Luau's shortest round-trip layout while `string.format("%g")`
+  keeps C's layout; arithmetic is IEEE double arithmetic including `//` and `%`
+  (`-4 % 1` is `0`, `5 % math.huge` is NaN, `1 % 0` is NaN) and never raises
+  for division by zero; integer arguments truncate toward zero
+  (`string.sub("abc", 1.5)` is `"abc"`); `math.fmod` keeps C's semantics. The
+  library surface is dialect-exact: `typeof`, `gcinfo`, `table.getn/maxn/
+  foreach/foreachi`, `debug.info`, `coroutine.finally`, `math.lerp/isnan/isinf/
+  isfinite` and the `math.nan/phi/sqrt2` constants exist, while `load`,
+  `loadfile`, `dofile`, `io`, `package`, `math.type/tointeger/tofloat/ult/
+  maxinteger/mininteger`, `os.getenv/exit/tmpname`, `utf8.graphemes` and Lua's
+  `debug` introspection do not. `string.pack` uses Luau's field sizes (`j`/`J`/`T`
+  are four bytes, `l`/`L` eight, `s` defaults to a four-byte length) and
+  truncates fractional values, and `string.rep` ignores its third argument.
+  `coroutine.finally` runs its handler exactly once; a handler registered on a
+  dead thread runs immediately.
 - **Dialect detection no longer reads inert text**: strings and comments were
   scanned for Luau markers, so a plain Lua pattern such as
   `"(%w+)%s*=%s*(%w+)"` contains `*=` and classified the whole chunk as Luau.
@@ -69,6 +97,22 @@ semantic versioning once the engine leaves 0.x.
 - **Statement-position inlining no longer emits a bare value**: a helper call
   used as a statement is replaced only when the substitution is still a call
   statement. A value alone on a line is not valid Lua.
+- **Compile-time number text cannot diverge from the sandbox**: constant folding
+  carried its own copy of the number formatter, so a Luau `tostring(1/3)` folded
+  to Lua's `%.14g` spelling (`0.33333333333333`), the differential verifier
+  rejected the rewrite and the program came back unchanged. The transform now
+  uses the runtime formatter, and the shared `%#` path keeps the radix point in
+  `string.format` output.
+- **Luau table reductions certify from the write history**: a Luau accumulator is
+  a double even when every entry is an integer, so the old `Int` certificate
+  never held and no Luau reduction was folded. The sandbox now records whether
+  every value written to a watched accumulator was a non-negative exact integer
+  and never decreased; under that witness all partial sums are exact and the
+  addition is commutative in any iteration order. Multiplication, negative
+  entries, non-integral values and any decreasing write still refuse the fold.
+- **Luau integral values print without a fake float suffix**: the printer emits
+  `1` rather than `1.0` for an integral double in Luau output, while Lua output
+  keeps the `.0` that distinguishes a float from an integer.
 
 ### Changed
 
