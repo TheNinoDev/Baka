@@ -583,13 +583,18 @@ Reconstruction never calls a language model or cloud service: every rewrite is
 proven on the IR, and the output is verified by executing original and result in
 the sandbox.
 
-What exists is an optional naming layer. With a build that enables the `slm`
-feature and `--slm-model <gguf>` on the command line, a local quantised model
-may suggest a readable name for a local whose spelling carries no meaning. The
-suggestion only sets a printer hint: it is sanitised, checked against keywords,
-globals, builtins and every other visible name, and it never changes program
-behaviour. The step is off by default, needs a model file on the machine and
-nothing is uploaded. Without the feature the option is refused with a note.
+What exists is an optional naming layer. A build with the `slm` feature and
+`--slm-model <gguf>` on the command line, or the `slm-embedded` AI release
+archives, may suggest a readable name for a local whose spelling carries no
+meaning. The suggestion only sets a printer hint: it is sanitised, checked
+against keywords, globals, builtins and every other visible name, and it never
+changes program behaviour.
+
+The normal and developer archives contain no model and no llama.cpp, and naming
+is off. The AI archives embed SmolLM2, enable naming by default and accept
+`--no-slm` (CLI) or `slm_enabled: false` (API) to skip it. A source build with
+the `slm` feature needs a model file on the machine. Nothing is uploaded.
+Without the backend or an embedded model, the option is refused with a note.
 
 ## Runtime library coverage
 

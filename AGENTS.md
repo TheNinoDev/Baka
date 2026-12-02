@@ -76,9 +76,10 @@ transform and codegen. The runtime depends on ir and parser only.
    prefix into literal locals and replayed output (`closed_prefix`), then a
    closed, pure main chunk is folded once to its primitive returned values and
    replayed output (`whole_program`).
-6. **Name** - optional `baka-rename` step: when a local model is configured,
-   ask it for a readable name for each obfuscated local and store the accepted
-   suggestion as a printer hint. Off by default; it never changes the MIR before
+6. **Name** - optional `baka-rename` step: when a local model is configured or
+   the binary embeds one, ask it for a readable name for each obfuscated local
+   and store the accepted suggestion as a printer hint. Off in normal builds;
+   the AI release archives enable it. It never changes the MIR before
    verification and never affects the differential result. See
    [AI_USAGE.md](AI_USAGE.md).
 7. **Print** - precedence-aware, dialect-aware emission.

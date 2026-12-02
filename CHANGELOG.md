@@ -12,12 +12,24 @@ semantic versioning once the engine leaves 0.x.
   readable name for each local whose spelling carries no meaning. Suggestions
   become printer hints only; they are sanitised, checked against keywords,
   module globals, builtins and every other visible name, and the output is
-  verified exactly like before. The step is off by default, the default build
-  does not contain llama.cpp, and `--slm-device` selects `auto` (prefer an
-  accelerator), `cpu` or `gpu`. Enabled with `--slm-model <file.gguf>` and the
-  `slm` cargo feature. A missing model file is reported as unavailable instead
-  of panicking, and the namer uses the printer's own obfuscation rule so the two
-  can never disagree. The exact scope is documented in [AI_USAGE.md](AI_USAGE.md).
+  verified exactly like before. The step is off by default in normal and source
+  builds, the default build does not contain llama.cpp, and `--slm-device`
+  selects `auto` (prefer an accelerator), `cpu` or `gpu`. Enabled with
+  `--slm-model <file.gguf>` and the `slm` cargo feature. A missing model file is
+  reported as unavailable instead of panicking, and the namer uses the printer's
+  own obfuscation rule so the two can never disagree. The exact scope is
+  documented in [AI_USAGE.md](AI_USAGE.md).
+
+- **Four release archives, including AI builds**: every GitHub release now
+  publishes a normal build, a developer build, a normal build with an embedded
+  naming model and a developer build with that model (`-ai` and `-dev-ai`
+  archives). The AI archives embed SmolLM2 from six checksummed parts tracked
+  under `models/`, enable naming by default, and accept `--no-slm` (CLI) or
+  `slm_enabled: false` (API) to skip it. The normal and developer archives keep
+  no model and no llama.cpp. Only the normal archive is used by self-update;
+  developer and AI builds refuse it and point at the matching archive. The
+  release workflow now runs when a GitHub release is published, builds all four
+  variants and uploads the archives with one SHA-256 file each.
 
 - **Roblox value types**: `NumberSequence`, `NumberSequenceKeypoint`,
   `ColorSequence`, `ColorSequenceKeypoint`, `Rect`, `Font`,

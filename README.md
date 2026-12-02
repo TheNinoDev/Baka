@@ -47,7 +47,7 @@ outputs.
 
 | Principle | What it means in practice |
 | --- | --- |
-| **No AI in reconstruction** | Recovery is deterministic analysis; nothing is uploaded and no model decides what a script means. An optional, off-by-default `slm` build can suggest readable names for already-reconstructed locals — cosmetic, local, and verified like any other output ([AI_USAGE.md](AI_USAGE.md)). |
+| **No AI in reconstruction** | Recovery is deterministic analysis; nothing is uploaded and no model decides what a script means. The normal archives contain no model. Separate AI archives embed SmolLM2 and can suggest readable names for already-reconstructed locals — cosmetic, local, and verified like any other output ([AI_USAGE.md](AI_USAGE.md)). |
 | **No obfuscator signatures** | There are no string fingerprints, name heuristics or per-family rules. Recovery comes from syntax, data flow and literal values. |
 | **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
 | **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |
@@ -101,8 +101,19 @@ double-click `BAKA.exe` for the desktop workspace or run:
 .\BAKA.exe .\script.lua        # writes .\script.deobf.lua
 ```
 
-The same release also ships `BAKA-v0.4.0-dev-win64.zip`, whose `BAKA-dev.exe`
-adds `verify`, `serve`, `capabilities` and `bench`.
+The same release ships four Windows archives:
+
+| Archive | Executable | Purpose |
+| --- | --- | --- |
+| `BAKA-v0.4.0-win64.zip` | `BAKA.exe` | normal build, no model |
+| `BAKA-v0.4.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
+| `BAKA-v0.4.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
+| `BAKA-v0.4.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
+
+The AI archives embed the model, so they are much larger. They name obfuscated
+locals by default; pass `--no-slm` to skip the model. Developer and AI builds do
+not self-update — install the matching archive manually. See
+[AI_USAGE.md](AI_USAGE.md) for exactly what the model does.
 
 ### Build from source
 
@@ -113,9 +124,11 @@ cargo build --release -p baka-cli
 .\target\release\BAKA.exe --version
 ```
 
-The build produces one self-contained executable. The optional desktop window
-uses the WebView2 runtime that ships with Windows 11 (and current Windows 10);
-the CLI and headless API do not need it.
+Add `--features slm-embedded` for the AI build. It concatenates and embeds the
+model parts tracked under `models/`; the normal build has no model and no
+llama.cpp. The build produces one self-contained executable. The optional
+desktop window uses the WebView2 runtime that ships with Windows 11 (and current
+Windows 10); the CLI and headless API do not need it.
 
 ## Front ends
 
@@ -135,7 +148,7 @@ Commands:
   guide         Show a guided tour of every command
 ```
 
-The developer archive adds `verify`, `serve`, `capabilities` and `bench`.
+The developer archives add `verify`, `serve`, `capabilities` and `bench`.
 
 `BAKA --version`, `BAKA version` and every interactive command check the latest
 GitHub release and print a one-line suggestion when a newer one exists. The
@@ -144,6 +157,8 @@ check is cached for six hours, and `BAKA_NO_UPDATE_CHECK=1` disables it.
 published `.sha256` asset, replaces the running executable and keeps the
 previous image as `BAKA.exe.old` until the next start. `--check` reports without
 installing, `--json` prints the check result, and `--yes` skips the prompt.
+Developer and AI builds refuse self-update because the normal archive lacks
+their extra commands or model.
 
 Common examples:
 
@@ -172,7 +187,7 @@ CLI's `--help`.
 
 ### Headless API
 
-The HTTP API ships in the developer build:
+The HTTP API ships in both developer archives:
 
 ```powershell
 BAKA-dev.exe serve --no-open --bind 127.0.0.1:8787

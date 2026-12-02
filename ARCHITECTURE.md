@@ -32,9 +32,10 @@ loopback server and hosts the same workspace in a native Tauri window.
 fixed GitHub release channel and never touches the engine or the sandbox.
 `baka-rename` is an optional leaf between transform and codegen: it can ask a
 local GGUF model for readable names of already-reconstructed locals and stores
-accepted suggestions as printer hints. It is off by default, depends on
-`baka-ir`, `baka-analysis` and `baka-codegen`, and cannot change the verifier's
-result. The complete policy is in [AI_USAGE.md](AI_USAGE.md).
+accepted suggestions as printer hints. It is off in normal builds; the AI
+release archives embed SmolLM2 and enable it. It depends on `baka-ir`,
+`baka-analysis` and `baka-codegen`, and cannot change the verifier's result.
+The complete policy is in [AI_USAGE.md](AI_USAGE.md).
 
 ## Parser
 

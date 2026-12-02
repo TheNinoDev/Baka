@@ -48,5 +48,24 @@ jobs:
       - name: Check developer build
         run: cargo check -p baka-cli --features dev --locked
 
+      - name: Locate libclang
+        shell: pwsh
+        run: |
+          if (-not $env:LIBCLANG_PATH) {
+            $candidates = @(
+              "C:\Program Files\LLVM\bin\libclang.dll",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\libclang.dll"
+            )
+            foreach ($candidate in $candidates) {
+              if (Test-Path $candidate) {
+                "LIBCLANG_PATH=$(Split-Path -Parent $candidate)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+                break
+              }
+            }
+          }
+
+      - name: Check AI build
+        run: cargo check -p baka-cli --features slm-embedded --locked
+
       - name: Build release binary
         run: cargo build --release -p baka-cli --locked

@@ -10,8 +10,8 @@ it is allowed to do, and what it never influences.
 | --- | --- |
 | Does a model decide what a script means? | No. Parsing, analysis, rewrites, printing and verification are deterministic. |
 | Does a model see the whole script? | No. It receives one short description of a single local at a time. |
-| Is anything uploaded? | No. The model runs in-process on a file the user supplies; there is no network call. |
-| Is AI enabled by default? | No. The default build contains no model backend, and no model is used unless `--slm-model` is passed to a build with the `slm` feature. |
+| Is anything uploaded? | No. The model runs in-process, from a local file or from bytes embedded in the AI build; there is no network call. |
+| Is AI enabled by default? | Only in the AI archives. The normal and developer archives contain no model backend. `BAKA-ai.exe` and `BAKA-dev-ai.exe` embed SmolLM2 and name locals by default; `--no-slm` (CLI) or `slm_enabled: false` (API) turns it off. |
 | Can a model change program behaviour? | No. Its output can only choose the spelling of an already-reconstructed local; the result is verified exactly like any other output. |
 | Why is it there at all? | To give locals whose spelling carries no meaning a readable label, after reconstruction has already finished. |
 
@@ -28,12 +28,23 @@ before printing, and it is implemented by the `baka-rename` crate. Nothing flows
 back into analysis or transform; the verifier sees the hint only as part of the
 printed output it checks, exactly like every other code-generation decision.
 
-- **Default:** disabled. A normal `BAKA.exe` build does not compile llama.cpp,
-  contains no model and behaves exactly as if the feature did not exist.
-- **Opt-in:** build with the `slm` cargo feature and pass a local GGUF file with
-  `--slm-model <file.gguf>` (CLI) or `slm_model` (API).
-- **Local:** the model file is opened read-only on the same machine. There is no
-  download, no upload, no telemetry and no cloud service.
+- **Normal archives:** disabled. `BAKA.exe` and `BAKA-dev.exe` do not compile
+  llama.cpp, contain no model and behave exactly as if the feature did not
+  exist.
+- **AI archives:** enabled. `BAKA-ai.exe` and `BAKA-dev-ai.exe` embed the
+  SmolLM2 GGUF and run the naming step by default.
+- **Opt-out:** pass `--no-slm` on the CLI or `slm_enabled: false` in an API
+  request to skip naming even when the build embeds a model.
+- **Source builds:** compile the `slm` cargo feature and pass a local GGUF file
+  with `--slm-model <file.gguf>` (CLI) or `slm_model` (API), or compile
+  `slm-embedded` to embed the model parts tracked under `models/`.
+- **Local:** the model file is opened read-only on the same machine. An
+  embedded model is written once to `%TEMP%\baka-naming-model` so llama.cpp can
+  map it, then reused. There is no download, upload, telemetry or cloud
+  service.
+
+AI builds do not self-update: the normal release archive has no model, so
+`BAKA update` refuses and asks for the matching AI archive instead.
 
 ## What the model receives
 
@@ -91,9 +102,23 @@ printed with the same chosen spelling.
   `timings.rename_ms`. A feature-free build reports that the model backend is
   absent instead of silently ignoring the option.
 
-## How to enable it
+## How to use it
 
-CLI:
+The AI archive runs naming without any extra flag:
+
+```powershell
+.\BAKA-ai.exe deobfuscate script.lua
+.\BAKA-ai.exe deobfuscate script.lua --no-slm   # deterministic reprint only
+```
+
+A source build can embed the model parts from `models/`:
+
+```powershell
+cargo build --release -p baka-cli --features slm-embedded
+.\target\release\BAKA.exe deobfuscate script.lua
+```
+
+A source build can instead use a custom GGUF file:
 
 ```powershell
 cargo build --release -p baka-cli --features slm
@@ -106,9 +131,10 @@ API request options:
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `slm_model` | string | null | server-local path to a GGUF file |
+| `slm_model` | string | null | server-local path to a GGUF file; overrides an embedded model |
 | `slm_device` | string | `auto` | `auto`, `cpu` or `gpu` |
 | `slm_threads` | int | null | CPU threads when the model runs on the CPU |
+| `slm_enabled` | bool | null | false skips naming even when a model is embedded |
 
 `auto` prefers a llama.cpp accelerator and falls back to the CPU; `gpu` fails
 with a diagnostic when no accelerator exists; `cpu` always runs on the CPU.
@@ -126,10 +152,12 @@ with a diagnostic when no accelerator exists; `cpu` always runs on the CPU.
 
 | Location | Role |
 | --- | --- |
-| `crates/baka-rename/src/lib.rs` | naming pass, validation, report types |
+| `crates/baka-rename/src/lib.rs` | naming pass, validation, report types, embedded-model default |
 | `crates/baka-rename/src/evidence.rs` | per-local evidence used for the question |
-| `crates/baka-rename/src/slm.rs` | llama.cpp backend, only compiled with `slm` |
+| `crates/baka-rename/src/slm.rs` | llama.cpp backend and embedded-model extraction |
+| `crates/baka-rename/build.rs` | concatenates the tracked model parts for `embedded-model` |
+| `models/README.md` | model source, licence, part checksums and reassembly |
 | `crates/baka-core/src/lib.rs` | pipeline placement, timing and diagnostics |
-| `crates/baka-api/src/lib.rs` | `slm_model`, `slm_device`, `slm_threads` validation |
-| `crates/baka-cli/src/main.rs` | `--slm-model`, `--slm-device`, `--slm-threads` |
+| `crates/baka-api/src/lib.rs` | `slm_model`, `slm_device`, `slm_threads`, `slm_enabled` validation |
+| `crates/baka-cli/src/main.rs` | `--slm-model`, `--slm-device`, `--slm-threads`, `--no-slm` |
 | `crates/baka-codegen/src/lib.rs` | hint sanitisation, builtin reservation, collision suffix |

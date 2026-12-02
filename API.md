@@ -158,9 +158,10 @@ CLI.
 | `fallback_on_mismatch` | bool | true | return the reprint on mismatch |
 | `compare_profiles` | int | 5 | 1-16 |
 | `max_steps` | int | 5000000 | 1000-500000000 |
-| `slm_model` | string | null | server-local GGUF path; naming requires a build with the `slm` feature ([AI_USAGE.md](AI_USAGE.md)) |
+| `slm_model` | string | null | server-local GGUF path; overrides an embedded model; naming requires the `slm` feature or an AI build ([AI_USAGE.md](AI_USAGE.md)) |
 | `slm_device` | string | `auto` | `auto`, `cpu` or `gpu` |
 | `slm_threads` | int | null | CPU threads for a CPU model |
+| `slm_enabled` | bool | null | false skips naming even when the build embeds a model |
 
 Response: `DeobfuscateReport`.
 
@@ -177,7 +178,7 @@ Response: `DeobfuscateReport`.
 | `findings` | behavioural findings from analysis |
 | `metrics_before`, `metrics_after` | programme metrics |
 | `transform` | rounds, total changes, `evaluated_prefixes`, `evaluated_programs` and per-pass counters |
-| `rename` | naming summary, or null when no model was requested ([AI_USAGE.md](AI_USAGE.md)) |
+| `rename` | naming summary, or null when naming did not run ([AI_USAGE.md](AI_USAGE.md)) |
 | `verification` | full verifier report, or null when disabled |
 | `fallback_used` | true when a failed rewrite was replaced by the reprint |
 | `timings` | parse/analyze/transform/rename/codegen/verify/total milliseconds |

@@ -7,10 +7,26 @@ Every release state is published, never just tagged locally. A release is done
 only when all of the following are true:
 
 1. the workspace version, changelog and documentation describe the same version;
-2. the release binary was built from that tree and the full test suite passed;
+2. the binaries were built from that tree and the full test suite passed;
 3. the benchmark suite was rerun and its numbers are recorded;
-4. a checksummed Windows archive is attached to the GitHub release;
+4. four checksummed Windows archives are attached to the GitHub release;
 5. the source, tag and release notes are on GitHub.
+
+The four archives are:
+
+| Archive | Executable | Contents |
+| --- | --- | --- |
+| `BAKA-vX.Y.Z-win64.zip` | `BAKA.exe` | normal build, no model |
+| `BAKA-vX.Y.Z-dev-win64.zip` | `BAKA-dev.exe` | developer commands, no model |
+| `BAKA-vX.Y.Z-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded naming model |
+| `BAKA-vX.Y.Z-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
+
+The AI archives also carry `LICENSE-SmolLM2.txt` and `MODEL.md` because they
+distribute the model weights.
+
+Only the normal archive is used by self-update. Developer and AI builds tell the
+user to install the matching archive manually, because the normal archive lacks
+their extra commands or model.
 
 ## Checklist
 
@@ -29,6 +45,9 @@ only when all of the following are true:
 ```powershell
 cargo test --workspace --locked
 cargo build --release -p baka-cli --locked
+cargo build --release -p baka-cli --features dev --locked
+cargo build --release -p baka-cli --features slm-embedded --locked
+cargo build --release -p baka-cli --features dev,slm-embedded --locked
 .\target\release\BAKA.exe bench --runs 5
 ```
 
@@ -36,21 +55,27 @@ Record the benchmark result in `BENCHMARKS.md` when it differs meaningfully
 from the previous release. A regression is a release blocker until it is
 understood.
 
-### 3. Package
+The AI builds concatenate the model parts under
+`models/smollm2-360m-instruct-q4_k_m/` at compile time. The assembled
+`models/smollm2-360m-instruct-q4_k_m.gguf` is not required and is ignored by
+git. If a part is missing, the build fails with the path it expected.
+
+Run the AI binary once without a model flag to confirm the embedded model works:
 
 ```powershell
-$version = "vX.Y.Z"
-$stage = "dist/BAKA-$version-win64"
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item target/release/BAKA.exe $stage/
-Copy-Item README.md, LICENSE, CHANGELOG.md, ARCHITECTURE.md, API.md,
-  ENGINE_CAPABILITIES.md, BENCHMARKS.md $stage/
-Compress-Archive -Path "$stage/*" -DestinationPath "dist/BAKA-$version-win64.zip" -Force
-$hash = (Get-FileHash "dist/BAKA-$version-win64.zip" -Algorithm SHA256).Hash.ToLower()
-"$hash  BAKA-$version-win64.zip" | Set-Content "dist/BAKA-$version-win64.zip.sha256" -Encoding ascii
+.\target\release\BAKA.exe deobfuscate script.lua --stdout --stats
 ```
 
-### 4. Commit, tag and push
+The stderr summary must contain a `rename (local model)` line, and
+`--no-slm` must remove it.
+
+### 3. Package
+
+The release workflow builds and packages all four archives on a clean Windows
+runner. Local packaging is only a reproducibility check; the workflow is the
+published artefact.
+
+### 4. Commit, tag and publish
 
 ```powershell
 git add -A
@@ -58,20 +83,30 @@ git commit -m "release: vX.Y.Z"
 git tag -a "vX.Y.Z" -m "BAKA vX.Y.Z"
 git push origin main
 git push origin "vX.Y.Z"
+gh release create "vX.Y.Z" --title "BAKA vX.Y.Z" `
+  --notes "Release assets are built by GitHub Actions." --verify-tag
 ```
 
-Pushing the tag starts `.github/workflows/release.yml`, which rebuilds the
-binary on a clean Windows runner, extracts the matching CHANGELOG section with
-`scripts/release-notes.ps1`, packages the archive and publishes the GitHub
-release. The local package above is the reproducibility check; the workflow is
-the published artefact.
+Publishing the GitHub release starts `.github/workflows/release.yml`, which
+builds the four variants on a clean Windows runner, extracts the matching
+CHANGELOG section with `scripts/release-notes.ps1`, packages the archives,
+writes one `.sha256` file per archive and uploads everything to the existing
+release. It then replaces the placeholder notes with the changelog section.
+
+The workflow needs the model parts committed under `models/`. They are split
+because GitHub rejects files larger than 100 MiB; see
+[models/README.md](models/README.md) for the checksums and the reassembly
+script.
 
 ### 5. Confirm
 
-- The release page contains the archive and its `.sha256` file. The self-update
-  path refuses an archive without the checksum, so the two assets stay together.
+- The release page contains all four archives and their `.sha256` files.
+- The normal archive still contains `BAKA.exe`; self-update selects only that
+  archive.
+- The AI archives contain `BAKA-ai.exe` and `BAKA-dev-ai.exe`, and
+  `BAKA-ai.exe version` prints the `-ai` suffix.
+- `BAKA.exe --version` inside the normal archive prints `X.Y.Z`.
 - The README release badge resolves to the new tag.
-- `BAKA.exe --version` inside the archive prints `X.Y.Z`.
 - The changelog link definitions point at the right tags.
 
 ## Notes
@@ -80,3 +115,6 @@ the published artefact.
 - Never claim `verified` for a release check that was skipped.
 - A documentation-only fix still gets a patch release when it is published,
   because the archive and the source tree must match.
+- Changing the naming model means replacing the six parts, updating the hashes
+  in `models/README.md` and `scripts/join-model.ps1`, and bumping `CACHE_ID` in
+  `crates/baka-rename/src/slm.rs` so an old extracted copy is not reused.
