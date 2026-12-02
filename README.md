@@ -127,10 +127,20 @@ Commands:
   run           Execute a script inside the sandbox
   fetch         Download source text with size and SSRF protections
   ui            Open the desktop workspace in its own window
+  version       Print the version and check for updates
+  update        Download and install the latest release
   guide         Show a guided tour of every command
 ```
 
 The developer archive adds `verify`, `serve`, `capabilities` and `bench`.
+
+`BAKA --version`, `BAKA version` and every interactive command check the latest
+GitHub release and print a one-line suggestion when a newer one exists. The
+check is cached for six hours, and `BAKA_NO_UPDATE_CHECK=1` disables it.
+`BAKA update` downloads the portable Windows archive, verifies it against the
+published `.sha256` asset, replaces the running executable and keeps the
+previous image as `BAKA.exe.old` until the next start. `--check` reports without
+installing, `--json` prints the check result, and `--yes` skips the prompt.
 
 Common examples:
 
@@ -188,7 +198,9 @@ The bundled monochrome workspace opens in its own native window (Tauri hosting
 the system WebView2), never in a browser tab: live progress, diagnostics with
 jump-to-line, analysis tables, a verification view, the capability matrix, URL
 loading and local persistence. The workspace is embedded in the binary and
-served from a loopback address that stops with the window.
+served from a loopback address that stops with the window. It checks for a newer
+release at startup; the About dialog shows the result and, when one exists, an
+Update now button that installs it and reopens the window.
 
 ## How it works
 
@@ -226,6 +238,7 @@ served from a loopback address that stops with the window.
 | `baka-verify` | reparse, fixed point, sandboxed differential execution |
 | `baka-runtime` | bounded MIR interpreter, standard library, Roblox simulation |
 | `baka-fetch` | hardened HTTP(S) fetching with SSRF and size limits |
+| `baka-update` | release check, checksum verification and self-replacement |
 | `baka-diagnostics` | stable diagnostic codes and caret rendering |
 | `baka-core` | engine orchestration and report schema |
 | `baka-api` | axum router, job store, SSE, embedded workspace |

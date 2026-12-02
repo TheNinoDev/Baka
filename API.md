@@ -49,6 +49,56 @@ Returns the capability matrix, supported formats, honesty notes and limits.
 Invoke-RestMethod http://127.0.0.1:8787/api/v1/capabilities
 ```
 
+## GET /api/v1/update
+
+Compares the running version with the latest GitHub release. The answer is
+cached for six hours; append `?force=1` (or `?force=true`) to ask again. A
+network failure returns `502` with `error.code = "update/unavailable"`. When
+`BAKA_NO_UPDATE_CHECK=1` is set, the cached path returns `409 update/disabled`;
+an explicit `?force=1` still checks.
+
+```json
+{
+  "current": "0.4.0",
+  "latest": "0.5.0",
+  "available": true,
+  "release": {
+    "tag": "v0.5.0",
+    "version": "0.5.0",
+    "name": "BAKA 0.5.0",
+    "notes": "...",
+    "url": "https://github.com/TheNinoDev/Baka/releases/tag/v0.5.0",
+    "publishedAt": "2026-01-01T00:00:00Z",
+    "assetName": "BAKA-v0.5.0-win64.zip",
+    "assetUrl": "https://github.com/.../BAKA-v0.5.0-win64.zip",
+    "assetSize": 12345678,
+    "checksumUrl": "https://github.com/.../BAKA-v0.5.0-win64.zip.sha256"
+  }
+}
+```
+
+When the running version is current, `available` is `false` and `release` is
+`null`.
+
+## POST /api/v1/update/apply
+
+Downloads the archive, verifies its published SHA-256, extracts the single
+`BAKA.exe` member and replaces the running executable. The previous image is
+kept as `BAKA.exe.old` and removed on the next start. The process then exits and
+restarts the same front end (the desktop window or the headless server). The
+request must send `Content-Type: application/json`; the header is what keeps a
+cross-origin form from triggering an install.
+
+```json
+{ "installed": "0.5.0", "restarting": true }
+```
+
+Failures return `409 update/up-to-date` or `update/in-progress`,
+`415 update/unsupported-media-type`, `502 update/unavailable`, or
+`500 update/install-failed` / `update/restart-failed`. The running executable is
+left untouched unless the checksum matches and extraction succeeds. Installing
+requires write access to the directory that contains `BAKA.exe`.
+
 ## POST /api/v1/deobfuscate
 
 Request:

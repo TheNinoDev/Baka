@@ -235,6 +235,14 @@ body.dropping .input-pane::after{content:"Drop a Lua or Luau file";position:abso
 .cap-title{font-weight:600;font-size:13px}.cap-detail{margin-top:2px;color:var(--ink2);font-size:12px}.cap-limit{margin-top:4px;color:var(--ink3);font-size:11.5px}
 .support{align-self:start;padding:3px 0;border-radius:5px;background:rgba(255,255,255,.06);font:700 9.5px var(--mono);letter-spacing:.07em;text-transform:uppercase;text-align:center;color:var(--ink2)}
 .support.supported{background:rgba(52,211,153,.13);color:var(--ok)}.support.partial{background:rgba(245,185,66,.13);color:var(--amber)}.support.unsupported{color:var(--ink3)}
+.btn.icon{position:relative}
+.update-dot{position:absolute;top:4px;right:4px;width:7px;height:7px;border-radius:50%;background:var(--red2);box-shadow:0 0 0 2px var(--s2),0 0 10px rgba(229,51,75,.8)}
+.about-facts{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 0;border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
+.about-facts div{display:flex;flex-direction:column;gap:4px}
+.about-update{margin:0;color:var(--ink2);font-size:12.5px}
+.about-update.available{color:var(--ok)}
+.about-update.warn{color:var(--amber)}
+.about-release{margin:0;color:var(--ink3);font-size:12px}
 .toast{position:fixed;right:20px;bottom:46px;z-index:30;max-width:min(420px,86vw);padding:12px 16px 12px 18px;border:1px solid var(--hair2);border-radius:10px;background:rgba(27,27,32,.94);backdrop-filter:blur(14px);box-shadow:0 16px 48px rgba(0,0,0,.55);font-size:12.5px;opacity:0;transform:translateY(8px);pointer-events:none;transition:.2s var(--ease)}
 .toast::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:3px;border-radius:3px;background:var(--ok)}
 .toast.error::before{background:var(--red2)}.toast.show{opacity:1;transform:none}

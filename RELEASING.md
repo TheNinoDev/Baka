@@ -68,7 +68,8 @@ the published artefact.
 
 ### 5. Confirm
 
-- The release page contains the archive and its `.sha256` file.
+- The release page contains the archive and its `.sha256` file. The self-update
+  path refuses an archive without the checksum, so the two assets stay together.
 - The README release badge resolves to the new tag.
 - `BAKA.exe --version` inside the archive prints `X.Y.Z`.
 - The changelog link definitions point at the right tags.

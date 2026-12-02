@@ -7,6 +7,15 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Self-update**: `BAKA update` downloads the published portable Windows
+  archive, verifies the attached SHA-256, extracts the single `BAKA.exe` member
+  and replaces the running image atomically, keeping the previous one as
+  `BAKA.exe.old` until the next start. `BAKA update --check` and `--json` report
+  without installing. `BAKA version`, `BAKA --version` and every other
+  interactive command check the latest GitHub release (cached for six hours) and
+  suggest an update; `BAKA_NO_UPDATE_CHECK=1` disables the suggestion. The
+  desktop workspace checks at startup and the About dialog offers an Update now
+  button that restarts the window on the new binary.
 - **Per-function environments**: `getfenv`/`setfenv` are executed, not refused.
   A closure inherits the environment of the function that creates it,
   `setfenv(1, t)` replaces the calling function's globals and returns that

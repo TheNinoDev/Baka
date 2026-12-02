@@ -1304,6 +1304,88 @@
     dialog.showModal();
   }
 
+  /* ---------- updates ---------- */
+
+  var updateInfo = null;
+  var updateSeq = 0;
+
+  function setUpdateDot(available) {
+    var dot = $("update-dot");
+    if (dot) dot.hidden = !available;
+  }
+
+  function renderUpdate(status) {
+    var line = $("about-update");
+    var install = $("about-install");
+    var release = $("about-release");
+    updateInfo = status;
+    line.classList.remove("warn");
+    if (status.available) {
+      line.textContent = "BAKA " + status.latest + " is available (you have " + status.current + ").";
+      line.classList.add("available");
+      release.hidden = false;
+      release.textContent = status.release && status.release.name ? status.release.name : "";
+      install.hidden = false;
+      setUpdateDot(true);
+    } else {
+      line.textContent = "Up to date with release " + status.latest + ".";
+      line.classList.remove("available");
+      release.hidden = true;
+      install.hidden = true;
+      setUpdateDot(false);
+    }
+  }
+
+  async function checkUpdate(force, announce) {
+    var seq = ++updateSeq;
+    var line = $("about-update");
+    var install = $("about-install");
+    line.textContent = "Checking for updates…";
+    line.classList.remove("warn", "available");
+    install.hidden = true;
+    try {
+      var status = await apiGet("/update" + (force ? "?force=true" : ""));
+      if (seq !== updateSeq) return;
+      renderUpdate(status);
+      if (status.available && (force || announce)) {
+        toast("BAKA " + status.latest + " is available — open About to update.");
+      } else if (force && !status.available) {
+        toast("BAKA " + status.current + " is up to date.");
+      }
+    } catch (e) {
+      if (seq !== updateSeq) return;
+      updateInfo = null;
+      line.textContent = "Could not check for updates: " + e.message;
+      line.classList.add("warn");
+      install.hidden = true;
+      if (force) toast(e.message, true);
+    }
+  }
+
+  async function installUpdate() {
+    updateSeq += 1;
+    var button = $("about-install");
+    var checkButton = $("about-check");
+    var line = $("about-update");
+    button.disabled = true;
+    checkButton.disabled = true;
+    line.classList.remove("warn", "available");
+    line.textContent = "Downloading BAKA " + (updateInfo ? updateInfo.latest : "") + " and verifying its checksum…";
+    try {
+      var result = await api("/update/apply", {});
+      line.textContent = "Installed " + result.installed + ". Reopening BAKA…";
+      line.classList.add("available");
+      setUpdateDot(false);
+    } catch (e) {
+      // The request can end while the old process restarts after a successful
+      // install, so the message stays actionable instead of claiming failure.
+      line.textContent = "Update request ended: " + e.message + " If no new window appears, start BAKA again.";
+      line.classList.add("warn");
+      button.disabled = false;
+      checkButton.disabled = false;
+    }
+  }
+
   /* ---------- persistence ---------- */
 
   var STORAGE_KEY = "baka.workspace.v1";
@@ -1455,6 +1537,14 @@
   $("nav-capabilities").addEventListener("click", openCapabilities);
   $("cap-close").addEventListener("click", function () { $("cap-dialog").close(); });
 
+  $("nav-about").addEventListener("click", function () {
+    $("about-dialog").showModal();
+    checkUpdate(false, false);
+  });
+  $("about-close").addEventListener("click", function () { $("about-dialog").close(); });
+  $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
+  $("about-install").addEventListener("click", installUpdate);
+
   var navFocus = document.querySelectorAll(".nav-item[data-focus]");
   for (var f = 0; f < navFocus.length; f += 1) {
     navFocus[f].addEventListener("click", function (ev) {
@@ -1547,6 +1637,11 @@
 
   apiGet("/health").then(function (health) {
     $("engine-version").textContent = "v" + health.version;
+    $("about-version").textContent = "v" + health.version;
+    $("about-engine").textContent = health.version;
+    // Check in the background at startup; the About dialog shows the result
+    // and a dot appears on its header button when an update exists.
+    checkUpdate(false, true);
   }).catch(function () {
     $("engine-version").textContent = "offline";
     finishStatus("Engine unreachable", "warn");

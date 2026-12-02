@@ -31,9 +31,10 @@ a design can be promised.
 | Reference-runtime differential fidelity | DONE | 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases, optional in CI |
 | Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
 | Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
-| CLI | DONE | 6 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
-| Headless API | DONE | 17 HTTP integration tests, bounded request and job pools |
+| CLI | DONE | 8 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
+| Headless API | DONE | 18 HTTP integration tests, bounded request and job pools |
 | Embedded workspace | DONE | served from the binary, API-driven |
+| Self-update | DONE | fixed GitHub release channel, published SHA-256 required, atomic replace with rollback, cached checks, CLI and workspace flows |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
 | Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers), default 309 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |

@@ -1,0 +1,13 @@
+[package]
+name = "baka-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Checksummed self-update support for the BAKA release channel"
+
+[dependencies]
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }

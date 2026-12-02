@@ -28,7 +28,7 @@ const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
     long_about = "BAKA reconstructs obfuscated Lua and Luau by proving semantics on a structured \
 IR. Everything runs locally; analyzed scripts are only ever executed inside a resource-limited \
 sandbox. Run BAKA without arguments to open the desktop workspace.",
-    after_help = "QUICK START\n  BAKA script.lua              Write script.deobf.lua\n  BAKA script.lua --stdout     Print the result instead\n  BAKA script.lua -o clean.lua Pick the output path\n  BAKA ui                      Open the desktop workspace in its own window\n  BAKA deobf script.lua        Shorter alias for `deobfuscate`\n  BAKA analyze script.lua      Explain structure, metrics and risk\n  BAKA run script.lua          Execute the script in the sandbox\n  BAKA guide                   Show a guided tour of every command\n\nINPUT\n  Use \"-\" to read from standard input, --url to fetch a remote script, or\n  --text to pass source directly. Exit codes: 0 success, 1 engine error,\n  2 unverified, 3 usage error.\n\nDEVELOPER BUILD\n  BAKA-dev.exe adds `verify`, `serve`, `capabilities` and `bench`.",
+    after_help = "QUICK START\n  BAKA script.lua              Write script.deobf.lua\n  BAKA script.lua --stdout     Print the result instead\n  BAKA script.lua -o clean.lua Pick the output path\n  BAKA ui                      Open the desktop workspace in its own window\n  BAKA version                 Show the version and check for updates\n  BAKA update                  Install the latest release\n  BAKA deobf script.lua        Shorter alias for `deobfuscate`\n  BAKA analyze script.lua      Explain structure, metrics and risk\n  BAKA run script.lua          Execute the script in the sandbox\n  BAKA guide                   Show a guided tour of every command\n\nINPUT\n  Use \"-\" to read from standard input, --url to fetch a remote script, or\n  --text to pass source directly. Exit codes: 0 success, 1 engine error,\n  2 unverified, 3 usage error.\n\nDEVELOPER BUILD\n  BAKA-dev.exe adds `verify`, `serve`, `capabilities` and `bench`.",
     help_template = "{before-help}{name} {version}\n{about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}"
 )]
 struct Cli {
@@ -61,6 +61,10 @@ enum Command {
     #[cfg(feature = "dev")]
     #[command(visible_alias = "ver")]
     Verify(VerifyArgs),
+    /// Show the version and check for a newer release.
+    Version(VersionArgs),
+    /// Download and install the latest release.
+    Update(UpdateArgs),
     /// Show a guided tour with examples for every command.
     Guide,
     /// Download a remote script with size and SSRF protections.
@@ -114,6 +118,26 @@ struct VerifyArgs {
     /// Skip executing both scripts side by side.
     #[arg(long)]
     no_differential: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct VersionArgs {
+    /// Print the version and update check as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct UpdateArgs {
+    /// Only report whether a newer release exists.
+    #[arg(long)]
+    check: bool,
+    /// Install without asking for confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// Print the check result as JSON and do not install.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -236,6 +260,15 @@ impl From<DialectArg> for Dialect {
 }
 
 fn main() -> ExitCode {
+    // An update restart hands the previous process id to the new image. Wait
+    // for it to exit so a server can bind the same port and the old executable
+    // is no longer mapped.
+    wait_for_relaunch();
+
+    // A previous update renamed the running image aside. It can be removed
+    // once no process maps it any more.
+    baka_update::cleanup_old_executable();
+
     let matches = match Cli::command().version(BUILD_VERSION).try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -248,6 +281,14 @@ fn main() -> ExitCode {
                 _ => EXIT_USAGE,
             };
             let _ = error.print();
+            if error.kind() == clap::error::ErrorKind::DisplayVersion
+                && std::io::stderr().is_terminal()
+                && std::env::var_os("BAKA_NO_UPDATE_CHECK").is_none()
+            {
+                if let Some(note) = baka_update::update_notice(BUILD_VERSION) {
+                    eprintln!("\n{note}");
+                }
+            }
             return ExitCode::from(code);
         }
     };
@@ -260,6 +301,19 @@ fn main() -> ExitCode {
     };
     let launched_from_shell = cli.file.is_none() && launched_by_explorer();
 
+    // Suggest an available update after interactive commands. Long-running
+    // front ends (desktop, server) check from their own user interface, and
+    // the version/update commands already report the result themselves.
+    let auto_check = std::io::stderr().is_terminal()
+        && std::env::var_os("BAKA_NO_UPDATE_CHECK").is_none()
+        && match &cli.command {
+            Some(Command::Ui | Command::Version(_) | Command::Update(_)) => false,
+            #[cfg(feature = "dev")]
+            Some(Command::Serve(_)) => false,
+            None => cli.file.is_some(),
+            _ => true,
+        };
+
     let code = match cli.command {
         None => match cli.file {
             Some(file) => run_deobfuscate(SourceArgs {
@@ -271,9 +325,11 @@ fn main() -> ExitCode {
             None => run_desktop(launched_from_shell),
         },
         Some(Command::Deobfuscate(args)) => run_deobfuscate(args),
-        Some(Command::Ui) => run_desktop(false),
+        Some(Command::Ui) => run_desktop(launched_by_explorer()),
         Some(Command::Analyze(args)) => run_analyze(args),
         Some(Command::Run(args)) => run_script(args),
+        Some(Command::Version(args)) => run_version(args),
+        Some(Command::Update(args)) => run_update(args),
         #[cfg(feature = "dev")]
         Some(Command::Verify(args)) => run_verify(args),
         Some(Command::Guide) => run_guide(),
@@ -285,6 +341,12 @@ fn main() -> ExitCode {
         #[cfg(feature = "dev")]
         Some(Command::Bench(args)) => bench::run(args),
     };
+    if auto_check {
+        if let Some(note) = baka_update::update_notice(BUILD_VERSION) {
+            eprintln!();
+            eprintln!("{note}");
+        }
+    }
     ExitCode::from(code)
 }
 
@@ -323,6 +385,16 @@ fn run_desktop(from_shell: bool) -> u8 {
     }
 }
 
+fn wait_for_relaunch() {
+    let Some(pid) = std::env::var_os("BAKA_RELAUNCH_WAIT_PID") else {
+        return;
+    };
+    std::env::remove_var("BAKA_RELAUNCH_WAIT_PID");
+    if let Some(pid) = pid.to_str().and_then(|value| value.parse::<u32>().ok()) {
+        console::wait_for_process(pid);
+    }
+}
+
 /// True when a double click created a console owned by this process alone.
 ///
 /// A terminal launch shares its console with the shell, so the process list
@@ -347,6 +419,9 @@ mod console {
     extern "system" {
         pub fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
         fn GetConsoleWindow() -> isize;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
+        fn CloseHandle(handle: isize) -> i32;
     }
 
     #[link(name = "user32")]
@@ -374,12 +449,32 @@ mod console {
             }
         }
     }
+
+    /// Wait for another process to exit, with a bounded timeout so a stuck
+    /// predecessor never blocks the update forever.
+    pub fn wait_for_process(pid: u32) {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if handle == 0 {
+            return;
+        }
+        unsafe {
+            let _ = WaitForSingleObject(handle, 15_000);
+            CloseHandle(handle);
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod console {
     pub fn hide() {}
     pub fn show() {}
+
+    pub fn wait_for_process(_pid: u32) {
+        // The portable release targets Windows. On other systems a short pause
+        // is enough for the predecessor to release its listening socket.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
 }
 
 // -- input -------------------------------------------------------------------
@@ -863,6 +958,153 @@ fn run_server(args: ServeArgs) -> u8 {
     }
 }
 
+fn run_version(args: VersionArgs) -> u8 {
+    let check = baka_update::check_cached_success(
+        BUILD_VERSION,
+        baka_update::CACHE_TTL,
+        std::time::Duration::from_secs(10),
+    );
+    if args.json {
+        let payload = match check {
+            Ok(status) => serde_json::json!({
+                "version": BUILD_VERSION,
+                "update": status,
+            }),
+            Err(e) => serde_json::json!({
+                "version": BUILD_VERSION,
+                "error": e.to_string(),
+            }),
+        };
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return EXIT_FAIL;
+            }
+        }
+        return EXIT_OK;
+    }
+
+    println!("BAKA {BUILD_VERSION}");
+    match check {
+        Ok(status) if status.available => {
+            println!(
+                "Update available: {} -> {}. Run `BAKA update` to install it.",
+                status.current, status.latest
+            );
+            if let Some(release) = &status.release {
+                if !release.url.is_empty() {
+                    println!("Release: {}", release.url);
+                }
+            }
+        }
+        Ok(status) => println!("Up to date (latest release {}).", status.latest),
+        Err(e) => eprintln!("note: could not check for updates: {e}"),
+    }
+    EXIT_OK
+}
+
+fn run_update(args: UpdateArgs) -> u8 {
+    let status = match baka_update::check(BUILD_VERSION) {
+        Ok(status) => status,
+        Err(e) => {
+            eprintln!("error: could not check for updates: {e}");
+            return EXIT_FAIL;
+        }
+    };
+
+    if args.json {
+        // JSON is a check result, never interleaved with install progress.
+        match serde_json::to_string_pretty(&status) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return EXIT_FAIL;
+            }
+        }
+        return EXIT_OK;
+    }
+
+    if !status.available {
+        println!(
+            "BAKA {} is up to date (latest release {}).",
+            status.current, status.latest
+        );
+        return EXIT_OK;
+    }
+
+    println!(
+        "BAKA {} is available (current {}).",
+        status.latest, status.current
+    );
+    if let Some(release) = &status.release {
+        if !release.name.is_empty() {
+            println!("Release: {}", release.name);
+        }
+        if !release.url.is_empty() {
+            println!("Details: {}", release.url);
+        }
+        println!(
+            "Archive: {} ({})",
+            release.asset_name,
+            format_bytes(release.asset_size)
+        );
+    }
+    if args.check {
+        println!("Run `BAKA update` to download and install it.");
+        return EXIT_OK;
+    }
+
+    if !args.yes {
+        if !std::io::stdin().is_terminal() {
+            eprintln!("error: refusing to install without confirmation in a non-interactive session");
+            eprintln!("hint: pass --yes to install the update.");
+            return EXIT_USAGE;
+        }
+        print!("Install BAKA {} now? [y/N] ", status.latest);
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            eprintln!("error: could not read the confirmation");
+            return EXIT_FAIL;
+        }
+        let confirmed = matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        );
+        if !confirmed {
+            println!("Cancelled.");
+            return EXIT_OK;
+        }
+    }
+
+    match baka_update::install(&status) {
+        Ok(version) => {
+            println!("BAKA {version} installed. The new version starts next time.");
+            EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("error: update failed: {e}");
+            EXIT_FAIL
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn run_guide() -> u8 {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(
@@ -918,6 +1160,13 @@ fn run_guide() -> u8 {
          BAKA serve                    headless HTTP API for integrations\n   \
          BAKA capabilities             full support matrix\n   \
          BAKA bench --runs 5           reproducible benchmark suite\n"
+    );
+    let _ = writeln!(
+        out,
+        "Stay current\n   \
+         BAKA version                 version and update check\n   \
+         BAKA update --check          report without installing\n   \
+         BAKA update                  install the newest release\n"
     );
     let _ = writeln!(
         out,

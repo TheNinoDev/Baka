@@ -8,8 +8,8 @@
 mod jobs;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,7 +17,7 @@ use baka_core::{EngineOptions, Progress};
 use baka_fetch::{FetchConfig, FetchError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use std::time::Duration;
@@ -88,6 +88,8 @@ pub fn router_with_state(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
+        .route("/update", get(update_check))
+        .route("/update/apply", post(update_apply))
         .route("/deobfuscate", post(deobfuscate))
         .route("/analyze", post(analyze))
         .route("/verify", post(verify))
@@ -333,6 +335,150 @@ async fn capabilities() -> Json<serde_json::Value> {
             "max_fetch_bytes": 8 * 1024 * 1024,
         }
     }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct UpdateQuery {
+    /// Ignore the on-disk cache and ask GitHub now. Accepts `1`, `true` or
+    /// `yes`, because the workspace and hand-written requests spell it
+    /// differently.
+    force: Option<String>,
+}
+
+async fn update_check(
+    Query(query): Query<UpdateQuery>,
+) -> Result<Json<baka_update::UpdateStatus>, ApiError> {
+    let force = query
+        .force
+        .as_deref()
+        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if !force && std::env::var_os("BAKA_NO_UPDATE_CHECK").is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "update/disabled",
+            "automatic update checks are disabled by BAKA_NO_UPDATE_CHECK",
+        ));
+    }
+    let status = tokio::task::spawn_blocking(move || {
+        if force {
+            baka_update::check_with(VERSION, Duration::from_secs(20))
+        } else {
+            baka_update::check_cached_with(
+                VERSION,
+                baka_update::CACHE_TTL,
+                baka_update::NOTICE_TIMEOUT,
+            )
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("update worker failed: {e}")))?
+    .map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "update/unavailable",
+            e.to_string(),
+        )
+    })?;
+    Ok(Json(status))
+}
+
+/// Serialises installs so two workspace windows cannot download and swap the
+/// executable at the same time.
+static UPDATE_APPLYING: AtomicBool = AtomicBool::new(false);
+
+struct UpdateGuard;
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_APPLYING.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn update_apply(headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    // The endpoint changes the running binary, so it accepts only a JSON
+    // request. A cross-origin HTML form cannot set that content type without a
+    // CORS preflight, which this server never grants.
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false);
+    if !is_json {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "update/unsupported-media-type",
+            "send Content-Type: application/json",
+        ));
+    }
+    if UPDATE_APPLYING.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "update/in-progress",
+            "another update is already being installed",
+        ));
+    }
+    let _guard = UpdateGuard;
+
+    // A cached answer is good enough for a prompt but never for installing a
+    // release that may have been withdrawn.
+    let status = tokio::task::spawn_blocking(|| baka_update::check(VERSION))
+        .await
+        .map_err(|e| ApiError::internal(format!("update worker failed: {e}")))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "update/unavailable",
+                e.to_string(),
+            )
+        })?;
+    if !status.available {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "update/up-to-date",
+            "the running version is already the latest release",
+        ));
+    }
+
+    let installed = tokio::task::spawn_blocking(move || baka_update::install(&status))
+        .await
+        .map_err(|e| ApiError::internal(format!("update worker failed: {e}")))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "update/install-failed",
+                e.to_string(),
+            )
+        })?;
+
+    let args = baka_update::restart_arguments();
+    baka_update::restart(&args).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "update/restart-failed",
+            e.to_string(),
+        )
+    })?;
+
+    // Give the response time to leave the socket, then exit. The freshly
+    // spawned process reopens the same front end (window or headless server).
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        std::process::exit(0);
+    });
+
+    Ok(Json(json!({
+        "installed": installed,
+        "restarting": true,
+    })))
 }
 
 async fn deobfuscate(

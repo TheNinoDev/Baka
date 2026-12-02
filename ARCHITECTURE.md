@@ -28,6 +28,8 @@ baka-diagnostics <──┴─────────────────�
 
 `baka-desktop` sits beside `baka-cli` above `baka-api`: it starts an ephemeral
 loopback server and hosts the same workspace in a native Tauri window.
+`baka-update` is a leaf crate used by `baka-api` and `baka-cli`; it reads the
+fixed GitHub release channel and never touches the engine or the sandbox.
 
 ## Parser
 
@@ -247,8 +249,12 @@ rejects binary content.
   so late subscribers and pollers see the same history.
 - `GET /api/v1/jobs/{id}/events` streams `progress` events and one terminal
   `result` or `failed` event.
+- `GET /api/v1/update` reports the latest release and `POST /api/v1/update/apply`
+  installs it, then restarts the same front end. The apply route requires a
+  JSON content type and refuses concurrent installs.
 - The UI is static HTML/CSS/JS compiled with `include_str!`. It never talks to a
-  third party; the only requests are to the local engine.
+  third party; the only requests it makes are to the local engine, which in turn
+  may ask GitHub for release metadata when the update check runs.
 - `baka-desktop` starts the same API on an ephemeral loopback port, then opens a
   Tauri window pointed at the workspace. Embedded assets are served by
   `baka-api`, so the desktop build does not depend on a browser or an external
@@ -256,10 +262,31 @@ rejects binary content.
 
 ## CLI
 
-The user build exposes `deobfuscate`, `analyze`, `run`, `fetch`, `ui` and
-`guide`. The `dev` feature adds `verify`, `serve`, `capabilities` and `bench`
-for the `BAKA-dev.exe` artefact. Exit codes: 0 success (verified), 1 failure,
-2 unverified output, 3 usage/input error.
+The user build exposes `deobfuscate`, `analyze`, `run`, `fetch`, `ui`,
+`version`, `update` and `guide`. The `dev` feature adds `verify`, `serve`,
+`capabilities` and `bench` for the `BAKA-dev.exe` artefact. Exit codes: 0
+success (verified), 1 failure, 2 unverified output, 3 usage/input error.
+
+## Self-update
+
+`baka-update` is independent of the engine. It reads
+`https://api.github.com/repos/TheNinoDev/Baka/releases/latest`, accepts only the
+portable `BAKA-vX.Y.Z-win64.zip` asset from that repository, downloads the
+published `.sha256` beside it, verifies the digest, and extracts exactly one
+`BAKA.exe` member that must start with the DOS executable signature. The running
+image is renamed to `BAKA.exe.old`, the verified image is moved into place with
+retries, and the old name is restored if the switch fails. The next start
+removes the stale `.old` file.
+
+Checks are cached for six hours, including failures, so interactive commands do
+not wait on the network repeatedly. `BAKA version`, `BAKA --version` and every
+other interactive command print a one-line suggestion; `BAKA version` reuses a
+cached success but retries a cached failure, so a machine that was offline
+refreshes as soon as it is asked again. `BAKA update` installs after confirmation
+(`--check` and `--json` only report). The desktop workspace checks at startup and
+the About dialog installs from the same API endpoint. The new process starts
+with the old command line, so a server rebinds its port and a double-clicked
+window reopens as `BAKA ui`.
 
 ## Packaging
 

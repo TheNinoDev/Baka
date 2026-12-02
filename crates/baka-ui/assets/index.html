@@ -18,6 +18,7 @@
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z"/><path d="M14 3v5h5"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.2 9a2.8 2.8 0 0 1 5.5.7c0 1.8-2.7 2-2.7 3.8M12 17h.01"/></symbol>
     <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
   </svg>
 
@@ -52,6 +53,7 @@
         <button id="btn-run" class="btn primary" title="Reconstruct (Ctrl+Enter)"><svg class="ico"><use href="#i-bolt"/></svg><span class="btn-label t">Reconstruct</span><kbd>Ctrl ↵</kbd></button>
         <span class="vr"></span>
         <button id="nav-capabilities" class="btn icon" title="Capability matrix" aria-label="Capabilities"><svg class="ico"><use href="#i-info"/></svg></button>
+        <button id="nav-about" class="btn icon" title="About BAKA" aria-label="About BAKA"><svg class="ico"><use href="#i-help"/></svg><span id="update-dot" class="update-dot" hidden></span></button>
       </div>
     </header>
 
@@ -162,6 +164,25 @@
       <p class="dim">Generated from the engine's own constants. Nothing here is a marketing claim.</p>
       <div id="cap-list" class="cap-list"></div>
       <div class="dialog-actions"><button class="btn ghost" id="cap-close">Close</button></div>
+    </div>
+  </dialog>
+
+  <dialog id="about-dialog" class="dialog">
+    <div class="dialog-body">
+      <span class="label">About</span>
+      <h2>BAKA <span id="about-version">-</span></h2>
+      <p class="dim">Semantic reconstruction for Lua and Luau. Input stays on this machine: it is parsed into an IR, rewritten only when the proof holds, and checked beside the original in the sandbox.</p>
+      <div class="about-facts">
+        <div><span class="label">Engine</span><span id="about-engine">-</span></div>
+        <div><span class="label">Channel</span><span id="about-channel">portable</span></div>
+      </div>
+      <p id="about-update" class="about-update">Updates have not been checked yet.</p>
+      <p id="about-release" class="about-release" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="about-check">Check for updates</button>
+        <button class="btn primary" id="about-install" hidden>Update now</button>
+        <button class="btn ghost" id="about-close">Close</button>
+      </div>
     </div>
   </dialog>
 

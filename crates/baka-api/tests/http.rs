@@ -46,6 +46,20 @@ async fn health_and_capabilities() {
 }
 
 #[tokio::test]
+async fn update_apply_requires_json_content_type() {
+    // The guard runs before any network access, so this test is offline-safe.
+    let base = spawn().await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/api/v1/update/apply"))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status().as_u16(), 415);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "update/unsupported-media-type");
+}
+
+#[tokio::test]
 async fn deobfuscates_and_verifies() {
     let base = spawn().await;
     let (status, body) = post(

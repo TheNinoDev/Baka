@@ -21,6 +21,7 @@ baka-core = { path = "../baka-core" }
 baka-codegen = { path = "../baka-codegen" }
 baka-verify = { path = "../baka-verify" }
 baka-fetch = { path = "../baka-fetch" }
+baka-update = { path = "../baka-update" }
 baka-api = { path = "../baka-api" }
 baka-desktop = { path = "../baka-desktop" }
 clap = { workspace = true }
