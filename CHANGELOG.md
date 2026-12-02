@@ -17,7 +17,19 @@ semantic versioning once the engine leaves 0.x.
 - **Partial literal tables**: an immutable constructor with non-literal values
   still folds the keys whose values are literal, keeping only the unknown keys
   intact, and `local u = t` aliases (including chains) are folded as the same
-  table.
+  table. A decoder may also capture such an alias and still be evaluated, and a
+  constant alias of a literal binding is propagated.
+- **Partial flow-sensitive tables**: a table built by literal-key stores keeps
+  its literal cells foldable when another cell holds a runtime value. `#t` and
+  `table.concat` still require every cell to be a literal. A fully known map is
+  materialised at a read-only library call, so a `string.gsub` substitution
+  table built cell by cell folds in place and tracks later literal writes. A
+  local alias of the table (including chains) resolves to the same state for
+  reads and writes; using any name as a value refuses the group.
+- **Longer pure payload loops**: a loop whose body only calls proven pure
+  library members may now unroll up to 512 iterations instead of 128, so a
+  payload built byte by byte still folds when whole-program evaluation is
+  unavailable.
 - **Runtime environment log (`run --trace`, `/run` options, workspace Runtime
   tab)**: the sandbox records function calls, global and table writes,
   standard-library calls, `print` output, yields and every text chunk the

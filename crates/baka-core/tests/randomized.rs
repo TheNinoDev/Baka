@@ -411,31 +411,46 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             expected = acc.to_string();
         }
         5 => {
-            // A gsub map held in a literal table is a pure read-only call.
-            let alphabet = ["a", "b", "c", "d"];
-            let mut map = String::new();
-            let mut text = String::new();
-            let mut encoded = String::new();
+            // A gsub map is a pure read-only call. The map may be a
+            // constructor or filled by literal-key stores, and a second name
+            // may alias it.
+            let alphabet = ['a', 'b', 'c', 'd'];
+            let mut mappings: Vec<(char, char)> = Vec::new();
             for c in alphabet {
                 if rng.below(2) == 0 {
                     continue;
                 }
-                let to = (b'A' + rng.below(26) as u8) as char;
-                map.push_str(&format!(" {c} = \"{to}\","));
-                encoded.push_str(c);
-                text.push(to);
+                mappings.push((c, (b'A' + rng.below(26) as u8) as char));
             }
             // Keep at least one mapping so the call is not a no-op.
-            if map.is_empty() {
-                map.push_str(" a = \"Z\",");
-                encoded.push('a');
-                text.push('Z');
+            if mappings.is_empty() {
+                mappings.push(('a', 'Z'));
             }
-            let n = encoded.len();
-            source.push_str(&format!("local map = {{{map} }}\n"));
-            source.push_str(&format!("local out, count = (\"{encoded}\"):gsub(\".\", map)\n"));
+            let encoded: String = mappings.iter().map(|(c, _)| *c).collect();
+            let text: String = mappings.iter().map(|(_, to)| *to).collect();
+            if rng.below(2) == 0 {
+                source.push_str("local map = {}\n");
+                for (c, to) in &mappings {
+                    source.push_str(&format!("map[\"{c}\"] = \"{to}\"\n"));
+                }
+            } else {
+                let mut map = String::new();
+                for (c, to) in &mappings {
+                    map.push_str(&format!(" {c} = \"{to}\","));
+                }
+                source.push_str(&format!("local map = {{{map} }}\n"));
+            }
+            let table = if rng.below(2) == 0 {
+                source.push_str("local alias = map\n");
+                "alias"
+            } else {
+                "map"
+            };
+            source.push_str(&format!(
+                "local out, count = (\"{encoded}\"):gsub(\".\", {table})\n"
+            ));
             source.push_str("return out .. \"|\" .. count\n");
-            expected = format!("{text}|{n}");
+            expected = format!("{text}|{}", mappings.len());
         }
         6 => {
             // table.concat over a literal array is a pure read-only call.

@@ -24,7 +24,7 @@ a design can be promised.
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
-| Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 128 for pure local bodies, final counter preserved |
+| Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 512 for pure local bodies, final counter preserved |
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
 | Optional readable local names | DONE | explicit Renamer tab and `POST /api/v1/rename` over an embedded SmolLM2 (AI builds), a local GGUF, GROQ, OpenRouter or a custom endpoint; hints are sanitised and collision-checked, and naming never runs during reconstruction ([policy](AI_USAGE.md)) |
 | Runtime environment log | DONE | `run --trace`, `/run` trace options and the workspace Runtime tab record calls, global/table writes, stdlib calls, output, yields and `load`/`loadstring` chunks with source lines |
@@ -225,7 +225,7 @@ Next:
   captured, passed or replaced. A `repeat/until` loop uses the same proof with
   the condition tested after the body, including the mandatory first iteration.
 - A body that writes no global and only calls proven pure library members may
-  use a 128-iteration budget. This folds payload builders that call
+  use a 512-iteration budget. This folds payload builders that call
   `string.char`, `math.floor` or an aliased library across a long loop; a body
   with unknown calls, mutating library members or global writes stays at 16 to
   avoid expanding observable loops.
@@ -325,3 +325,4 @@ fix is attempted, and the test must stay in the suite afterwards.
 When starting a session, read the current state and the failure backlog, pick the
 highest-impact open item, add a failing test, implement the general fix, run the
 full suite and benchmark, then update this table and `CHANGELOG.md`.
+

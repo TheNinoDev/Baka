@@ -22,7 +22,7 @@
 use crate::const_eval::format_number;
 use crate::library::LibraryKnowledge;
 use crate::tables::{
-    collect_definitions, literal_table, normalize_key, table_entries, Key, LiteralTable,
+    collect_definitions, partial_literal_table, normalize_key, table_entries, Key, LiteralTable, PartialTable,
 };
 use baka_ir::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,9 +35,50 @@ pub struct TableFlowStats {
     pub folded_calls: u64,
 }
 
+/// A secondary local name for one confined table (`local u = t`). The pass
+/// still tracks the table under the constructor binding; every read or write
+/// through an alias is resolved to that binding first. The alias itself must be
+/// written exactly once, by the initialiser, and is never used as a value.
+#[derive(Default)]
+struct Aliases(BTreeMap<VarId, VarId>);
+
+impl Aliases {
+    fn canonical(&self, v: VarId) -> VarId {
+        let mut current = v;
+        for _ in 0..=self.0.len() {
+            match self.0.get(&current) {
+                Some(next) => current = *next,
+                None => return current,
+            }
+        }
+        v
+    }
+
+    fn root(&self, v: VarId) -> Option<VarId> {
+        self.0.get(&v).map(|_| self.canonical(v))
+    }
+
+    fn is_alias_init(
+        &self,
+        candidates: &BTreeMap<VarId, PartialTable>,
+        alias: VarId,
+        source: VarId,
+    ) -> bool {
+        self.0.contains_key(&alias)
+            && self.canonical(alias) == self.canonical(source)
+            && (candidates.contains_key(&source) || self.0.contains_key(&source))
+    }
+}
+
 pub fn run(module: &mut Module) -> TableFlowStats {
     let libs = LibraryKnowledge::analyze(module);
-    let candidates = confined_literal_tables(module);
+    let candidates = collect_candidates(module);
+    let aliases = collect_aliases(module, &candidates);
+    let escaped = scan_escapes(module, &candidates, &aliases, &libs);
+    let candidates: BTreeMap<VarId, PartialTable> = candidates
+        .into_iter()
+        .filter(|(var, _)| !escaped.contains(var))
+        .collect();
     if candidates.is_empty() {
         return TableFlowStats::default();
     }
@@ -45,31 +86,59 @@ pub fn run(module: &mut Module) -> TableFlowStats {
     let mut stats = TableFlowStats::default();
     for index in 0..module.functions.len() {
         let mut body = std::mem::take(&mut module.functions[index].body);
-        let mut env: BTreeMap<VarId, LiteralTable> = BTreeMap::new();
-        fold_block(&mut body, &candidates, &libs, &mut env, &mut stats);
+        let mut env: BTreeMap<VarId, PartialTable> = BTreeMap::new();
+        fold_block(&mut body, &candidates, &aliases, &libs, &mut env, &mut stats);
         module.functions[index].body = body;
     }
     stats
 }
 
 /// Literal-table bindings that cannot be mutated behind the pass's back: one
-/// constructor definition, entirely literal contents, and no use that hands the
-/// table out (passing, returning, storing, capturing, an unknown-key write).
+/// constructor definition and no use that hands the table out (passing,
+/// returning, storing, capturing, an unknown-key write). Values that are not
+/// literals only make their own key unknown; the other keys stay foldable.
 ///
 /// The unroll pass reuses this as its confinement proof for a table-field loop
 /// cursor: if the table can only be indexed through its own name, the forward
-/// walk sees every write that can change a field.
+/// walk sees every write that can change a field. It requires fully literal
+/// contents, because a cursor comparison needs a value.
 pub(crate) fn confined_literal_tables(module: &Module) -> BTreeMap<VarId, LiteralTable> {
+    let mut out = BTreeMap::new();
+    let libs = LibraryKnowledge::analyze(module);
+    for (var, table) in confined_partial_tables(module, &libs) {
+        let mut complete = LiteralTable::new();
+        let mut fully_literal = true;
+        for (key, value) in table {
+            match value {
+                Some(value) => {
+                    complete.insert(key, value);
+                }
+                None => {
+                    fully_literal = false;
+                    break;
+                }
+            }
+        }
+        if fully_literal {
+            out.insert(var, complete);
+        }
+    }
+    out
+}
+
+fn confined_partial_tables(module: &Module, libs: &LibraryKnowledge) -> BTreeMap<VarId, PartialTable> {
     let mut candidates = collect_candidates(module);
     if candidates.is_empty() {
         return candidates;
     }
-    let escaped = scan_escapes(module, &candidates);
+    // The unroll pass needs every write through every name to be visible in a
+    // single forward walk, so aliases are deliberately not accepted here.
+    let escaped = scan_escapes(module, &candidates, &Aliases::default(), libs);
     candidates.retain(|v, _| !escaped.contains(v));
     candidates
 }
 
-fn collect_candidates(module: &Module) -> BTreeMap<VarId, LiteralTable> {
+fn collect_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
     let defs = collect_definitions(module);
     let mut out = BTreeMap::new();
     for (var, writes) in &defs {
@@ -88,11 +157,68 @@ fn collect_candidates(module: &Module) -> BTreeMap<VarId, LiteralTable> {
         let Some(entries) = table_entries(value) else {
             continue;
         };
-        if let Some(table) = literal_table(entries) {
+        if let Some(table) = partial_literal_table(entries) {
             out.insert(*var, table);
         }
     }
     out
+}
+
+fn collect_aliases(module: &Module, candidates: &BTreeMap<VarId, PartialTable>) -> Aliases {
+    let mut aliases = Aliases::default();
+    // Chains (`local b = a`) are resolved to a fixpoint, because the alias they
+    // name may be declared after them in statement order of another block.
+    loop {
+        let mut changed = false;
+        for function in &module.functions {
+            collect_alias_defs(&function.body, candidates, &mut aliases, &mut changed);
+        }
+        if !changed {
+            break;
+        }
+    }
+    aliases
+}
+
+fn collect_alias_defs(
+    block: &Block,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &mut Aliases,
+    changed: &mut bool,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Local { vars, values } => {
+                if let ([alias], [Expr::Var(source)]) = (vars.as_slice(), values.as_slice()) {
+                    let tracked = candidates.contains_key(source) || aliases.0.contains_key(source);
+                    if tracked
+                        && !candidates.contains_key(alias)
+                        && !aliases.0.contains_key(alias)
+                        && alias != source
+                    {
+                        aliases.0.insert(*alias, *source);
+                        *changed = true;
+                    }
+                }
+            }
+            StmtKind::Do(inner) => collect_alias_defs(inner, candidates, aliases, changed),
+            StmtKind::If { branches, else_block } => {
+                for (_, body) in branches {
+                    collect_alias_defs(body, candidates, aliases, changed);
+                }
+                if let Some(body) = else_block {
+                    collect_alias_defs(body, candidates, aliases, changed);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                collect_alias_defs(body, candidates, aliases, changed)
+            }
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                collect_alias_defs(body, candidates, aliases, changed)
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_table_concat(func: &Expr) -> bool {
@@ -107,26 +233,45 @@ fn is_table_concat(func: &Expr) -> bool {
 
 fn scan_escapes(
     module: &Module,
-    candidates: &BTreeMap<VarId, LiteralTable>,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
 ) -> BTreeSet<VarId> {
     let mut escaped = BTreeSet::new();
     for function in &module.functions {
         for upvalue in &function.upvalues {
             if candidates.contains_key(upvalue) {
                 escaped.insert(*upvalue);
+            } else if let Some(root) = aliases.root(*upvalue) {
+                escaped.insert(root);
             }
         }
-        scan_block(&function.body, candidates, &mut escaped);
+        scan_block(&function.body, candidates, aliases, libs, &mut escaped);
     }
     escaped
 }
 
-fn scan_block(block: &Block, candidates: &BTreeMap<VarId, LiteralTable>, escaped: &mut BTreeSet<VarId>) {
+fn scan_block(
+    block: &Block,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
     for stmt in &block.stmts {
         match &stmt.kind {
-            StmtKind::Local { values, .. } => {
-                for value in values {
-                    scan_expr(value, candidates, escaped);
+            StmtKind::Local { vars, values } => {
+                // `local u = t` names the same immutable table; it does not
+                // hand the table out, so the initialiser is not a value use.
+                let alias_init = match (vars.as_slice(), values.as_slice()) {
+                    ([alias], [Expr::Var(source)]) => aliases.is_alias_init(candidates, *alias, *source),
+                    _ => false,
+                };
+                for (index, value) in values.iter().enumerate() {
+                    if alias_init && index == 0 {
+                        continue;
+                    }
+                    scan_expr(value, candidates, aliases, libs, escaped);
                 }
             }
             StmtKind::Assign { targets, values } => {
@@ -135,58 +280,61 @@ fn scan_block(block: &Block, candidates: &BTreeMap<VarId, LiteralTable>, escaped
                         Place::Var(var) => {
                             if candidates.contains_key(var) {
                                 escaped.insert(*var);
+                            } else if let Some(root) = aliases.root(*var) {
+                                escaped.insert(root);
                             }
                         }
                         Place::Global(_) => {}
                         Place::Index { obj, key } => {
                             match obj {
-                                Expr::Var(var) if candidates.contains_key(var) => {}
-                                other => scan_expr(other, candidates, escaped),
+                                Expr::Var(var)
+                                    if candidates.contains_key(var) || aliases.root(*var).is_some() => {}
+                                other => scan_expr(other, candidates, aliases, libs, escaped),
                             }
-                            scan_expr(key, candidates, escaped);
+                            scan_expr(key, candidates, aliases, libs, escaped);
                         }
                     }
                 }
                 for value in values {
-                    scan_expr(value, candidates, escaped);
+                    scan_expr(value, candidates, aliases, libs, escaped);
                 }
             }
-            StmtKind::Expr(expr) => scan_expr(expr, candidates, escaped),
-            StmtKind::Do(inner) => scan_block(inner, candidates, escaped),
+            StmtKind::Expr(expr) => scan_expr(expr, candidates, aliases, libs, escaped),
+            StmtKind::Do(inner) => scan_block(inner, candidates, aliases, libs, escaped),
             StmtKind::If { branches, else_block } => {
                 for (cond, body) in branches {
-                    scan_expr(cond, candidates, escaped);
-                    scan_block(body, candidates, escaped);
+                    scan_expr(cond, candidates, aliases, libs, escaped);
+                    scan_block(body, candidates, aliases, libs, escaped);
                 }
                 if let Some(body) = else_block {
-                    scan_block(body, candidates, escaped);
+                    scan_block(body, candidates, aliases, libs, escaped);
                 }
             }
             StmtKind::While { cond, body } => {
-                scan_expr(cond, candidates, escaped);
-                scan_block(body, candidates, escaped);
+                scan_expr(cond, candidates, aliases, libs, escaped);
+                scan_block(body, candidates, aliases, libs, escaped);
             }
             StmtKind::Repeat { body, cond } => {
-                scan_block(body, candidates, escaped);
-                scan_expr(cond, candidates, escaped);
+                scan_block(body, candidates, aliases, libs, escaped);
+                scan_expr(cond, candidates, aliases, libs, escaped);
             }
             StmtKind::NumericFor { start, limit, step, body, .. } => {
-                scan_expr(start, candidates, escaped);
-                scan_expr(limit, candidates, escaped);
+                scan_expr(start, candidates, aliases, libs, escaped);
+                scan_expr(limit, candidates, aliases, libs, escaped);
                 if let Some(step) = step {
-                    scan_expr(step, candidates, escaped);
+                    scan_expr(step, candidates, aliases, libs, escaped);
                 }
-                scan_block(body, candidates, escaped);
+                scan_block(body, candidates, aliases, libs, escaped);
             }
             StmtKind::GenericFor { exprs, body, .. } => {
                 for expr in exprs {
-                    scan_expr(expr, candidates, escaped);
+                    scan_expr(expr, candidates, aliases, libs, escaped);
                 }
-                scan_block(body, candidates, escaped);
+                scan_block(body, candidates, aliases, libs, escaped);
             }
             StmtKind::Return { values } => {
                 for value in values {
-                    scan_expr(value, candidates, escaped);
+                    scan_expr(value, candidates, aliases, libs, escaped);
                 }
             }
             _ => {}
@@ -194,76 +342,113 @@ fn scan_block(block: &Block, candidates: &BTreeMap<VarId, LiteralTable>, escaped
     }
 }
 
-fn scan_expr(expr: &Expr, candidates: &BTreeMap<VarId, LiteralTable>, escaped: &mut BTreeSet<VarId>) {
+fn scan_expr(
+    expr: &Expr,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
     match expr {
         Expr::Var(var) => {
             if candidates.contains_key(var) {
                 escaped.insert(*var);
+            } else if let Some(root) = aliases.root(*var) {
+                escaped.insert(root);
             }
         }
         Expr::Index(obj, key) => {
             match obj.as_ref() {
-                Expr::Var(var) if candidates.contains_key(var) => {}
-                other => scan_expr(other, candidates, escaped),
+                Expr::Var(var)
+                    if candidates.contains_key(var) || aliases.root(*var).is_some() => {}
+                other => scan_expr(other, candidates, aliases, libs, escaped),
             }
-            scan_expr(key, candidates, escaped);
+            scan_expr(key, candidates, aliases, libs, escaped);
         }
-        Expr::FastPow { base, .. } => scan_expr(base, candidates, escaped),
+        Expr::FastPow { base, .. } => scan_expr(base, candidates, aliases, libs, escaped),
         Expr::Unary { op: baka_parser::UnOp::Len, operand } => {
-            if !matches!(operand.as_ref(), Expr::Var(var) if candidates.contains_key(var)) {
-                scan_expr(operand, candidates, escaped);
+            if !matches!(operand.as_ref(), Expr::Var(var) if candidates.contains_key(var) || aliases.root(*var).is_some()) {
+                scan_expr(operand, candidates, aliases, libs, escaped);
             }
         }
         Expr::Call { func, args } => {
-            if is_table_concat(func) {
-                if let Some(Expr::Var(var)) = args.first() {
-                    if candidates.contains_key(var) {
-                        for arg in &args[1..] {
-                            scan_expr(arg, candidates, escaped);
-                        }
-                        return;
-                    }
-                }
+            let reads_only = libs.pristine
+                && libs
+                    .path_of(func)
+                    .map(|path| LibraryKnowledge::call_reads_only(&path))
+                    .unwrap_or(false);
+            if !reads_only {
+                scan_expr(func, candidates, aliases, libs, escaped);
             }
-            scan_expr(func, candidates, escaped);
             for arg in args {
-                scan_expr(arg, candidates, escaped);
+                // A table handed to a member that cannot mutate or retain it
+                // stays a read; any other call is an escape.
+                if reads_only && is_tracked(arg, candidates, aliases) {
+                    continue;
+                }
+                scan_expr(arg, candidates, aliases, libs, escaped);
             }
         }
-        Expr::MethodCall { obj, args, .. } => {
-            scan_expr(obj, candidates, escaped);
+        Expr::MethodCall { obj, method, args } => {
+            scan_expr(obj, candidates, aliases, libs, escaped);
+            let reads_only = libs.pristine
+                && matches!(obj.as_ref(), Expr::Const(Literal::Str(_)))
+                && std::str::from_utf8(method)
+                    .map(|name| {
+                        matches!(
+                            name,
+                            "gsub"
+                                | "find"
+                                | "match"
+                                | "len"
+                                | "sub"
+                                | "byte"
+                                | "rep"
+                                | "upper"
+                                | "lower"
+                                | "reverse"
+                                | "format"
+                                | "char"
+                        )
+                    })
+                    .unwrap_or(false);
             for arg in args {
-                scan_expr(arg, candidates, escaped);
+                if reads_only && is_tracked(arg, candidates, aliases) {
+                    continue;
+                }
+                scan_expr(arg, candidates, aliases, libs, escaped);
             }
         }
         Expr::Table(entries) => {
             for entry in entries {
                 match entry {
                     TableEntry::Value(value) | TableEntry::Named { value, .. } => {
-                        scan_expr(value, candidates, escaped)
+                        scan_expr(value, candidates, aliases, libs, escaped)
                     }
                     TableEntry::Indexed { key, value } => {
-                        scan_expr(key, candidates, escaped);
-                        scan_expr(value, candidates, escaped);
+                        scan_expr(key, candidates, aliases, libs, escaped);
+                        scan_expr(value, candidates, aliases, libs, escaped);
                     }
                 }
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            scan_expr(lhs, candidates, escaped);
-            scan_expr(rhs, candidates, escaped);
+            scan_expr(lhs, candidates, aliases, libs, escaped);
+            scan_expr(rhs, candidates, aliases, libs, escaped);
         }
-        Expr::Unary { operand, .. } => scan_expr(operand, candidates, escaped),
-        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => scan_expr(inner, candidates, escaped),
+        Expr::Unary { operand, .. } => scan_expr(operand, candidates, aliases, libs, escaped),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            scan_expr(inner, candidates, aliases, libs, escaped)
+        }
         Expr::IfExpr { cond, then_body, else_body } => {
-            scan_expr(cond, candidates, escaped);
-            scan_expr(then_body, candidates, escaped);
-            scan_expr(else_body, candidates, escaped);
+            scan_expr(cond, candidates, aliases, libs, escaped);
+            scan_expr(then_body, candidates, aliases, libs, escaped);
+            scan_expr(else_body, candidates, aliases, libs, escaped);
         }
         Expr::Interp(parts) => {
             for part in parts {
                 if let InterpPartIr::Expr(inner) = part {
-                    scan_expr(inner, candidates, escaped);
+                    scan_expr(inner, candidates, aliases, libs, escaped);
                 }
             }
         }
@@ -271,18 +456,30 @@ fn scan_expr(expr: &Expr, candidates: &BTreeMap<VarId, LiteralTable>, escaped: &
     }
 }
 
+fn is_tracked(
+    expr: &Expr,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+) -> bool {
+    match expr {
+        Expr::Var(var) => candidates.contains_key(var) || aliases.root(*var).is_some(),
+        _ => false,
+    }
+}
+
 fn fold_block(
     block: &mut Block,
-    candidates: &BTreeMap<VarId, LiteralTable>,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &mut BTreeMap<VarId, LiteralTable>,
+    env: &mut BTreeMap<VarId, PartialTable>,
     stats: &mut TableFlowStats,
 ) {
     for stmt in &mut block.stmts {
         match &mut stmt.kind {
             StmtKind::Local { vars, values } => {
                 for value in values.iter_mut() {
-                    fold_expr(value, candidates, libs, env, stats);
+                    fold_expr(value, candidates, aliases, libs, env, stats);
                 }
                 for (index, var) in vars.iter().enumerate() {
                     if !candidates.contains_key(var) {
@@ -292,7 +489,7 @@ fn fold_block(
                         continue;
                     };
                     if let Some(entries) = table_entries(value) {
-                        if let Some(table) = literal_table(entries) {
+                        if let Some(table) = partial_literal_table(entries) {
                             env.insert(*var, table);
                         }
                     }
@@ -300,25 +497,25 @@ fn fold_block(
             }
             StmtKind::Assign { targets, values } => {
                 for value in values.iter_mut() {
-                    fold_expr(value, candidates, libs, env, stats);
+                    fold_expr(value, candidates, aliases, libs, env, stats);
                 }
                 for target in targets.iter_mut() {
                     if let Place::Index { obj, key } = target {
-                        fold_expr(obj, candidates, libs, env, stats);
-                        fold_expr(key, candidates, libs, env, stats);
+                        fold_expr(obj, candidates, aliases, libs, env, stats);
+                        fold_expr(key, candidates, aliases, libs, env, stats);
                     }
                 }
-                apply_writes(targets, values, libs, env, stats);
+                apply_writes(targets, values, aliases, libs, env, stats);
             }
-            StmtKind::Expr(expr) => fold_expr(expr, candidates, libs, env, stats),
-            StmtKind::Do(inner) => fold_block(inner, candidates, libs, env, stats),
+            StmtKind::Expr(expr) => fold_expr(expr, candidates, aliases, libs, env, stats),
+            StmtKind::Do(inner) => fold_block(inner, candidates, aliases, libs, env, stats),
             StmtKind::If { branches, else_block } => {
                 let incoming = env.clone();
-                let mut states: Vec<BTreeMap<VarId, LiteralTable>> = Vec::new();
+                let mut states: Vec<BTreeMap<VarId, PartialTable>> = Vec::new();
                 for (cond, body) in branches.iter_mut() {
-                    fold_expr(cond, candidates, libs, env, stats);
+                    fold_expr(cond, candidates, aliases, libs, env, stats);
                     let mut branch_env = env.clone();
-                    fold_block(body, candidates, libs, &mut branch_env, stats);
+                    fold_block(body, candidates, aliases, libs, &mut branch_env, stats);
                     if !terminates(body) {
                         states.push(branch_env);
                     }
@@ -326,7 +523,7 @@ fn fold_block(
                 match else_block {
                     Some(body) => {
                         let mut branch_env = env.clone();
-                        fold_block(body, candidates, libs, &mut branch_env, stats);
+                        fold_block(body, candidates, aliases, libs, &mut branch_env, stats);
                         if !terminates(body) {
                             states.push(branch_env);
                         }
@@ -342,33 +539,33 @@ fn fold_block(
                 // including after the body wrote to a tracked table. Drop those
                 // bindings before folding the condition; loop_body removes them
                 // again for the body itself.
-                for var in written_tables(body) {
+                for var in written_tables(body, aliases) {
                     env.remove(&var);
                 }
-                fold_expr(cond, candidates, libs, env, stats);
-                loop_body(body, candidates, libs, env, stats);
+                fold_expr(cond, candidates, aliases, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, env, stats);
             }
             StmtKind::Repeat { body, cond } => {
-                loop_body(body, candidates, libs, env, stats);
-                fold_expr(cond, candidates, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, env, stats);
+                fold_expr(cond, candidates, aliases, libs, env, stats);
             }
             StmtKind::NumericFor { start, limit, step, body, .. } => {
-                fold_expr(start, candidates, libs, env, stats);
-                fold_expr(limit, candidates, libs, env, stats);
+                fold_expr(start, candidates, aliases, libs, env, stats);
+                fold_expr(limit, candidates, aliases, libs, env, stats);
                 if let Some(step) = step {
-                    fold_expr(step, candidates, libs, env, stats);
+                    fold_expr(step, candidates, aliases, libs, env, stats);
                 }
-                loop_body(body, candidates, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, env, stats);
             }
             StmtKind::GenericFor { exprs, body, .. } => {
                 for expr in exprs.iter_mut() {
-                    fold_expr(expr, candidates, libs, env, stats);
+                    fold_expr(expr, candidates, aliases, libs, env, stats);
                 }
-                loop_body(body, candidates, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, env, stats);
             }
             StmtKind::Return { values } => {
                 for value in values.iter_mut() {
-                    fold_expr(value, candidates, libs, env, stats);
+                    fold_expr(value, candidates, aliases, libs, env, stats);
                 }
             }
             _ => {}
@@ -379,8 +576,9 @@ fn fold_block(
 fn apply_writes(
     targets: &[Place],
     values: &[Expr],
+    aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &mut BTreeMap<VarId, LiteralTable>,
+    env: &mut BTreeMap<VarId, PartialTable>,
     _stats: &mut TableFlowStats,
 ) {
     let mut seen: BTreeSet<(VarId, Key)> = BTreeSet::new();
@@ -388,13 +586,14 @@ fn apply_writes(
     for (index, target) in targets.iter().enumerate() {
         match target {
             Place::Var(var) => {
-                env.remove(var);
+                env.remove(&aliases.canonical(*var));
             }
             Place::Global(_) => {}
             Place::Index { obj, key } => {
                 let Expr::Var(var) = obj else {
                     continue;
                 };
+                let var = &aliases.canonical(*var);
                 if poisoned.contains(var) {
                     continue;
                 }
@@ -403,13 +602,11 @@ fn apply_writes(
                     poisoned.insert(*var);
                     continue;
                 };
-                let Some(value) = assigned_value(values, targets.len(), index)
-                    .and_then(|expr| resolve_literal(expr, libs))
-                else {
-                    env.remove(var);
-                    poisoned.insert(*var);
-                    continue;
-                };
+                // A value that is not provably literal makes this one key
+                // unknown instead of discarding the whole table. The key stays
+                // present, so the model never mistakes it for a hole.
+                let value = assigned_value(values, targets.len(), index)
+                    .and_then(|expr| resolve_literal(expr, libs));
                 if !seen.insert((*var, key.clone())) {
                     env.remove(var);
                     poisoned.insert(*var);
@@ -437,60 +634,61 @@ fn assigned_value(values: &[Expr], targets: usize, index: usize) -> Option<&Expr
 
 fn loop_body(
     body: &mut Block,
-    candidates: &BTreeMap<VarId, LiteralTable>,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &mut BTreeMap<VarId, LiteralTable>,
+    env: &mut BTreeMap<VarId, PartialTable>,
     stats: &mut TableFlowStats,
 ) {
-    let written = written_tables(body);
+    let written = written_tables(body, aliases);
     let mut inner = env.clone();
     for var in &written {
         inner.remove(var);
     }
-    fold_block(body, candidates, libs, &mut inner, stats);
+    fold_block(body, candidates, aliases, libs, &mut inner, stats);
     for var in written {
         env.remove(&var);
     }
 }
 
-fn written_tables(block: &Block) -> BTreeSet<VarId> {
+fn written_tables(block: &Block, aliases: &Aliases) -> BTreeSet<VarId> {
     let mut out = BTreeSet::new();
-    collect_writes(block, &mut out);
+    collect_writes(block, aliases, &mut out);
     out
 }
 
-fn collect_writes(block: &Block, out: &mut BTreeSet<VarId>) {
+fn collect_writes(block: &Block, aliases: &Aliases, out: &mut BTreeSet<VarId>) {
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Assign { targets, .. } => {
                 for target in targets {
                     match target {
                         Place::Var(var) => {
-                            out.insert(*var);
+                            out.insert(aliases.canonical(*var));
                         }
                         Place::Index { obj, .. } => {
                             if let Some(var) = obj.as_var() {
-                                out.insert(var);
+                                out.insert(aliases.canonical(var));
                             }
                         }
                         Place::Global(_) => {}
                     }
                 }
             }
-            StmtKind::Do(inner) => collect_writes(inner, out),
+            StmtKind::Do(inner) => collect_writes(inner, aliases, out),
             StmtKind::If { branches, else_block } => {
                 for (_, body) in branches {
-                    collect_writes(body, out);
+                    collect_writes(body, aliases, out);
                 }
                 if let Some(body) = else_block {
-                    collect_writes(body, out);
+                    collect_writes(body, aliases, out);
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                collect_writes(body, out)
+                collect_writes(body, aliases, out)
             }
             StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
-                collect_writes(body, out)
+                collect_writes(body, aliases, out)
             }
             _ => {}
         }
@@ -507,7 +705,7 @@ fn terminates(block: &Block) -> bool {
     }
 }
 
-fn join(states: Vec<BTreeMap<VarId, LiteralTable>>) -> Option<BTreeMap<VarId, LiteralTable>> {
+fn join(states: Vec<BTreeMap<VarId, PartialTable>>) -> Option<BTreeMap<VarId, PartialTable>> {
     let mut iter = states.into_iter();
     let mut out = iter.next()?;
     for state in iter {
@@ -518,15 +716,16 @@ fn join(states: Vec<BTreeMap<VarId, LiteralTable>>) -> Option<BTreeMap<VarId, Li
 
 fn fold_expr(
     expr: &mut Expr,
-    candidates: &BTreeMap<VarId, LiteralTable>,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, LiteralTable>,
+    env: &BTreeMap<VarId, PartialTable>,
     stats: &mut TableFlowStats,
 ) {
     if let Expr::Index(obj, key) = expr {
-        fold_expr(obj, candidates, libs, env, stats);
-        fold_expr(key, candidates, libs, env, stats);
-        if let Some(value) = resolve_index(obj, key, libs, env) {
+        fold_expr(obj, candidates, aliases, libs, env, stats);
+        fold_expr(key, candidates, aliases, libs, env, stats);
+        if let Some(value) = resolve_index(obj, key, aliases, libs, env) {
             *expr = Expr::Const(value);
             stats.folded_reads += 1;
         }
@@ -534,7 +733,7 @@ fn fold_expr(
     }
     if let Expr::Unary { op: baka_parser::UnOp::Len, operand } = expr {
         if let Expr::Var(var) = operand.as_ref() {
-            if let Some(items) = env.get(var).and_then(clean_array) {
+            if let Some(items) = env.get(&aliases.canonical(*var)).and_then(clean_array) {
                 *expr = Expr::int(items.len() as i64);
                 stats.folded_reads += 1;
                 return;
@@ -542,7 +741,7 @@ fn fold_expr(
         }
     }
     if libs.pristine {
-        if let Some(text) = fold_concat(expr, env, libs.luau) {
+        if let Some(text) = fold_concat(expr, aliases, env, libs.luau) {
             *expr = Expr::str(text);
             stats.folded_calls += 1;
             return;
@@ -550,47 +749,64 @@ fn fold_expr(
     }
     match expr {
         Expr::Call { func, args } => {
-            fold_expr(func, candidates, libs, env, stats);
-            for arg in args {
-                fold_expr(arg, candidates, libs, env, stats);
+            fold_expr(func, candidates, aliases, libs, env, stats);
+            for arg in args.iter_mut() {
+                fold_expr(arg, candidates, aliases, libs, env, stats);
+            }
+            if let Some(path) = libs.path_of(func) {
+                materialize_readonly_arguments(&path, args, aliases, env, libs);
             }
         }
-        Expr::MethodCall { obj, args, .. } => {
-            fold_expr(obj, candidates, libs, env, stats);
-            for arg in args {
-                fold_expr(arg, candidates, libs, env, stats);
+        Expr::MethodCall { obj, method, args } => {
+            fold_expr(obj, candidates, aliases, libs, env, stats);
+            for arg in args.iter_mut() {
+                fold_expr(arg, candidates, aliases, libs, env, stats);
+            }
+            // `("abc"):gsub(".", map)` names the same read-only member as
+            // `string.gsub("abc", ".", map)`; the receiver is a literal, so the
+            // method has no metamethod or alias to hide behind.
+            if matches!(obj.as_ref(), Expr::Const(Literal::Str(_))) {
+                if let Ok(name) = std::str::from_utf8(method) {
+                    materialize_readonly_arguments(
+                        &["string".to_string(), name.to_string()],
+                        args,
+                        aliases,
+                        env,
+                        libs,
+                    );
+                }
             }
         }
         Expr::Table(entries) => {
             for entry in entries {
                 match entry {
                     TableEntry::Value(value) | TableEntry::Named { value, .. } => {
-                        fold_expr(value, candidates, libs, env, stats)
+                        fold_expr(value, candidates, aliases, libs, env, stats)
                     }
                     TableEntry::Indexed { key, value } => {
-                        fold_expr(key, candidates, libs, env, stats);
-                        fold_expr(value, candidates, libs, env, stats);
+                        fold_expr(key, candidates, aliases, libs, env, stats);
+                        fold_expr(value, candidates, aliases, libs, env, stats);
                     }
                 }
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            fold_expr(lhs, candidates, libs, env, stats);
-            fold_expr(rhs, candidates, libs, env, stats);
+            fold_expr(lhs, candidates, aliases, libs, env, stats);
+            fold_expr(rhs, candidates, aliases, libs, env, stats);
         }
-        Expr::Unary { operand, .. } => fold_expr(operand, candidates, libs, env, stats),
+        Expr::Unary { operand, .. } => fold_expr(operand, candidates, aliases, libs, env, stats),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
-            fold_expr(inner, candidates, libs, env, stats)
+            fold_expr(inner, candidates, aliases, libs, env, stats)
         }
         Expr::IfExpr { cond, then_body, else_body } => {
-            fold_expr(cond, candidates, libs, env, stats);
-            fold_expr(then_body, candidates, libs, env, stats);
-            fold_expr(else_body, candidates, libs, env, stats);
+            fold_expr(cond, candidates, aliases, libs, env, stats);
+            fold_expr(then_body, candidates, aliases, libs, env, stats);
+            fold_expr(else_body, candidates, aliases, libs, env, stats);
         }
         Expr::Interp(parts) => {
             for part in parts {
                 if let InterpPartIr::Expr(inner) = part {
-                    fold_expr(inner, candidates, libs, env, stats);
+                    fold_expr(inner, candidates, aliases, libs, env, stats);
                 }
             }
         }
@@ -598,15 +814,76 @@ fn fold_expr(
     }
 }
 
+/// Replace a proven fully-literal table argument with its constructor. The
+/// callee is a standard-library member that cannot mutate or retain the table,
+/// so it observes the same contents; the call evaluator then treats the call as
+/// a pure library call over literal arguments.
+fn materialize_readonly_arguments(
+    path: &[String],
+    args: &mut [Expr],
+    aliases: &Aliases,
+    env: &BTreeMap<VarId, PartialTable>,
+    libs: &LibraryKnowledge,
+) {
+    // A call whose member was replaced by the program may keep or mutate the
+    // table and could observe the identity of the copy. Only the pristine,
+    // deterministic member is a pure read of its arguments.
+    if !libs.pristine || !LibraryKnowledge::call_is_foldable(path) {
+        return;
+    }
+    for arg in args.iter_mut() {
+        let Expr::Var(v) = arg else {
+            continue;
+        };
+        let Some(table) = env.get(&aliases.canonical(*v)) else {
+            continue;
+        };
+        let Some(entries) = literal_constructor(table) else {
+            continue;
+        };
+        *arg = Expr::Table(entries);
+    }
+}
+
+fn literal_constructor(table: &PartialTable) -> Option<Vec<TableEntry>> {
+    let mut entries = Vec::with_capacity(table.len());
+    for (key, value) in table {
+        let value = Expr::Const(value.clone()?);
+        match key {
+            Key::Int(index) => entries.push(TableEntry::Indexed {
+                key: Expr::int(*index),
+                value,
+            }),
+            Key::Str(name) => entries.push(TableEntry::Named {
+                name: name.clone(),
+                value,
+            }),
+            Key::Bool(flag) => entries.push(TableEntry::Indexed {
+                key: Expr::Const(Literal::Bool(*flag)),
+                value,
+            }),
+        }
+    }
+    Some(entries)
+}
+
 fn resolve_index(
     obj: &Expr,
     key: &Expr,
+    aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, LiteralTable>,
+    env: &BTreeMap<VarId, PartialTable>,
 ) -> Option<Literal> {
-    let table = env.get(&obj.as_var()?)?;
+    let var = obj.as_var()?;
+    let table = env.get(&aliases.canonical(var))?;
     let key = normalize_key(&resolve_literal(key, libs)?)?;
-    Some(table.get(&key).cloned().unwrap_or(Literal::Nil))
+    match table.get(&key) {
+        Some(Some(value)) => Some(value.clone()),
+        // A key that was never written reads as nil; a key whose value is not
+        // a literal stays an index expression.
+        Some(None) => None,
+        None => Some(Literal::Nil),
+    }
 }
 
 fn resolve_literal(expr: &Expr, libs: &LibraryKnowledge) -> Option<Literal> {
@@ -614,13 +891,14 @@ fn resolve_literal(expr: &Expr, libs: &LibraryKnowledge) -> Option<Literal> {
         .or_else(|| crate::const_eval::eval_with(expr, libs))
 }
 
-/// The table contents when it is a clean array `1..n` without holes or extra
-/// keys. `#t` and `table.concat(t)` are only folded for that shape.
-fn clean_array(table: &LiteralTable) -> Option<Vec<Literal>> {
+/// The table contents when it is a clean array `1..n` without holes, unknown
+/// cells or extra keys. `#t` and `table.concat(t)` are only folded for that
+/// shape; an unknown value could be nil, so it also breaks the array border.
+fn clean_array(table: &PartialTable) -> Option<Vec<Literal>> {
     let n = table.len() as i64;
     let mut out = Vec::with_capacity(table.len());
     for index in 1..=n {
-        let value = table.get(&Key::Int(index))?;
+        let value = table.get(&Key::Int(index))?.as_ref()?;
         if matches!(value, Literal::Nil) {
             return None;
         }
@@ -629,14 +907,19 @@ fn clean_array(table: &LiteralTable) -> Option<Vec<Literal>> {
     Some(out)
 }
 
-fn fold_concat(expr: &Expr, env: &BTreeMap<VarId, LiteralTable>, luau: bool) -> Option<Vec<u8>> {
+fn fold_concat(
+    expr: &Expr,
+    aliases: &Aliases,
+    env: &BTreeMap<VarId, PartialTable>,
+    luau: bool,
+) -> Option<Vec<u8>> {
     let Expr::Call { func, args } = expr else {
         return None;
     };
     if !is_table_concat(func) {
         return None;
     }
-    let table = env.get(&args.first()?.as_var()?)?;
+    let table = env.get(&aliases.canonical(args.first()?.as_var()?))?;
     let items = clean_array(table)?;
     let separator: Vec<u8> = match args.get(1) {
         None | Some(Expr::Const(Literal::Nil)) => Vec::new(),
@@ -686,3 +969,13 @@ fn integer(expr: &Expr) -> Option<i64> {
         _ => None,
     }
 }
+
+
+
+
+
+
+
+
+
+

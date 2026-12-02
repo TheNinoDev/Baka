@@ -1028,6 +1028,53 @@ return twice(4)"#;
 }
 
 #[test]
+fn folds_a_decoder_that_captures_a_table_alias() {
+    let src = r#"local data = {"H", "i"}
+local chars = data
+local function dec(i) return chars[i] end
+return dec(1) .. dec(2)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("dec("), "alias-backed decoder survived: {code}");
+    assert!(sig.contains("Hi"), "{sig}: {code}");
+}
+
+#[test]
+fn folds_a_decoder_that_captures_a_table_alias_chain() {
+    let src = r#"local data = {name = "world"}
+local a = data
+local b = a
+local function dec() return b.name end
+return dec()"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("dec("), "alias-chain decoder survived: {code}");
+    assert!(sig.contains("world"), "{sig}: {code}");
+}
+
+#[test]
+fn does_not_fold_a_table_alias_that_escapes() {
+    let src = r#"local data = {"a", "b"}
+local chars = data
+consume(chars)
+local function dec(i) return chars[i] end
+return dec(1) .. dec(2)"#;
+    let (code, _sig) = check_passes(src);
+    assert!(!code.contains(r#""ab""#), "escaped alias was folded: {code}");
+    assert!(code.contains("chars["), "alias read disappeared unexpectedly: {code}");
+}
+
+#[test]
+fn folds_a_decoder_that_captures_a_constant_alias() {
+    let src = r#"local K = 3
+local KEY = K
+local function mix(x) return x + KEY end
+local function twice(x) return mix(x) + mix(x) end
+return twice(4)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("mix("), "constant alias decoder survived: {code}");
+    assert!(sig.contains("14"), "{sig}: {code}");
+}
+
+#[test]
 fn does_not_fold_a_decoder_whose_helper_writes_a_global() {
     let src = r#"local function touch(x) written = x return x end
 local function twice(x) return touch(x) + touch(x) end
@@ -2460,6 +2507,21 @@ return acc"#;
 }
 
 #[test]
+fn unrolls_a_long_payload_loop_beyond_the_old_budget() {
+    // A 300-byte payload builder is local computation: it must expand even
+    // though a side-effecting loop is capped much lower.
+    let src = r#"local code = {}
+for i = 1, 300 do
+  code[i] = string.char((i % 26) + 65)
+end
+return table.concat(code)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("for "), "a pure 300-iteration loop survived:\n{code}");
+    assert!(sig.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "{sig}");
+    assert!(!code.contains("table.concat"), "the payload was not folded:\n{code}");
+}
+
+#[test]
 fn extends_unrolling_for_pure_library_calls() {
     let src = r#"local acc = 0
 for i = 1, 40 do
@@ -2570,13 +2632,13 @@ return acc"#;
 #[test]
 fn refuses_to_unroll_a_pure_loop_above_the_hard_cap() {
     let src = r#"local acc = 0
-for i = 1, 130 do
+for i = 1, 600 do
   acc = acc + 1
 end
 return acc"#;
     let (code, sig) = check_passes(src);
     assert!(code.contains("for "), "a loop above the hard cap was expanded:\n{code}");
-    assert!(sig.contains("130"), "{sig}");
+    assert!(sig.contains("600"), "{sig}");
 }
 
 #[test]
@@ -3167,6 +3229,129 @@ t[select("#", ...) + 1] = "a"
 return table.concat(t)"##;
     let (code, _) = check_passes(src);
     assert!(code.contains("table.concat"), "a computed-key table was folded:\n{code}");
+}
+
+#[test]
+fn folds_literal_cells_next_to_a_runtime_value() {
+    let src = r##"local t = {}
+t[1] = "a"
+t[2] = select("#", ...)
+t[3] = "c"
+return t[1] .. t[3], t[2]"##;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains(r#"return "ac""#), "literal cells were not folded:\n{code}");
+    assert!(code.contains("t[2]"), "the unknown cell was folded as nil:\n{code}");
+}
+
+#[test]
+fn folds_literal_fields_of_a_table_with_a_runtime_payload() {
+    let src = r##"local t = {version = "1.0", data = ...}
+t.extra = "ok"
+return t.version .. t.extra"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("1.0ok"), "{sig}");
+    assert!(code.contains(r#""1.0ok""#), "literal fields were not folded:\n{code}");
+}
+
+#[test]
+fn refuses_to_fold_an_unknown_table_cell_as_nil() {
+    let src = r##"local t = {}
+t[1] = "a"
+t[2] = select("#", ...)
+return t[2] == 0"##;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("t[2]"), "an unknown cell was folded:\n{code}");
+}
+
+#[test]
+fn refuses_to_fold_a_table_length_with_an_unknown_cell() {
+    let src = r##"local t = {}
+t[1] = "a"
+t[2] = select("#", ...)
+return #t"##;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("#t"), "a length with an unknown cell was folded:\n{code}");
+}
+
+#[test]
+fn folds_a_gsub_map_built_by_literal_writes() {
+    let src = r##"local map = {}
+map["a"] = "1"
+map["b"] = "2"
+local out = ("ab"):gsub(".", map)
+return out"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("12"), "{sig}");
+    assert!(!code.contains("gsub"), "gsub with a built map survived:\n{code}");
+}
+
+#[test]
+fn folds_a_string_gsub_with_a_built_map() {
+    let src = r##"local map = {}
+map.a = "x"
+map.b = "y"
+return string.gsub("ab", ".", map)"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("xy"), "{sig}");
+    assert!(!code.contains("gsub"), "library gsub survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_gsub_map_with_an_unknown_cell() {
+    let src = r##"local map = {}
+map["a"] = "1"
+map[select("#", ...)] = "?"
+return ("ab"):gsub(".", map)"##;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("gsub"), "a partially known map was materialised:\n{code}");
+}
+
+#[test]
+fn refuses_a_built_map_when_the_library_member_was_replaced() {
+    let src = r##"local map = {}
+map.a = "<x>"
+string.gsub = function(s, _, t) t.a = "changed" return s end
+local out = string.gsub("ab", ".", map)
+return out .. map.a"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("abchanged"), "{sig}");
+    assert!(code.contains("gsub"), "a map was materialised for a replaced member:\n{code}");
+}
+
+#[test]
+fn folds_a_built_map_read_through_a_local_alias() {
+    let src = r##"local map = {}
+map.a = "1"
+map.b = "2"
+local alias = map
+local out = ("ab"):gsub(".", alias)
+return out"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("12"), "{sig}");
+    assert!(!code.contains("gsub"), "gsub through an alias survived:\n{code}");
+}
+
+#[test]
+fn folds_writes_through_a_local_alias() {
+    let src = r##"local map = {}
+map.a = "1"
+local alias = map
+alias.b = "2"
+return table.concat({ map.a, map.b })"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("12"), "{sig}");
+    assert!(!code.contains("table.concat"), "the alias write was not visible:\n{code}");
+}
+
+#[test]
+fn refuses_an_alias_that_escapes_as_a_value() {
+    let src = r##"local map = { a = "1", b = "2" }
+local alias = map
+local kept = alias
+if kept == map then print("same") end
+return map.a"##;
+    let (code, _) = check_passes(src);
+    assert!(code.contains("map.a"), "a table used as a value was folded:\n{code}");
 }
 
 #[test]
@@ -4248,14 +4433,15 @@ fn folds_table_concat_of_a_constant_table() {
 }
 
 #[test]
-fn refuses_a_library_table_argument_the_program_writes() {
+fn folds_a_library_table_argument_before_and_after_a_literal_write() {
     let (code, sig) = check_passes(
         r#"local map = { a = "x", b = "y", c = "z" }
            print(("abc"):gsub(".", map))
            map.b = "Q"
            print(("abc"):gsub(".", map))"#,
     );
-    assert!(code.contains("gsub"), "{code}");
+    assert!(!code.contains("gsub"), "flow-sensitive map folds were not applied:\n{code}");
+    assert!(code.contains("\"xyz\"") && code.contains("\"xQz\""), "{code}");
     assert!(sig.contains("xQz"), "{sig}");
 }
 

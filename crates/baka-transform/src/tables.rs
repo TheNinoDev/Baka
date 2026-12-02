@@ -49,7 +49,7 @@ pub(crate) type LiteralTable = BTreeMap<Key, Literal>;
 /// literal"; a key that is absent from the map was never written and therefore
 /// reads as nil. Constructor expressions with a non-literal key disable the
 /// whole model, because the key could collide with any read.
-type PartialTable = BTreeMap<Key, Option<Literal>>;
+pub(crate) type PartialTable = BTreeMap<Key, Option<Literal>>;
 
 /// Every literal-table binding that may be folded, plus the locals that only
 /// alias one of them. Aliases are names for the same immutable table, so an
@@ -181,7 +181,7 @@ pub(crate) fn literal_table(entries: &[TableEntry]) -> Option<LiteralTable> {
 /// Construct the table model even when some values are not literals. A
 /// non-literal key still disables the whole model, because it could collide
 /// with any future read; a non-literal value only makes that one key unknown.
-fn partial_literal_table(entries: &[TableEntry]) -> Option<PartialTable> {
+pub(crate) fn partial_literal_table(entries: &[TableEntry]) -> Option<PartialTable> {
     // A trailing positional call expands to an unknown number of entries, so
     // the array part has no static length and even "missing" keys cannot be
     // proven nil. A later pass expands the call into literal fields, after
@@ -554,4 +554,5 @@ fn fold_expr(e: &mut Expr, group: &KnownTables, stats: &mut TableStats) {
         _ => {}
     }
 }
+
 

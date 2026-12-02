@@ -1464,59 +1464,159 @@ fn referenced_vars(func: &Function) -> BTreeSet<VarId> {
 fn constant_bindings(module: &Module) -> BTreeMap<VarId, Literal> {
     let defs = crate::library::collect_definitions(module);
     let mut out = BTreeMap::new();
-    for (v, writes) in defs {
+    for (v, writes) in &defs {
         if writes.len() != 1 {
             continue;
         }
         if let Some(Some(Expr::Const(lit))) = writes.first() {
-            out.insert(v, lit.clone());
+            out.insert(*v, lit.clone());
+        }
+    }
+    // A name assigned once from a constant binding is the same constant. This
+    // is what a decoder sees when it captures `local key = K` instead of `K`
+    // itself; the alias pass keeps the value available under both names.
+    loop {
+        let mut changed = false;
+        for (v, writes) in &defs {
+            if out.contains_key(v) || writes.len() != 1 {
+                continue;
+            }
+            let Some(Some(Expr::Var(src))) = writes.first() else {
+                continue;
+            };
+            if let Some(lit) = out.get(src).cloned() {
+                out.insert(*v, lit);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
     out
 }
 
+/// The modelled tables of one module, including names that only alias another
+/// modelled binding (`local u = t`). Aliases are entries of `pairs` as well, so
+/// a closure that captures the alias receives its own copy in the sandbox. The
+/// alias map is only needed to invalidate the whole group: the real program has
+/// one table object, so an escape through any name makes every name stale.
+struct TableModel<'a> {
+    pairs: &'a BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    aliases: &'a BTreeMap<VarId, VarId>,
+}
+
+impl TableModel<'_> {
+    fn canonical(&self, v: VarId) -> VarId {
+        self.aliases.get(&v).copied().unwrap_or(v)
+    }
+
+    fn contains(&self, v: VarId) -> bool {
+        self.pairs.contains_key(&v)
+    }
+}
+
+/// Resolve `local u = t` chains to the constructor binding. A binding qualifies
+/// only when its single definition is a bare read of a modelled table or of
+/// another proven alias, so no branch, call or store can change what it names.
+fn collect_table_aliases(
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    roots: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+) -> BTreeMap<VarId, VarId> {
+    let mut aliases: BTreeMap<VarId, VarId> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for (v, writes) in defs {
+            if roots.contains_key(v) || aliases.contains_key(v) || writes.len() != 1 {
+                continue;
+            }
+            let Some(Some(Expr::Var(src))) = writes.first() else {
+                continue;
+            };
+            let root = match roots.get(src) {
+                Some(_) => *src,
+                None => match aliases.get(src) {
+                    Some(root) => *root,
+                    None => continue,
+                },
+            };
+            aliases.insert(*v, root);
+            changed = true;
+        }
+        if !changed {
+            return aliases;
+        }
+    }
+}
+
 /// Locals with exactly one literal-table definition that the whole program
 /// only reads. Such a table has the same contents at every call site after its
 /// declaration, so a decoder closure may receive a private copy in the sandbox.
+/// A binding whose single definition is a bare reference to such a table is an
+/// alias of the same immutable object and is modelled the same way.
 fn constant_tables(
     module: &Module,
     libs: &LibraryKnowledge,
 ) -> BTreeMap<VarId, Vec<(Literal, Literal)>> {
     let defs = crate::library::collect_definitions(module);
     let mut tables = BTreeMap::new();
-    for (v, writes) in defs {
+    for (v, writes) in &defs {
         if writes.len() != 1 {
+            continue;
+        }
+        // The synthetic `_ENV` cell holds the real global table before its
+        // first write; a decoder must not receive a private literal copy.
+        if module.env == Some(*v) {
             continue;
         }
         let Some(Some(expr)) = writes.first() else {
             continue;
         };
         if let Some(pairs) = literal_pairs(expr) {
-            tables.insert(v, pairs);
+            tables.insert(*v, pairs);
         }
     }
     if tables.is_empty() {
         return tables;
     }
+    let aliases = collect_table_aliases(&defs, &tables);
+    let roots: Vec<(VarId, VarId)> = aliases
+        .iter()
+        .map(|(alias, root)| (*alias, *root))
+        .collect();
+    for (alias, root) in roots {
+        if let Some(pairs) = tables.get(&root).cloned() {
+            tables.insert(alias, pairs);
+        }
+    }
+    let model = TableModel { pairs: &tables, aliases: &aliases };
     // Everything that is not a plain read is an escape: a store through the
-    // table, an alias, an unknown call argument, a method receiver, a capture
-    // used in any other way. A bare table passed to a proven read-only library
-    // member (string.gsub's replacement map, table.concat's source) stays a
-    // read because that member cannot write it. Only a bare index chain and a
-    // length read keep the table provably unchanged.
+    // table, an unknown call argument, a method receiver, a capture used in any
+    // other way. A bare table passed to a proven read-only library member
+    // (string.gsub's replacement map, table.concat's source) stays a read
+    // because that member cannot write it. Only a bare index chain and a length
+    // read keep the table provably unchanged.
     let mut escaped = BTreeSet::new();
     for f in &module.functions {
-        scan_table_escapes_block(&f.body, &tables, libs, &mut escaped);
+        scan_table_escapes_block(&f.body, &model, libs, &mut escaped);
     }
-    for v in escaped {
-        tables.remove(&v);
+    if !escaped.is_empty() {
+        let roots: BTreeSet<VarId> = escaped.iter().map(|v| model.canonical(*v)).collect();
+        let stale: Vec<VarId> = tables
+            .keys()
+            .copied()
+            .filter(|v| roots.contains(&model.canonical(*v)))
+            .collect();
+        for v in stale {
+            tables.remove(&v);
+        }
     }
     tables
 }
 
 fn scan_table_escapes_block(
     block: &Block,
-    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    tables: &TableModel<'_>,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
@@ -1527,14 +1627,26 @@ fn scan_table_escapes_block(
 
 fn scan_table_stmt(
     st: &Statement,
-    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    tables: &TableModel<'_>,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
     match &st.kind {
-        StmtKind::Local { values, .. } => {
-            for value in values {
-                scan_table_use(value, tables, libs, escaped);
+        StmtKind::Local { vars, values } => {
+            for (index, value) in values.iter().enumerate() {
+                // `local u = t` names the same immutable table; the
+                // initializer is the alias declaration, not an escape. If `u`
+                // is ever used as a value, that use marks the root escaped.
+                let alias_init = vars.get(index).is_some_and(|v| {
+                    tables.aliases.contains_key(v)
+                        && matches!(
+                            value,
+                            Expr::Var(src) if tables.canonical(*src) == tables.canonical(*v)
+                        )
+                });
+                if !alias_init {
+                    scan_table_use(value, tables, libs, escaped);
+                }
             }
         }
         StmtKind::Assign { targets, values } => {
@@ -1542,8 +1654,8 @@ fn scan_table_stmt(
                 match target {
                     Place::Index { obj, key } => {
                         if let Some(v) = index_root_var(obj) {
-                            if tables.contains_key(&v) {
-                                escaped.insert(v);
+                            if tables.contains(v) {
+                                escaped.insert(tables.canonical(v));
                             }
                         }
                         scan_table_read_root(obj, tables, libs, escaped);
@@ -1613,16 +1725,17 @@ fn index_root_var(e: &Expr) -> Option<VarId> {
 
 fn scan_table_use(
     e: &Expr,
-    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    tables: &TableModel<'_>,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
     match e {
         Expr::Var(v) => {
-            if tables.contains_key(v) {
+            if tables.contains(*v) {
                 // A bare occurrence is a value use unless a parent context
-                // consumed it as an index root or length operand.
-                escaped.insert(*v);
+                // consumed it as an index root or length operand. An alias
+                // escape invalidates the shared root, and with it every name.
+                escaped.insert(tables.canonical(*v));
             }
         }
         Expr::Index(obj, key) => {
@@ -1722,12 +1835,12 @@ fn scan_table_use(
 /// other expression keeps the ordinary escape rules.
 fn scan_table_argument(
     e: &Expr,
-    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    tables: &TableModel<'_>,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
     match e {
-        Expr::Var(v) if tables.contains_key(v) => {}
+        Expr::Var(v) if tables.contains(*v) => {}
         _ => scan_table_use(e, tables, libs, escaped),
     }
 }
@@ -1736,12 +1849,12 @@ fn scan_table_argument(
 /// expression is an ordinary value use.
 fn scan_table_read_root(
     e: &Expr,
-    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    tables: &TableModel<'_>,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
     match e {
-        Expr::Var(v) if tables.contains_key(v) => {}
+        Expr::Var(v) if tables.contains(*v) => {}
         Expr::Index(obj, key) => {
             scan_table_read_root(obj, tables, libs, escaped);
             scan_table_use(key, tables, libs, escaped);

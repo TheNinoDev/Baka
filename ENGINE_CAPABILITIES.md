@@ -135,12 +135,19 @@ Limit: values that depend on unspecified table iteration order are never folded.
 A single-definition literal table is tracked through literal-key stores,
 including the `t[#t + 1] = value` append idiom. Reads at a literal key, `#t`
 and `table.concat` are replaced by the tracked contents once the table is
-proven not to escape. Keys and values may themselves be folded arithmetic.
+proven not to escape. Keys and values may themselves be folded arithmetic. A
+stored value that is not provably literal only makes that one key unknown, so
+the surrounding literal cells still fold. A fully literal tracked table passed
+to a read-only standard-library member is materialised as a constructor at the
+call, so a substitution map built cell by cell still folds `string.gsub`. A
+secondary local name (`local u = t`, including chains) is resolved to the same
+table, so reads and writes through either name see one state; using any name as
+a value still escapes the group.
 
 Limit: tracking stops at any escape (passing, returning, capturing or storing
-the table), a computed-key write, a non-literal value, a write inside a loop, or
-a branch join where the two states differ. `#t` is only folded for a clean dense
-array `1..n`.
+the table), a computed-key write, a write inside a loop, or a branch join where
+the two states differ. `#t` and `table.concat` are only folded for a clean dense
+array `1..n` whose cells are all literal.
 
 ### Pure string/decoder evaluation - partial
 
@@ -460,7 +467,7 @@ at least once, exactly like the back edge it replaces.
 The budget depends on the body. Any loop may expand up to 16 iterations. A body
 that writes no global and only calls proven pure standard-library members is
 local computation, the shape of a literal bytecode interpreter or a payload
-builder, and may expand up to 128 iterations; such loops normally fold
+builder, and may expand up to 512 iterations; such loops normally fold
 completely. This exposes payloads built in a loop and literal-bytecode
 interpreter loops, when whole-program evaluation is unavailable, for example
 because the chunk reads host state.
@@ -489,7 +496,7 @@ The array must not be written through an index, reassigned, returned, passed to
 unknown code or captured by a closure that can mutate it. The global
 `ipairs` must not be replaced. A `break`, `continue` or `goto` that leaves the
 loop refuses the rewrite, as does a closure that captures a loop variable. The
-same 16/128 budget as other loop unrolling applies.
+same 16/512 budget as other loop unrolling applies.
 
 ### Dead code and unused binding elimination - partial
 
@@ -796,3 +803,4 @@ BAKA does not:
 | unrolled iterations per loop | 16 |
 | loaded chunk nesting | bounded by the 64-chunk budget and stack depth |
 | retained API jobs | 32 |
+

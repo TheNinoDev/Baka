@@ -98,7 +98,7 @@ enum Cell {
 
 /// Hard cap on emitted copies. Unrolling exists to expose constants, not to
 /// turn a real loop into a megabyte of source.
-const MAX_ITERATIONS: i128 = 128;
+const MAX_ITERATIONS: i128 = 512;
 
 /// Cap for loops whose body can have observable effects (calls, global writes).
 /// Beyond this size the loop is more readable than its expansion, so only a
@@ -1869,3 +1869,4 @@ fn substitute_expr(expr: &mut Expr, cell: &Cell, value: i64) {
         Expr::Var(_) => {}
     }
 }
+
