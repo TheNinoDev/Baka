@@ -147,8 +147,8 @@ semantic versioning once the engine leaves 0.x.
   isfrozen`, `math.round/sign/clamp/map/noise`, `debug.info`,
   `coroutine.finally`, `utf8.graphemes`) and the whole Roblox layer (`game`,
   `task`, `Instance`, ...); a Roblox chunk keeps `utf8.graphemes` and gains
-  `utf8.nfcnormalize`/`nfdnormalize`. A chunk proven to be Luau loses the Lua-only ones
-  (`math.type/ult/tointeger/tofloat/maxinteger/mininteger`,
+  `utf8.nfcnormalize`/`nfdnormalize`. A chunk proven to be Luau loses the
+  Lua-only ones (`math.type/ult/tointeger/tofloat/maxinteger/mininteger`,
   `debug.getinfo` and the hook/introspection entry points, `os.execute/exit/
   getenv/remove/rename/setlocale/tmpname`, `io`, `package`, `load`,
   `loadfile`, `dofile`). `Language::Unknown` keeps the union, and differential
