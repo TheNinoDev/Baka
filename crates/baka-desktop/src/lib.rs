@@ -14,9 +14,13 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 /// Open the BAKA desktop window and block until it is closed.
 ///
+/// `on_ready` runs after the webview window has been created, which is the
+/// first point at which a self-update may discard the previous image: a build
+/// that cannot open its front end must leave the backup in place.
+///
 /// Returns an error when the platform webview cannot be created, for example
 /// when the Microsoft Edge WebView2 runtime is missing on Windows.
-pub fn launch() -> Result<(), String> {
+pub fn launch(on_ready: impl FnOnce() + Send + 'static) -> Result<(), String> {
     let addr = start_server()?;
     let url = format!("http://{addr}/");
 
@@ -32,6 +36,7 @@ pub fn launch() -> Result<(), String> {
                 .theme(Some(tauri::Theme::Dark))
                 .center()
                 .build()?;
+            on_ready();
             Ok(())
         })
         .run(tauri::generate_context!())

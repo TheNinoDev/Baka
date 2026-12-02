@@ -251,8 +251,8 @@ rejects binary content.
   `result` or `failed` event.
 - `GET /api/v1/update` reports the latest release and `POST /api/v1/update/apply`
   installs it, then restarts the same front end. The apply route requires a
-  same-origin request (loopback, IP literal or `BAKA_ALLOWED_HOST`), a JSON
-  content type and the install lock; it refuses concurrent installs.
+  loopback peer, a same-origin request (loopback name or `BAKA_ALLOWED_HOST`), a
+  JSON content type and the install lock; it refuses concurrent installs.
 - The UI is static HTML/CSS/JS compiled with `include_str!`. It never talks to a
   third party; the only requests it makes are to the local engine, which in turn
   may ask GitHub for release metadata when the update check runs.
@@ -279,11 +279,16 @@ checksum URLs must equal the canonical URLs for the release tag, not merely sit
 under the repository. The image is flushed to disk, the running image is renamed
 to `BAKA.exe.old`, the verified image is moved into place with retries, and the
 old name is restored if the switch fails. A `.update` marker is written last;
-the next start removes `.old` only after the new build has parsed its command
-line. An interrupted switch leaves the previous image at `BAKA.exe.old` so it can
-be renamed back. Installs hold an on-disk `BAKA.exe.lock`, which serialises a CLI
-update and a running server; a lock older than fifteen minutes is treated as
-stale. Development builds refuse to install a release.
+the next start removes `.old` only after the front end is actually running: a
+one-shot command has parsed its arguments, the desktop window has been created,
+or the server listener is bound. An interrupted switch leaves the previous image
+at `BAKA.exe.old` and writes `BAKA.exe.recover.cmd`, which promotes the verified
+`.new` image or restores `.old` when a crash left no executable at all. Installs
+hold an on-disk `BAKA.exe.lock`, which serialises a CLI update and a running
+server; a lock older than fifteen minutes is treated as stale. Once a restart is
+committed the process refuses another install, and a server-owned watcher exits
+even if the requesting client disconnected. Development builds refuse to install
+a release.
 
 Checks are cached for six hours, including failures, so interactive commands do
 not wait on the network repeatedly. `BAKA version`, `BAKA --version` and every

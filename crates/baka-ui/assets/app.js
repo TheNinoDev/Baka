@@ -1398,6 +1398,8 @@
       line.textContent = "Could not check for updates: " + e.message;
       line.classList.add("warn");
       install.hidden = true;
+      $("about-release").hidden = true;
+      setUpdateDot(false);
       if (force) toast(e.message, true);
     }
   }

@@ -140,6 +140,20 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Remote update installs**: `POST /update/apply` now checks the connection's
+  peer address, not only the client-supplied `Host` header. A server started
+  with `--bind 0.0.0.0` therefore refuses an install from another machine that
+  copies a loopback or private address into `Host`; only loopback names and
+  loopback IP literals are accepted, plus `BAKA_ALLOWED_HOST` for a local proxy.
+- **Update restart handoff**: the confirmation that deletes `BAKA.exe.old` now
+  happens only after the desktop window exists or the server listener is bound,
+  so a build that cannot open its front end keeps the backup. A crash between
+  the two renames leaves a generated `BAKA.exe.recover.cmd` that promotes the
+  verified new image or restores the old one. Once a restart is committed the
+  process refuses further installs, and a server-side watcher exits even when
+  the requesting client disconnects. `BAKA version` honours
+  `BAKA_NO_UPDATE_CHECK`, and a failed About-dialog refresh clears the stale
+  release label and update dot.
 - **Luau is a different runtime, not Lua with extra syntax**: the sandbox now
   models the dialect the script actually uses. Luau numerals lower to doubles;
   `tostring` uses Luau's shortest round-trip layout while `string.format("%g")`

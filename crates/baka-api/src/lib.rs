@@ -8,7 +8,7 @@
 mod jobs;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,7 +17,7 @@ use baka_core::{EngineOptions, Progress};
 use baka_fetch::{FetchConfig, FetchError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -114,18 +114,43 @@ pub fn router_with_state(state: AppState) -> Router {
 
 /// Serve the API until the future is cancelled.
 pub async fn serve(addr: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_with(addr, || {}).await
+}
+
+/// Serve the API and call `on_ready` once the listener is bound.
+///
+/// The CLI confirms a self-update from that callback, so the previous image is
+/// kept until the replacement can actually accept connections.
+pub async fn serve_with(
+    addr: &str,
+    on_ready: impl FnOnce(),
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let local = listener.local_addr()?;
-    eprintln!("BAKA listening on http://{local}");
-    axum::serve(listener, router()).await?;
-    Ok(())
+    serve_listener_with(listener, on_ready).await
 }
 
 /// Bind on a caller-chosen listener, useful for tests with an ephemeral port.
 pub async fn serve_listener(
     listener: tokio::net::TcpListener,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    axum::serve(listener, router()).await?;
+    serve_listener_with(listener, || {}).await
+}
+
+/// Serve on an already bound listener and call `on_ready` before serving.
+pub async fn serve_listener_with(
+    listener: tokio::net::TcpListener,
+    on_ready: impl FnOnce(),
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let local = listener.local_addr()?;
+    eprintln!("BAKA listening on http://{local}");
+    on_ready();
+    // Connect info is required by the update endpoint: it checks the peer
+    // address, not just a client-supplied Host header.
+    axum::serve(
+        listener,
+        router().into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -414,8 +439,8 @@ fn authority_host(authority: &str) -> Option<&str> {
     Some(authority.split(':').next().unwrap_or(authority))
 }
 
-/// A Host header is accepted for loopback names, IP literals, and explicit
-/// host names from `BAKA_ALLOWED_HOST`.
+/// A Host header is accepted for loopback names, loopback IP literals, and
+/// explicit host names from `BAKA_ALLOWED_HOST`.
 ///
 /// This is what stops DNS rebinding: after a hostile name resolves to
 /// 127.0.0.1 the browser still sends `Host: hostile.test`, and no CORS
@@ -427,7 +452,11 @@ fn host_is_allowed(authority: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    if host.parse::<IpAddr>().is_ok() {
+    if host
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+    {
         return true;
     }
     std::env::var("BAKA_ALLOWED_HOST")
@@ -446,7 +475,20 @@ fn origin_matches(origin: &str, host_header: &str) -> bool {
     authority.eq_ignore_ascii_case(host_header.trim())
 }
 
-async fn update_apply(headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+async fn update_apply(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // A loopback Host header is not proof that the caller is local: any LAN
+    // client can write it. The peer address is the actual boundary, and it
+    // keeps `BAKA serve --bind 0.0.0.0:PORT` from accepting remote installs.
+    if !peer.ip().is_loopback() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "update/forbidden-peer",
+            "update installation is restricted to a loopback client",
+        ));
+    }
     // The endpoint replaces the running binary, so it is restricted to the
     // local machine and to same-origin callers. Browsers always send `Host`;
     // a request without one is refused rather than guessed at.
@@ -554,6 +596,25 @@ async fn update_apply(headers: HeaderMap) -> Result<Json<serde_json::Value>, Api
         })?;
         Ok::<String, (StatusCode, &'static str, String)>(installed)
     });
+
+    // The exit must not depend on this handler surviving a client disconnect:
+    // axum cancels the future, but `spawn_blocking` keeps installing. This
+    // watcher belongs to the server, sees the committed restart flag, and
+    // exits even when nobody is waiting for the response any more.
+    tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        loop {
+            if baka_update::install_committed() {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                std::process::exit(0);
+            }
+            if !UPDATE_APPLYING.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
     let worker = match worker.await {
         Ok(result) => result,
         Err(e) => {
@@ -564,14 +625,6 @@ async fn update_apply(headers: HeaderMap) -> Result<Json<serde_json::Value>, Api
         }
     }
     .map_err(|(status, code, message)| ApiError::new(status, code, message))?;
-
-    // The child has parsed its command line and waits for this process to
-    // release the port and the image. Give the response time to leave the
-    // socket, then exit.
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        std::process::exit(0);
-    });
 
     Ok(Json(json!({
         "installed": worker,
@@ -811,4 +864,30 @@ pub async fn body_text(body: Bytes) -> String {
 #[allow(dead_code)]
 fn progress_label(p: &Progress) -> String {
     format!("{} ({:.0}%)", p.stage, p.fraction * 100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_hosts_are_loopback_only() {
+        assert!(host_is_allowed("localhost"));
+        assert!(host_is_allowed("LOCALHOST:8787"));
+        assert!(host_is_allowed("127.0.0.1:8787"));
+        assert!(host_is_allowed("[::1]:8787"));
+        assert!(!host_is_allowed("192.168.1.10:8787"));
+        assert!(!host_is_allowed("10.0.0.1"));
+        assert!(!host_is_allowed("evil.test:8787"));
+        assert!(!host_is_allowed(""));
+    }
+
+    #[test]
+    fn authority_host_handles_names_and_ipv6() {
+        assert_eq!(authority_host("example.test:80"), Some("example.test"));
+        assert_eq!(authority_host("[::1]:8787"), Some("::1"));
+        assert_eq!(authority_host("[::1]"), Some("::1"));
+        assert_eq!(authority_host("127.0.0.1"), Some("127.0.0.1"));
+        assert_eq!(authority_host(""), None);
+    }
 }

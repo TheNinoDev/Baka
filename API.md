@@ -84,12 +84,14 @@ When the running version is current, `available` is `false` and `release` is
 
 Downloads the archive, verifies its published SHA-256, extracts the single
 `BAKA.exe` member and replaces the running executable. The previous image is
-kept as `BAKA.exe.old` until the updated build has parsed its command line. The
-process then exits and restarts the same front end (the desktop window or the
-headless server). The request must send `Content-Type: application/json`, and
-its `Host` header must be `localhost`, an IP literal, or a name listed in
-`BAKA_ALLOWED_HOST`; a present `Origin` header must match that host. This
-rejects DNS-rebinding pages and cross-origin forms. Development builds return
+kept as `BAKA.exe.old` until the updated front end is actually running (the
+desktop window exists or the server listener is bound). The process then exits
+and restarts the same front end. The request must come from a loopback client
+and send `Content-Type: application/json`; its `Host` header must be
+`localhost`, a loopback IP literal, or a name listed in `BAKA_ALLOWED_HOST`, and
+a present `Origin` header must match that host. The peer check is what keeps a
+`--bind 0.0.0.0` server from accepting a remote install that copies a loopback
+name into `Host`. Development builds return
 `409 update/development-build` instead of replacing themselves with a release
 image that lacks their commands.
 
@@ -99,10 +101,13 @@ image that lacks their commands.
 
 Failures return `409 update/up-to-date`, `update/in-progress` or
 `update/development-build`, `415 update/unsupported-media-type`, `403
-update/forbidden-host` / `update/forbidden-origin`, `502 update/unavailable`, or
-`500 update/install-failed` / `update/restart-failed`. The running executable is
-left untouched unless the checksum matches and extraction succeeds. Installing
-requires write access to the directory that contains `BAKA.exe`.
+update/forbidden-peer` / `update/forbidden-host` / `update/forbidden-origin`,
+`502 update/unavailable`, or `500 update/install-failed` /
+`update/restart-failed`. The running executable is left untouched unless the
+checksum matches and extraction succeeds. A crash between the two renames of
+the switch leaves `BAKA.exe.recover.cmd` beside `BAKA.exe.new` and
+`BAKA.exe.old`; running it promotes the verified new image or restores the old
+one. Installing requires write access to the directory that contains `BAKA.exe`.
 
 ## POST /api/v1/deobfuscate
 

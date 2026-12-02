@@ -8,14 +8,15 @@
 //!   `.sha256` asset,
 //! * exactly one `BAKA.exe` member is extracted next to the running image,
 //! * the new image is flushed to disk before the switch, and the previous image
-//!   stays as `BAKA.exe.old` until the new build has parsed its command line.
+//!   stays as `BAKA.exe.old` until the new front end is actually running.
 //!
 //! The switch is two renames. A crash between them leaves `BAKA.exe.old` and
-//! `BAKA.exe.new` beside a missing `BAKA.exe`; renaming the `.old` file back
-//! restores the previous build. The marker file written after a successful
-//! switch lets the next start distinguish that case from a completed update.
-//! Installs are serialised with an on-disk lock, so a CLI update and a running
-//! server cannot download and swap the executable at the same time.
+//! `BAKA.exe.new` beside a missing `BAKA.exe`; a generated
+//! `BAKA.exe.recover.cmd` promotes the verified `.new` image or restores
+//! `.old`. The marker file written after a successful switch lets the next
+//! start distinguish that case from a completed update. Installs are
+//! serialised with an on-disk lock, so a CLI update and a running server cannot
+//! download and swap the executable at the same time.
 //!
 //! A development build (`0.4.0-dev`) compares as the matching release
 //! (`0.4.0`) for update checks, but it refuses to install a release build:
@@ -32,6 +33,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// GitHub repository that publishes BAKA releases.
@@ -687,6 +689,16 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Set once this process has started the replacement image. It is never
+/// cleared: after a committed restart the process is on its way out, so a
+/// second install could only race the new process for the same files.
+static INSTALL_COMMITTED: AtomicBool = AtomicBool::new(false);
+
+/// True once [`restart`] has handed control to the replacement image.
+pub fn install_committed() -> bool {
+    INSTALL_COMMITTED.load(Ordering::SeqCst)
+}
+
 /// Download, verify and install the release described by `status`.
 ///
 /// The new image is written next to the running executable, the running image
@@ -694,6 +706,11 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 /// Any failure before the switch leaves the original executable untouched; a
 /// failure during the switch restores the original name.
 pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
+    if INSTALL_COMMITTED.load(Ordering::SeqCst) {
+        return Err(UpdateError::Busy {
+            message: "the updated image is already installed; BAKA is restarting".into(),
+        });
+    }
     if !status.available {
         return Err(UpdateError::NotAvailable);
     }
@@ -863,6 +880,7 @@ fn replace_executable_at(current: &Path, bytes: &[u8]) -> Result<(), UpdateError
     let new_path = sidecar(current, ".new");
     let old_path = sidecar(current, ".old");
     let marker = sidecar(current, ".update");
+    let recover = sidecar(current, ".recover.cmd");
 
     // Flush the complete image before any rename, so a power loss cannot leave
     // a truncated BAKA.exe at the final path.
@@ -870,6 +888,13 @@ fn replace_executable_at(current: &Path, bytes: &[u8]) -> Result<(), UpdateError
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
+
+    // A crash between the two renames below leaves no BAKA.exe at all, so no
+    // process can repair it on the next start. The recovery script is written
+    // first and removed only after the swap: it promotes the verified `.new`
+    // image or, when that is gone, restores `.old`. It is inert while a working
+    // BAKA.exe exists because the rename target would already be present.
+    let _ = std::fs::write(&recover, recovery_script());
 
     // The marker is written last: it tells the next start that the image below
     // came from an update and that `.old` is safe to delete after parsing.
@@ -888,20 +913,49 @@ fn replace_executable_at(current: &Path, bytes: &[u8]) -> Result<(), UpdateError
         let restored = rename_retry(&old_path, current).is_ok() || copy_retry(&old_path, current);
         let _ = std::fs::remove_file(&new_path);
         if restored {
+            let _ = std::fs::remove_file(&recover);
             return Err(UpdateError::Io {
                 message: format!("could not place the new BAKA.exe: {e}"),
             });
         }
         return Err(UpdateError::Io {
             message: format!(
-                "could not place the new BAKA.exe: {e}; the previous image is at {} - rename it back to {}",
-                old_path.display(),
-                current.display()
+                "could not place the new BAKA.exe: {e}; run {} to restore the previous image",
+                recover.display()
             ),
         });
     }
     let _ = std::fs::write(&marker, b"updated\n");
+    let _ = std::fs::remove_file(&recover);
     Ok(())
+}
+
+/// A best-effort recovery script for the window between the two renames.
+///
+/// It is not signed or executed automatically: it only runs when the user
+/// starts it after a crash that left no `BAKA.exe`. Promoting `.new` is tried
+/// first because that image passed the checksum check before it was written.
+fn recovery_script() -> String {
+    [
+        "@echo off",
+        "setlocal",
+        "cd /d \"%~dp0\"",
+        "if exist \"BAKA.exe.new\" goto promote",
+        "if exist \"BAKA.exe.old\" goto restore",
+        "echo No pending BAKA update to recover.",
+        "goto end",
+        ":promote",
+        "if exist \"BAKA.exe.old\" del /q \"BAKA.exe.old\" >nul 2>&1",
+        "ren \"BAKA.exe.new\" \"BAKA.exe\"",
+        "if exist \"BAKA.exe\" del /q \"BAKA.exe.update\" >nul 2>&1",
+        "goto end",
+        ":restore",
+        "ren \"BAKA.exe.old\" \"BAKA.exe\"",
+        ":end",
+        "pause",
+    ]
+    .join("\r\n")
+        + "\r\n"
 }
 
 fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -946,6 +1000,7 @@ fn confirm_started_at(current: &Path) {
         return;
     }
     let old = sidecar(current, ".old");
+    let _ = std::fs::remove_file(sidecar(current, ".recover.cmd"));
     if !old.exists() || std::fs::remove_file(&old).is_ok() {
         let _ = std::fs::remove_file(&marker);
     }
@@ -1009,6 +1064,7 @@ pub fn restart(args: &[String]) -> Result<(), UpdateError> {
     loop {
         if ready.exists() {
             let _ = std::fs::remove_file(&ready);
+            INSTALL_COMMITTED.store(true, Ordering::SeqCst);
             return Ok(());
         }
         match child.try_wait() {
@@ -1335,12 +1391,15 @@ mod tests {
         );
         assert!(!sidecar(&exe, ".new").exists());
         assert!(sidecar(&exe, ".update").exists());
+        assert!(!sidecar(&exe, ".recover.cmd").exists());
 
         // Confirming the start removes the backup and the marker. Without the
         // marker the backup is left alone, so a manual restore is never lost.
+        std::fs::write(sidecar(&exe, ".recover.cmd"), b"stray").expect("stray script");
         confirm_started_at(&exe);
         assert!(!sidecar(&exe, ".old").exists());
         assert!(!sidecar(&exe, ".update").exists());
+        assert!(!sidecar(&exe, ".recover.cmd").exists());
 
         std::fs::write(sidecar(&exe, ".old"), b"manual backup").expect("manual backup");
         confirm_started_at(&exe);
@@ -1350,6 +1409,17 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_script_covers_both_interrupted_states() {
+        let script = recovery_script();
+        assert!(script.contains("if exist \"BAKA.exe.new\" goto promote"));
+        assert!(script.contains("if exist \"BAKA.exe.old\" goto restore"));
+        assert!(script.contains("ren \"BAKA.exe.new\" \"BAKA.exe\""));
+        assert!(script.contains("ren \"BAKA.exe.old\" \"BAKA.exe\""));
+        assert!(script.contains("del /q \"BAKA.exe.update\""));
+        assert!(script.starts_with("@echo off"));
     }
 
     #[test]

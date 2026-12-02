@@ -5,7 +5,12 @@ async fn spawn() -> String {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
-        axum::serve(listener, baka_api::router()).await.expect("serve");
+        axum::serve(
+            listener,
+            baka_api::router().into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .expect("serve");
     });
     format!("http://{addr}")
 }
@@ -69,6 +74,20 @@ async fn update_apply_refuses_foreign_hosts_and_origins() {
     let response = client
         .post(format!("{base}/api/v1/update/apply"))
         .header("Host", "evil.test:8787")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "update/forbidden-host");
+
+    // A LAN-bound server must not accept an install from a remote caller that
+    // copies a private address into Host.
+    let response = client
+        .post(format!("{base}/api/v1/update/apply"))
+        .header("Host", "192.168.1.10:8787")
         .header("Content-Type", "application/json")
         .body("{}")
         .send()

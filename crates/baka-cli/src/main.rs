@@ -301,10 +301,20 @@ fn main() -> ExitCode {
     // is no longer mapped.
     wait_for_relaunch();
 
-    // A previous update renamed the running image aside. It is removed only
-    // after this build has parsed its command line, so an interrupted or
-    // manually restored image keeps its backup.
-    baka_update::confirm_started();
+    // A previous update renamed the running image aside. For one-shot commands
+    // a parsed command line is enough, but the long-running front ends confirm
+    // only after their window exists or their listener is bound, so an image
+    // that cannot start keeps the backup.
+    let deferred_confirm = match &cli.command {
+        Some(Command::Ui) => true,
+        #[cfg(feature = "dev")]
+        Some(Command::Serve(_)) => true,
+        None => cli.file.is_none(),
+        _ => false,
+    };
+    if !deferred_confirm {
+        baka_update::confirm_started();
+    }
 
     let launched_from_shell = cli.file.is_none() && launched_by_explorer();
 
@@ -372,7 +382,7 @@ fn run_desktop(from_shell: bool) -> u8 {
         eprintln!("Opening the BAKA desktop window...");
     }
 
-    match baka_desktop::launch() {
+    match baka_desktop::launch(baka_update::confirm_started) {
         Ok(()) => EXIT_OK,
         Err(e) => {
             if from_shell {
@@ -997,9 +1007,6 @@ fn run_server(args: ServeArgs) -> u8 {
         format!("http://{bind}")
     };
 
-    eprintln!("BAKA listening on {url}");
-    eprintln!("The headless API is ready. Press Ctrl+C to stop.");
-
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(r) => r,
         Err(e) => {
@@ -1007,7 +1014,11 @@ fn run_server(args: ServeArgs) -> u8 {
             return EXIT_FAIL;
         }
     };
-    match runtime.block_on(baka_api::serve(&bind)) {
+    let ready = || {
+        eprintln!("The headless API is ready. Press Ctrl+C to stop.");
+        baka_update::confirm_started();
+    };
+    match runtime.block_on(baka_api::serve_with(&bind, ready)) {
         Ok(()) => EXIT_OK,
         Err(e) => {
             if e.to_string().contains("address already in use") {
@@ -1022,6 +1033,26 @@ fn run_server(args: ServeArgs) -> u8 {
 }
 
 fn run_version(args: VersionArgs) -> u8 {
+    if std::env::var_os("BAKA_NO_UPDATE_CHECK").is_some() {
+        if args.json {
+            let payload = serde_json::json!({
+                "version": BUILD_VERSION,
+                "update": serde_json::Value::Null,
+                "check": "disabled",
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(text) => println!("{text}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_FAIL;
+                }
+            }
+        } else {
+            println!("BAKA {BUILD_VERSION}");
+            println!("Update check disabled by BAKA_NO_UPDATE_CHECK.");
+        }
+        return EXIT_OK;
+    }
     let check = baka_update::check_cached_success(
         BUILD_VERSION,
         baka_update::CACHE_TTL,
