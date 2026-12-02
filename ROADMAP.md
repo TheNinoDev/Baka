@@ -26,6 +26,7 @@ a design can be promised.
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 128 for pure local bodies, final counter preserved |
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
+| Optional readable local names | DONE | opt-in local GGUF naming hints, shared obfuscation rule, sanitised and collision-checked before printing; default build contains no model |
 | Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
 | Reference-runtime differential fidelity | DONE | 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases, optional in CI |
@@ -106,8 +107,9 @@ and the identity text of an object).
 Next:
 
 - Suspend and resume coroutines instead of eager execution.
-- Userdata environments and `upvalueid`/`upvaluejoin` exist as unsupported
-  functions; implement them so ordinary Lua debug code can verify.
+- Userdata environments and `debug.getupvalue`/`setupvalue` as well as
+  `debug.upvalueid`/`upvaluejoin` remain unsupported; implement them over the
+  existing cell-captured upvalues.
 - Remaining Roblox surface: animation and physics beyond their documented
   deterministic results.
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.

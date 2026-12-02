@@ -12,7 +12,7 @@ Parses. Proves. Rewrites. Prints. Verifies. — locally, deterministically, with
   <a href="LICENSE"><img src="https://img.shields.io/github/license/TheNinoDev/Baka?style=for-the-badge&label=license&color=blue" alt="MIT license"></a>
   <a href="https://github.com/TheNinoDev/Baka"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.85+"></a>
   <a href="https://github.com/TheNinoDev/Baka/releases"><img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
-  <a href="ENGINE_CAPABILITIES.md"><img src="https://img.shields.io/badge/AI-none-critical?style=for-the-badge" alt="No AI"></a>
+  <a href="ENGINE_CAPABILITIES.md"><img src="https://img.shields.io/badge/AI-off%20by%20default-critical?style=for-the-badge" alt="No AI in reconstruction"></a>
 </p>
 
 <p>
@@ -44,7 +44,7 @@ outputs.
 
 | Principle | What it means in practice |
 | --- | --- |
-| **No AI, no cloud** | Recovery is deterministic analysis. Nothing is uploaded, and no model decides what a script means. |
+| **No AI in reconstruction** | Recovery is deterministic analysis; nothing is uploaded and no model decides what a script means. An optional, off-by-default `slm` build can suggest readable names for already-reconstructed locals — cosmetic, local, and verified like any other output. |
 | **No obfuscator signatures** | There are no string fingerprints, name heuristics or per-family rules. Recovery comes from syntax, data flow and literal values. |
 | **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
 | **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |

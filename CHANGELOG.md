@@ -15,7 +15,9 @@ semantic versioning once the engine leaves 0.x.
   verified exactly like before. The step is off by default, the default build
   does not contain llama.cpp, and `--slm-device` selects `auto` (prefer an
   accelerator), `cpu` or `gpu`. Enabled with `--slm-model <file.gguf>` and the
-  `slm` cargo feature.
+  `slm` cargo feature. A missing model file is reported as unavailable instead
+  of panicking, and the namer uses the printer's own obfuscation rule so the two
+  can never disagree.
 
 - **Roblox value types**: `NumberSequence`, `NumberSequenceKeypoint`,
   `ColorSequence`, `ColorSequenceKeypoint`, `Rect`, `Font`,

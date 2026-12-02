@@ -9,6 +9,22 @@ fn lower(src: &str) -> baka_ir::Module {
     lower_chunk(&parse(src).expect("parse")).expect("lower")
 }
 
+/// Print a module with the regular code generator, the same path the engine
+/// uses after the naming step.
+fn render(m: &baka_ir::Module) -> String {
+    baka_codegen::generate(
+        m,
+        &baka_codegen::CodegenConfig {
+            indent: 2,
+            mode: baka_codegen::OutputMode::Clean,
+            dialect: baka_codegen::Dialect::MatchInput,
+            emit_types: false,
+            blank_lines: false,
+        },
+    )
+    .code
+}
+
 /// A namer that returns a fixed answer, to test acceptance and refusal.
 struct Fixed(Option<&'static str>);
 impl Namer for Fixed {
@@ -111,10 +127,88 @@ fn no_model_means_no_change() {
 }
 
 #[test]
+#[cfg(not(feature = "slm"))]
+fn requested_model_without_backend_is_reported_not_ignored() {
+    let mut m = lower("local _0x17 = 1\n");
+    let summary = baka_rename::run(
+        &baka_rename::RenameOptions {
+            model: Some("missing.gguf".into()),
+            ..Default::default()
+        },
+        &mut m,
+    );
+    assert!(summary.unavailable.is_some(), "{summary:?}");
+    assert_eq!(summary.detail(), format!("unavailable ({})", summary.unavailable.unwrap()));
+    assert!(summary.renamed.is_empty());
+    assert!(m.vars.iter().all(|v| v.hint.is_none()));
+}
+
+#[test]
+#[cfg(feature = "slm")]
+fn missing_model_file_is_reported_as_unavailable() {
+    let mut m = lower("local _0x17 = 1\n");
+    let summary = baka_rename::run(
+        &baka_rename::RenameOptions {
+            model: Some(
+                std::env::temp_dir().join("baka-model-that-does-not-exist.gguf"),
+            ),
+            device: "cpu".to_string(),
+            threads: Some(1),
+        },
+        &mut m,
+    );
+    assert!(summary.unavailable.is_some(), "{summary:?}");
+    assert!(summary.renamed.is_empty());
+    assert!(m.vars.iter().all(|v| v.hint.is_none()));
+}
+
+#[test]
 fn synthetic_and_env_are_never_offered() {
     let mut m = lower("local _ENV = {}\n");
     let ev: BTreeMap<_, _> = baka_rename::collect_evidence(&m);
     assert!(ev.values().all(|e| e.is_param || !e.is_empty()));
     let report = rename(&mut m, &mut Fixed(Some("x")));
     assert!(report.renamed.is_empty(), "{report:?}");
+}
+
+#[test]
+fn accepted_hint_reaches_the_printed_source() {
+    let mut m = lower("local _0x17 = 1\nreturn _0x17\n");
+    let report = rename(&mut m, &mut Fixed(Some("player_count")));
+    assert_eq!(report.renamed.len(), 1, "{report:?}");
+    let code = render(&m);
+    assert!(code.contains("local player_count = 1"), "{code}");
+    assert!(code.contains("return player_count"), "{code}");
+}
+
+#[test]
+fn printer_sanitizes_a_raw_hint_before_printing() {
+    let mut m = lower("local _0x17 = 1\nreturn _0x17\n");
+    let id = m.vars.iter().find(|v| v.name == "_0x17").expect("local").id;
+    m.var_mut(id).hint = Some("1 player!".into());
+    let code = render(&m);
+    assert!(code.contains("local _1_player_ = 1"), "{code}");
+    assert!(code.contains("return _1_player_"), "{code}");
+}
+
+#[test]
+fn printer_reserves_globals_and_suffixes_a_colliding_hint() {
+    let mut m = lower("local _0x17 = 1\nreturn _0x17\n");
+    let id = m.vars.iter().find(|v| v.name == "_0x17").expect("local").id;
+    // A hint that names a builtin must not capture it.
+    m.var_mut(id).hint = Some("print".into());
+    let code = render(&m);
+    assert!(code.contains("local print2 = 1"), "{code}");
+    assert!(code.contains("return print2"), "{code}");
+
+    // Two obfuscated locals, one hinted and one named by the printer: the
+    // printer resolves the collision instead of emitting two identical names.
+    let mut m = lower("local _0x17 = 1\nlocal _0x29 = 2\nreturn _0x17 + _0x29\n");
+    let report = rename(&mut m, &mut Fixed(Some("value")));
+    assert_eq!(report.renamed.len(), 1, "{report:?}");
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    let code = render(&m);
+    assert!(code.contains("local value = 1"), "{code}");
+    assert!(code.contains("local value2 = 2"), "{code}");
+    assert!(code.contains("return value + value2"), "{code}");
 }

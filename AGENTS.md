@@ -47,6 +47,7 @@ No network service, language model or cloud API is involved in reconstruction.
 | `baka-analysis` | facts (defs/reads/capture), call graph, metrics, findings, walk helpers |
 | `baka-transform` | constant propagation, folding, flow-sensitive table folding, inlining, loop unrolling, decoder evaluation, dispatcher recovery, closed-prefix evaluation, DCE, whole-program evaluation |
 | `baka-codegen` | precedence-aware printer with Lua/Luau dialects and output modes |
+| `baka-rename` | optional local-model naming hints for already-reconstructed locals |
 | `baka-verify` | reparse, re-lower, printer fixed point, sandboxed differential execution |
 | `baka-runtime` | limited MIR interpreter, standard library (including Luau buffer), Roblox simulation |
 | `baka-fetch` | hardened HTTP(S) fetching (blocking, called from worker threads) |
@@ -58,7 +59,8 @@ No network service, language model or cloud API is involved in reconstruction.
 | `baka-ui` | static HTML/CSS/JS compiled into the binary |
 
 Dependency direction is acyclic: parser -> ir -> analysis -> transform -> codegen
--> verify -> core -> api/cli. The runtime depends on ir and parser only.
+-> verify -> core -> api/cli. `baka-rename` is an optional side step between
+transform and codegen. The runtime depends on ir and parser only.
 
 ## Pipeline
 
@@ -73,10 +75,14 @@ Dependency direction is acyclic: parser -> ir -> analysis -> transform -> codege
    prefix into literal locals and replayed output (`closed_prefix`), then a
    closed, pure main chunk is folded once to its primitive returned values and
    replayed output (`whole_program`).
-6. **Print** - precedence-aware, dialect-aware emission.
-7. **Verify** - reparse the output, re-lower it, print to a fixed point and run
+6. **Name** - optional `baka-rename` step: when a local model is configured,
+   ask it for a readable name for each obfuscated local and store the accepted
+   suggestion as a printer hint. Off by default; it never changes the MIR before
+   verification and never affects the differential result.
+7. **Print** - precedence-aware, dialect-aware emission.
+8. **Verify** - reparse the output, re-lower it, print to a fixed point and run
    original and output under deterministic profiles in the sandbox.
-8. **Report** - status, timings, diagnostics, notes and (optionally) analysis.
+9. **Report** - status, timings, diagnostics, notes and (optionally) analysis.
 
 ## Semantics invariants
 

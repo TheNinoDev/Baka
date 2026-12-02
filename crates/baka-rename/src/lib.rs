@@ -163,25 +163,11 @@ pub const KEYWORDS: &[&str] = &[
 ];
 
 /// The printer's rule for a spelling that carries no meaning.
+///
+/// Delegates to the code generator so the renaming offer and the printed
+/// fallback can never drift apart.
 pub fn is_obfuscated(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.starts_with("_0x") || lower.starts_with("0x") {
-        return true;
-    }
-    if name.len() > 32 {
-        return true;
-    }
-    if name.len() >= 3 && name.chars().all(|c| matches!(c, 'l' | 'I' | '1' | 'O' | '0')) {
-        return true;
-    }
-    if name.len() >= 8
-        && !name
-            .chars()
-            .any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'A' | 'E' | 'I' | 'O' | 'U'))
-    {
-        return true;
-    }
-    false
+    baka_codegen::is_obfuscated_name(name)
 }
 
 /// Validate a suggestion against the module and the names taken so far.

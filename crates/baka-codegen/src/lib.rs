@@ -1883,7 +1883,12 @@ fn sanitize_identifier(name: &str) -> String {
     }
 }
 
-fn is_obfuscated_name(name: &str) -> bool {
+/// The printer's rule for a spelling that carries no meaning.
+///
+/// This is the single source of truth: the optional renaming step uses it to
+/// decide which locals may be offered for a readable name, so the namer and the
+/// printer can never disagree about which spellings are worth replacing.
+pub fn is_obfuscated_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("_0x") || lower.starts_with("0x") {
         return true;

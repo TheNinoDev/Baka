@@ -89,6 +89,8 @@ pub fn collect_evidence(module: &Module) -> BTreeMap<VarId, Evidence> {
     }
     for func in &module.functions {
         walk_block(module, &func.body, &cfg, &mut out);
+        collect_uses(module, &func.body, &cfg, &mut out);
+        collect_read_sites(module, &func.body, &cfg, &mut out);
     }
     for e in out.values_mut() {
         for v in [
@@ -203,47 +205,68 @@ fn walk_block(
             }
             _ => {}
         }
-        baka_analysis::walk::each_block_expr(block, &mut &mut |expr: &Expr| {
-            match expr {
-                Expr::Call { func, args } => {
-                    if let Expr::Var(v) = func.as_ref() {
-                        if let Some(e) = out.get_mut(v) {
-                            e.calls.push(format!(
-                                "({})",
-                                args.iter().map(|a| print(module, a, cfg)).collect::<Vec<_>>().join(", ")
-                            ));
-                        }
-                    }
-                }
-                Expr::MethodCall { obj, method, .. } => {
-                    if let Expr::Var(v) = obj.as_ref() {
-                        if let Some(e) = out.get_mut(v) {
-                            e.method_calls.push(format!(":{}", String::from_utf8_lossy(method)));
-                        }
-                    }
-                }
-                Expr::Index(obj, key) => {
-                    if let (Expr::Var(v), Expr::Const(baka_ir::Literal::Str(key))) = (obj.as_ref(), key.as_ref()) {
-                        if let Some(e) = out.get_mut(v) {
-                            e.member_reads.push(format!(".{}", String::from_utf8_lossy(key)));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        });
     }
-    // Read sites: every expression in the block that mentions the local.
+}
+
+/// Collect calls, method calls and constant member reads for the whole block in
+/// one traversal. The previous shape rescanned the block once per statement,
+/// which made evidence collection quadratic in the statement count.
+fn collect_uses(
+    module: &Module,
+    block: &Block,
+    cfg: &CodegenConfig,
+    out: &mut BTreeMap<VarId, Evidence>,
+) {
+    baka_analysis::walk::each_block_expr(block, &mut |expr: &Expr| match expr {
+        Expr::Call { func, args } => {
+            if let Expr::Var(v) = func.as_ref() {
+                if let Some(e) = out.get_mut(v) {
+                    e.calls.push(format!(
+                        "({})",
+                        args.iter().map(|a| print(module, a, cfg)).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+        }
+        Expr::MethodCall { obj, method, .. } => {
+            if let Expr::Var(v) = obj.as_ref() {
+                if let Some(e) = out.get_mut(v) {
+                    e.method_calls.push(format!(":{}", String::from_utf8_lossy(method)));
+                }
+            }
+        }
+        Expr::Index(obj, key) => {
+            if let (Expr::Var(v), Expr::Const(baka_ir::Literal::Str(key))) = (obj.as_ref(), key.as_ref()) {
+                if let Some(e) = out.get_mut(v) {
+                    e.member_reads.push(format!(".{}", String::from_utf8_lossy(key)));
+                }
+            }
+        }
+        _ => {}
+    });
+}
+
+/// Collect one read site per root expression that mentions a local, so a chain
+/// like `a.b.c.d` does not produce one entry per suffix.
+fn collect_read_sites(
+    module: &Module,
+    block: &Block,
+    cfg: &CodegenConfig,
+    out: &mut BTreeMap<VarId, Evidence>,
+) {
     let mut sites: Vec<(VarId, String)> = Vec::new();
-    baka_analysis::walk::each_block_expr(block, &mut &mut |expr: &Expr| {
+    walk_root_expressions(block, &mut |expr| {
         let mut mentions: Vec<VarId> = Vec::new();
         baka_analysis::walk::each_expr(expr, &mut |e| {
             if let Expr::Var(v) = e {
                 mentions.push(*v);
             }
         });
+        mentions.sort_unstable();
+        mentions.dedup();
+        mentions.truncate(MAX_EVIDENCE);
         for v in mentions {
-            if out.contains_key(&v) && out[&v].function.is_none() {
+            if out.get(&v).is_some_and(|e| e.function.is_none()) {
                 if let Some(d) = describe(expr, module, v, cfg) {
                     sites.push((v, d));
                 }
@@ -253,6 +276,64 @@ fn walk_block(
     for (v, d) in sites {
         if let Some(e) = out.get_mut(&v) {
             e.read_sites.push(d);
+        }
+    }
+}
+
+/// Visit the outermost expression of every statement, including nested blocks.
+fn walk_root_expressions<'a>(block: &'a Block, f: &mut impl FnMut(&'a Expr)) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Local { values, .. } | StmtKind::Return { values } => {
+                for e in values {
+                    f(e);
+                }
+            }
+            StmtKind::Assign { targets, values } => {
+                for t in targets {
+                    if let Place::Index { obj, key } = t {
+                        f(obj);
+                        f(key);
+                    }
+                }
+                for e in values {
+                    f(e);
+                }
+            }
+            StmtKind::Expr(e) => f(e),
+            StmtKind::Do(b) => walk_root_expressions(b, f),
+            StmtKind::If { branches, else_block } => {
+                for (cond, b) in branches {
+                    f(cond);
+                    walk_root_expressions(b, f);
+                }
+                if let Some(b) = else_block {
+                    walk_root_expressions(b, f);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                f(cond);
+                walk_root_expressions(body, f);
+            }
+            StmtKind::Repeat { body, cond } => {
+                walk_root_expressions(body, f);
+                f(cond);
+            }
+            StmtKind::NumericFor { start, limit, step, body, .. } => {
+                f(start);
+                f(limit);
+                if let Some(s) = step {
+                    f(s);
+                }
+                walk_root_expressions(body, f);
+            }
+            StmtKind::GenericFor { exprs, body, .. } => {
+                for e in exprs {
+                    f(e);
+                }
+                walk_root_expressions(body, f);
+            }
+            _ => {}
         }
     }
 }

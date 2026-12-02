@@ -119,6 +119,15 @@ impl SlmNamer {
     /// Load the GGUF model and place it on the chosen device.
     pub fn load(config: &SlmConfig) -> Result<Self, String> {
         let start = Instant::now();
+        // `llama_cpp_2::LlamaModel::load_from_file` asserts that the path
+        // exists instead of returning an error, so validate it here: a missing
+        // or mistyped `--slm-model` must be reported, never panic the process.
+        if !config.model.is_file() {
+            return Err(format!(
+                "model file does not exist: {}",
+                config.model.display()
+            ));
+        }
         let mut backend = LlamaBackend::init().map_err(|e| format!("llama.cpp init failed: {e}"))?;
         backend.void_logs();
         let devices = llama_cpp_2::list_llama_ggml_backend_devices();

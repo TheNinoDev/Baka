@@ -30,6 +30,11 @@ baka-diagnostics <──┴─────────────────�
 loopback server and hosts the same workspace in a native Tauri window.
 `baka-update` is a leaf crate used by `baka-api` and `baka-cli`; it reads the
 fixed GitHub release channel and never touches the engine or the sandbox.
+`baka-rename` is an optional leaf between transform and codegen: it can ask a
+local GGUF model for readable names of already-reconstructed locals and stores
+accepted suggestions as printer hints. It is off by default, depends on
+`baka-ir`, `baka-analysis` and `baka-codegen`, and cannot change the verifier's
+result.
 
 ## Parser
 

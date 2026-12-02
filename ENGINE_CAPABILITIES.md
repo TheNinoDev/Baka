@@ -727,7 +727,9 @@ BAKA does not:
 
 - execute downloaded scripts outside the sandbox;
 - lift a bytecode VM;
-- call an AI model or a cloud deobfuscation service;
+- call a cloud service, or use a language model to decide what a script means
+  (the optional local naming hint only suggests identifiers for code that was
+  already reconstructed deterministically);
 - promise that an unverified output is equivalent;
 - invent values for unknown Roblox members;
 - keep going past its step, time or size limits.
