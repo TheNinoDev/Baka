@@ -576,6 +576,9 @@ members resolve to nil with a simulation note, never a fabricated value.
 
 ### AI-assisted reconstruction - unsupported
 
+See [AI_USAGE.md](AI_USAGE.md) for the single optional model use, its inputs,
+its validation and its guarantees.
+
 Reconstruction never calls a language model or cloud service: every rewrite is
 proven on the IR, and the output is verified by executing original and result in
 the sandbox.
@@ -729,7 +732,7 @@ BAKA does not:
 - lift a bytecode VM;
 - call a cloud service, or use a language model to decide what a script means
   (the optional local naming hint only suggests identifiers for code that was
-  already reconstructed deterministically);
+  already reconstructed deterministically; see [AI_USAGE.md](AI_USAGE.md));
 - promise that an unverified output is equivalent;
 - invent values for unknown Roblox members;
 - keep going past its step, time or size limits.

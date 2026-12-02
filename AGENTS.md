@@ -15,7 +15,8 @@ It ships as a single BAKA.exe with three front ends that share one engine:
 - headless: `BAKA serve` exposes the JSON API;
 - terminal: `BAKA deobfuscate | analyze | verify | run | fetch | bench`.
 
-No network service, language model or cloud API is involved in reconstruction.
+No network service, language model or cloud API is involved in reconstruction
+(see [AI_USAGE.md](AI_USAGE.md) for the optional local naming hint).
 
 ## Hard rules
 
@@ -47,7 +48,7 @@ No network service, language model or cloud API is involved in reconstruction.
 | `baka-analysis` | facts (defs/reads/capture), call graph, metrics, findings, walk helpers |
 | `baka-transform` | constant propagation, folding, flow-sensitive table folding, inlining, loop unrolling, decoder evaluation, dispatcher recovery, closed-prefix evaluation, DCE, whole-program evaluation |
 | `baka-codegen` | precedence-aware printer with Lua/Luau dialects and output modes |
-| `baka-rename` | optional local-model naming hints for already-reconstructed locals |
+| `baka-rename` | optional local-model naming hints for already-reconstructed locals ([policy](AI_USAGE.md)) |
 | `baka-verify` | reparse, re-lower, printer fixed point, sandboxed differential execution |
 | `baka-runtime` | limited MIR interpreter, standard library (including Luau buffer), Roblox simulation |
 | `baka-fetch` | hardened HTTP(S) fetching (blocking, called from worker threads) |
@@ -78,7 +79,8 @@ transform and codegen. The runtime depends on ir and parser only.
 6. **Name** - optional `baka-rename` step: when a local model is configured,
    ask it for a readable name for each obfuscated local and store the accepted
    suggestion as a printer hint. Off by default; it never changes the MIR before
-   verification and never affects the differential result.
+   verification and never affects the differential result. See
+   [AI_USAGE.md](AI_USAGE.md).
 7. **Print** - precedence-aware, dialect-aware emission.
 8. **Verify** - reparse the output, re-lower it, print to a fixed point and run
    original and output under deterministic profiles in the sandbox.

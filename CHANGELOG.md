@@ -17,7 +17,7 @@ semantic versioning once the engine leaves 0.x.
   accelerator), `cpu` or `gpu`. Enabled with `--slm-model <file.gguf>` and the
   `slm` cargo feature. A missing model file is reported as unavailable instead
   of panicking, and the namer uses the printer's own obfuscation rule so the two
-  can never disagree.
+  can never disagree. The exact scope is documented in [AI_USAGE.md](AI_USAGE.md).
 
 - **Roblox value types**: `NumberSequence`, `NumberSequenceKeypoint`,
   `ColorSequence`, `ColorSequenceKeypoint`, `Rect`, `Font`,

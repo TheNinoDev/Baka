@@ -4,7 +4,7 @@
 
 **Universal semantic recovery for obfuscated Lua and Luau.**
 
-Parses. Proves. Rewrites. Prints. Verifies. — locally, deterministically, without AI.
+Parses. Proves. Rewrites. Prints. Verifies. — locally and deterministically. No model is involved in reconstruction ([details](AI_USAGE.md)).
 
 <p>
   <a href="https://github.com/TheNinoDev/Baka/releases"><img src="https://img.shields.io/github/v/release/TheNinoDev/Baka?style=for-the-badge&label=release&color=2ea44f" alt="Latest release"></a>
@@ -12,7 +12,7 @@ Parses. Proves. Rewrites. Prints. Verifies. — locally, deterministically, with
   <a href="LICENSE"><img src="https://img.shields.io/github/license/TheNinoDev/Baka?style=for-the-badge&label=license&color=blue" alt="MIT license"></a>
   <a href="https://github.com/TheNinoDev/Baka"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.85+"></a>
   <a href="https://github.com/TheNinoDev/Baka/releases"><img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
-  <a href="ENGINE_CAPABILITIES.md"><img src="https://img.shields.io/badge/AI-off%20by%20default-critical?style=for-the-badge" alt="No AI in reconstruction"></a>
+  <a href="AI_USAGE.md"><img src="https://img.shields.io/badge/AI-off%20by%20default-critical?style=for-the-badge" alt="No AI in reconstruction"></a>
 </p>
 
 <p>
@@ -22,6 +22,7 @@ Parses. Proves. Rewrites. Prints. Verifies. — locally, deterministically, with
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
   <a href="ENGINE_CAPABILITIES.md">Capability matrix</a> ·
+  <a href="AI_USAGE.md">AI usage</a> ·
   <a href="ROADMAP.md">Roadmap</a>
 </p>
 
@@ -32,7 +33,9 @@ Parses. Proves. Rewrites. Prints. Verifies. — locally, deterministically, with
 BAKA reconstructs obfuscated Lua and Luau programs by proving facts about their
 data flow and control flow on a structured intermediate representation. It is
 not a signature scanner, not an unpacker for one obfuscator family, and not a
-wrapper around a language model. Every rewrite carries an explicit precondition,
+wrapper around a language model. The only optional model use is a cosmetic
+naming hint after reconstruction; see [AI_USAGE.md](AI_USAGE.md). Every rewrite
+carries an explicit precondition,
 and every result is checked by running the original and the generated program
 side by side in a resource-limited sandbox.
 
@@ -44,7 +47,7 @@ outputs.
 
 | Principle | What it means in practice |
 | --- | --- |
-| **No AI in reconstruction** | Recovery is deterministic analysis; nothing is uploaded and no model decides what a script means. An optional, off-by-default `slm` build can suggest readable names for already-reconstructed locals — cosmetic, local, and verified like any other output. |
+| **No AI in reconstruction** | Recovery is deterministic analysis; nothing is uploaded and no model decides what a script means. An optional, off-by-default `slm` build can suggest readable names for already-reconstructed locals — cosmetic, local, and verified like any other output ([AI_USAGE.md](AI_USAGE.md)). |
 | **No obfuscator signatures** | There are no string fingerprints, name heuristics or per-family rules. Recovery comes from syntax, data flow and literal values. |
 | **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
 | **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |

@@ -34,7 +34,7 @@ fixed GitHub release channel and never touches the engine or the sandbox.
 local GGUF model for readable names of already-reconstructed locals and stores
 accepted suggestions as printer hints. It is off by default, depends on
 `baka-ir`, `baka-analysis` and `baka-codegen`, and cannot change the verifier's
-result.
+result. The complete policy is in [AI_USAGE.md](AI_USAGE.md).
 
 ## Parser
 

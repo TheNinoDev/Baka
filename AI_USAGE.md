@@ -1,0 +1,135 @@
+# AI usage
+
+BAKA recovers obfuscated Lua and Luau without a language model. This document is
+the single reference for the one optional place where a model can appear, what
+it is allowed to do, and what it never influences.
+
+## Short answer
+
+| Question | Answer |
+| --- | --- |
+| Does a model decide what a script means? | No. Parsing, analysis, rewrites, printing and verification are deterministic. |
+| Does a model see the whole script? | No. It receives one short description of a single local at a time. |
+| Is anything uploaded? | No. The model runs in-process on a file the user supplies; there is no network call. |
+| Is AI enabled by default? | No. The default build contains no model backend, and no model is used unless `--slm-model` is passed to a build with the `slm` feature. |
+| Can a model change program behaviour? | No. Its output can only choose the spelling of an already-reconstructed local; the result is verified exactly like any other output. |
+| Why is it there at all? | To give locals whose spelling carries no meaning a readable label, after reconstruction has already finished. |
+
+## The only model use: optional local naming
+
+The engine pipeline is:
+
+```text
+parse -> lower -> analyze -> transform -> [optional naming] -> print -> verify
+```
+
+Only the bracketed step can use a model. It runs after every semantic rewrite and
+before printing, and it is implemented by the `baka-rename` crate. Nothing flows
+back into analysis or transform; the verifier sees the hint only as part of the
+printed output it checks, exactly like every other code-generation decision.
+
+- **Default:** disabled. A normal `BAKA.exe` build does not compile llama.cpp,
+  contains no model and behaves exactly as if the feature did not exist.
+- **Opt-in:** build with the `slm` cargo feature and pass a local GGUF file with
+  `--slm-model <file.gguf>` (CLI) or `slm_model` (API).
+- **Local:** the model file is opened read-only on the same machine. There is no
+  download, no upload, no telemetry and no cloud service.
+
+## What the model receives
+
+For one local at a time, `baka-rename` builds a short clause from that local's
+evidence: its initializer, later assignments, member reads, calls, and flags such
+as parameter, loop variable, closure capture or function. The local itself is
+replaced by `?` in printed fragments. The clause is capped at 240 bytes.
+
+The conversation is:
+
+1. a system instruction to answer with one lowercase snake_case name;
+2. two worked examples;
+3. that one clause.
+
+The model never receives the file as a whole, the file path, the execution
+environment, or output of previous runs. A fragment can mention identifiers and
+literals that occur in the expression being described, because that is the
+evidence the question is about. The answer is limited to eight generated tokens.
+
+## What the model may return
+
+A completion is reduced to a single candidate identifier: ASCII snake_case,
+2-40 characters, starting with a letter, not a stopword or question vocabulary.
+Anything else is refused instead of coerced.
+
+An accepted candidate is then validated against:
+
+- Lua and Luau keywords;
+- globals of the module;
+- runtime builtins;
+- every existing local name;
+- names already suggested in this run.
+
+Only a suggestion that survives every check is stored as a printer hint
+(`Var.hint`). The printer sanitises the hint again, reserves builtin names and
+suffixes collisions (`value`, `value2`, ...). All references to the local are
+printed with the same chosen spelling.
+
+## What is guaranteed
+
+- **Reconstruction stays model-free.** Detection, constant propagation, folding,
+  inlining, dispatcher recovery, loop unrolling, decoder evaluation,
+  dead-code elimination, whole-program evaluation and closed-prefix evaluation
+  never consult a model.
+- **Verification is unchanged.** The named output is reparsed, re-lowered,
+  printed to a fixed point and executed against the original under the same
+  deterministic profiles. A naming hint cannot make `ok` true; it can only make
+  the source easier to read.
+- **A bad answer is harmless.** Rejected suggestions keep the original spelling.
+  If the model is missing, unreadable or has no usable chat template, the engine
+  emits `rename/unavailable`, continues with the deterministic reprint and still
+  verifies normally.
+- **Nothing is hidden.** The report exposes `rename.namer`, `rename.renamed`,
+  `rename.skipped`, `rename.device` and `rename.unavailable`, plus
+  `timings.rename_ms`. A feature-free build reports that the model backend is
+  absent instead of silently ignoring the option.
+
+## How to enable it
+
+CLI:
+
+```powershell
+cargo build --release -p baka-cli --features slm
+.\target\release\BAKA.exe deobfuscate script.lua `
+  --slm-model C:\models\smollm2-360m-instruct-q4_k_m.gguf `
+  --slm-device cpu --slm-threads 4
+```
+
+API request options:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `slm_model` | string | null | server-local path to a GGUF file |
+| `slm_device` | string | `auto` | `auto`, `cpu` or `gpu` |
+| `slm_threads` | int | null | CPU threads when the model runs on the CPU |
+
+`auto` prefers a llama.cpp accelerator and falls back to the CPU; `gpu` fails
+with a diagnostic when no accelerator exists; `cpu` always runs on the CPU.
+
+## What the model is not used for
+
+- deciding whether a script is obfuscated or which obfuscator produced it;
+- choosing, ordering or approving rewrites;
+- recovering strings, control flow, decoders or VM semantics;
+- assigning the risk score or behavioural findings;
+- verification or the `ok` verdict;
+- any network request, cloud reconstruction service or model download.
+
+## Code map
+
+| Location | Role |
+| --- | --- |
+| `crates/baka-rename/src/lib.rs` | naming pass, validation, report types |
+| `crates/baka-rename/src/evidence.rs` | per-local evidence used for the question |
+| `crates/baka-rename/src/slm.rs` | llama.cpp backend, only compiled with `slm` |
+| `crates/baka-core/src/lib.rs` | pipeline placement, timing and diagnostics |
+| `crates/baka-api/src/lib.rs` | `slm_model`, `slm_device`, `slm_threads` validation |
+| `crates/baka-cli/src/main.rs` | `--slm-model`, `--slm-device`, `--slm-threads` |
+| `crates/baka-codegen/src/lib.rs` | hint sanitisation, builtin reservation, collision suffix |
