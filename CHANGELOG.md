@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Nested pure helpers and handler forms**: a proven-pure decoder may call
+  another proven-pure helper (recursively, with cycle refusal), so a payload
+  split over several closures still folds. Dispatch tables accept handlers
+  that `return <next state>`, optionally computed from the state argument.
+  State updates are folded by the exact evaluator for bitwise, shift,
+  comparison and `and`/`or` expressions, and a default arm that falls through
+  to the shared update continues the trace.
+- **Partial literal tables**: an immutable constructor with non-literal values
+  still folds the keys whose values are literal, keeping only the unknown keys
+  intact, and `local u = t` aliases (including chains) are folded as the same
+  table.
 - **Runtime environment log (`run --trace`, `/run` options, workspace Runtime
   tab)**: the sandbox records function calls, global and table writes,
   standard-library calls, `print` output, yields and every text chunk the

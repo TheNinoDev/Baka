@@ -121,6 +121,13 @@ of a bare module reports line 0 rather than guessing.
 Flow-sensitive propagation with branch refinement; arithmetic, comparison,
 concat and bitwise folding with Lua number semantics.
 
+An immutable table constructor with a single definition and no escaping use
+folds every read at a literal key. Keys whose value is not a literal stay
+unknown instead of being assumed nil, a key that was never written folds to
+nil, and a single-definition alias (`local u = t`) is followed. A trailing
+positional call refuses the model because it can expand to an unknown number of
+fields.
+
 Limit: values that depend on unspecified table iteration order are never folded.
 
 ### Flow-sensitive table folding - partial
@@ -149,8 +156,11 @@ list is expanded into all its literal values.
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
 library, and Luau `buffer` is supported the same way, so buffer-backed decoders
-fold. Library mutation is detected through alias-aware reachability, so a write
-that cannot reach a standard library or the global environment no longer
+fold. A captured closure is followed when it is the single definition of that
+name and passes the same purity proof, recursively, so a decoder split over
+several helpers evaluates as one call; a recursive or impure helper chain is
+refused. Library mutation is detected through alias-aware reachability, so a
+write that cannot reach a standard library or the global environment no longer
 disables evaluation.
 
 A helper whose body is one order-independent table reduction and whose last
@@ -166,8 +176,9 @@ bound only by the call, the loop must be the helper's only iterator, and the
 returned value must be the accumulator itself; a float entry, a transformed
 result, a reassigned parameter or a second loop refuses the fold.
 
-Limit: only closures whose captures are literals or pristine library aliases,
-with no global writes and whitelisted deterministic library calls. A closure
+Limit: only closures whose captures are literals, immutable literal tables,
+pristine library aliases or other proven-pure closures, with no global writes
+and whitelisted deterministic library calls. A closure
 created by the body is allowed only when a library call invokes it during the
 same call and never retains it; closures handed to an arbitrary function are
 refused because they can outlive the rewrite. Decoders that need runtime state,
@@ -336,19 +347,24 @@ unambiguous, including a `while true` loop whose exit test trails the branch
 chain. The state may be an integer, string, boolean or nil scalar local
 (including a truthiness test such as `while state do`), or a literal cell of a
 fresh local table read through a snapshot local, tested directly in the
-conditions, or used as the loop's exit test. A next state may be a literal, an
-arithmetic step, a copy of another proven-constant cell, a cell of a fresh
-literal transition map such as `state = next[state]` (a missing key yields
-`nil`, which ends a truthiness loop), a shared update kept after the branch
-chain, or a call to a pure closure that matches its only parameter against
-literal states and returns a literal state. The helper itself may be a second
+conditions, or used as the loop's exit test. A next state may be a literal, a
+closed expression over the current state (arithmetic, bitwise, shift,
+comparison and `and`/`or` are folded by the exact evaluator), a copy of another
+proven-constant cell, a cell of a fresh literal transition map such as
+`state = next[state]` (a missing key yields `nil`, which ends a truthiness
+loop), a shared update kept after the branch chain, or a call to a pure closure
+that matches its only parameter against literal states and returns a literal
+state. The helper itself may be a second
 literal dispatcher: a `while true` branch chain that returns a literal, a loop
 that rewrites its parameter through a literal branch chain until a literal exit
 test holds and then returns that parameter, or the same loop reading a fresh
 local literal transition map (`s = next_state[s]`). A single dispatch branch with a
-terminating default is also recovered. A dispatch table of single-use closures
-is linearised in place, and redundant nested guards on a proven state are
-resolved into their enclosing branch.
+terminating default is also recovered, and a default arm that falls through to
+the shared update continues the trace as one more handler. A dispatch table of
+single-use closures is linearised in place; a handler may end by assigning the
+state or by returning the next state, optionally computed from its state
+argument, and redundant nested guards on a proven state are resolved into their
+enclosing branch.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -360,7 +376,8 @@ refused, as are non-provable conditional updates, jumps and data-dependent
 dispatch. A transition helper with upvalues, extra parameters, a non-literal
 comparison or a computed return is preserved, as is a helper loop that contains
 a missing branch or map key, a cycle or a non-literal exit test, and a handler
-closure that is also called outside the dispatcher.
+closure that is also called outside the dispatcher. A handler table that mixes
+state-assignment and return-form handlers is preserved.
 
 ### Pure standard-library call folding - partial
 

@@ -133,6 +133,107 @@ fn two_pow_63_is_distinct_from_the_max_integer_table_key() {
 }
 
 #[test]
+fn folds_literal_keys_of_a_partially_literal_table() {
+    let mut module = lower(
+        r#"local t = {[1] = "a", [2] = compute(), [3] = "c"} return t[1] .. t[3]"#,
+    );
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("t[1]") && !folded.contains("t[3]"),
+        "the literal keys around an unknown value were not folded: {folded}"
+    );
+    assert!(
+        folded.contains("compute()"),
+        "the non-literal constructor value was dropped: {folded}"
+    );
+}
+
+#[test]
+fn keeps_a_non_literal_table_value_unknown() {
+    let mut module = lower(r#"local t = {[1] = "a", [2] = compute()} return t[1], t[2]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains(r#""a""#),
+        "the preceding literal key was not folded: {folded}"
+    );
+    assert!(
+        folded.contains("t[2]"),
+        "the unknown value was replaced by nil: {folded}"
+    );
+}
+
+#[test]
+fn folds_reads_through_a_literal_table_alias() {
+    let mut module = lower(
+        r#"local t = {[1] = "a", [2] = "b"} local u = t return u[1] .. u[2]"#,
+    );
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("u[1]") && !folded.contains("u[2]"),
+        "reads through an alias were not folded: {folded}"
+    );
+}
+
+#[test]
+fn folds_reads_through_a_chain_of_table_aliases() {
+    let mut module = lower(
+        r#"local a = {name = "x"} local b = a local c = b return c.name"#,
+    );
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains(r#"return "x""#),
+        "reads through an alias chain were not folded: {folded}"
+    );
+}
+
+#[test]
+fn refuses_alias_reads_after_the_root_escapes() {
+    let mut module = lower(
+        r#"local t = {[1] = "a"} local u = t local x = u[1] return x, consume(t)"#,
+    );
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("u[1]"),
+        "an alias read was folded although the root escaped: {folded}"
+    );
+}
+
+#[test]
+fn refuses_alias_reads_after_the_alias_escapes() {
+    let mut module = lower(
+        r#"local t = {[1] = "a"} local u = t local x = u[1] return x, consume(u)"#,
+    );
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("u[1]"),
+        "an alias read was folded although the alias escaped: {folded}"
+    );
+}
+
+#[test]
+fn refuses_alias_reads_after_a_write_through_the_alias() {
+    let mut module = lower(
+        r#"local t = {[1] = "a"} local u = t u[1] = "b" return u[1]"#,
+    );
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains(r#"u[1] = "b""#),
+        "the store through the alias was dropped: {folded}"
+    );
+    assert!(
+        !folded.contains(r#"return "a""#),
+        "a stale literal survived a store through the alias: {folded}"
+    );
+}
+
+#[test]
 fn repeat_with_break_is_not_collapsed_to_a_plain_block() {
     let mut module = lower("repeat break until true return 1");
     simplify::run(&mut module);

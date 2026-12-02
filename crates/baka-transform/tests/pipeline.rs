@@ -910,6 +910,158 @@ return out"#;
 }
 
 #[test]
+fn unflattens_a_dispatcher_with_a_bitwise_next_state() {
+    let src = r#"local state = 1
+local out = ""
+while state ~= 0 do
+  if state == 1 then
+    out = out .. "a"
+    state = state ~ 3
+  elseif state == 2 then
+    out = out .. "b"
+    state = 0
+  end
+end
+return out"#;
+    let (raw, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "{raw}");
+    assert!(!raw.contains("while"), "bitwise-next dispatcher survived:\n{raw}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "bitwise-next dispatcher survived:\n{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_with_a_logical_next_state() {
+    let src = r#"local state = 1
+local out = ""
+while state ~= 0 do
+  if state == 1 then
+    out = out .. "a"
+    state = state < 2 and 2 or 0
+  elseif state == 2 then
+    out = out .. "b"
+    state = 0
+  end
+end
+return out"#;
+    let (raw, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "{raw}");
+    assert!(!raw.contains("while"), "logical-next dispatcher survived:\n{raw}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "logical-next dispatcher survived:\n{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_whose_default_arm_continues() {
+    let src = r#"local out = ""
+local map = { [1] = 2, [2] = 0 }
+local state = 1
+while state ~= 0 do
+  if state == 1 then
+    out = out .. "a"
+  else
+    out = out .. "b"
+  end
+  state = map[state]
+end
+return out"#;
+    let (raw, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "{raw}");
+    assert!(!raw.contains("while"), "default-continue dispatcher survived:\n{raw}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "default-continue dispatcher survived:\n{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_handler_table_that_returns_the_next_state() {
+    let src = r#"local out = ""
+local state = 1
+local handlers = {
+  [1] = function() out = out .. "a" return 2 end,
+  [2] = function() out = out .. "b" return 0 end,
+}
+while state ~= 0 do
+  state = handlers[state](state)
+end
+return out"#;
+    let (raw, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "{raw}");
+    assert!(!raw.contains("while"), "returning handler dispatcher survived:\n{raw}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "returning handler dispatcher survived:\n{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_handler_that_computes_the_next_state_from_its_argument() {
+    let src = r#"local out = ""
+local state = 1
+local handlers = {
+  [1] = function(s) out = out .. "a" return s + 1 end,
+  [2] = function(s) out = out .. "b" return 0 end,
+}
+while state ~= 0 do
+  state = handlers[state](state)
+end
+return out"#;
+    let (raw, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "{raw}");
+    assert!(!raw.contains("while"), "argument-driven handler survived:\n{raw}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "argument-driven handler survived:\n{code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn folds_a_decoder_that_calls_another_pure_helper() {
+    let src = r#"local K = 3
+local function mix(x) return x + K end
+local function twice(x) return mix(x) + mix(x) end
+return twice(4)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("mix("), "nested helper call survived: {code}");
+    assert!(!code.contains("twice("), "candidate call survived: {code}");
+    assert!(sig.contains("14"), "{sig}: {code}");
+}
+
+#[test]
+fn does_not_fold_a_decoder_whose_helper_writes_a_global() {
+    let src = r#"local function touch(x) written = x return x end
+local function twice(x) return touch(x) + touch(x) end
+return twice(3)"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("touch("), "impure helper was folded: {code}");
+    assert!(sig.contains("6"), "{sig}: {code}");
+}
+
+#[test]
+fn does_not_fold_a_recursive_helper_chain() {
+    let src = r#"local function down(n)
+  if n == 0 then return 0 end
+  return down(n - 1)
+end
+local function start() return down(3) end
+return start()"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("down("), "recursive helper was folded: {code}");
+    assert!(sig.contains("0"), "{sig}: {code}");
+}
+
+#[test]
+fn folds_a_library_callback_that_calls_a_pure_helper() {
+    let src = r#"local PREFIX = "x"
+local function tag(s) return PREFIX .. s end
+local result = ("a%b"):gsub("%%", function(m) return tag(m) end)
+return result"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("gsub"), "callback fold survived: {code}");
+    assert!(sig.contains("ax%b"), "{sig}: {code}");
+}
+
+#[test]
 fn removes_an_opaque_branch_after_propagation() {
     let src = r#"local a = 4
 local b = 2
@@ -3351,14 +3503,37 @@ fn unflattens_a_repeat_cell_dispatcher() {
 }
 
 #[test]
-fn refuses_a_cell_dispatcher_with_a_conditional_update() {
-    let (code, _) = check_passes(
+fn unflattens_a_cell_dispatcher_with_a_closed_conditional_update() {
+    // `(state[1] == 1) and 2 or 0` is a logical expression, not arithmetic.
+    // The exact evaluator proves its value for the known cell state, so the
+    // dispatcher is recoverable.
+    let (code, sig) = check_passes(
         r#"local state = {1}
            local out = ""
            while state[1] ~= 0 do
              if state[1] == 1 then
                out = out .. "a"
                state[1] = (state[1] == 1) and 2 or 0
+             elseif state[1] == 2 then
+               out = out .. "b"
+               state[1] = 0
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "closed conditional update was refused: {code}");
+    assert!(sig.contains("ab"), "{sig}");
+}
+
+#[test]
+fn refuses_a_cell_dispatcher_with_an_unknown_conditional_update() {
+    let (code, _) = check_passes(
+        r#"local state = {1}
+           local out = ""
+           while state[1] ~= 0 do
+             if state[1] == 1 then
+               out = out .. "a"
+               state[1] = FLAG and 2 or 0
              elseif state[1] == 2 then
                out = out .. "b"
                state[1] = 0
@@ -4813,3 +4988,4 @@ return chunk(), z"#,
     assert!(code.contains("assert"), "{code}");
     assert!(code.contains("load"), "{code}");
 }
+

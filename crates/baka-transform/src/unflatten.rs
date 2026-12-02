@@ -43,6 +43,17 @@ enum Next {
     Return,
 }
 
+/// How a dispatcher's default `else` arm ends.
+enum FallbackEnd {
+    /// The loop exits when the default executes.
+    Stop,
+    /// The enclosing function returns when the default executes.
+    Return,
+    /// The shared update after the `if` computes the next state, so the trace
+    /// continues with the default block as one more arm.
+    Shared,
+}
+
 /// A dispatcher state value. Integer states are the common shape; string and
 /// boolean states occur in scripts that obfuscate the state as a name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,7 +124,12 @@ struct HandlerTable {
 }
 
 struct HandlerBody {
+    /// Statements executed by the handler before its control transfer.
     body: Block,
+    /// The handler's single parameter when the call site passes the state.
+    param: Option<VarId>,
+    /// A trailing `return <expr>` used instead of a state assignment.
+    ret: Option<Expr>,
 }
 
 fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeMap<VarId, HandlerTable> {
@@ -182,12 +198,12 @@ fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeM
                 ok = false;
                 break;
             };
-            if !func.params.is_empty() || func.vararg || !handler_body_usable(&func.body, &var) {
+            let Some(handler) = handler_parts(func, &var) else {
                 ok = false;
                 break;
-            }
+            };
             fids.insert(*fid);
-            if table.insert(key, HandlerBody { body: func.body.clone() }).is_some() {
+            if table.insert(key, handler).is_some() {
                 // A duplicate literal key would make the effective handler
                 // depend on construction order in a way a trace must not guess.
                 ok = false;
@@ -509,6 +525,44 @@ fn state_comparison(cond: &Expr, param: VarId) -> Option<State> {
 /// A handler body may be inlined only when it has no local control transfer
 /// and no nested closure: either would make the copied statements mean
 /// something different at the call site.
+/// Split a handler closure into its work statements and its control transfer.
+///
+/// A handler either assigns the dispatcher state (`state = 2`) or returns the
+/// next state (`return 2`, optionally reading its parameter). The trailing
+/// return is removed from the work block so the linearised body can be emitted
+/// as plain statements. Early returns, jumps and nested closures are refused by
+/// `handler_body_usable`; a parameter may only be read by the returned
+/// expression.
+fn handler_parts(func: &Function, table: &VarId) -> Option<HandlerBody> {
+    if func.params.len() > 1 || func.vararg {
+        return None;
+    }
+    let param = func.params.first().copied();
+    let mut body = func.body.clone();
+    let ret = match body.stmts.last().map(|s| &s.kind) {
+        Some(StmtKind::Return { values }) => {
+            if values.len() != 1 {
+                return None;
+            }
+            let expr = values[0].clone();
+            body.stmts.pop();
+            Some(expr)
+        }
+        _ => None,
+    };
+    if !handler_body_usable(&body, table) {
+        return None;
+    }
+    if let Some(param) = param {
+        let mut reads = BTreeMap::new();
+        count_reads_block(&body, &mut reads);
+        if reads.get(&param).copied().unwrap_or(0) != 0 {
+            return None;
+        }
+    }
+    Some(HandlerBody { body, param, ret })
+}
+
 fn handler_body_usable(body: &Block, table: &VarId) -> bool {
     let mut usable = true;
     baka_analysis::walk::each_block(body, &mut |b| {
@@ -552,17 +606,34 @@ fn count_var_writes(body: &Block, var: VarId) -> u32 {
 }
 
 /// The handler table a dispatch loop calls, if its body is exactly
-/// `handlers[state]()`.
-fn dispatch_call(body: &Block, pc: VarId) -> Option<VarId> {
+/// `handlers[state]()`, `handlers[state](state)`, or
+/// `state = handlers[state](state)`.
+///
+/// Returns the table variable, whether the state is passed as an argument, and
+/// whether the call result is stored back into the state.
+fn dispatch_call(body: &Block, pc: VarId) -> Option<(VarId, bool, bool)> {
     if body.stmts.len() != 1 {
         return None;
     }
-    let StmtKind::Expr(Expr::Call { func, args }) = &body.stmts[0].kind else {
+    let (call, assigns_state) = match &body.stmts[0].kind {
+        StmtKind::Expr(expr) => (expr, false),
+        StmtKind::Assign { targets, values }
+            if targets.len() == 1
+                && values.len() == 1
+                && matches!(&targets[0], Place::Var(v) if *v == pc) =>
+        {
+            (&values[0], true)
+        }
+        _ => return None,
+    };
+    let Expr::Call { func, args } = call else {
         return None;
     };
-    if !args.is_empty() {
-        return None;
-    }
+    let passes_state = match args.as_slice() {
+        [] => false,
+        [arg] if matches!(arg, Expr::Var(v) if *v == pc) => true,
+        _ => return None,
+    };
     let Expr::Index(obj, key) = func.as_ref() else {
         return None;
     };
@@ -572,20 +643,32 @@ fn dispatch_call(body: &Block, pc: VarId) -> Option<VarId> {
     if !matches!(key.as_ref(), Expr::Var(v) if *v == pc) {
         return None;
     }
-    Some(*table)
+    Some((*table, passes_state, assigns_state))
 }
 
 /// Trace a jump-table dispatcher. Every visited handler must end in one
-/// provable state assignment; the trace refuses a cycle, a missing handler or
-/// any other write to the state.
+/// provable state transfer: a single assignment to the state, or a trailing
+/// `return <next state>`. The trace refuses a cycle, a missing handler, or any
+/// other write to the state.
 fn trace_handlers(
     table: &HandlerTable,
     pc: VarId,
+    receives_state: bool,
+    assigns_state: bool,
     initial: &State,
     shape: &Shape,
     transition_fns: &TransitionFns,
 ) -> Option<(Vec<Statement>, State)> {
     const MAX_STATES: usize = 512;
+    if table
+        .entries
+        .values()
+        .any(|handler| handler.ret.is_some() != assigns_state)
+    {
+        // A returning handler only makes sense when the call result becomes
+        // the next state, and an assigning handler when it does not.
+        return None;
+    }
     let mut current = initial.clone();
     let mut seen: BTreeSet<State> = BTreeSet::new();
     let mut out: Vec<Statement> = Vec::new();
@@ -597,17 +680,36 @@ fn trace_handlers(
             return None;
         }
         let handler = table.entries.get(&current)?;
-        if count_var_writes(&handler.body, pc) != 1 {
+        if handler.param.is_some() && !receives_state {
             return None;
         }
-        let (_residual, targets, values) = split_state_update(handler.body.stmts.last()?)?;
-        if targets.len() != 1 || values.len() != 1 {
-            return None;
-        }
-        if !matches!(&targets[0], Place::Var(v) if *v == pc) {
-            return None;
-        }
-        let next = next_state(&values[0], pc, &current, None, transition_fns)?;
+        let next = if let Some(ret) = &handler.ret {
+            // `return <expr>` replaces the state assignment. The work body
+            // must not observe the state, because the emitted sequence drops
+            // the dispatcher variable's evolution.
+            if count_var_writes(&handler.body, pc) != 0 {
+                return None;
+            }
+            let mut reads = BTreeMap::new();
+            count_reads_block(&handler.body, &mut reads);
+            if reads.get(&pc).copied().unwrap_or(0) != 0 {
+                return None;
+            }
+            let subst = handler.param.unwrap_or(pc);
+            next_state(ret, subst, &current, None, transition_fns)?
+        } else {
+            if count_var_writes(&handler.body, pc) != 1 {
+                return None;
+            }
+            let (_residual, targets, values) = split_state_update(handler.body.stmts.last()?)?;
+            if targets.len() != 1 || values.len() != 1 {
+                return None;
+            }
+            if !matches!(&targets[0], Place::Var(v) if *v == pc) {
+                return None;
+            }
+            next_state(&values[0], pc, &current, None, transition_fns)?
+        };
         // The state assignment stays in the emitted body; the final value is
         // therefore correct when the variable is observed after the loop.
         let body = handler.body.clone();
@@ -775,7 +877,7 @@ fn unflatten_block(
                 // A body that calls into a fresh literal table of handler
                 // closures is a jump-table dispatcher. The trace inlines the
                 // handler bodies in executed order.
-                if let Some(table_var) = dispatch_call(body, pc) {
+                if let Some((table_var, passes_state, assigns_state)) = dispatch_call(body, pc) {
                     if let Some(table) = handler_tables.get(&table_var) {
                         let only_handlers = captured_by
                             .get(&pc)
@@ -783,7 +885,15 @@ fn unflatten_block(
                         if !only_handlers {
                             continue;
                         }
-                        if let Some((seq, final_state)) = trace_handlers(table, pc, &initial, &shape, transition_fns) {
+                        if let Some((seq, final_state)) = trace_handlers(
+                            table,
+                            pc,
+                            passes_state,
+                            assigns_state,
+                            &initial,
+                            &shape,
+                            transition_fns,
+                        ) {
                             stats.dispatchers += 1;
                             stats.blocks_recovered += seq.len() as u64;
                             let mut block = Block::new(seq);
@@ -1173,23 +1283,31 @@ fn trace(
     // An else block that ends in break is the dispatcher default: a jump to a
     // state with no matching branch executes it and stops. Obfuscators often
     // terminate through this default instead of a dedicated break branch.
+    // When a shared update follows the `if`, the same default arm can instead
+    // continue with that update, which is the last handler of a switch chain.
     // The default branch is only needed when the trace reaches a state with
     // no matching branch. An else block that cannot be represented (for
     // example a call to error) is therefore not an immediate refusal: if the
     // trace stays inside the dispatch set, the default is unreachable and may
     // be dropped. A trace that does reach an unmatched state still refuses.
-    let fallback: Option<(Block, Next)> = else_block.as_ref().and_then(|block| {
+    let fallback: Option<(Block, FallbackEnd)> = else_block.as_ref().and_then(|block| {
         if contains_goto(block) || contains_continue(block) || contains_label(block) {
             return None;
         }
         let mut seq = block.stmts.clone();
-        let next = match seq.last().map(|s| &s.kind) {
+        let end = match seq.last().map(|s| &s.kind) {
             Some(StmtKind::Break) => {
                 seq.pop();
-                Next::Stop
+                FallbackEnd::Stop
             }
-            Some(StmtKind::Return { .. }) => Next::Return,
-            _ => return None,
+            Some(StmtKind::Return { .. }) => FallbackEnd::Return,
+            _ => {
+                // A default arm that falls through is only a dispatcher arm
+                // when the shared update after the `if` is present and
+                // consumes no state the arm could have changed.
+                shared_update?;
+                FallbackEnd::Shared
+            }
         };
         if seq.iter().any(|s| stmt_unsafe_for_unflatten(s, pc)) {
             return None;
@@ -1201,7 +1319,7 @@ fn trace(
         if seq.iter().any(|s| stmt_reads_var(s, pc)) {
             return None;
         }
-        Some((Block::new(seq), next))
+        Some((Block::new(seq), end))
     });
     let mut map: BTreeMap<State, (Block, Next)> = BTreeMap::new();
     let mut consumed_reads = 0u32;
@@ -1371,10 +1489,31 @@ fn trace(
                 if shape.is_repeat() && shape.exited(&state) {
                     break;
                 }
-                let (block, _) = fallback.as_ref()?;
+                let (block, end) = fallback.as_ref()?;
                 out.extend(block.stmts.iter().cloned());
                 count += 1;
-                break;
+                match end {
+                    FallbackEnd::Shared => {
+                        // The default arm is one more handler: apply the shared
+                        // update and keep tracing from its literal result.
+                        let (_, expr) = shared_update?;
+                        state = next_state(
+                            expr,
+                            pc,
+                            &state,
+                            trans.as_ref().map(|(table, cells)| (*table, *cells)),
+                            transition_fns,
+                        )?;
+                        if guard && shape.exited(&state) {
+                            break;
+                        }
+                        if count > 1024 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    FallbackEnd::Stop | FallbackEnd::Return => break,
+                }
             }
         };
         out.extend(block.stmts.iter().cloned());
@@ -1733,26 +1872,20 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
     }
 }
 
-fn is_state_arithmetic(op: BinOp) -> bool {
-    matches!(
-        op,
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::IDiv | BinOp::Mod | BinOp::Pow
-    )
-}
-
 /// Replace reads of the dispatcher state in an expression with the state value
-/// this iteration is known to hold. The result is closed, so the exact
-/// constant evaluator can fold it.
+/// this iteration is known to hold. Every pure, closed operator is substituted
+/// and the exact constant evaluator decides the result, so bitwise, logical
+/// and comparison updates are folded with the same proof as arithmetic ones.
+/// Calls, indexing, table construction and any other free variable are refused.
 fn substitute_state(e: &Expr, pc: VarId, current: &State) -> Option<Expr> {
     match e {
         Expr::Var(v) if *v == pc => Some(Expr::Const(current.literal())),
         Expr::Const(lit) => Some(Expr::Const(lit.clone())),
-        Expr::Binary { op, lhs, rhs } if is_state_arithmetic(*op) => Some(Expr::Binary {
+        Expr::Binary { op, lhs, rhs } => Some(Expr::Binary {
             op: *op,
             lhs: Box::new(substitute_state(lhs, pc, current)?),
             rhs: Box::new(substitute_state(rhs, pc, current)?),
         }),
-        Expr::Binary { .. } => None,
         Expr::Unary { op, operand } => Some(Expr::Unary {
             op: *op,
             operand: Box::new(substitute_state(operand, pc, current)?),
@@ -1802,7 +1935,9 @@ fn next_state(
 }
 
 /// Replace reads of a table cell or of its per-iteration snapshot with the
-/// known state, so an arithmetic cell update can be folded exactly.
+/// known state, so a closed cell update can be folded exactly. Operators are
+/// substituted uniformly and the constant evaluator rejects anything it cannot
+/// prove.
 fn substitute_cell_state(
     e: &Expr,
     cell: &Cell,
@@ -1815,12 +1950,11 @@ fn substitute_cell_state(
     match e {
         Expr::Var(v) if Some(*v) == snapshot => Some(Expr::Const(current.literal())),
         Expr::Const(lit) => Some(Expr::Const(lit.clone())),
-        Expr::Binary { op, lhs, rhs } if is_state_arithmetic(*op) => Some(Expr::Binary {
+        Expr::Binary { op, lhs, rhs } => Some(Expr::Binary {
             op: *op,
             lhs: Box::new(substitute_cell_state(lhs, cell, snapshot, current)?),
             rhs: Box::new(substitute_cell_state(rhs, cell, snapshot, current)?),
         }),
-        Expr::Binary { .. } => None,
         Expr::Unary { op, operand } => Some(Expr::Unary {
             op: *op,
             operand: Box::new(substitute_cell_state(operand, cell, snapshot, current)?),

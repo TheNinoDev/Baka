@@ -89,6 +89,10 @@ enum Capture {
     /// A local aliasing a pristine standard library path, such as
     /// `local S = string` captured by a decoder closure.
     Library(VarId, Vec<String>),
+    /// A local whose single definition is a pure closure the candidate calls.
+    /// The helper is materialised in the same sandbox and must itself pass the
+    /// purity proof, so a decoder split over several helpers still folds.
+    Helper(VarId, FuncId),
 }
 
 #[derive(Clone)]
@@ -187,6 +191,9 @@ pub fn run(module: &mut Module) -> EvalStats {
                 &bindings,
                 &tables,
                 &libraries,
+                &facts.closure_of_var,
+                &libs,
+                metatables_reachable,
                 helper.as_ref().map(|helper| &helper.sanitized),
             )
                 .and_then(|captures| {
@@ -252,6 +259,9 @@ pub fn run(module: &mut Module) -> EvalStats {
             &bindings,
             &tables,
             &libraries,
+            &facts.closure_of_var,
+            &libs,
+            metatables_reachable,
             helper.as_ref().map(|helper| &helper.sanitized),
         ) {
             if let Some(string_params) = callback_safety(
@@ -732,6 +742,9 @@ fn fold_library_path(
                     Capture::Library(v, path) => {
                         baka_runtime::CallbackCapture::Library(*v, path.clone())
                     }
+                    Capture::Helper(v, fid) => {
+                        baka_runtime::CallbackCapture::Helper(*v, *fid)
+                    }
                 });
             }
             callbacks.push(baka_runtime::CallbackArg {
@@ -807,6 +820,7 @@ fn capture_size(capture: &Capture) -> usize {
                 .sum::<usize>()
         }
         Capture::Library(_, path) => path.iter().map(|p| p.len() + 1).sum(),
+        Capture::Helper(_, _) => 8,
     }
 }
 
@@ -999,11 +1013,13 @@ fn evaluate(
     let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
     let mut captured: Vec<(VarId, Value)> = Vec::new();
     let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
+    let mut helpers: Vec<(VarId, FuncId)> = Vec::new();
     for capture in captures {
         match capture {
             Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
             Capture::Table(v, pairs) => captured.push((*v, table_value(pairs)?)),
             Capture::Library(v, path) => libraries.push((*v, path.clone())),
+            Capture::Helper(v, fid) => helpers.push((*v, *fid)),
         }
     }
     let config = baka_runtime::RuntimeConfig {
@@ -1020,6 +1036,7 @@ fn evaluate(
         values,
         &captured,
         &libraries,
+        &helpers,
         &config,
     );
     all_literals(&result).map(|values| Evaluated {
@@ -1101,20 +1118,57 @@ fn literal_value(l: &Literal) -> Value {
 /// Prove that a closure with captures may be evaluated out of context.
 ///
 /// Captures are only accepted when they name a local with exactly one write and
-/// that write is a literal. Because the binding is never written again, the
-/// captured value is the same at every point after the declaration. Anything
-/// else (parameters, tables, closures, loop variables) is refused.
+/// that write is a literal, an immutable literal table, a pristine library
+/// alias, or another closure that passes this same proof. Because the binding
+/// is never written again, the captured value is the same at every point after
+/// the declaration. Anything else (parameters, mutable tables, loop variables)
+/// is refused, and a cycle of helpers is refused by the visiting set.
 ///
 /// Closures created inside the candidate body are checked separately by
 /// [`callback_safety`]: they are only allowed when a library function calls
 /// them during the same call and never retains them.
+///
+/// Deepest chain of nested pure helpers that may be materialised for one call.
+const MAX_HELPER_DEPTH: usize = 8;
+
 fn candidate_captures(
     module: &Module,
     fid: FuncId,
     bindings: &BTreeMap<VarId, Literal>,
     tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
     libraries: &BTreeMap<VarId, Vec<String>>,
+    helpers: &BTreeMap<VarId, FuncId>,
+    libs: &LibraryKnowledge,
+    metatables_reachable: bool,
     sanitized: Option<&Block>,
+) -> Option<Vec<Capture>> {
+    let mut visiting = BTreeSet::new();
+    visiting.insert(fid);
+    candidate_captures_inner(
+        module,
+        fid,
+        bindings,
+        tables,
+        libraries,
+        helpers,
+        libs,
+        metatables_reachable,
+        sanitized,
+        &mut visiting,
+    )
+}
+
+fn candidate_captures_inner(
+    module: &Module,
+    fid: FuncId,
+    bindings: &BTreeMap<VarId, Literal>,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    libraries: &BTreeMap<VarId, Vec<String>>,
+    helpers: &BTreeMap<VarId, FuncId>,
+    libs: &LibraryKnowledge,
+    metatables_reachable: bool,
+    sanitized: Option<&Block>,
+    visiting: &mut BTreeSet<FuncId>,
 ) -> Option<Vec<Capture>> {
     let func = match module.functions.get(fid as usize) {
         Some(f) => f,
@@ -1142,6 +1196,42 @@ fn candidate_captures(
             captures.push(Capture::Table(*v, pairs.clone()));
         } else if let Some(path) = libraries.get(v) {
             captures.push(Capture::Library(*v, path.clone()));
+        } else if let Some(helper) = helpers.get(v) {
+            // A captured closure is only usable when the helper itself is
+            // provably pure. The sandbox materialises it from the same module,
+            // so the helper may call further helpers, the standard library and
+            // its own literal captures. The visiting set refuses recursion:
+            // a self-referential helper could run forever and is not a decoder.
+            if visiting.len() >= MAX_HELPER_DEPTH || !visiting.insert(*helper) {
+                return None;
+            }
+            let nested = candidate_captures_inner(
+                module,
+                *helper,
+                bindings,
+                tables,
+                libraries,
+                helpers,
+                libs,
+                metatables_reachable,
+                None,
+                visiting,
+            );
+            visiting.remove(helper);
+            let nested = nested?;
+            // The helper creates closures of its own; the same synchronous
+            // callback proof as for the outer candidate applies to its body.
+            callback_safety(
+                module,
+                module.functions.get(*helper as usize)?,
+                bindings,
+                libs,
+                metatables_reachable,
+                0,
+                None,
+            )?;
+            captures.push(Capture::Helper(*v, *helper));
+            captures.extend(nested);
         } else {
             return None;
         }
@@ -1161,7 +1251,7 @@ fn candidate_captures(
     let mut aliases = library_aliases(&[func]);
     aliases.extend(captures.iter().filter_map(|c| match c {
         Capture::Library(v, _) => Some(*v),
-        Capture::Literal(_, _) | Capture::Table(_, _) => None,
+        Capture::Literal(_, _) | Capture::Table(_, _) | Capture::Helper(_, _) => None,
     }));
     if has_unsafe_write(body, &aliases) {
         return None;

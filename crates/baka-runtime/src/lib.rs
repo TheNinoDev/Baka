@@ -154,12 +154,19 @@ pub fn call_module_function_with_env(
 /// aliases. A library capture is bound to the sandbox's own pristine table
 /// resolved through `path` (for example `["string"]`), so a decoder that
 /// captured `local S = string` evaluates exactly as it would in place.
+///
+/// A helper capture names another pure closure of the same module. The runtime
+/// materialises it in the same root frame, so a decoder split over several
+/// helpers calls exactly the proven bodies. `helpers` is flat and may contain
+/// transitive dependencies in any order: resolution happens when the closure
+/// is called, after the whole frame is populated.
 pub fn call_module_function_with_captures(
     module: &baka_ir::Module,
     fid: baka_ir::FuncId,
     args: Vec<Value>,
     captures: &[(baka_ir::VarId, Value)],
     libraries: &[(baka_ir::VarId, Vec<String>)],
+    helpers: &[(baka_ir::VarId, baka_ir::FuncId)],
     config: &RuntimeConfig,
 ) -> ExecResult {
     let mut interp = Interp::new(module, "", config.clone());
@@ -171,6 +178,19 @@ pub fn call_module_function_with_captures(
         if let Some(value) = interp.global_path(path) {
             env.declare(*var as u32, value);
         }
+    }
+    for (var, helper) in helpers {
+        let name = module.function(*helper).name.clone();
+        let function = LuaFunction {
+            id: interp.next_func_id(),
+            func: *helper,
+            env: env.clone(),
+            global_env: RefCell::new(None),
+            captures: Vec::new(),
+            name,
+            chunk: None,
+        };
+        env.declare(*var as u32, Value::Function(Rc::new(function)));
     }
     interp.run_function_with_env(fid, args, env)
 }
@@ -224,6 +244,8 @@ pub enum CallbackCapture {
     Literal(baka_ir::VarId, baka_ir::Literal),
     Table(baka_ir::VarId, Vec<(baka_ir::Literal, baka_ir::Literal)>),
     Library(baka_ir::VarId, Vec<String>),
+    /// A pure closure of the same module that the callback calls.
+    Helper(baka_ir::VarId, baka_ir::FuncId),
 }
 
 /// A pure Lua closure supplied to a library function by argument position.
@@ -291,7 +313,25 @@ pub fn call_library_function_with_callbacks(
                 CallbackCapture::Library(var, path) => {
                     env.declare(*var, interp.global_path(path)?);
                 }
+                // Helpers are created after every literal, table and library
+                // capture is declared; resolution happens at call time.
+                CallbackCapture::Helper(_, _) => {}
             }
+        }
+        for capture in &callback.captures {
+            let CallbackCapture::Helper(var, fid) = capture else {
+                continue;
+            };
+            let function = LuaFunction {
+                id: interp.next_func_id(),
+                func: *fid,
+                env: env.clone(),
+                global_env: RefCell::new(None),
+                captures: Vec::new(),
+                name: None,
+                chunk: None,
+            };
+            env.declare(*var, Value::Function(Rc::new(function)));
         }
         let function = LuaFunction {
             id: interp.next_func_id(),
