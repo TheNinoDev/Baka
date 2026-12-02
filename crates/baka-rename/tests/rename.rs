@@ -88,6 +88,25 @@ fn renames_obfuscated_local_and_keeps_readable_ones() {
 }
 
 #[test]
+fn explicit_rename_may_improve_printer_fallbacks() {
+    // After reconstruction the printer may have replaced an obfuscated spelling
+    // with `value`/`value2`; an explicit rename must still be able to improve
+    // those, while a genuinely meaningful name stays untouched.
+    let mut m = lower("local value = 1\nlocal value2 = value\nlocal count = 2\n");
+    let report = rename(&mut m, &mut Fixed(Some("player")));
+    assert_eq!(report.renamed.len(), 1, "{report:?}");
+    let (id, name) = report.renamed.iter().next().unwrap();
+    assert_eq!(name, "player");
+    assert!(m.var(*id).name.starts_with("value"));
+    assert_eq!(m.var(*id).hint.as_deref(), Some("player"));
+    assert!(m
+        .vars
+        .iter()
+        .filter(|v| v.name == "count")
+        .all(|v| v.hint.is_none()));
+}
+
+#[test]
 fn refuses_without_a_suggestion() {
     let mut m = lower("local _0x17 = 1\n");
     let report = rename(&mut m, &mut Fixed(None));

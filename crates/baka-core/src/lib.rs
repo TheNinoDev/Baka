@@ -513,6 +513,10 @@ fn has_unresolved_loader(module: &baka_ir::Module) -> bool {
 }
 
 /// Execute the original with full tracing and collect the text chunks it built.
+///
+/// A chunk that interpolates its varargs produces a different text per input,
+/// so the probe runs a few deterministic profiles and merges what they build.
+/// Every run is a fresh sandbox, so no state leaks between profiles.
 fn dynamic_chunks(
     module: &baka_ir::Module,
     text: &str,
@@ -524,21 +528,36 @@ fn dynamic_chunks(
         trace_cap: 2_000,
         ..Default::default()
     };
-    let result = baka_runtime::execute_module(module, text, &runtime);
+    let profiles = [
+        Vec::new(),
+        vec![baka_runtime::Value::Int(1)],
+        vec![baka_runtime::Value::str("probe")],
+    ];
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    for chunk in &result.trace.chunks {
-        if chunk.bytes < 8 || out.len() >= 12 || !seen.insert(chunk.text.clone()) {
-            continue;
+    for varargs in profiles {
+        let result = baka_runtime::execute_module_with_inputs(
+            module,
+            text,
+            &runtime,
+            &baka_runtime::RunInputs { varargs, globals: Vec::new() },
+        );
+        for chunk in &result.trace.chunks {
+            if chunk.bytes < 8 || out.len() >= 12 || !seen.insert(chunk.text.clone()) {
+                continue;
+            }
+            out.push(DynamicChunk {
+                via_load: chunk.via_load,
+                bytes: chunk.bytes,
+                lines: chunk.lines,
+                compiled: chunk.compiled,
+                truncated: chunk.truncated,
+                code: chunk.text.clone(),
+            });
         }
-        out.push(DynamicChunk {
-            via_load: chunk.via_load,
-            bytes: chunk.bytes,
-            lines: chunk.lines,
-            compiled: chunk.compiled,
-            truncated: chunk.truncated,
-            code: chunk.text.clone(),
-        });
+        if out.len() >= 12 {
+            break;
+        }
     }
     out
 }

@@ -1,13 +1,16 @@
 //! Naming suggestions for locals whose spelling carries no meaning.
 //!
 //! Precondition for any rename: the local is a real, non-synthetic local of
-//! the lowered module, it is not `_ENV`, and its current spelling is
-//! considered obfuscated by the printer's own rule. Everything else keeps its
-//! name. A suggestion is accepted only when it is a valid identifier that is
-//! not a keyword, not a global of the module, not already the spelling of a
-//! different local, and not already used by another suggestion. The printer
-//! additionally sanitises hints and resolves scope collisions, so a rejected
-//! or poor suggestion can never change program behaviour.
+//! the lowered module, it is not `_ENV`, and its current spelling is either
+//! considered obfuscated by the printer's own rule or is the printer's generic
+//! fallback (`value`, `arg` or `temp`, with a numeric suffix). An explicit
+//! rename action may therefore improve the fallback of a reconstructed local;
+//! nothing is renamed implicitly. A suggestion is accepted only when it is a
+//! valid identifier that is not a keyword, not a global of the module, not
+//! already the spelling of a different local, and not already used by another
+//! suggestion. The printer additionally sanitises hints and resolves scope
+//! collisions, so a rejected or poor suggestion can never change program
+//! behaviour.
 
 mod evidence;
 #[cfg(feature = "slm")]
@@ -222,6 +225,15 @@ pub fn valid_name(module: &Module, taken: &BTreeSet<String>, old: &str, new: &st
     true
 }
 
+/// The printer's generic fallback spellings. A explicit rename action may also
+/// offer these: after reconstruction an obfuscated local is already printed as
+/// `value` or `arg`, and the user asking for readable names should be able to
+/// improve that fallback. They are never renamed implicitly.
+pub fn is_fallback_name(name: &str) -> bool {
+    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(stem, "arg" | "value" | "temp")
+}
+
 /// Offer every obfuscated local to `namer` and record accepted hints.
 pub fn rename(module: &mut Module, namer: &mut dyn Namer) -> RenameReport {
     let mut report = RenameReport::default();
@@ -230,7 +242,10 @@ pub fn rename(module: &mut Module, namer: &mut dyn Namer) -> RenameReport {
     taken.extend(module.globals.keys().cloned());
     for (&id, ev) in &evidence {
         let var = module.var(id);
-        if var.synthetic || var.name == "_ENV" || !is_obfuscated(&var.name) {
+        if var.synthetic
+            || var.name == "_ENV"
+            || (!is_obfuscated(&var.name) && !is_fallback_name(&var.name))
+        {
             continue;
         }
         let Some(suggestion) = namer.suggest(ev) else {

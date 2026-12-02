@@ -25,6 +25,12 @@ print(f())
     assert!(report.dynamic[0].via_load);
     assert!(report.dynamic[0].compiled);
     assert!(!report.dynamic[0].truncated);
+    // The vararg profiles also capture the chunk built from an integer input.
+    assert!(
+        report.dynamic.iter().any(|c| c.code == "return 1"),
+        "expected the integer profile chunk, got {:?}",
+        report.dynamic
+    );
 }
 
 #[test]
