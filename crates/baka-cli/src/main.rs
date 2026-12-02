@@ -1,5 +1,10 @@
 //! BAKA command line interface and desktop launcher.
 
+// Release builds are window-subsystem binaries so a double click never opens a
+// console. When the executable is started from a terminal the parent console is
+// attached at startup, which restores stdout/stderr and the usual CLI UX.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(feature = "dev")]
 mod bench;
 
@@ -60,7 +65,7 @@ enum Command {
     Analyze(SourceArgs),
     /// Execute a script inside the resource-limited sandbox.
     #[command(visible_aliases = ["exec", "x"])]
-    Run(SourceArgs),
+    Run(RunArgs),
     /// Check a generated script against the original. Developer build only.
     #[cfg(feature = "dev")]
     #[command(visible_alias = "ver")]
@@ -105,6 +110,34 @@ struct SourceArgs {
     text: Option<String>,
     #[command(flatten)]
     engine: EngineArgs,
+}
+
+#[derive(Args, Debug, Clone)]
+struct RunArgs {
+    #[command(flatten)]
+    source: SourceArgs,
+    /// Record the sandbox environment log: calls, globals, output and every
+    /// text chunk the script builds and passes to load/loadstring.
+    #[arg(long, value_name = "LEVEL", num_args = 0..=1, default_missing_value = "full", value_enum)]
+    trace: Option<TraceArg>,
+    /// Maximum number of trace events kept.
+    #[arg(long, default_value_t = 20_000, value_name = "N")]
+    trace_cap: usize,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TraceArg {
+    Summary,
+    Full,
+}
+
+impl From<TraceArg> for baka_runtime::TraceLevel {
+    fn from(t: TraceArg) -> Self {
+        match t {
+            TraceArg::Summary => baka_runtime::TraceLevel::Summary,
+            TraceArg::Full => baka_runtime::TraceLevel::Full,
+        }
+    }
 }
 
 #[cfg(feature = "dev")]
@@ -207,26 +240,6 @@ struct EngineArgs {
     /// Keep short numeric loops instead of unrolling them.
     #[arg(long, help_heading = "Rewrite")]
     no_unroll: bool,
-
-    /// Use this GGUF model for naming instead of an embedded model.
-    #[arg(long, value_name = "FILE", help_heading = "Naming")]
-    slm_model: Option<PathBuf>,
-    /// Device for the model: auto (prefer an accelerator), cpu or gpu.
-    #[arg(long, value_name = "DEVICE", default_value = "auto", help_heading = "Naming")]
-    slm_device: SlmDevice,
-    /// CPU threads for the model when it runs on the CPU.
-    #[arg(long, value_name = "N", help_heading = "Naming")]
-    slm_threads: Option<usize>,
-    /// Skip model-based naming, including a model embedded in this build.
-    #[arg(long, conflicts_with = "slm_model", help_heading = "Naming")]
-    no_slm: bool,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum SlmDevice {
-    Auto,
-    Cpu,
-    Gpu,
 }
 
 impl EngineArgs {
@@ -243,15 +256,6 @@ impl EngineArgs {
         options.transform.whole_program = !self.no_whole_program;
         options.transform.closed_prefix = !self.no_prefix;
         options.transform.unroll = !self.no_unroll;
-        options.rename.model = self.slm_model.clone();
-        options.rename.disabled = self.no_slm;
-        options.rename.device = match self.slm_device {
-            SlmDevice::Auto => "auto",
-            SlmDevice::Cpu => "cpu",
-            SlmDevice::Gpu => "gpu",
-        }
-        .to_string();
-        options.rename.threads = self.slm_threads;
         options
     }
 }
@@ -293,6 +297,9 @@ impl From<DialectArg> for Dialect {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    console::attach_parent();
+
     let matches = match Cli::command().version(BUILD_VERSION).try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -418,17 +425,16 @@ fn run_desktop(from_shell: bool) -> u8 {
     match baka_desktop::launch(baka_update::confirm_started) {
         Ok(()) => EXIT_OK,
         Err(e) => {
+            let message = format!(
+                "Could not open the desktop window: {e}\n\nInstall the Microsoft Edge WebView2 runtime, or run `BAKA serve` and open the printed address in a browser."
+            );
             if from_shell {
+                console::alert("BAKA could not start", &message);
+            } else {
                 console::show();
-            }
-            eprintln!("error: could not open the desktop window: {e}");
-            eprintln!("hint: install the Microsoft Edge WebView2 runtime, or run");
-            eprintln!("      `BAKA serve` and open the printed address in a browser.");
-            if from_shell {
-                eprintln!();
-                eprintln!("Press Enter to close this window.");
-                let mut line = String::new();
-                let _ = std::io::stdin().read_line(&mut line);
+                eprintln!("error: could not open the desktop window: {e}");
+                eprintln!("hint: install the Microsoft Edge WebView2 runtime, or run");
+                eprintln!("      `BAKA serve` and open the printed address in a browser.");
             }
             EXIT_FAIL
         }
@@ -448,14 +454,19 @@ fn wait_for_relaunch() {
 /// True when a double click created a console owned by this process alone.
 ///
 /// A terminal launch shares its console with the shell, so the process list
-/// contains more than one entry. This distinction lets `BAKA.exe` open the
-/// desktop window silently when double clicked while `BAKA` in a terminal
-/// keeps its console and its command-line behaviour.
-#[cfg(target_os = "windows")]
+/// contains more than one entry. Release builds are window-subsystem binaries:
+/// they attach the parent console at startup, and the absence of a console
+/// means the window was opened from Explorer.
+#[cfg(all(target_os = "windows", debug_assertions))]
 fn launched_by_explorer() -> bool {
     let mut processes = [0u32; 4];
     let count = unsafe { console::GetConsoleProcessList(processes.as_mut_ptr(), 4) };
     count == 1
+}
+
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn launched_by_explorer() -> bool {
+    !console::attached()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -477,10 +488,97 @@ mod console {
     #[link(name = "user32")]
     extern "system" {
         fn ShowWindow(window: isize, command: i32) -> i32;
+        fn MessageBoxW(owner: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
 
     const SW_HIDE: i32 = 0;
     const SW_SHOW: i32 = 5;
+
+    #[cfg(not(debug_assertions))]
+    pub use release::{attach_parent, attached};
+
+    /// Console attachment used by the window-subsystem release build.
+    #[cfg(not(debug_assertions))]
+    mod release {
+        use super::GetConsoleWindow;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: isize,
+            ) -> isize;
+            fn SetStdHandle(which: u32, handle: isize) -> i32;
+        }
+
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const OPEN_EXISTING: u32 = 3;
+        const INVALID_HANDLE_VALUE: isize = -1;
+
+        static ATTACHED: AtomicBool = AtomicBool::new(false);
+
+        /// True when this process has a console to write to.
+        pub fn attached() -> bool {
+            ATTACHED.load(Ordering::Relaxed)
+        }
+
+        /// Attach the console of the terminal that started this window-subsystem
+        /// binary and reopen the standard handles.
+        ///
+        /// The loader does not connect a GUI-subsystem process to its parent's
+        /// console, so stdout/stderr would otherwise be invalid handles and
+        /// every CLI command would be silent. A double click has no parent
+        /// console and leaves [`attached`] false.
+        pub fn attach_parent() {
+            if unsafe { GetConsoleWindow() } != 0 {
+                ATTACHED.store(true, Ordering::Relaxed);
+                return;
+            }
+            if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+                return;
+            }
+            ATTACHED.store(true, Ordering::Relaxed);
+            unsafe {
+                let output = open_console("CONOUT$");
+                if output != 0 && output != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_OUTPUT_HANDLE, output);
+                    SetStdHandle(STD_ERROR_HANDLE, output);
+                }
+                let input = open_console("CONIN$");
+                if input != 0 && input != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_INPUT_HANDLE, input);
+                }
+            }
+        }
+
+        unsafe fn open_console(name: &str) -> isize {
+            let mut wide: Vec<u16> = name.encode_utf16().collect();
+            wide.push(0);
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        }
+    }
 
     pub fn hide() {
         let window = unsafe { GetConsoleWindow() };
@@ -497,6 +595,18 @@ mod console {
             unsafe {
                 ShowWindow(window, SW_SHOW);
             }
+        }
+    }
+
+    /// Show a native error box when there is no console to print to.
+    pub fn alert(title: &str, message: &str) {
+        let mut caption: Vec<u16> = title.encode_utf16().collect();
+        caption.push(0);
+        let mut text: Vec<u16> = message.encode_utf16().collect();
+        text.push(0);
+        // MB_OK | MB_ICONERROR | MB_SETFOREGROUND
+        unsafe {
+            MessageBoxW(0, text.as_ptr(), caption.as_ptr(), 0x10 | 0x10000);
         }
     }
 
@@ -519,6 +629,10 @@ mod console {
 mod console {
     pub fn hide() {}
     pub fn show() {}
+
+    pub fn alert(title: &str, message: &str) {
+        eprintln!("{title}: {message}");
+    }
 
     pub fn wait_for_process(_pid: u32) {
         // The portable release targets Windows. On other systems a short pause
@@ -722,12 +836,9 @@ fn print_report_stderr(report: &baka_core::DeobfuscateReport, stats: bool) {
         let t = &report.timings;
         let _ = writeln!(
             err,
-            "stages: parse {:.2} ms, analyze {:.2} ms, transform {:.2} ms, rename {:.2} ms, codegen {:.2} ms, verify {:.2} ms",
-            t.parse_ms, t.analyze_ms, t.transform_ms, t.rename_ms, t.codegen_ms, t.verify_ms
+            "stages: parse {:.2} ms, analyze {:.2} ms, transform {:.2} ms, codegen {:.2} ms, verify {:.2} ms",
+            t.parse_ms, t.analyze_ms, t.transform_ms, t.codegen_ms, t.verify_ms
         );
-        if let Some(r) = &report.rename {
-            let _ = writeln!(err, "  rename ({}): {}", r.namer, r.detail());
-        }
         for (kind, changes) in &report.transform.passes {
             let _ = writeln!(err, "  {kind}: {changes}");
         }
@@ -956,18 +1067,22 @@ fn run_verify(args: VerifyArgs) -> u8 {
     }
 }
 
-fn run_script(args: SourceArgs) -> u8 {
-    let source = match resolve_source(&args) {
+fn run_script(args: RunArgs) -> u8 {
+    let source = match resolve_source(&args.source) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
             return EXIT_USAGE;
         }
     };
-    let options = args.engine.to_engine();
+    let mut options = args.source.engine.to_engine();
+    if let Some(level) = args.trace {
+        options.trace = level.into();
+        options.trace_cap = args.trace_cap.clamp(64, 2_000_000);
+    }
     match baka_core::run_sandboxed(&source, &options) {
         Ok(report) => {
-            if args.engine.json {
+            if args.source.engine.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
             } else {
                 println!("status   {}", report.status);
@@ -987,6 +1102,46 @@ fn run_script(args: SourceArgs) -> u8 {
                 }
                 for note in &report.simulated {
                     println!("note     simulated: {note}");
+                }
+                if let Some(trace) = &report.trace {
+                    println!(
+                        "trace    {:?} · {} events · {} chunks",
+                        trace.level,
+                        trace.events.len(),
+                        trace.chunks.len()
+                    );
+                    if trace.truncated {
+                        println!("trace    event cap reached");
+                    }
+                    if trace.chunks_truncated {
+                        println!("trace    chunk cap reached");
+                    }
+                    let c = &trace.counters;
+                    println!(
+                        "counts   calls={} returns={} stdlib={} global_r={} global_w={} table_w={} errors={}",
+                        c.calls, c.returns, c.stdlib_calls, c.global_reads,
+                        c.global_writes, c.table_writes, c.errors
+                    );
+                    for event in trace.events.iter().take(40) {
+                        println!("  {:<10} {:>5}  {}", format!("{:?}", event.kind), event.line, event.detail);
+                    }
+                    if trace.events.len() > 40 {
+                        println!("  ... {} more events", trace.events.len() - 40);
+                    }
+                    for (index, chunk) in trace.chunks.iter().enumerate() {
+                        println!(
+                            "\nchunk {}  {} B · {} lines · via {} · {}{}",
+                            index + 1,
+                            chunk.bytes,
+                            chunk.lines,
+                            if chunk.via_load { "load" } else { "loadstring" },
+                            if chunk.compiled { "compiled" } else { "refused" },
+                            if chunk.truncated { " · truncated" } else { "" }
+                        );
+                        for line in chunk.text.lines().take(400) {
+                            println!("  | {line}");
+                        }
+                    }
                 }
             }
             if report.status == "completed" { EXIT_OK } else { EXIT_FAIL }
@@ -1345,3 +1500,4 @@ fn run_capabilities(json: bool) -> u8 {
     }
     EXIT_OK
 }
+

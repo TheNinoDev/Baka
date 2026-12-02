@@ -3,6 +3,67 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Runtime environment log (`run --trace`, `/run` options, workspace Runtime
+  tab)**: the sandbox records function calls, global and table writes,
+  standard-library calls, `print` output, yields and every text chunk the
+  program passes to `load`/`loadstring`, each with the source line of the
+  operation. `BAKA run --trace [summary|full]` prints it; `POST /api/v1/run`
+  accepts `options.trace` and `options.trace_cap` and returns the log in
+  `trace`. The workspace gained a Runtime tab that lists events, output and
+  captured chunks, and can load a captured chunk into the editor for an
+  explicit reconstruction. The log is observation-only and bounded (32 chunks,
+  64 KiB per chunk, `trace_cap` events).
+- **Dynamic loader evidence**: when deterministic rewriting finishes while the
+  program still references `load` or `loadstring`, the engine executes the
+  original in the sandbox at the end of reconstruction and reports the text
+  chunks it builds as `dynamic` in the report. This captures scripts whose
+  second stage only exists at runtime without changing the verified output.
+  `options.dynamic = false` disables the probe. The workspace shows the chunks
+  in the Runtime tab and offers "Use as input".
+- **Manual AI naming across providers**: the workspace Renamer tab (AI builds)
+  and `POST /api/v1/rename` accept an embedded local model, a local `.gguf`,
+  GROQ, OpenRouter or a custom OpenAI-compatible endpoint. `POST
+  /api/v1/rename/models` lists a hosted provider's models and picks a fast free
+  one when available. Hosted keys stay in the workspace's local storage and are
+  sent only to that provider. The response reports the backend and the device
+  (`gpu`/`cpu`) that actually ran.
+- **GPU preference for the local model**: when both an integrated and a
+  dedicated accelerator are present, the local backend prefers the dedicated
+  device, then the one with the most free memory, and reports the chosen device
+  instead of silently falling back to the CPU.
+- **Workspace progress**: the status bar shows percent complete and a smoothed
+  time-remaining estimate driven by real stage boundaries, plus the current
+  stage detail.
+- **Custom window chrome**: the desktop window is undecorated; dragging,
+  minimize, maximize and close go through the loopback `WindowHost` routes, so
+  the workspace owns the titlebar. Release builds start without a console
+  window, and a fatal startup error uses a native message box.
+- **Settings dialog**: a gear opens General, AI (AI builds only) and About tabs,
+  closes on an outside click, and stores provider settings locally.
+
+### Changed
+
+- Naming is manual in every build: `deobfuscate`, `analyze`, `verify` and `run`
+  never invoke a namer, the report's `rename` field is always null, and the CLI
+  `--slm-*` options were removed in favour of the explicit rename action.
+- The sample button inserts the complete sample at once; the typewriter
+  animation could leave a truncated chunk that failed to parse.
+- Loading a URL from pasted text now extracts the URL from surrounding
+  sentences before fetching.
+
+### Fixed
+
+- The fetch-URL dialog can always be cancelled, resets its input on close, and
+  never blocks Cancel on validation.
+- Reconstructing immediately after inserting the sample no longer produces a
+  spurious parse error.
+- Trace events for global reads, standard-library calls, table writes and
+  yields now carry the real source line instead of `0`.
+
 ## [0.4.1] - 2026-12-02
 
 Patch release. Optional local naming becomes available in the published

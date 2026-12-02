@@ -72,10 +72,15 @@ pub struct EngineOptions {
     pub fallback_on_mismatch: bool,
     /// Collect findings and metrics before transforming.
     pub analysis: bool,
-    /// Ask a local model for readable names for obfuscated locals. Off by
-    /// default: reconstruction never depends on it and the default build does
-    /// not contain the model backend.
-    pub rename: baka_rename::RenameOptions,
+    /// When deterministic rewriting leaves a `load`/`loadstring` call
+    /// unresolved, execute the original in the sandbox and capture the chunks
+    /// it builds. This is evidence, never a rewrite input.
+    pub dynamic: bool,
+    /// Record sandbox tracing while `run` executes. Off for reconstruction and
+    /// verification; the explicit environment log turns it on.
+    pub trace: baka_runtime::TraceLevel,
+    /// Maximum number of trace events kept at full detail.
+    pub trace_cap: usize,
 }
 
 impl Default for EngineOptions {
@@ -94,7 +99,9 @@ impl Default for EngineOptions {
             max_source_bytes: 32 * 1024 * 1024,
             fallback_on_mismatch: true,
             analysis: true,
-            rename: baka_rename::RenameOptions::default(),
+            dynamic: true,
+            trace: baka_runtime::TraceLevel::Off,
+            trace_cap: 20_000,
         }
     }
 }
@@ -175,6 +182,25 @@ impl From<TransformReport> for TransformSummary {
     }
 }
 
+/// One text chunk that the original script built and passed to
+/// `load`/`loadstring` while the dynamic probe ran. The text is the evidence,
+/// not a rewrite: reconstruction never injects it into the parent program.
+#[derive(Clone, Debug, Serialize)]
+pub struct DynamicChunk {
+    /// Loaded through `load` (true) or `loadstring` (false).
+    pub via_load: bool,
+    /// Byte length of the chunk the script produced.
+    pub bytes: usize,
+    /// Number of lines in that chunk.
+    pub lines: usize,
+    /// The chunk parsed and lowered in the sandbox.
+    pub compiled: bool,
+    /// The captured text is a prefix of a longer chunk.
+    pub truncated: bool,
+    /// Captured source, capped by the sandbox.
+    pub code: String,
+}
+
 /// Result of a deobfuscation request.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeobfuscateReport {
@@ -193,11 +219,144 @@ pub struct DeobfuscateReport {
     pub metrics_before: Option<baka_analysis::ProgramMetrics>,
     pub metrics_after: Option<baka_analysis::ProgramMetrics>,
     pub transform: TransformSummary,
-    /// Naming suggestions; `None` when no model was configured.
+    /// Text chunks the original script built at runtime, when deterministic
+    /// rewriting left a dynamic loader unresolved and the probe was allowed.
+    pub dynamic: Vec<DynamicChunk>,
+    /// Always `None`: naming is a separate, explicit action and never runs as
+    /// part of reconstruction.
     pub rename: Option<baka_rename::RenameSummary>,
     pub verification: Option<VerificationReport>,
     pub fallback_used: bool,
     pub timings: Timings,
+}
+
+/// Result of the explicit naming action.
+///
+/// This is a cosmetic pass over already-reconstructed source. It never runs as
+/// part of [`deobfuscate`] and never changes the meaning of the program: hints
+/// are validated against the module and the printer resolves collisions.
+#[derive(Clone, Debug, Serialize)]
+pub struct RenameOutcome {
+    /// Source with the accepted hints printed.
+    pub code: String,
+    /// Dialect of the output.
+    pub language: String,
+    /// Namer that produced the hints.
+    pub namer: String,
+    /// Model identifier or path, when a model was used.
+    pub model: Option<String>,
+    /// Device the model ran on, when a model was used.
+    pub device: Option<String>,
+    /// Accepted suggestions.
+    pub renamed: Vec<baka_rename::RenameHint>,
+    /// Spellings offered without a usable suggestion.
+    pub skipped: usize,
+    /// Why the namer could not run, when it could not.
+    pub unavailable: Option<String>,
+    pub elapsed_ms: f64,
+}
+
+/// Build the configured local model namer for the explicit naming action.
+///
+/// `model` overrides a model embedded in the binary. The path must name a GGUF
+/// file; llama.cpp refuses anything else at load time, but the extension is
+/// checked here so a mistyped log or text file is reported before loading.
+pub fn local_namer(
+    model: Option<&std::path::Path>,
+    device: &str,
+    threads: Option<usize>,
+) -> Result<Box<dyn baka_rename::Namer>, String> {
+    #[cfg(feature = "slm")]
+    {
+        use baka_rename::slm::{Device, SlmConfig, SlmNamer};
+
+        if let Some(path) = model {
+            let is_gguf = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| extension.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false);
+            if !is_gguf {
+                return Err("a local naming model must be a .gguf file".to_string());
+            }
+        }
+        let path = match model {
+            Some(path) => path.to_path_buf(),
+            #[cfg(feature = "slm-embedded")]
+            None => baka_rename::slm::embedded_model_path()?,
+            #[cfg(not(feature = "slm-embedded"))]
+            None => {
+                return Err(
+                    "this build has no embedded model; choose a local .gguf file".to_string(),
+                )
+            }
+        };
+        let device = Device::parse(device)
+            .ok_or_else(|| format!("unknown device '{device}'; use auto, cpu or gpu"))?;
+        let config = SlmConfig {
+            threads: threads.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            }),
+            model: path,
+            device,
+        };
+        let namer = SlmNamer::load(&config)?;
+        Ok(Box::new(namer))
+    }
+    #[cfg(not(feature = "slm"))]
+    {
+        let _ = (model, device, threads);
+        Err("this build was compiled without the local model backend".to_string())
+    }
+}
+
+/// Apply an explicit naming pass to already-reconstructed source.
+///
+/// The input is parsed and lowered again, every obfuscated local is offered to
+/// `namer`, and the accepted hints are printed with the normal code generator.
+/// The result is reparsed before it is returned, so a broken suggestion can
+/// never produce text that no longer parses. This is not a deobfuscation run:
+/// no rewrite, decoder evaluation or verification is performed here.
+pub fn rename_source(
+    source: &str,
+    namer: &mut dyn baka_rename::Namer,
+) -> Result<RenameOutcome, String> {
+    let started = Instant::now();
+    let chunk = parse(source).map_err(|e| format!("parse: {}", e.message))?;
+    let mut module = lower_chunk(&chunk).map_err(|e| format!("lower: {}", e.message))?;
+    let language = match module.language {
+        Language::Luau => "luau",
+        _ => "lua",
+    };
+    let report = baka_rename::rename(&mut module, namer);
+    let mut renamed = Vec::with_capacity(report.renamed.len());
+    for (id, new) in &report.renamed {
+        renamed.push(baka_rename::RenameHint {
+            from: module.var(*id).name.clone(),
+            to: new.clone(),
+        });
+    }
+    let config = CodegenConfig::default();
+    let generated = baka_codegen::generate(&module, &config);
+    if let Err(error) = parse(&generated.code) {
+        return Err(format!(
+            "the renamed source did not parse again: {}",
+            error.message
+        ));
+    }
+    Ok(RenameOutcome {
+        code: generated.code,
+        language: language.to_string(),
+        namer: namer.describe().to_string(),
+        model: namer.model(),
+        device: namer.device(),
+        renamed,
+        skipped: report.skipped.len(),
+        unavailable: namer.error(),
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
 }
 
 /// Progress callback payload. Fractions are real stage boundaries, not an
@@ -320,11 +479,68 @@ fn panicked_report(source: &str, options: &EngineOptions, message: String) -> De
         metrics_before: None,
         metrics_after: None,
         transform: TransformSummary::default(),
+        dynamic: Vec::new(),
         rename: None,
         verification: None,
         fallback_used: false,
         timings: Timings::default(),
     }
+}
+
+/// True when the module still names `load` or `loadstring` anywhere.
+///
+/// A direct call is the common case, but an alias that survived propagation is
+/// equally evidence that the program builds a chunk at runtime. The probe runs
+/// the original and simply finds nothing when no chunk is produced.
+fn has_unresolved_loader(module: &baka_ir::Module) -> bool {
+    let mut found = false;
+    for function in &module.functions {
+        baka_analysis::each_block_expr(&function.body, &mut |expr| {
+            if found {
+                return;
+            }
+            if let baka_ir::Expr::Global(name) = expr {
+                if name == "load" || name == "loadstring" {
+                    found = true;
+                }
+            }
+        });
+        if found {
+            break;
+        }
+    }
+    found
+}
+
+/// Execute the original with full tracing and collect the text chunks it built.
+fn dynamic_chunks(
+    module: &baka_ir::Module,
+    text: &str,
+    options: &EngineOptions,
+) -> Vec<DynamicChunk> {
+    let runtime = baka_runtime::RuntimeConfig {
+        max_steps: options.max_steps,
+        trace: baka_runtime::TraceLevel::Full,
+        trace_cap: 2_000,
+        ..Default::default()
+    };
+    let result = baka_runtime::execute_module(module, text, &runtime);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for chunk in &result.trace.chunks {
+        if chunk.bytes < 8 || out.len() >= 12 || !seen.insert(chunk.text.clone()) {
+            continue;
+        }
+        out.push(DynamicChunk {
+            via_load: chunk.via_load,
+            bytes: chunk.bytes,
+            lines: chunk.lines,
+            compiled: chunk.compiled,
+            truncated: chunk.truncated,
+            code: chunk.text.clone(),
+        });
+    }
+    out
 }
 
 fn deobfuscate_impl(
@@ -353,6 +569,7 @@ fn deobfuscate_impl(
         metrics_before: None,
         metrics_after: None,
         transform: TransformSummary::default(),
+        dynamic: Vec::new(),
         rename: None,
         verification: None,
         fallback_used: false,
@@ -453,26 +670,10 @@ fn deobfuscate_impl(
         detail: format!("{} changes", report.transform.total_changes),
     });
 
-    // -- 5b. naming suggestions ---------------------------------------------
-    // Names are cosmetic to the printer: a hint is sanitised and checked for
-    // scope collisions, and the output is verified exactly like any other.
-    // Reconstruction never depends on this step.
-    if options.rename.enabled() {
-        let t = Instant::now();
-        let summary = baka_rename::run(&options.rename, &mut module);
-        timings.rename_ms = t.elapsed().as_secs_f64() * 1000.0;
-        if let Some(w) = summary.unavailable.as_deref() {
-            diagnostics.push(
-                Diagnostic::warning("rename/unavailable", w.to_string()).stage("rename"),
-            );
-        }
-        progress(&Progress {
-            stage: "rename",
-            fraction: 0.65,
-            detail: summary.detail(),
-        });
-        report.rename = Some(summary);
-    }
+    // -- 5b. naming ----------------------------------------------------------
+    // Naming is deliberately not part of reconstruction. It is a separate,
+    // explicit action (`rename_source`) because it is slow and, with a hosted
+    // provider, may leave the machine. Deobfuscation never waits for it.
 
     // -- 6. code generation --------------------------------------------------
     let t = Instant::now();
@@ -544,6 +745,38 @@ fn deobfuscate_impl(
         });
     } else {
         notes.push("Verification was disabled for this request; the output is not behaviorally confirmed.".into());
+    }
+
+    // -- 7b. dynamic evidence ------------------------------------------------
+    // Static rewriting can reach a fixpoint while the script still builds a
+    // chunk at runtime. Executing the *original* in the sandbox reveals those
+    // chunks; they are reported as evidence and never injected into the output.
+    if options.dynamic && status != Status::Error && has_unresolved_loader(&module) {
+        progress(&Progress {
+            stage: "dynamic",
+            fraction: 0.97,
+            detail: "probing loaders".into(),
+        });
+        let probe = catch_unwind(AssertUnwindSafe(|| {
+            dynamic_chunks(&original, &text, options)
+        }));
+        match probe {
+            Ok(chunks) if !chunks.is_empty() => {
+                notes.push(format!(
+                    "The runtime probe captured {} text chunk(s) that the original builds and loads; they are evidence, not part of the verified output.",
+                    chunks.len()
+                ));
+                report.dynamic = chunks;
+            }
+            Ok(_) => notes.push(
+                "A reference to load or loadstring remained, but the sandbox observed no text chunk: the call may be unreachable, or it may depend on input the analysis environment does not provide."
+                    .into(),
+            ),
+            Err(_) => notes.push(
+                "The runtime probe failed internally; the deterministic reconstruction is unaffected."
+                    .into(),
+            ),
+        }
     }
 
     if options.analysis {
@@ -756,6 +989,10 @@ pub struct SandboxReport {
     pub error: Option<String>,
     pub simulated: Vec<String>,
     pub notes: Vec<String>,
+    /// Environment log for an explicit traced run: events and the text chunks
+    /// the script passed to `load`/`loadstring`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<baka_runtime::Trace>,
 }
 
 pub fn run_sandboxed(source: &str, options: &EngineOptions) -> Result<SandboxReport, DiagnosticBag> {
@@ -798,6 +1035,8 @@ fn run_sandboxed_impl(
     })?;
     let runtime = baka_runtime::RuntimeConfig {
         max_steps: options.max_steps,
+        trace: options.trace,
+        trace_cap: options.trace_cap,
         ..Default::default()
     };
     let result = match catch_unwind(AssertUnwindSafe(|| {
@@ -834,6 +1073,11 @@ fn run_sandboxed_impl(
         error: result.error.as_ref().map(|e| format!("{:?}: {}", e.kind, e.message)),
         simulated: result.simulated.iter().cloned().collect(),
         notes: Vec::new(),
+        trace: if options.trace == baka_runtime::TraceLevel::Off {
+            None
+        } else {
+            Some(result.trace.clone())
+        },
     })
 }
 
@@ -859,3 +1103,4 @@ fn value_text(v: &baka_runtime::Value) -> String {
         Value::Thread(_) => "thread".into(),
     }
 }
+

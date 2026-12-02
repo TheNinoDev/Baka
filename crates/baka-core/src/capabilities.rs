@@ -177,6 +177,13 @@ pub fn matrix() -> Vec<Capability> {
         Some("Path-based evidence, not a formal proof. Non-terminating or environment-dependent programs are reported as unverified."),
     );
     add(
+        "environment-log",
+        "Runtime environment log",
+        Support::Supported,
+        "When tracing is enabled, the sandbox records function calls, global and table writes, standard-library calls, print output, yields and every text chunk the program passes to load/loadstring, with the source line of the operation. Reconstruction enables a bounded probe only when a loader remains after deterministic rewriting, so the chunks a script builds are reported as evidence without changing the verified output.",
+        Some("The log is observation-only and bounded: at most 32 chunks are recorded per run and a chunk larger than 64 KiB is kept as a prefix. Captured chunks are never injected into the reconstructed program; the caller can choose to reconstruct one explicitly."),
+    );
+    add(
         "runtime",
         "Sandboxed Lua runtime",
         Support::Supported,
@@ -201,8 +208,8 @@ pub fn matrix() -> Vec<Capability> {
         "ai",
         "AI-assisted reconstruction",
         Support::Unsupported,
-        "Reconstruction never calls a language model or cloud service; every rewrite is proven on the IR. An optional local GGUF model can suggest readable names for obfuscated locals (`--slm-model`); names are cosmetic, off by default except in the AI archives, and verified like any other output.",
-        Some("Model naming requires a build with the `slm` feature and either a model file or the embedded model of an AI archive. Nothing is uploaded."),
+        "Reconstruction never calls a language model or cloud service; every rewrite is proven on the IR. Readable local names are a separate, explicit action: a local embedded model, a local .gguf file, GROQ, OpenRouter or a custom endpoint chosen in the workspace settings. Suggestions are cosmetic, sanitised, checked for collisions and verified like any other output.",
+        Some("Naming runs only when the caller asks for it and is never part of deobfuscate, analyze, verify or run. Hosted providers are opt-in and receive only the evidence for the locals being named; the normal archives contain no model."),
     );
     out
 }

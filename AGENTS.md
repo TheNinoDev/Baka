@@ -76,16 +76,16 @@ transform and codegen. The runtime depends on ir and parser only.
    prefix into literal locals and replayed output (`closed_prefix`), then a
    closed, pure main chunk is folded once to its primitive returned values and
    replayed output (`whole_program`).
-6. **Name** - optional `baka-rename` step: when a local model is configured or
-   the binary embeds one, ask it for a readable name for each obfuscated local
-   and store the accepted suggestion as a printer hint. Off in normal builds;
-   the AI release archives enable it. It never changes the MIR before
-   verification and never affects the differential result. See
-   [AI_USAGE.md](AI_USAGE.md).
-7. **Print** - precedence-aware, dialect-aware emission.
-8. **Verify** - reparse the output, re-lower it, print to a fixed point and run
+6. **Print** - precedence-aware, dialect-aware emission.
+7. **Verify** - reparse the output, re-lower it, print to a fixed point and run
    original and output under deterministic profiles in the sandbox.
-9. **Report** - status, timings, diagnostics, notes and (optionally) analysis.
+8. **Report** - status, timings, diagnostics, notes and (optionally) analysis.
+
+Naming is not a pipeline stage. `baka-rename` is a separate, explicit action
+(`rename_source`, `POST /api/v1/rename`, the workspace Renamer tab) over an
+already-reconstructed module: it stores accepted suggestions as printer hints,
+never changes behaviour, and never runs during `deobfuscate`, `analyze`, `verify`
+or `run`. See [AI_USAGE.md](AI_USAGE.md).
 
 ## Semantics invariants
 

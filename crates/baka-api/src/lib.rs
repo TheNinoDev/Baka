@@ -6,6 +6,8 @@
 //! script is being reconstructed.
 
 mod jobs;
+#[cfg(feature = "slm")]
+mod rename;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -38,12 +40,32 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 /// own, smaller worker pool.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
 
+/// Window operations the desktop shell provides to the workspace.
+///
+/// The workspace is also served by the headless API, so the desktop window is
+/// optional: without a host the window routes report a browser session and the
+/// chrome hides its window controls. Implementations must be safe to call from
+/// a request worker thread.
+pub trait WindowHost: Send + Sync {
+    fn minimize(&self);
+    fn toggle_maximize(&self);
+    fn is_maximized(&self) -> bool;
+    fn close(&self);
+    fn start_drag(&self);
+    /// Native GGUF picker. `None` when the platform has no picker or the user
+    /// cancelled; the selected path must still name a `.gguf` file.
+    fn pick_gguf(&self) -> Option<String> {
+        None
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     started: Instant,
     jobs: JobStore,
     requests: Arc<AtomicU64>,
     engine: Arc<Semaphore>,
+    window: Option<Arc<dyn WindowHost>>,
 }
 
 impl AppState {
@@ -60,7 +82,14 @@ impl AppState {
             jobs: JobStore::new(),
             requests: Arc::new(AtomicU64::new(0)),
             engine: Arc::new(Semaphore::new(max_concurrent)),
+            window: None,
         }
+    }
+
+    /// Attach the native window once it exists.
+    pub fn with_window(mut self, window: Arc<dyn WindowHost>) -> Self {
+        self.window = Some(window);
+        self
     }
 
     /// Reserve one engine slot without waiting. Refusing with `429` is better
@@ -99,11 +128,22 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/verify", post(verify))
         .route("/run", post(run))
         .route("/fetch", post(fetch_url))
+        .route("/window", get(window_state))
+        .route("/window/minimize", post(window_minimize))
+        .route("/window/maximize", post(window_toggle_maximize))
+        .route("/window/close", post(window_close))
+        .route("/window/drag", post(window_drag))
+        .route("/window/pick-model", post(window_pick_model))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(job_status))
         .route("/jobs/{id}/events", get(job_events))
         .fallback(api_not_found)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
+
+    #[cfg(feature = "slm")]
+    let api = api
+        .route("/rename", post(rename_source))
+        .route("/rename/models", post(rename_models));
 
     Router::new()
         .nest("/api/v1", api)
@@ -141,6 +181,19 @@ pub async fn serve_listener_with(
     listener: tokio::net::TcpListener,
     on_ready: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_listener_with_state(listener, AppState::new(), on_ready).await
+}
+
+/// Serve on an already bound listener with caller-provided state.
+///
+/// The desktop shell uses this to attach its window controls. The state owns
+/// the job store and the engine concurrency limit, so callers should build it
+/// once per server.
+pub async fn serve_listener_with_state(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    on_ready: impl FnOnce(),
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local = listener.local_addr()?;
     eprintln!("BAKA listening on http://{local}");
     on_ready();
@@ -148,7 +201,7 @@ pub async fn serve_listener_with(
     // address, not just a client-supplied Host header.
     axum::serve(
         listener,
-        router().into_make_service_with_connect_info::<SocketAddr>(),
+        router_with_state(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
     Ok(())
@@ -226,13 +279,12 @@ pub struct OptionsRequest {
     pub fallback_on_mismatch: Option<bool>,
     pub compare_profiles: Option<usize>,
     pub max_steps: Option<u64>,
-    /// Path to a local GGUF model for naming suggestions (server-local file).
-    pub slm_model: Option<String>,
-    /// `auto`, `cpu` or `gpu`.
-    pub slm_device: Option<String>,
-    pub slm_threads: Option<usize>,
-    /// Set to false to skip model-based naming in a build that embeds a model.
-    pub slm_enabled: Option<bool>,
+    /// `off`, `summary` or `full`; applies to `/run` only.
+    pub trace: Option<String>,
+    /// Maximum number of trace events kept.
+    pub trace_cap: Option<usize>,
+    /// Run the dynamic loader probe during reconstruction.
+    pub dynamic: Option<bool>,
 }
 
 impl OptionsRequest {
@@ -267,25 +319,6 @@ impl OptionsRequest {
         }
         if let Some(v) = self.verify {
             options.verify = v;
-        }
-        if let Some(model) = &self.slm_model {
-            options.rename.model = Some(std::path::PathBuf::from(model));
-        }
-        if let Some(d) = &self.slm_device {
-            let d = d.to_ascii_lowercase();
-            if !matches!(d.as_str(), "auto" | "cpu" | "gpu") {
-                return Err(ApiError::bad_request(
-                    "options/slm_device",
-                    format!("unknown device '{d}'; expected auto, cpu or gpu"),
-                ));
-            }
-            options.rename.device = d;
-        }
-        if let Some(v) = self.slm_threads {
-            options.rename.threads = Some(v);
-        }
-        if let Some(v) = self.slm_enabled {
-            options.rename.disabled = !v;
         }
         if let Some(v) = self.differential {
             options.differential = v;
@@ -328,6 +361,25 @@ impl OptionsRequest {
         }
         if let Some(v) = self.max_steps {
             options.max_steps = v.clamp(1_000, 500_000_000);
+        }
+        if let Some(v) = &self.trace {
+            options.trace = match v.to_ascii_lowercase().as_str() {
+                "off" => baka_runtime::TraceLevel::Off,
+                "summary" => baka_runtime::TraceLevel::Summary,
+                "full" => baka_runtime::TraceLevel::Full,
+                other => {
+                    return Err(ApiError::bad_request(
+                        "options/trace",
+                        format!("unknown trace level '{other}'"),
+                    ))
+                }
+            };
+        }
+        if let Some(v) = self.trace_cap {
+            options.trace_cap = v.clamp(64, 2_000_000);
+        }
+        if let Some(v) = self.dynamic {
+            options.dynamic = v;
         }
         Ok(options)
     }
@@ -375,6 +427,10 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "engine": "baka",
         "uptime_ms": state.started.elapsed().as_millis() as u64,
         "requests": state.requests.load(Ordering::Relaxed),
+        "features": {
+            "renamer": cfg!(feature = "slm-embedded"),
+            "desktop": state.window.is_some(),
+        },
     }))
 }
 
@@ -740,6 +796,106 @@ async fn fetch_url(Json(request): Json<FetchRequest>) -> Result<Json<baka_fetch:
         .map_err(|e| ApiError::internal(format!("fetch task failed: {e}")))?
         .map(Json)
         .map_err(ApiError::from_fetch)
+}
+
+// -- window chrome -----------------------------------------------------------
+
+async fn window_state(State(state): State<AppState>) -> Json<serde_json::Value> {
+    match &state.window {
+        Some(window) => Json(json!({
+            "desktop": true,
+            "maximized": window.is_maximized(),
+        })),
+        None => Json(json!({ "desktop": false, "maximized": false })),
+    }
+}
+
+fn window_host(state: &AppState) -> Result<Arc<dyn WindowHost>, ApiError> {
+    state.window.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "window/unavailable",
+            "this workspace is not running in the desktop window",
+        )
+    })
+}
+
+async fn window_minimize(State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+    window_host(&state)?.minimize();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn window_toggle_maximize(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let window = window_host(&state)?;
+    window.toggle_maximize();
+    Ok(Json(json!({ "maximized": window.is_maximized() })))
+}
+
+async fn window_close(State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+    window_host(&state)?.close();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn window_drag(State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+    window_host(&state)?.start_drag();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn window_pick_model(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let window = window_host(&state)?;
+    let path = tokio::task::spawn_blocking(move || window.pick_gguf())
+        .await
+        .map_err(|e| ApiError::internal(format!("file dialog failed: {e}")))?;
+    Ok(Json(json!({ "path": path })))
+}
+
+// -- explicit AI renaming ----------------------------------------------------
+
+#[cfg(feature = "slm")]
+#[derive(Clone, Debug, Deserialize)]
+pub struct RenameRequest {
+    /// Reconstructed source. Renaming never re-runs reconstruction.
+    pub source: String,
+    #[serde(default)]
+    pub provider: rename::RenameProvider,
+}
+
+#[cfg(feature = "slm")]
+async fn rename_source(
+    State(state): State<AppState>,
+    Json(request): Json<RenameRequest>,
+) -> Result<Json<baka_core::RenameOutcome>, ApiError> {
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    if request.source.len() > 32 * 1024 * 1024 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "rename/source",
+            "the source exceeds the 32 MiB engine limit",
+        ));
+    }
+    let _permit = state.engine_permit()?;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut namer = rename::build_namer(&request.provider)?;
+        baka_core::rename_source(&request.source, namer.as_mut())
+            .map_err(|message| ApiError::bad_request("rename/source", message))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("rename worker failed: {e}")))??;
+    Ok(Json(outcome))
+}
+
+#[cfg(feature = "slm")]
+async fn rename_models(
+    Json(provider): Json<rename::RenameProvider>,
+) -> Result<Json<rename::ModelSelection>, ApiError> {
+    let selection = tokio::task::spawn_blocking(move || rename::select_models(&provider))
+        .await
+        .map_err(|e| ApiError::internal(format!("model lookup failed: {e}")))??;
+    Ok(Json(selection))
 }
 
 async fn create_job(

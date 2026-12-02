@@ -9,10 +9,12 @@ description = "BAKA command line interface and desktop launcher"
 default = []
 dev = ["baka-api/dev"]
 # Build the optional local-model naming backend (llama.cpp).
-slm = ["baka-core/slm"]
-# Build the AI release variant: backend plus the embedded SmolLM2 model, with
-# naming enabled by default.
-slm-embedded = ["slm", "baka-core/slm-embedded"]
+slm = ["baka-core/slm", "baka-api/slm"]
+# Offload the naming model to a Vulkan accelerator (needs VULKAN_SDK to build).
+gpu = ["slm", "baka-core/gpu", "baka-api/gpu"]
+# Build the AI release variant: backend plus the embedded SmolLM2 model. Naming
+# is an explicit action in the workspace, never part of reconstruction.
+slm-embedded = ["slm", "baka-core/slm-embedded", "baka-api/slm-embedded"]
 
 [[bin]]
 name = "BAKA"
@@ -26,6 +28,7 @@ baka-core = { path = "../baka-core" }
 baka-analysis = { path = "../baka-analysis" }
 baka-codegen = { path = "../baka-codegen" }
 baka-verify = { path = "../baka-verify" }
+baka-runtime = { path = "../baka-runtime" }
 baka-fetch = { path = "../baka-fetch" }
 baka-update = { path = "../baka-update" }
 baka-api = { path = "../baka-api" }

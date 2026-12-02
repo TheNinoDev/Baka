@@ -26,7 +26,9 @@ a design can be promised.
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 128 for pure local bodies, final counter preserved |
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
-| Optional readable local names | DONE | local GGUF naming hints, shared obfuscation rule, sanitised and collision-checked before printing; normal archives contain no model, AI archives embed SmolLM2 and enable naming by default ([policy](AI_USAGE.md)) |
+| Optional readable local names | DONE | explicit Renamer tab and `POST /api/v1/rename` over an embedded SmolLM2 (AI builds), a local GGUF, GROQ, OpenRouter or a custom endpoint; hints are sanitised and collision-checked, and naming never runs during reconstruction ([policy](AI_USAGE.md)) |
+| Runtime environment log | DONE | `run --trace`, `/run` trace options and the workspace Runtime tab record calls, global/table writes, stdlib calls, output, yields and `load`/`loadstring` chunks with source lines |
+| Dynamic loader evidence | DONE | a bounded probe at the end of reconstruction executes the original and reports runtime-built chunks as `dynamic` evidence without changing the verified output |
 | Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
 | Reference-runtime differential fidelity | DONE | 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases, optional in CI |
@@ -115,11 +117,19 @@ Next:
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.
 - Optional deterministic seed control in the API for reproducibility.
 
-### M5 - product polish (NEXT)
+### M5 - product polish (IN PROGRESS)
+
+Done: the workspace reports progress as percent plus a smoothed ETA; the
+desktop window has its own chrome and no console in release; settings cover
+General, AI providers and About; the Runtime tab exposes the environment log and
+captured chunks; the Renamer is a separate explicit action in AI builds; the
+fetch dialog extracts a URL from pasted text and always cancels.
+
+Next:
 
 - API: request cancellation, per-request timeouts, optional bearer token.
-- UI: drag-and-drop files, diff view between input and output, keyboard
-  navigation for diagnostics, explicit capability badges.
+- UI: full keyboard navigation for diagnostics, explicit capability badges,
+  and a dedicated side-by-side diff mode.
 - Packaging: Linux and macOS release builds.
 - Documentation: generated API schema, screenshots in the README.
 

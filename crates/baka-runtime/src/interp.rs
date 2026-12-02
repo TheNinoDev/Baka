@@ -445,6 +445,9 @@ pub struct Interp<'a> {
     pub(crate) source: Rc<String>,
     pub(crate) map: SourceMap,
     pub(crate) steps: u64,
+    /// Source line of the operation that is currently executing, used for
+    /// environment-log events so every entry carries the line the script is on.
+    pub(crate) line: u32,
     pub(crate) depth: u32,
     pub(crate) call_stack: Vec<CallInfo>,
     pub(crate) trace: Trace,
@@ -525,6 +528,7 @@ impl<'a> Interp<'a> {
             root_source: source_rc,
             root_map: map,
             steps: 0,
+            line: 0,
             depth: 0,
             call_stack: Vec::new(),
             trace,
@@ -1125,6 +1129,7 @@ impl<'a> Interp<'a> {
                 return Ok(Vec::new());
             }
             let op = &ops[pc];
+            self.line = op.line;
             let outcome = self.exec_op(op, &mut pc);
             match outcome {
                 Ok(()) => {}
@@ -1415,7 +1420,7 @@ impl<'a> Interp<'a> {
             }
             Expr::Global(name) => {
                 if self.trace.level == TraceLevel::Full {
-                    self.trace.push(TraceKind::GlobalRead, 0, name.clone(), None);
+                    self.trace.push(TraceKind::GlobalRead, self.line, name.clone(), None);
                 }
                 self.get_global(name)
             }
@@ -1646,8 +1651,8 @@ impl<'a> Interp<'a> {
                     return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
                 }
                 self.depth += 1;
-                self.call_stack.push(CallInfo { name: nf.name.to_string(), line: 0 });
-                self.trace.push(TraceKind::Call, 0, nf.name.to_string(), Some(self.depth));
+                self.call_stack.push(CallInfo { name: nf.name.to_string(), line: self.line });
+                self.trace.push(TraceKind::Call, self.line, nf.name.to_string(), Some(self.depth));
                 self.frame_envs.push(self.thread_env.clone());
                 self.active_funcs.push(None);
                 let result = (nf.func)(self, args);
@@ -1657,7 +1662,7 @@ impl<'a> Interp<'a> {
                 self.depth -= 1;
                 match result {
                     Ok(v) => {
-                        self.trace.push(TraceKind::Return, 0, nf.name.to_string(), None);
+                        self.trace.push(TraceKind::Return, self.line, nf.name.to_string(), None);
                         Ok(v)
                     }
                     Err(Flow::Error(mut e)) => {
@@ -1850,7 +1855,7 @@ impl<'a> Interp<'a> {
         let name = lf.name.clone().unwrap_or_else(|| "anonymous".into());
         self.depth += 1;
         self.call_stack.push(CallInfo { name: name.clone(), line });
-        self.trace.push(TraceKind::Call, line, name, Some(self.depth));
+        self.trace.push(TraceKind::Call, self.line, name, Some(self.depth));
         let frame_env = self.function_env(lf);
         self.frame_envs.push(frame_env);
         self.active_funcs.push(Some(lf.clone()));
@@ -1863,7 +1868,7 @@ impl<'a> Interp<'a> {
         self.depth -= 1;
         match result {
             Ok(v) => {
-                self.trace.push(TraceKind::Return, line, "return", None);
+                self.trace.push(TraceKind::Return, self.line, "return", None);
                 Ok(v)
             }
             Err(Flow::Error(mut e)) => {
@@ -2018,7 +2023,7 @@ impl<'a> Interp<'a> {
                                     "table entry budget exceeded",
                                 )));
                             }
-                            self.trace.push(TraceKind::TableWrite, 0, key.type_name().to_string(), None);
+                            self.trace.push(TraceKind::TableWrite, self.line, key.type_name().to_string(), None);
                             t.borrow_mut().set(key_n, value);
                             return Ok(());
                         }

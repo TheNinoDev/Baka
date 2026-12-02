@@ -21,7 +21,9 @@ serde = { workspace = true }
 default = []
 # Forward the llama.cpp naming backend.
 slm = ["baka-rename/slm"]
-# Forward the embedded-model AI build; naming is enabled by default.
+# Offload the naming model to a Vulkan accelerator when the build has one.
+gpu = ["slm", "baka-rename/gpu"]
+# Forward the embedded-model AI build. Naming remains an explicit action.
 slm-embedded = ["slm", "baka-rename/embedded-model"]
 
 [dev-dependencies]

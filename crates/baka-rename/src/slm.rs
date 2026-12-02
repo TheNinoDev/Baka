@@ -25,26 +25,8 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 
+use crate::prompt::{clean_name, conversation, describe};
 use crate::{Evidence, Namer};
-
-/// System instruction. It fixes the answer shape: one lowercase snake_case
-/// name, not a sentence and not a code snippet.
-const SYSTEM: &str = "You name Lua variables. Reply with one lowercase snake_case name only.";
-
-/// Worked examples. The answers teach the shape the caller expects: one
-/// lowercase snake_case identifier, no quotes, no explanation.
-const EXAMPLES: &[(&str, &str)] = &[
-    (
-        "A local holds the result of game:GetService(\"Players\").",
-        "players_service",
-    ),
-    ("A local holds a character's Humanoid instance.", "humanoid"),
-];
-
-/// Longest description handed to the model, in bytes. The system instruction,
-/// the examples and this description stay far below the 512-token context, so
-/// nothing is truncated away from the front of the conversation.
-const MAX_DESCRIPTION: usize = 240;
 
 /// Context size. The conversation holds a few hundred tokens at most and the
 /// answer is eight tokens, so 512 leaves comfortable headroom while keeping the
@@ -156,6 +138,7 @@ pub struct SlmNamer {
     threads: i32,
     offload: bool,
     device_used: String,
+    model_label: String,
 }
 
 impl std::fmt::Debug for SlmNamer {
@@ -172,7 +155,7 @@ impl SlmNamer {
         let start = Instant::now();
         // `llama_cpp_2::LlamaModel::load_from_file` asserts that the path
         // exists instead of returning an error, so validate it here: a missing
-        // or mistyped `--slm-model` must be reported, never panic the process.
+        // or mistyped model file must be reported, never panic the process.
         if !config.model.is_file() {
             return Err(format!(
                 "model file does not exist: {}",
@@ -182,12 +165,12 @@ impl SlmNamer {
         let mut backend = LlamaBackend::init().map_err(|e| format!("llama.cpp init failed: {e}"))?;
         backend.void_logs();
         let devices = llama_cpp_2::list_llama_ggml_backend_devices();
-        let gpu = devices.iter().find(|d| d.backend != "CPU");
+        let gpu = pick_accelerator(&devices);
         let (offload, device_used) = match config.device {
             Device::Cpu => (false, "cpu".to_string()),
             Device::Gpu => match gpu {
                 Some(d) => (true, device_label(d)),
-                None => return Err("no accelerator found; use --slm-device cpu".to_string()),
+                None => return Err("no Vulkan accelerator found; choose the CPU device in Settings → AI".to_string()),
             },
             Device::Auto => match gpu {
                 Some(d) => (true, device_label(d)),
@@ -211,6 +194,7 @@ impl SlmNamer {
             threads,
             offload,
             device_used: device_used.clone(),
+            model_label: config.model.display().to_string(),
         };
         eprintln!(
             "slm: loaded {} on {device_used} in {:.1}s",
@@ -223,20 +207,6 @@ impl SlmNamer {
     /// Device the weights were placed on.
     pub fn device(&self) -> &str {
         &self.device_used
-    }
-
-    /// Conversation for one local: system instruction, worked examples, then
-    /// the question about the local.
-    fn conversation(description: &str) -> Vec<(&'static str, String)> {
-        let mut messages: Vec<(&'static str, String)> =
-            Vec::with_capacity(EXAMPLES.len() * 2 + 2);
-        messages.push(("system", SYSTEM.to_string()));
-        for (example, answer) in EXAMPLES {
-            messages.push(("user", (*example).to_string()));
-            messages.push(("assistant", (*answer).to_string()));
-        }
-        messages.push(("user", format!("A local {description}.")));
-        messages
     }
 
     /// Ask one question and return the generated text.
@@ -328,138 +298,37 @@ fn device_label(d: &llama_cpp_2::LlamaBackendDevice) -> String {
     }
 }
 
-/// Collapse whitespace so an expression fits on one line of the question, and
-/// drop NUL so the chat message constructor cannot fail.
-fn one_line(text: &str) -> String {
-    text.split_whitespace()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('\0', " ")
-}
-
-/// Describe what a local holds and how it is read, as one clause fragment.
-///
-/// The fragment is what the model is asked to name; it talks about the value
-/// instead of pasting raw statements, because a code snippet makes a small
-/// model continue the code instead of answering.
-fn description(evidence: &Evidence) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(init) = evidence.initialised_from.first() {
-        let init = one_line(init);
-        if let Some(rest) = init.strip_prefix("in ") {
-            parts.push(format!("iterates over {rest}"));
-        } else {
-            parts.push(format!("stores the result of {init}"));
-        }
-    }
-    if let Some(value) = evidence.assigned_from.first() {
-        parts.push(format!("is later assigned {}", one_line(value)));
-    }
-    if evidence.function.is_some() {
-        parts.push("is a function".to_string());
-    }
-    for read in evidence.member_reads.iter().take(2) {
-        parts.push(format!("reads {}", one_line(read)));
-    }
-    for call in evidence.method_calls.iter().take(1) {
-        parts.push(format!("has {} called on it", one_line(call)));
-    }
-    if evidence.is_loop_var {
-        parts.push("is a loop variable".to_string());
-    }
-    if evidence.is_param {
-        parts.push("is a parameter".to_string());
-    }
-    if evidence.is_closure_capture {
-        parts.push("is captured by a closure".to_string());
-    }
-    let mut text = parts.join(" and ");
-    if text.is_empty() {
-        let site = evidence.read_sites.first()?;
-        text = format!("is used in {}", one_line(site));
-    }
-    if text.len() > MAX_DESCRIPTION {
-        let mut cut = MAX_DESCRIPTION;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-    }
-    Some(text)
-}
-
-/// Words that are never a useful name: template markers, English filler and
-/// the vocabulary of the question itself.
-const STOPWORDS: &[&str] = &[
-    "a", "an", "and", "answer", "assistant", "called", "captured", "closure", "code", "empty",
-    "end", "false", "function", "holds", "identifier", "im_end", "im_start", "local", "lua",
-    "luau", "name", "new", "nil", "reads", "return", "snake", "snake_case", "stores", "system",
-    "the", "then", "this", "true", "user", "value", "variable",
-];
-
-/// Reduce a completion to one snake_case identifier.
-///
-/// A small model sometimes answers with a code fragment (`local player`); the
-/// declared name is taken from it. Otherwise the first word is taken,
-/// punctuation is trimmed and CamelCase is folded into snake_case, so a
-/// backticked or capitalised answer still yields a usable name. Anything that
-/// is not a plausible identifier (question vocabulary, bare numbers, overlong
-/// strings) is refused instead of being coerced: a refused suggestion keeps
-/// the original spelling, which is always safe.
-fn clean_name(answer: &str) -> Option<String> {
-    let answer = match answer.split_once(char::is_whitespace) {
-        Some((first, rest)) if first.eq_ignore_ascii_case("local") => rest,
-        _ => answer,
-    };
-    let raw = answer
-        .split_whitespace()
-        .find(|t| t.chars().any(|c| c.is_ascii_alphabetic()))?;
-    let raw = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-    if raw.is_empty() {
-        return None;
-    }
-    let mut name = String::with_capacity(raw.len() + 4);
-    let mut prev_lower = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_uppercase() {
-            if prev_lower && !name.ends_with('_') {
-                name.push('_');
-            }
-            name.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
-            name.push(ch);
-            prev_lower = true;
-        } else if ch == '_' {
-            if !name.is_empty() && !name.ends_with('_') {
-                name.push('_');
-            }
-            prev_lower = false;
-        } else {
-            break;
-        }
-    }
-    let name = name.trim_matches('_');
-    if name.len() < 2 || name.len() > 40 {
-        return None;
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-    {
-        return None;
-    }
-    if name.starts_with(|c: char| c.is_ascii_digit()) || STOPWORDS.contains(&name) {
-        return None;
-    }
-    Some(name.to_string())
+/// Prefer a dedicated GPU over an integrated one, then the device with the most
+/// free memory. Only real accelerator device types are considered; a backend
+/// name alone (BLAS, RPC) is not proof of an accelerator.
+fn pick_accelerator(
+    devices: &[llama_cpp_2::LlamaBackendDevice],
+) -> Option<&llama_cpp_2::LlamaBackendDevice> {
+    use llama_cpp_2::LlamaBackendDeviceType;
+    devices
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.device_type,
+                LlamaBackendDeviceType::Gpu
+                    | LlamaBackendDeviceType::Accelerator
+                    | LlamaBackendDeviceType::IntegratedGpu
+            )
+        })
+        .max_by_key(|d| {
+            let rank = match d.device_type {
+                LlamaBackendDeviceType::Gpu => 2u8,
+                LlamaBackendDeviceType::Accelerator => 1,
+                _ => 0,
+            };
+            (rank, d.memory_free)
+        })
 }
 
 impl Namer for SlmNamer {
     fn suggest(&mut self, evidence: &Evidence) -> Option<String> {
-        let description = description(evidence)?;
-        let messages = Self::conversation(&description);
+        let description = describe(evidence)?;
+        let messages = conversation(&description);
         let answer = self.complete(&messages, 8).ok()?;
         clean_name(&answer)
     }
@@ -467,68 +336,12 @@ impl Namer for SlmNamer {
     fn describe(&self) -> &'static str {
         "local model"
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clean_name_accepts_identifiers_and_folds_camel_case() {
-        assert_eq!(
-            clean_name("players_service").as_deref(),
-            Some("players_service")
-        );
-        assert_eq!(
-            clean_name("`get_players_result`").as_deref(),
-            Some("get_players_result")
-        );
-        assert_eq!(clean_name("LocalPlayer").as_deref(), Some("local_player"));
-        assert_eq!(clean_name("GetName()").as_deref(), Some("get_name"));
-        assert_eq!(
-            clean_name("local player = player.LocalPlayer").as_deref(),
-            Some("player")
-        );
+    fn model(&self) -> Option<String> {
+        Some(self.model_label.clone())
     }
 
-    #[test]
-    fn clean_name_refuses_noise() {
-        assert_eq!(clean_name("0.35"), None);
-        assert_eq!(clean_name("A good name would be `player`"), None);
-        assert_eq!(clean_name("the"), None);
-        assert_eq!(clean_name("local"), None);
-        assert_eq!(clean_name("closure"), None);
-        assert_eq!(clean_name("reads"), None);
-        assert_eq!(clean_name(""), None);
-    }
-
-    #[test]
-    fn description_names_the_value_and_its_uses() {
-        let evidence = Evidence {
-            initialised_from: vec!["game:GetService(\"Players\")".to_string()],
-            member_reads: vec![".LocalPlayer".to_string()],
-            ..Default::default()
-        };
-        let text = description(&evidence).expect("description");
-        assert!(
-            text.contains("stores the result of game:GetService(\"Players\")"),
-            "{text}"
-        );
-        assert!(text.contains("reads .LocalPlayer"), "{text}");
-    }
-
-    #[test]
-    fn conversation_ends_with_the_question() {
-        let messages = SlmNamer::conversation("stores the result of 0.35");
-        assert_eq!(messages.first().map(|m| m.0), Some("system"));
-        let (role, question) = messages.last().expect("last message");
-        assert_eq!(*role, "user");
-        assert_eq!(question, "A local stores the result of 0.35.");
-        assert_eq!(messages.len(), EXAMPLES.len() * 2 + 2);
-    }
-
-    #[test]
-    fn one_line_collapses_whitespace_and_drops_nul() {
-        assert_eq!(one_line(" a\n\tb  c\0d "), "a b c d");
+    fn device(&self) -> Option<String> {
+        Some(self.device_used.clone())
     }
 }

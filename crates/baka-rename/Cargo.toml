@@ -28,5 +28,10 @@ default = []
 # small and free of a C++ build step; the deterministic namer is always built.
 slm = ["dep:llama-cpp-2"]
 # The AI release variant: the backend plus the SmolLM2 GGUF concatenated from
-# models/smollm2-360m-instruct-q4_k_m by build.rs. Naming is then on by default.
+# models/smollm2-360m-instruct-q4_k_m by build.rs. Naming is an explicit
+# workspace action, never part of reconstruction.
 embedded-model = ["slm"]
+# Offload every model layer to the fastest Vulkan device (NVIDIA, AMD or Intel)
+# and fall back to the CPU when no accelerator is present. This is a build-time
+# option: llama.cpp needs the Vulkan SDK (VULKAN_SDK) to compile its shaders.
+gpu = ["slm", "llama-cpp-2/vulkan"]

@@ -24,7 +24,18 @@
     verification: null,
     lastKind: null,
     sourceLines: 0,
-    input: ""
+    input: "",
+    health: null,
+    rename: null,
+    renameBase: "",
+    renaming: false,
+    desktop: false,
+    maximized: false,
+    aiModels: {},
+    progressStart: 0,
+    progressEta: null,
+    trace: null,
+    dynamic: []
   };
 
   var els = {
@@ -35,9 +46,11 @@
     codeGutter: $("code-gutter"),
     inputMeta: $("input-meta"),
     filename: $("filename"),
+    fileGroup: $("file-group"),
     langBadge: $("lang-badge"),
     progress: $("progress"),
     progressBar: $("progress-bar"),
+    progressText: $("progress-text"),
     statusText: $("status-text"),
     statusDot: $("status-dot"),
     railDot: $("rail-dot"),
@@ -56,6 +69,18 @@
     verifyBody: $("verify-body"),
     diffEmpty: $("diff-empty"),
     diffBody: $("diff-body"),
+    renameEmpty: $("rename-empty"),
+    renameBody: $("rename-body"),
+    renameMeta: $("rename-meta"),
+    renameChanges: $("rename-changes"),
+    renameCodeBody: $("rename-code-body"),
+    renameGutter: $("rename-gutter"),
+    renameDiff: $("rename-diff"),
+    renameDiffEmpty: $("rename-diff-empty"),
+    runtimeEmpty: $("runtime-empty"),
+    runtimeBody: $("runtime-body"),
+    runtimeSub: $("runtime-sub"),
+    countRuntime: $("count-runtime"),
     toast: $("toast")
   };
 
@@ -234,6 +259,12 @@
     }
   }
 
+  function setRenameCode(text) {
+    els.renameCodeBody.innerHTML = highlight(text);
+    var lines = text.length ? text.split("\n").length : 0;
+    els.renameGutter.textContent = gutterText(lines);
+  }
+
   /* ---------- diff ---------- */
 
   // Longest-common-subsequence line diff. The matrix is bounded: beyond the
@@ -291,29 +322,32 @@
     return lines;
   }
 
-  function renderDiff(before, after) {
+  function renderDiff(before, after, container, empty) {
+    container = container || els.diffBody;
+    empty = empty || els.diffEmpty;
+    container = container || els.diffBody;
     var oldLines = splitLines(before);
     var newLines = splitLines(after);
-    els.diffBody.innerHTML = "";
+    container.innerHTML = "";
     if (!before && !after) {
-      els.diffEmpty.style.display = "flex";
+      empty.style.display = "flex";
       return;
     }
     var result = diffRows(oldLines, newLines);
     if (result.tooLarge) {
-      els.diffEmpty.style.display = "none";
+      empty.style.display = "none";
       var note = document.createElement("div");
       note.className = "diff-summary";
       note.textContent = "The input and the output are too large for a line-by-line diff ("
         + oldLines.length + " × " + newLines.length + " lines).";
-      els.diffBody.appendChild(note);
+      container.appendChild(note);
       return;
     }
     if (result.added === 0 && result.removed === 0) {
-      els.diffEmpty.style.display = "flex";
+      empty.style.display = "flex";
       return;
     }
-    els.diffEmpty.style.display = "none";
+    empty.style.display = "none";
 
     var summary = document.createElement("div");
     summary.className = "diff-summary";
@@ -326,7 +360,7 @@
     summary.appendChild(addedEl);
     summary.appendChild(removedEl);
     summary.appendChild(sameEl);
-    els.diffBody.appendChild(summary);
+    container.appendChild(summary);
 
     var rows = result.rows;
     var index = 0;
@@ -337,23 +371,23 @@
         while (end < rows.length && rows[end].type === "same") end += 1;
         var run = end - index;
         if (run > 8) {
-          appendDiffRow(rows[index]);
-          appendDiffRow(rows[index + 1]);
-          appendDiffGap(run - 4);
-          appendDiffRow(rows[end - 2]);
-          appendDiffRow(rows[end - 1]);
+          appendDiffRow(rows[index], container);
+          appendDiffRow(rows[index + 1], container);
+          appendDiffGap(run - 4, container);
+          appendDiffRow(rows[end - 2], container);
+          appendDiffRow(rows[end - 1], container);
         } else {
-          for (var k = index; k < end; k += 1) appendDiffRow(rows[k]);
+          for (var k = index; k < end; k += 1) appendDiffRow(rows[k], container);
         }
         index = end;
         continue;
       }
-      appendDiffRow(row);
+      appendDiffRow(row, container);
       index += 1;
     }
   }
 
-  function appendDiffGap(count) {
+  function appendDiffGap(count, container) {
     var gap = document.createElement("div");
     gap.className = "diff-row gap";
     var line = document.createElement("div");
@@ -363,10 +397,10 @@
     gap.appendChild(document.createElement("div"));
     gap.appendChild(document.createElement("div"));
     gap.appendChild(line);
-    els.diffBody.appendChild(gap);
+    container.appendChild(gap);
   }
 
-  function appendDiffRow(row) {
+  function appendDiffRow(row, container) {
     var el = document.createElement("div");
     el.className = "diff-row " + row.type + (row.old ? " jump" : "");
     var oldNo = document.createElement("div");
@@ -385,13 +419,13 @@
     el.appendChild(newNo);
     el.appendChild(sign);
     el.appendChild(line);
-    if (row.old) {
+    if (row.old && container === els.diffBody) {
       el.title = "Show input line " + row.old;
       el.addEventListener("click", function () {
         jumpTo(row.old, 1);
       });
     }
-    els.diffBody.appendChild(el);
+    container.appendChild(el);
   }
 
   function jumpTo(line, column) {
@@ -426,11 +460,7 @@
     }
     placeInk();
     stagger($("view-" + name));
-    var navKey = name === "analysis" ? "analysis" : (name === "verify" ? "verify" : "workspace");
-    var navs = document.querySelectorAll(".nav-item[data-focus]");
-    for (var ni = 0; ni < navs.length; ni += 1) {
-      navs[ni].classList.toggle("active", navs[ni].getAttribute("data-focus") === navKey);
-    }
+    if (name === "rename") maybeStartRename();
   }
 
   /* ---------- status ---------- */
@@ -444,21 +474,61 @@
     els.railDot.className = "dot" + (running ? " live" : "");
     els.statusDot.className = "dot" + (running ? " live" : "");
     if (running) {
+      state.progressStart = performance.now();
+      state.progressEta = null;
+      els.progressText.hidden = false;
+      els.progressText.textContent = "0% · estimating";
+      els.progressBar.style.width = "2%";
       els.railStatus.textContent = label || "working";
       els.statusText.textContent = label || "Working…";
+    } else {
+      state.progressStart = 0;
+      state.progressEta = null;
     }
   }
 
+  function fmtEta(seconds) {
+    if (!isFinite(seconds) || seconds < 1) return "<1 s";
+    if (seconds < 60) return Math.max(1, Math.round(seconds)) + " s";
+    var minutes = Math.floor(seconds / 60);
+    var rest = Math.round(seconds % 60);
+    return minutes + "m " + (rest < 10 ? "0" : "") + rest + "s";
+  }
+
   function setProgress(event) {
-    var pct = Math.max(0, Math.min(1, event.fraction || 0)) * 100;
+    var fraction = Math.max(0, Math.min(1, event.fraction || 0));
+    var pct = fraction * 100;
+    if (!state.progressStart) {
+      state.progressStart = performance.now();
+      els.progressText.hidden = false;
+    }
     els.progressBar.style.width = pct.toFixed(1) + "%";
-    els.statusText.textContent = event.stage + " — " + event.detail;
+    // A stage boundary is a real measurement, so the remaining time is the
+    // elapsed time scaled by the work already proven complete. The estimate is
+    // smoothed because stage boundaries arrive in jumps.
+    var eta = state.progressEta;
+    if (fraction >= 0.02 && fraction < 1) {
+      var elapsed = (performance.now() - state.progressStart) / 1000;
+      var raw = elapsed * (1 - fraction) / fraction;
+      eta = eta == null ? raw : eta * 0.6 + raw * 0.4;
+      state.progressEta = eta;
+    }
+    var label = Math.round(pct) + "%";
+    if (fraction >= 1) label = "done";
+    else if (eta != null) label += " · ~" + fmtEta(eta) + " left";
+    else label += " · estimating";
+    els.progressText.textContent = label;
+    els.statusText.textContent = event.stage + " · " + event.detail;
     els.railStatus.textContent = event.stage;
   }
 
   function finishStatus(text, cls) {
     els.progress.classList.remove("working");
     els.progressBar.style.width = "0%";
+    els.progressText.hidden = true;
+    els.progressText.textContent = "";
+    state.progressStart = 0;
+    state.progressEta = null;
     els.statusText.textContent = text;
     els.railStatus.textContent = text.toLowerCase();
     els.railDot.className = "dot " + (cls || "");
@@ -512,6 +582,7 @@
     var source = els.source.value;
     if (!source.trim()) { toast("Paste a script first.", true); return; }
     state.input = source;
+    state.trace = null;
     setRunning(true, kind === "analyze" ? "analyzing" : "reconstructing");
     els.progressBar.style.width = "4%";
     state.lastKind = kind;
@@ -692,6 +763,7 @@
     renderDiagnostics(report.diagnostics);
     renderAnalysisFromReport(report);
     renderVerification(report.verification, report);
+    renderRuntime(report, null);
 
     var status = report.status || "unknown";
     var cls = status === "verified" ? "ok" : (status === "unverified" ? "" : "warn");
@@ -1302,6 +1374,187 @@
     }
   }
 
+  /* ---------- runtime environment log ---------- */
+
+  function adoptChunk(text, name) {
+    if (!text) return;
+    els.source.value = text;
+    els.filename.value = name || "captured.lua";
+    refreshSourceMeta();
+    saveState();
+    els.source.focus();
+    toast("Captured chunk loaded into the input. Reconstruct it like any script.");
+  }
+
+  function chunkCard(text, index, meta) {
+    var card = document.createElement("div");
+    card.className = "chunk-card";
+    var head = document.createElement("div");
+    head.className = "chunk-head";
+    var title = document.createElement("div");
+    title.className = "chunk-title";
+    title.textContent = "Chunk " + index;
+    head.appendChild(title);
+    var info = document.createElement("span");
+    info.className = "chunk-meta";
+    info.textContent = meta;
+    head.appendChild(info);
+    var use = document.createElement("button");
+    use.className = "btn ghost";
+    use.type = "button";
+    use.textContent = "Use as input";
+    use.addEventListener("click", function () {
+      adoptChunk(text, "captured-" + index + ".lua");
+    });
+    head.appendChild(use);
+    card.appendChild(head);
+    var pre = document.createElement("pre");
+    pre.className = "chunk-code";
+    pre.textContent = text;
+    card.appendChild(pre);
+    return card;
+  }
+
+  function chunkMeta(chunk) {
+    return fmtBytes(chunk.bytes || 0) + " · " + (chunk.lines || 0) + " lines · via "
+      + (chunk.via_load ? "load" : "loadstring") + " · "
+      + (chunk.compiled ? "compiled" : "refused")
+      + (chunk.truncated ? " · prefix only" : "");
+  }
+
+  function renderRuntime(report, trace) {
+    var chunks = [];
+    if (report && report.dynamic) chunks = chunks.concat(report.dynamic);
+    var traceChunks = trace && trace.trace && trace.trace.chunks ? trace.trace.chunks : [];
+    var body = els.runtimeBody;
+    body.innerHTML = "";
+    var total = chunks.length + traceChunks.length;
+    els.countRuntime.textContent = total ? String(total) : "";
+    if (!total && !trace) {
+      els.runtimeEmpty.style.display = "flex";
+      body.hidden = true;
+      return;
+    }
+    els.runtimeEmpty.style.display = "none";
+    body.hidden = false;
+
+    if (trace) {
+      var head = section("Sandbox run");
+      var kv = document.createElement("dl");
+      kv.className = "kv";
+      addKv(kv, "Status", trace.status || "-");
+      addKv(kv, "Steps", fmtNum(trace.steps));
+      addKv(kv, "Elapsed", fmtMs(trace.elapsed_ms));
+      if (trace.returns && trace.returns.length) addKv(kv, "Returns", trace.returns.join(", "));
+      var t = trace.trace;
+      if (t) {
+        addKv(kv, "Trace", t.level + " · " + t.events.length + " events"
+          + (t.truncated ? " · capped" : ""));
+        addKv(kv, "Calls", fmtNum(t.counters.calls) + " calls · " + fmtNum(t.counters.stdlib_calls) + " stdlib");
+        addKv(kv, "Globals", fmtNum(t.counters.global_reads) + " reads · " + fmtNum(t.counters.global_writes) + " writes");
+        addKv(kv, "Chunks", String(t.chunks.length) + (t.chunks_truncated ? " · capped" : ""));
+      }
+      head.appendChild(kv);
+      body.appendChild(head);
+
+      if (trace.output && trace.output.length) {
+        var out = section("Output");
+        var pre = document.createElement("pre");
+        pre.className = "trace-output";
+        pre.textContent = trace.output.join("\n");
+        out.appendChild(pre);
+        body.appendChild(out);
+      }
+      if (trace.error) {
+        var err = section("Error");
+        var p = document.createElement("p");
+        p.className = "finding-detail";
+        p.textContent = trace.error;
+        err.appendChild(p);
+        body.appendChild(err);
+      }
+      if (trace.simulated && trace.simulated.length) {
+        var sim = section("Simulated");
+        var ul = document.createElement("ul");
+        ul.className = "note-list";
+        trace.simulated.forEach(function (note) {
+          var li = document.createElement("li");
+          li.textContent = note;
+          ul.appendChild(li);
+        });
+        sim.appendChild(ul);
+        body.appendChild(sim);
+      }
+      if (t && t.events && t.events.length) {
+        var evs = section("Environment events");
+        var wrap = document.createElement("div");
+        wrap.className = "table-wrap";
+        var table = document.createElement("table");
+        table.innerHTML = "<thead><tr><th>Kind</th><th>Line</th><th>Detail</th></tr></thead>";
+        var tbody = document.createElement("tbody");
+        t.events.slice(0, 200).forEach(function (ev) {
+          var tr = document.createElement("tr");
+          [ev.kind, ev.line ? String(ev.line) : "-", ev.detail].forEach(function (value, index) {
+            var td = document.createElement("td");
+            if (index === 1) td.className = "num";
+            td.textContent = value;
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        evs.appendChild(wrap);
+        if (t.events.length > 200) {
+          var more = document.createElement("p");
+          more.className = "dim";
+          more.textContent = (t.events.length - 200) + " more events not shown; use the JSON report for the whole log.";
+          evs.appendChild(more);
+        }
+        body.appendChild(evs);
+      }
+    }
+
+    if (chunks.length || traceChunks.length) {
+      var cs = section("Chunks built at runtime");
+      var p = document.createElement("p");
+      p.className = "dim";
+      p.textContent = "Text passed to load or loadstring while the original ran in the sandbox. This is evidence; it is not part of the verified output.";
+      cs.appendChild(p);
+      chunks.forEach(function (chunk, index) {
+        cs.appendChild(chunkCard(chunk.code || "", index + 1, chunkMeta(chunk)));
+      });
+      traceChunks.forEach(function (chunk, index) {
+        cs.appendChild(chunkCard(chunk.text || "", chunks.length + index + 1, chunkMeta(chunk)));
+      });
+      body.appendChild(cs);
+    }
+  }
+
+  async function runTrace() {
+    if (state.running) return;
+    var source = els.source.value;
+    if (!source.trim()) { toast("Paste a script first.", true); return; }
+    state.input = source;
+    setRunning(true, "tracing");
+    try {
+      var trace = await api("/run", {
+        source: source,
+        options: { trace: "full", trace_cap: 20000, analysis: false }
+      });
+      state.trace = trace;
+      renderRuntime(state.report, trace);
+      setRunning(false);
+      var ok = trace.status === "completed";
+      setVerdict(ok ? "verified" : "unverified", "Traced",
+        ok ? "The sandbox ran the input and captured its environment log." : "The sandbox stopped before normal completion.");
+      finishStatus("Trace complete · " + fmtNum(trace.steps) + " steps", ok ? "ok" : "warn");
+      showTab("runtime");
+    } catch (e) {
+      fail(e.message);
+    }
+  }
+
   /* ---------- capabilities ---------- */
 
   async function openCapabilities() {
@@ -1431,6 +1684,7 @@
   /* ---------- persistence ---------- */
 
   var STORAGE_KEY = "baka.workspace.v1";
+  var AI_KEY = "baka.ai.v1";
 
   function saveState() {
     try {
@@ -1460,6 +1714,377 @@
       if (typeof o.inline === "boolean") $("opt-inline").checked = o.inline;
       return true;
     } catch (e) { return false; }
+  }
+
+  /* ---------- AI settings ---------- */
+
+  var AI_DEFAULTS = {
+    provider: "local",
+    device: "auto",
+    threads: "",
+    modelPath: "",
+    groqKey: "",
+    openrouterKey: "",
+    endpoint: "",
+    model: "",
+    customKey: "",
+    headers: ""
+  };
+
+  var ai = readAiConfig();
+
+  function readAiConfig() {
+    var config = {};
+    for (var key in AI_DEFAULTS) config[key] = AI_DEFAULTS[key];
+    try {
+      var raw = localStorage.getItem(AI_KEY);
+      if (raw) {
+        var saved = JSON.parse(raw);
+        for (var name in config) {
+          if (saved[name] !== undefined && saved[name] !== null) config[name] = saved[name];
+        }
+      }
+    } catch (e) { /* start from the defaults */ }
+    return config;
+  }
+
+  function aiProviderKey(provider) {
+    if (provider === "groq") return ai.groqKey || "";
+    if (provider === "openrouter") return ai.openrouterKey || "";
+    return "";
+  }
+
+  function storeAiProviderKey(provider, value) {
+    if (provider === "groq") ai.groqKey = value;
+    else if (provider === "openrouter") ai.openrouterKey = value;
+  }
+
+  function persistAi() {
+    try { localStorage.setItem(AI_KEY, JSON.stringify(ai)); } catch (e) { /* ignore */ }
+  }
+
+  function saveAiSettings() {
+    ai.provider = $("ai-provider").value;
+    ai.device = $("ai-device").value;
+    ai.threads = $("ai-threads").value;
+    ai.modelPath = $("ai-model-path").value;
+    ai.endpoint = $("ai-endpoint").value;
+    ai.model = $("ai-custom-model").value;
+    ai.customKey = $("ai-custom-key").value;
+    ai.headers = $("ai-headers").value;
+    persistAi();
+  }
+
+  function applyAiSettings() {
+    $("ai-provider").value = ai.provider;
+    $("ai-device").value = ai.device || "auto";
+    $("ai-threads").value = ai.threads || "";
+    $("ai-model-path").value = ai.modelPath || "";
+    $("ai-endpoint").value = ai.endpoint || "";
+    $("ai-custom-model").value = ai.model || "";
+    $("ai-custom-key").value = ai.customKey || "";
+    $("ai-headers").value = ai.headers || "";
+    syncProviderFields();
+  }
+
+  function providerNote(provider) {
+    if (provider === "local") {
+      return "The embedded model runs on this machine. Source text never leaves it.";
+    }
+    if (provider === "local-gguf") {
+      return "Your .gguf file runs on this machine. Source text never leaves it.";
+    }
+    if (provider === "groq") {
+      return "Only the short evidence clause for one local is sent, never the whole script.";
+    }
+    if (provider === "openrouter") {
+      return "Only the short evidence clause for one local is sent, never the whole script.";
+    }
+    return "Sends one short evidence clause per local to your own endpoint.";
+  }
+
+  function syncProviderFields() {
+    var provider = $("ai-provider").value;
+    $("ai-local").hidden = provider !== "local";
+    $("ai-gguf").hidden = provider !== "local-gguf";
+    $("ai-key").hidden = provider !== "groq" && provider !== "openrouter";
+    $("ai-custom").hidden = provider !== "custom";
+    $("ai-key-title").textContent = provider === "groq" ? "GROQ API key" : "OpenRouter API key";
+    $("ai-note").textContent = providerNote(provider);
+    $("ai-api-key").value = aiProviderKey(provider);
+    var c = $("ai-model-path").value.trim();
+    if (provider === "local-gguf") {
+      $("ai-model-line").textContent = c ? "Model: " + c : "Model: choose a .gguf file";
+    } else if (provider === "custom") {
+      var custom = $("ai-custom-model").value.trim();
+      $("ai-model-line").textContent = custom ? "Model: " + custom : "Model: set a model ID";
+    } else if (provider === "local") {
+      $("ai-model-line").textContent = "Model: embedded in this build";
+    } else {
+      $("ai-model-line").textContent = "Model: automatic — the fastest free chat model is chosen when you rename";
+    }
+  }
+
+  function currentProvider() {
+    var provider = $("ai-provider").value;
+    var payload = { kind: provider };
+    var threads = parseInt($("ai-threads").value, 10);
+    if (provider === "local" || provider === "local-gguf") {
+      payload.device = $("ai-device").value;
+      if (threads > 0) payload.threads = threads;
+    }
+    if (provider === "local-gguf") {
+      payload.model = $("ai-model-path").value.trim();
+    } else if (provider === "groq" || provider === "openrouter") {
+      payload.key = $("ai-api-key").value.trim();
+    } else if (provider === "custom") {
+      payload.model = $("ai-custom-model").value.trim();
+      payload.endpoint = $("ai-endpoint").value.trim();
+      var key = $("ai-custom-key").value.trim();
+      if (key) payload.key = key;
+      var headers = $("ai-headers").value.trim();
+      if (headers) payload.headers = headers;
+    }
+    return payload;
+  }
+
+  function providerLabel() {
+    var provider = $("ai-provider").value;
+    if (provider === "local") return "the embedded model";
+    if (provider === "local-gguf") return "the local GGUF model";
+    if (provider === "groq") return "GROQ";
+    if (provider === "openrouter") return "OpenRouter";
+    return "the custom endpoint";
+  }
+
+  function updateModeHint() {
+    var hints = {
+      clean: "Readable reconstruction with proven rewrites only.",
+      faithful: "Keep the original shapes; rewrite only what is proven.",
+      aggressive: "Apply every proven rewrite, including loop unrolling.",
+      analysis: "Annotate the structure without claiming a clean output."
+    };
+    var hint = $("mode-hint");
+    if (hint) hint.textContent = hints[$("opt-mode").value] || "";
+  }
+
+  /* ---------- settings dialog ---------- */
+
+  function showSettingsTab(name) {
+    state.settingsTab = name;
+    var tabs = document.querySelectorAll(".settings-tab");
+    for (var i = 0; i < tabs.length; i += 1) {
+      var on = tabs[i].getAttribute("data-settings") === name;
+      tabs[i].classList.toggle("active", on);
+      tabs[i].setAttribute("aria-selected", on ? "true" : "false");
+    }
+    var panes = document.querySelectorAll(".settings-pane");
+    for (var j = 0; j < panes.length; j += 1) {
+      panes[j].hidden = false;
+      panes[j].classList.toggle("active", panes[j].id === "settings-" + name);
+    }
+    if (name === "ai") syncProviderFields();
+    if (name === "about") checkUpdate(false, false);
+  }
+
+  function openSettings(tab) {
+    showSettingsTab(tab || "general");
+    $("settings-dialog").showModal();
+  }
+
+  function closeSettings() {
+    $("settings-dialog").close();
+  }
+
+  async function checkAiKey() {
+    var button = $("ai-check");
+    var line = $("ai-model-line");
+    button.disabled = true;
+    line.textContent = "Contacting " + providerLabel() + "…";
+    try {
+      var selection = await api("/rename/models", currentProvider());
+      state.aiModels[$("ai-provider").value] = selection;
+      line.textContent = "Model: " + (selection.selected || "automatic") +
+        (selection.note ? " · " + selection.note : "");
+      toast("The provider accepted the settings.");
+    } catch (e) {
+      line.textContent = "Could not select a model: " + e.message;
+      toast(e.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function browseGguf() {
+    if (!state.desktop) {
+      $("ai-model-path").focus();
+      toast("Browse uses the system dialog in the desktop window. Type the path here in a browser.", true);
+      return;
+    }
+    try {
+      var picked = await api("/window/pick-model", {});
+      if (picked && picked.path) {
+        $("ai-model-path").value = picked.path;
+        saveAiSettings();
+        syncProviderFields();
+      }
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  /* ---------- explicit renamer ---------- */
+
+  function canRename() {
+    return !!(state.health && state.health.features && state.health.features.renamer);
+  }
+
+  function maybeStartRename() {
+    if (!canRename()) return;
+    if (state.renaming) return;
+    if (!state.report || !state.report.code) {
+      toast("Reconstruct a script first.", true);
+      return;
+    }
+    if (state.rename && state.renameBase === state.report.code) return;
+    if (state.renameError && state.renameBase === state.report.code) return;
+    runRename();
+  }
+
+  async function runRename() {
+    if (state.renaming) return;
+    if (!state.report || !state.report.code) {
+      toast("Reconstruct a script first.", true);
+      return;
+    }
+    var base = state.report.code;
+    state.renaming = true;
+    state.renameBase = base;
+    state.renameError = null;
+    $("btn-rename").disabled = true;
+    $("btn-rename").classList.add("busy");
+    $("rename-sub").textContent = "Naming locals with " + providerLabel() +
+      ". Local models and hosted providers can take a while.";
+    els.renameEmpty.hidden = true;
+    els.renameBody.hidden = false;
+    els.renameMeta.textContent = "Working…";
+    els.renameChanges.innerHTML = "";
+    els.renameDiff.innerHTML = "";
+    setRenameCode("");
+    try {
+      var outcome = await api("/rename", { source: base, provider: currentProvider() });
+      state.rename = outcome;
+      renderRename(outcome, base);
+    } catch (e) {
+      state.rename = null;
+      state.renameError = e.message;
+      els.renameBody.hidden = true;
+      els.renameEmpty.hidden = false;
+      $("rename-empty-title").textContent = "Renaming failed";
+      $("rename-empty-hint").textContent = e.message;
+      $("rename-sub").textContent = "Reconstruction never depends on this step.";
+      toast(e.message, true);
+    } finally {
+      state.renaming = false;
+      $("btn-rename").disabled = false;
+      $("btn-rename").classList.remove("busy");
+    }
+  }
+
+  function renamePill(label, value, warn) {
+    var pill = document.createElement("span");
+    pill.className = "rename-pill" + (warn ? " warn" : "");
+    var strong = document.createElement("b");
+    strong.textContent = label;
+    pill.appendChild(strong);
+    pill.appendChild(document.createTextNode(" " + value));
+    return pill;
+  }
+
+  function renderRename(outcome, base) {
+    els.renameEmpty.hidden = true;
+    els.renameBody.hidden = false;
+    setRenameCode(outcome.code || "");
+
+    els.renameMeta.innerHTML = "";
+    els.renameMeta.appendChild(renamePill("Namer", outcome.namer || "unknown"));
+    if (outcome.model) els.renameMeta.appendChild(renamePill("Model", outcome.model));
+    if (outcome.device) els.renameMeta.appendChild(renamePill("Device", outcome.device));
+    els.renameMeta.appendChild(renamePill("Renamed", String(outcome.renamed.length)));
+    els.renameMeta.appendChild(renamePill("Kept", String(outcome.skipped)));
+    els.renameMeta.appendChild(renamePill("Time", fmtMs(outcome.elapsed_ms)));
+    if (outcome.unavailable) {
+      els.renameMeta.appendChild(renamePill("Unavailable", outcome.unavailable, true));
+    }
+
+    els.renameChanges.innerHTML = "";
+    outcome.renamed.forEach(function (hint) {
+      var chip = document.createElement("span");
+      chip.className = "rename-chip";
+      var from = document.createElement("b");
+      from.textContent = hint.from;
+      chip.appendChild(from);
+      chip.appendChild(document.createTextNode(" → " + hint.to));
+      els.renameChanges.appendChild(chip);
+    });
+    if (!outcome.renamed.length) {
+      var none = document.createElement("span");
+      none.className = "rename-pill";
+      none.textContent = outcome.unavailable
+        ? "The namer did not run; every spelling was kept."
+        : "The namer kept every spelling.";
+      els.renameChanges.appendChild(none);
+    }
+
+    renderDiff(base, outcome.code || "", els.renameDiff, els.renameDiffEmpty);
+    $("rename-sub").textContent = "Explicit naming pass over the reconstruction. The reconstructed result itself is unchanged.";
+    if (outcome.unavailable) {
+      toast("Renaming was unavailable: " + outcome.unavailable, true);
+    }
+  }
+
+  /* ---------- window chrome ---------- */
+
+  function windowAction(path) {
+    return fetch("/api/v1" + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    }).catch(function () {});
+  }
+
+  function setMaxIcon() {
+    var icon = $("win-max-icon");
+    if (!icon) return;
+    icon.setAttribute("href", state.maximized ? "#i-restore" : "#i-max");
+    $("win-max").title = state.maximized ? "Restore" : "Maximize";
+    $("win-max").setAttribute("aria-label", $("win-max").title);
+  }
+
+  async function refreshWindowState() {
+    if (!state.desktop) return;
+    try {
+      var win = await apiGet("/window");
+      state.maximized = !!win.maximized;
+      setMaxIcon();
+    } catch (e) { /* the server may be restarting; the next resize retries */ }
+  }
+
+  async function initWindowChrome(health) {
+    if (!health || !health.features || !health.features.desktop) return;
+    state.desktop = true;
+    document.body.classList.add("desktop");
+    $("window-controls").hidden = false;
+    await refreshWindowState();
+  }
+
+  async function toggleMaximize() {
+    if (!state.desktop) return;
+    try {
+      var result = await api("/window/maximize", {});
+      state.maximized = !!result.maximized;
+      setMaxIcon();
+    } catch (e) { /* the window is already closing */ }
   }
 
   /* ---------- wiring ---------- */
@@ -1508,6 +2133,7 @@
 
   $("btn-run").addEventListener("click", function () { startJob("deobfuscate"); });
   $("btn-analyze").addEventListener("click", function () { startJob("analyze"); });
+  $("btn-trace").addEventListener("click", function () { runTrace(); });
 
   var tabs = document.querySelectorAll(".tab");
   for (var t = 0; t < tabs.length; t += 1) {
@@ -1551,10 +2177,33 @@
     setTimeout(function () { $("url-input").focus(); }, 30);
   });
 
+  /* Accept a pasted sentence, not just a perfectly typed URL: pull the first
+     URL out of the text, and add https:// to a bare domain. */
+  function extractUrl(raw) {
+    var text = String(raw || "").trim();
+    if (!text) return "";
+    var match = text.match(/https?:\/\/[^\s<>"'`]+/i);
+    var candidate;
+    if (match) {
+      candidate = match[0];
+    } else {
+      match = text.match(/(?:^|[\s(<"'`])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?(?:\/[^\s<>"'`]*)?)/i);
+      candidate = match ? match[1] : text;
+    }
+    candidate = candidate.replace(/^[<("'`]+/, "").replace(/[.,;:!?>)"'`]+$/, "");
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) return candidate;
+    if (/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?(?:\/.*)?$/i.test(candidate)) {
+      return "https://" + candidate;
+    }
+    return text;
+  }
+
   $("url-confirm").addEventListener("click", async function (ev) {
     ev.preventDefault();
-    var url = $("url-input").value.trim();
-    if (!url) return;
+    var raw = $("url-input").value.trim();
+    if (!raw) { $("url-input").focus(); return; }
+    var url = extractUrl(raw);
+    $("url-input").value = url;
     var dialog = $("url-dialog");
     try {
       var doc = await api("/fetch", { url: url });
@@ -1572,101 +2221,116 @@
     }
   });
 
+  $("url-cancel").addEventListener("click", function () { $("url-dialog").close(); });
+  $("url-dialog").addEventListener("close", function () {
+    $("url-input").value = "";
+  });
+
   $("url-input").addEventListener("keydown", function (ev) {
     if (ev.key === "Enter") { ev.preventDefault(); $("url-confirm").click(); }
   });
 
-  $("nav-capabilities").addEventListener("click", openCapabilities);
   $("cap-close").addEventListener("click", function () { $("cap-dialog").close(); });
 
-  $("nav-about").addEventListener("click", function () {
-    $("about-dialog").showModal();
-    checkUpdate(false, false);
+  $("btn-settings").addEventListener("click", function () { openSettings("general"); });
+  $("settings-x").addEventListener("click", closeSettings);
+  $("settings-close").addEventListener("click", closeSettings);
+  $("settings-dialog").addEventListener("click", function (ev) {
+    if (ev.target === $("settings-dialog")) closeSettings();
   });
-  $("about-close").addEventListener("click", function () { $("about-dialog").close(); });
-  $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
-  $("about-install").addEventListener("click", installUpdate);
 
-  var navFocus = document.querySelectorAll(".nav-item[data-focus]");
-  for (var f = 0; f < navFocus.length; f += 1) {
-    navFocus[f].addEventListener("click", function (ev) {
-      var target = ev.currentTarget.getAttribute("data-focus");
-      for (var i = 0; i < navFocus.length; i += 1) navFocus[i].classList.toggle("active", navFocus[i] === ev.currentTarget);
-      if (target === "workspace") {
-        showTab("code");
-        els.source.focus();
-      } else if (target === "analysis") {
-        showTab("analysis");
-      } else if (target === "verify") {
-        showTab("verify");
-      }
+  var settingsTabs = document.querySelectorAll(".settings-tab");
+  for (var st = 0; st < settingsTabs.length; st += 1) {
+    settingsTabs[st].addEventListener("click", function (ev) {
+      showSettingsTab(ev.currentTarget.getAttribute("data-settings"));
     });
   }
 
+  $("about-capabilities").addEventListener("click", function () {
+    closeSettings();
+    openCapabilities();
+  });
+  $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
+  $("about-install").addEventListener("click", installUpdate);
+
   ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-evaluate", "opt-inline"].forEach(function (id) {
-    $(id).addEventListener("change", saveState);
+    $(id).addEventListener("change", function () {
+      updateModeHint();
+      saveState();
+    });
   });
   els.filename.addEventListener("input", function () {
     clearTimeout(saveState._timer);
     saveState._timer = setTimeout(saveState, 500);
   });
 
+  $("ai-provider").addEventListener("change", function () {
+    storeAiProviderKey(ai.provider, $("ai-api-key").value);
+    ai.provider = this.value;
+    saveAiSettings();
+    syncProviderFields();
+  });
+  $("ai-api-key").addEventListener("input", function () {
+    storeAiProviderKey($("ai-provider").value, this.value);
+    persistAi();
+  });
+  ["ai-device", "ai-threads", "ai-model-path", "ai-endpoint", "ai-custom-model", "ai-custom-key", "ai-headers"].forEach(function (id) {
+    $(id).addEventListener("input", function () {
+      saveAiSettings();
+      if (id === "ai-model-path" || id === "ai-custom-model") syncProviderFields();
+    });
+    $(id).addEventListener("change", saveAiSettings);
+  });
+  $("ai-reveal").addEventListener("click", function () {
+    var field = $("ai-api-key");
+    field.type = field.type === "password" ? "text" : "password";
+    this.title = field.type === "password" ? "Show the key" : "Hide the key";
+  });
+  $("ai-check").addEventListener("click", checkAiKey);
+  $("ai-browse").addEventListener("click", browseGguf);
+
+  $("btn-rename").addEventListener("click", runRename);
+
+  $("win-min").addEventListener("click", function () { windowAction("/window/minimize"); });
+  $("win-max").addEventListener("click", toggleMaximize);
+  $("win-close").addEventListener("click", function () { windowAction("/window/close"); });
+  $("titlebar-drag").addEventListener("mousedown", function (ev) {
+    if (!state.desktop || ev.button !== 0 || ev.target.closest("button")) return;
+    windowAction("/window/drag");
+  });
+  $("titlebar-drag").addEventListener("dblclick", function (ev) {
+    if (!state.desktop || ev.target.closest("button")) return;
+    toggleMaximize();
+  });
+
   /* ---------- boot ---------- */
 
   restoreState();
+  applyAiSettings();
+  updateModeHint();
   refreshSourceMeta();
+  setCode("");
 
-  var SAMPLE = 'local payload = "\\100\\102\\110\\113"\nlocal function decode(s)\n  local out = {}\n  for i = 1, #s do\n    out[i] = string.char(s:byte(i) - 3)\n  end\n  return table.concat(out)\nend\nprint(decode(payload))\n';
+  var SAMPLE = 'local payload = "\\107\\104\\111\\111\\114"\nlocal function decode(s)\n  local out = {}\n  for i = 1, #s do\n    out[i] = string.char(s:byte(i) - 3)\n  end\n  return table.concat(out)\nend\nprint(decode(payload))\n';
 
   (function () {
-    var sel = $("opt-mode"), seg = $("mode-seg"), pop = $("options");
-    var thumb = document.createElement("i");
-    thumb.className = "seg-thumb";
-    seg.appendChild(thumb);
-    function sync() {
-      Array.prototype.forEach.call(seg.querySelectorAll("button"), function (b) {
-        var on = b.getAttribute("data-v") === sel.value;
-        b.classList.toggle("on", on);
-        if (on) {
-          thumb.style.setProperty("--x", b.offsetLeft + "px");
-          thumb.style.setProperty("--w", b.offsetWidth + "px");
-        }
-      });
-    }
-    Array.prototype.forEach.call(sel.options, function (o) {
-      var b = document.createElement("button");
-      b.setAttribute("data-v", o.value);
-      b.textContent = o.text;
-      b.title = o.text + " mode";
-      b.addEventListener("click", function () {
-        sel.value = o.value;
-        sel.dispatchEvent(new Event("change"));
-        sync();
-      });
-      seg.appendChild(b);
-    });
-    sync();
     placeInk();
     requestAnimationFrame(function () {
-      requestAnimationFrame(function () { thumb.classList.add("ready"); $("tab-ink").classList.add("ready"); });
+      requestAnimationFrame(function () { $("tab-ink").classList.add("ready"); });
     });
-    window.addEventListener("resize", function () { sync(); placeInk(); });
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { sync(); placeInk(); });
-    $("btn-options").addEventListener("click", function (ev) { ev.stopPropagation(); pop.classList.toggle("open"); });
-    document.addEventListener("click", function (ev) { if (!pop.contains(ev.target)) pop.classList.remove("open"); });
-    document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") pop.classList.remove("open"); });
+    var resizeTimer = null;
+    window.addEventListener("resize", function () {
+      placeInk();
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(refreshWindowState, 180);
+    });
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(placeInk);
     $("btn-sample").addEventListener("click", function () {
       els.filename.value = "sample.lua";
+      els.source.value = SAMPLE;
       els.source.focus();
-      if (REDUCED) { els.source.value = SAMPLE; refreshSourceMeta(); saveState(); return; }
-      var n = 0;
-      els.source.value = "";
-      (function tick() {
-        n = Math.min(SAMPLE.length, n + 5);
-        els.source.value = SAMPLE.slice(0, n);
-        refreshSourceMeta();
-        if (n < SAMPLE.length) setTimeout(tick, 14); else saveState();
-      })();
+      refreshSourceMeta();
+      saveState();
     });
     $("btn-hint-url").addEventListener("click", function () { $("btn-fetch").click(); });
     window.addEventListener("keydown", function (ev) {
@@ -1678,11 +2342,23 @@
   })();
 
   apiGet("/health").then(function (health) {
+    state.health = health;
     $("engine-version").textContent = "v" + health.version;
     $("about-version").textContent = "v" + health.version;
     $("about-engine").textContent = health.version;
-    // Check in the background at startup; the About dialog shows the result
-    // and a dot appears on its header button when an update exists.
+    $("about-channel").textContent = /-ai$/.test(health.version)
+      ? "AI build"
+      : (/-dev$/.test(health.version) ? "Developer build" : "Standard build");
+    var aiBuild = !!(health.features && health.features.renamer);
+    $("tab-rename").hidden = !aiBuild;
+    $("settings-ai-tab").hidden = !aiBuild;
+    if (!aiBuild && state.settingsTab === "ai") showSettingsTab("general");
+    if (aiBuild) {
+      $("rename-sub").textContent = "This step runs only when you open this tab. Reconstruction never waits for it.";
+    }
+    initWindowChrome(health);
+    // Check in the background at startup; About shows the result and a dot
+    // appears on the settings button when an update exists.
     checkUpdate(false, true);
   }).catch(function () {
     $("engine-version").textContent = "offline";

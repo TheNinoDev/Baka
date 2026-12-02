@@ -8,14 +8,22 @@ description = "Headless HTTP API for the BAKA engine"
 [features]
 default = []
 dev = []
+# Forward the local-model naming backend for the explicit Renamer action.
+slm = ["baka-core/slm"]
+# Offload the naming model to a Vulkan accelerator when the build has one.
+gpu = ["slm", "baka-core/gpu"]
+# The AI release variant, with the embedded SmolLM2 model.
+slm-embedded = ["slm", "baka-core/slm-embedded"]
 
 [dependencies]
 baka-core = { path = "../baka-core" }
 baka-codegen = { path = "../baka-codegen" }
 baka-verify = { path = "../baka-verify" }
+baka-runtime = { path = "../baka-runtime" }
 baka-diagnostics = { path = "../baka-diagnostics" }
 baka-fetch = { path = "../baka-fetch" }
 baka-update = { path = "../baka-update" }
+baka-rename = { path = "../baka-rename" }
 baka-ui = { path = "../baka-ui" }
 axum = { workspace = true }
 tokio = { workspace = true }
@@ -23,6 +31,5 @@ tokio-stream = { workspace = true }
 futures-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
 reqwest = { workspace = true }
+

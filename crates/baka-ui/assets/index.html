@@ -16,44 +16,46 @@
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z"/><path d="M14 3v5h5"/></symbol>
-    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
-    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.2 9a2.8 2.8 0 0 1 5.5.7c0 1.8-2.7 2-2.7 3.8M12 17h.01"/></symbol>
-    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-wand" viewBox="0 0 24 24"><path d="M4 20l9-9M14 4l.7 2.3L17 7l-2.3.7L14 10l-.7-2.3L11 7l2.3-.7zM19 11l.5 1.5L21 13l-1.5.5L19 15l-.5-1.5L17 13l1.5-.5zM6 4l.5 1.5L8 6l-1.5.5L6 8l-.5-1.5L4 6l1.5-.5z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-max" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+    <symbol id="i-restore" viewBox="0 0 24 24"><rect x="8" y="8" width="10" height="10" rx="1.5"/><path d="M6 15V7a2 2 0 0 1 2-2h8"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
   </svg>
 
   <div class="app">
+    <header class="titlebar" id="titlebar">
+      <div class="titlebar-drag" id="titlebar-drag">
+        <div class="brand">
+          <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#141416"/><path d="M16 50V14h16c7 0 12 4 12 10 0 4-2 7-5 9 4 2 6 5 6 9 0 6-5 8-12 8H16zm8-21h7c3 0 5-1 5-4s-2-4-5-4h-7v8zm0 14h8c3 0 5-1 5-4s-2-4-5-4h-8v8z" fill="#f2f2f2"/><rect x="47" y="14" width="4" height="36" fill="#e5334b"/></svg>
+          <span class="brand-mark">BAKA</span>
+        </div>
+        <span class="titlebar-sub">Semantic Lua/Luau recovery</span>
+      </div>
+      <div class="window-controls" id="window-controls" hidden>
+        <button class="win-btn" id="win-min" title="Minimize" aria-label="Minimize"><svg class="ico"><use href="#i-min"/></svg></button>
+        <button class="win-btn" id="win-max" title="Maximize" aria-label="Maximize"><svg class="ico" id="win-max-icon"><use href="#i-max"/></svg></button>
+        <button class="win-btn close" id="win-close" title="Close" aria-label="Close"><svg class="ico"><use href="#i-close"/></svg></button>
+      </div>
+    </header>
+
     <header class="bar">
       <div class="bar-l">
-        <div class="brand"><svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#141416"/><path d="M16 50V14h16c7 0 12 4 12 10 0 4-2 7-5 9 4 2 6 5 6 9 0 6-5 8-12 8H16zm8-21h7c3 0 5-1 5-4s-2-4-5-4h-7v8zm0 14h8c3 0 5-1 5-4s-2-4-5-4h-8v8z" fill="#f2f2f2"/><rect x="47" y="14" width="4" height="36" fill="#e5334b"/></svg><span class="brand-mark">BAKA</span></div>
-        <span class="vr"></span>
-        <input id="filename" class="filename" value="untitled.lua" spellcheck="false" aria-label="Document name" />
-        <span id="lang-badge" class="badge">lua</span>
+        <div class="file-group" id="file-group">
+          <input id="filename" class="filename" value="untitled.lua" spellcheck="false" aria-label="Document name" />
+          <span id="lang-badge" class="badge" title="Output dialect">lua</span>
+        </div>
       </div>
       <div class="bar-r">
-        <div class="seg" id="mode-seg" role="group" aria-label="Mode"></div>
-        <div class="pop-wrap">
-          <button id="btn-options" class="btn" title="Pipeline options" aria-haspopup="true"><svg class="ico"><use href="#i-sliders"/></svg><span class="t">Options</span><svg class="ico chev"><use href="#i-chev"/></svg></button>
-          <div class="pop" id="options" role="dialog" aria-label="Pipeline options">
-            <div class="pop-title">Pipeline</div>
-            <label class="check"><span>Verify<small>Run original and output, compare</small></span><input type="checkbox" id="opt-verify" checked /></label>
-            <label class="check"><span>Differential run<small>Several deterministic profiles</small></span><input type="checkbox" id="opt-differential" checked /></label>
-            <label class="check"><span>Evaluate decoders<small>Execute proven string decoders</small></span><input type="checkbox" id="opt-evaluate" checked /></label>
-            <label class="check"><span>Fold prefixes<small>Collapse closed setup code</small></span><input type="checkbox" id="opt-prefix" checked /></label>
-            <label class="check"><span>Inline helpers<small>Inline single-use wrappers</small></span><input type="checkbox" id="opt-inline" checked /></label>
-            <div class="check sel"><span>Dialect</span>
-              <select id="opt-dialect"><option value="match-input">Match input</option><option value="lua">Lua</option><option value="luau">Luau</option></select>
-            </div>
-            <select id="opt-mode" hidden><option value="clean">Clean</option><option value="faithful">Faithful</option><option value="aggressive">Aggressive</option><option value="analysis">Analysis</option></select>
-          </div>
-        </div>
-        <span class="vr"></span>
         <button id="btn-fetch" class="btn ghost" title="Fetch source from a URL"><svg class="ico"><use href="#i-link"/></svg><span class="t">Load URL</span></button>
         <button id="btn-analyze" class="btn" title="Analyze without rewriting (Ctrl+Shift+Enter)"><svg class="ico"><use href="#i-search"/></svg><span class="t">Analyze</span></button>
         <button id="btn-run" class="btn primary" title="Reconstruct (Ctrl+Enter)"><svg class="ico"><use href="#i-bolt"/></svg><span class="btn-label t">Reconstruct</span><kbd>Ctrl ↵</kbd></button>
         <span class="vr"></span>
-        <button id="nav-capabilities" class="btn icon" title="Capability matrix" aria-label="Capabilities"><svg class="ico"><use href="#i-info"/></svg></button>
-        <button id="nav-about" class="btn icon" title="About BAKA" aria-label="About BAKA"><svg class="ico"><use href="#i-help"/></svg><span id="update-dot" class="update-dot" hidden></span></button>
+        <button id="btn-settings" class="btn icon" title="Settings" aria-label="Settings"><svg class="ico"><use href="#i-gear"/></svg><span id="update-dot" class="update-dot" hidden></span></button>
       </div>
     </header>
 
@@ -88,6 +90,8 @@
             <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
             <button class="tab" data-tab="analysis" role="tab">Analysis</button>
             <button class="tab" data-tab="verify" role="tab">Verification</button>
+            <button class="tab" data-tab="runtime" role="tab">Runtime <span class="count" id="count-runtime"></span></button>
+            <button class="tab" data-tab="rename" role="tab" id="tab-rename" hidden>Renamer</button>
             <i class="tab-ink" id="tab-ink"></i>
           </div>
           <div class="pane-tools">
@@ -130,6 +134,55 @@
             <div class="empty" id="verify-empty"><p>No verification yet</p></div>
             <div id="verify-body" class="analysis-body"></div>
           </div>
+          <div class="view" id="view-runtime" role="tabpanel">
+            <div class="rename-head">
+              <div class="rename-copy">
+                <span class="label">Environment log</span>
+                <div class="rename-title">What the script builds when it runs</div>
+                <div class="rename-sub" id="runtime-sub">Runs the input in the sandbox and records calls, globals, output and every text chunk passed to load or loadstring.</div>
+              </div>
+              <button class="btn" id="btn-trace"><svg class="ico"><use href="#i-bolt"/></svg>Run with trace</button>
+            </div>
+            <div class="empty" id="runtime-empty">
+              <div class="empty-mark"><svg class="ico"><use href="#i-bolt"/></svg></div>
+              <p>No runtime log yet</p>
+              <p class="dim">Run with trace here, or reconstruct a script that builds a chunk at runtime.</p>
+            </div>
+            <div id="runtime-body" class="analysis-body" hidden></div>
+          </div>
+          <div class="view" id="view-rename" role="tabpanel">
+            <div class="rename-head">
+              <div class="rename-copy">
+                <span class="label">AI renamer</span>
+                <div class="rename-title">Readable names for obfuscated locals</div>
+                <div class="rename-sub" id="rename-sub">This step runs only when you open this tab. Reconstruction never waits for it.</div>
+              </div>
+              <button class="btn" id="btn-rename"><svg class="ico"><use href="#i-wand"/></svg>Rename locals</button>
+            </div>
+            <div class="empty" id="rename-empty">
+              <div class="empty-mark"><svg class="ico"><use href="#i-wand"/></svg></div>
+              <p id="rename-empty-title">No renaming yet</p>
+              <p class="dim" id="rename-empty-hint">Reconstruct a script, then open this tab to rename its locals.</p>
+            </div>
+            <div class="rename-body" id="rename-body" hidden>
+              <div class="rename-meta" id="rename-meta"></div>
+              <div class="rename-changes" id="rename-changes"></div>
+              <div class="rename-split">
+                <div class="rename-code-wrap">
+                  <div class="rename-pane-title">Renamed result</div>
+                  <div class="code-wrap rename-code">
+                    <div class="gutter code-gutter" id="rename-gutter"></div>
+                    <pre class="code" id="rename-pre"><code id="rename-code-body"></code></pre>
+                  </div>
+                </div>
+                <div class="rename-diff-wrap">
+                  <div class="rename-pane-title">Changes against the reconstruction</div>
+                  <div class="empty" id="rename-diff-empty"><p>No naming changes</p><p class="dim">The namer kept every spelling.</p></div>
+                  <div class="diff" id="rename-diff"></div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </main>
@@ -137,6 +190,7 @@
     <footer class="statusbar">
       <span id="status-dot" class="dot"></span>
       <span id="status-text">Ready</span>
+      <span id="progress-text" class="progress-text" hidden></span>
       <span class="spacer"></span>
       <span class="stat">Local · offline</span>
       <span class="stat">Engine <span id="engine-version">—</span></span>
@@ -149,12 +203,138 @@
       <span class="label">Load source</span>
       <h2>Fetch a script</h2>
       <p class="dim">Public HTTP(S) only. Private and loopback addresses are refused. The body is never executed during fetch.</p>
-      <input id="url-input" type="url" placeholder="https://example.com/script.lua" spellcheck="false" />
+      <input id="url-input" type="text" inputmode="url" autocomplete="off" placeholder="Paste a URL or any text that contains one" spellcheck="false" />
       <div class="dialog-actions">
-        <button class="btn ghost" value="cancel">Cancel</button>
-        <button class="btn primary" id="url-confirm" value="ok">Fetch</button>
+        <button class="btn ghost" type="button" id="url-cancel">Cancel</button>
+        <button class="btn primary" type="button" id="url-confirm">Fetch</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="settings-dialog" class="dialog settings-dialog">
+    <div class="dialog-body settings-body">
+      <div class="settings-head">
+        <div><span class="label">BAKA</span><h2>Settings</h2></div>
+        <button class="icon-btn settings-x" id="settings-x" aria-label="Close settings"><svg class="ico"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+        <button class="settings-tab active" data-settings="general" role="tab" aria-selected="true">General</button>
+        <button class="settings-tab" data-settings="ai" role="tab" id="settings-ai-tab" aria-selected="false" hidden>AI</button>
+        <span class="settings-spacer"></span>
+        <button class="settings-tab" data-settings="about" role="tab" aria-selected="false">About</button>
+      </div>
+
+      <div class="settings-panes">
+        <section class="settings-pane active" id="settings-general" role="tabpanel">
+          <div class="settings-group">
+            <div class="settings-group-title">Output</div>
+            <label class="field"><span>Style</span>
+              <select id="opt-mode">
+                <option value="clean">Clean — readable reconstruction</option>
+                <option value="faithful">Faithful — keep original shapes</option>
+                <option value="aggressive">Aggressive — maximum rewriting</option>
+                <option value="analysis">Analysis — annotate, never claim clean</option>
+              </select>
+              <small id="mode-hint">Readable reconstruction with proven rewrites only.</small>
+            </label>
+            <label class="field"><span>Dialect</span>
+              <select id="opt-dialect"><option value="match-input">Match input</option><option value="lua">Lua</option><option value="luau">Luau</option></select>
+            </label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Pipeline</div>
+            <label class="check"><span>Verify<small>Run original and output, compare</small></span><input type="checkbox" id="opt-verify" checked /></label>
+            <label class="check"><span>Differential run<small>Several deterministic profiles</small></span><input type="checkbox" id="opt-differential" checked /></label>
+            <label class="check"><span>Evaluate decoders<small>Execute proven string decoders</small></span><input type="checkbox" id="opt-evaluate" checked /></label>
+            <label class="check"><span>Fold prefixes<small>Collapse closed setup code</small></span><input type="checkbox" id="opt-prefix" checked /></label>
+            <label class="check"><span>Inline helpers<small>Inline single-use wrappers</small></span><input type="checkbox" id="opt-inline" checked /></label>
+          </div>
+        </section>
+
+        <section class="settings-pane" id="settings-ai" role="tabpanel" hidden>
+          <div class="settings-group">
+            <div class="settings-group-title">Naming provider</div>
+            <label class="field"><span>Provider</span>
+              <select id="ai-provider">
+                <option value="local">Local — embedded model (default)</option>
+                <option value="local-gguf">Local — custom GGUF file</option>
+                <option value="groq">GROQ</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="custom">Custom — OpenAI-compatible</option>
+              </select>
+            </label>
+            <p class="settings-note" id="ai-note"></p>
+          </div>
+
+          <div class="settings-group" id="ai-local">
+            <div class="settings-group-title">Local model</div>
+            <label class="field"><span>Device</span>
+              <select id="ai-device"><option value="auto">Auto — fastest accelerator</option><option value="cpu">CPU</option><option value="gpu">GPU only</option></select>
+            </label>
+            <label class="field"><span>Threads</span><input id="ai-threads" type="number" min="1" max="256" step="1" placeholder="Automatic" /></label>
+            <p class="settings-note">The model runs on this machine. Source text never leaves it.</p>
+          </div>
+
+          <div class="settings-group" id="ai-gguf" hidden>
+            <div class="settings-group-title">GGUF model file</div>
+            <div class="ai-path-row">
+              <input id="ai-model-path" type="text" spellcheck="false" placeholder="C:\models\model.gguf" aria-label="GGUF model path" />
+              <button class="btn" id="ai-browse"><svg class="ico"><use href="#i-folder"/></svg>Browse</button>
+            </div>
+            <p class="settings-note">Only <code>.gguf</code> files are accepted. The file is loaded locally for the explicit rename action.</p>
+          </div>
+
+          <div class="settings-group" id="ai-key" hidden>
+            <div class="settings-group-title" id="ai-key-title">API key</div>
+            <div class="ai-key-row">
+              <input id="ai-api-key" type="password" spellcheck="false" autocomplete="off" placeholder="Paste the API key" aria-label="API key" />
+              <button class="btn icon" id="ai-reveal" title="Show or hide the key" aria-label="Show or hide the key"><svg class="ico"><use href="#i-eye"/></svg></button>
+              <button class="btn" id="ai-check">Check key</button>
+            </div>
+            <div class="ai-model-line" id="ai-model-line">Model: automatic</div>
+            <p class="settings-note">The model is picked automatically: the fastest available free chat model. The key is sent only to this provider.</p>
+          </div>
+
+          <div class="settings-group" id="ai-custom" hidden>
+            <div class="settings-group-title">Custom endpoint</div>
+            <label class="field"><span>Endpoint</span><input id="ai-endpoint" type="url" spellcheck="false" placeholder="https://example.com/v1/chat/completions" /></label>
+            <label class="field"><span>Model ID</span><input id="ai-custom-model" type="text" spellcheck="false" placeholder="model-id" /></label>
+            <label class="field"><span>API key</span><input id="ai-custom-key" type="password" spellcheck="false" autocomplete="off" placeholder="Optional" /></label>
+            <label class="field"><span>Headers</span><textarea id="ai-headers" rows="3" spellcheck="false" placeholder="X-Custom-Header: value"></textarea></label>
+            <p class="settings-note">One <code>Name: value</code> header per line. HTTPS is required; plain HTTP is allowed only for localhost.</p>
+          </div>
+
+          <p class="settings-note ai-privacy">Keys are stored in this browser profile and sent only to the provider you choose. BAKA never sends them anywhere else.</p>
+        </section>
+
+        <section class="settings-pane" id="settings-about" role="tabpanel" hidden>
+          <div class="settings-group">
+            <div class="settings-group-title">About</div>
+            <h2 class="about-name">BAKA <span id="about-version">-</span></h2>
+            <p class="dim">Semantic reconstruction for Lua and Luau. Input stays on this machine: it is parsed into an IR, rewritten only when the proof holds, and checked beside the original in the sandbox.</p>
+            <div class="about-facts">
+              <div><span class="label">Engine</span><span id="about-engine">-</span></div>
+              <div><span class="label">Channel</span><span id="about-channel">standard</span></div>
+            </div>
+            <p id="about-update" class="about-update">Updates have not been checked yet.</p>
+            <p id="about-release" class="about-release" hidden></p>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Engine</div>
+            <button class="btn" id="about-capabilities"><svg class="ico"><use href="#i-info"/></svg>Capability matrix</button>
+            <p class="settings-note">Generated from the engine's own constants. Nothing there is a marketing claim.</p>
+          </div>
+          <div class="dialog-actions">
+            <button class="btn ghost" id="about-check">Check for updates</button>
+            <button class="btn primary" id="about-install" hidden>Update now</button>
+          </div>
+        </section>
+      </div>
+
+      <div class="dialog-actions settings-foot">
+        <button class="btn ghost" id="settings-close">Close</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="cap-dialog" class="dialog wide">
@@ -164,25 +344,6 @@
       <p class="dim">Generated from the engine's own constants. Nothing here is a marketing claim.</p>
       <div id="cap-list" class="cap-list"></div>
       <div class="dialog-actions"><button class="btn ghost" id="cap-close">Close</button></div>
-    </div>
-  </dialog>
-
-  <dialog id="about-dialog" class="dialog">
-    <div class="dialog-body">
-      <span class="label">About</span>
-      <h2>BAKA <span id="about-version">-</span></h2>
-      <p class="dim">Semantic reconstruction for Lua and Luau. Input stays on this machine: it is parsed into an IR, rewritten only when the proof holds, and checked beside the original in the sandbox.</p>
-      <div class="about-facts">
-        <div><span class="label">Engine</span><span id="about-engine">-</span></div>
-        <div><span class="label">Channel</span><span id="about-channel">portable</span></div>
-      </div>
-      <p id="about-update" class="about-update">Updates have not been checked yet.</p>
-      <p id="about-release" class="about-release" hidden></p>
-      <div class="dialog-actions">
-        <button class="btn ghost" id="about-check">Check for updates</button>
-        <button class="btn primary" id="about-install" hidden>Update now</button>
-        <button class="btn ghost" id="about-close">Close</button>
-      </div>
     </div>
   </dialog>
 

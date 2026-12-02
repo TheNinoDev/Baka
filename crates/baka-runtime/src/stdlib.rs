@@ -495,7 +495,7 @@ fn l_print(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
         line.push_str(&i.tostring_value(v)?);
     }
-    i.trace.push(TraceKind::Stdlib, 0, "print", None);
+    i.trace.push(TraceKind::Stdlib, i.line, "print", None);
     if i.config.capture_output && i.output.len() < i.config.print_limit {
         i.output.push(line);
     }
@@ -1170,15 +1170,18 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     let parsed = match baka_parser::parse(text) {
         Ok(c) => c,
         Err(e) => {
+            i.trace.capture_chunk(text, which == "load", false);
             return Ok(vec![Value::Nil, Value::string(e.message)]);
         }
     };
     let module = match baka_ir::lower_chunk(&parsed) {
         Ok(m) => m,
         Err(e) => {
+            i.trace.capture_chunk(text, which == "load", false);
             return Ok(vec![Value::Nil, Value::string(e.message)]);
         }
     };
+    i.trace.capture_chunk(text, which == "load", true);
     // The environment is applied only after a successful load, as in Lua. An
     // explicit nil or a non-table value cannot be modelled; the entry point
     // reports it instead of silently substituting the root environment.
@@ -3653,7 +3656,7 @@ fn c_resume(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn c_yield(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    i.trace.push(TraceKind::Yield, 0, "yield", None);
+    i.trace.push(TraceKind::Yield, i.line, "yield", None);
     i.note_simulated("coroutine.yield does not suspend (eager coroutine simulation)");
     // Eager simulation: resume the caller immediately with the yielded values.
     Ok(args)
@@ -4390,4 +4393,5 @@ fn d_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
     i.note_unsupported("debug hook/upvalue manipulation");
     one(Value::Nil)
 }
+
 

@@ -110,10 +110,11 @@ The same release ships four Windows archives:
 | `BAKA-v0.4.1-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
 | `BAKA-v0.4.1-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
 
-The AI archives embed the model, so they are much larger. They name obfuscated
-locals by default; pass `--no-slm` to skip the model. Developer and AI builds do
-not self-update — install the matching archive manually. See
-[AI_USAGE.md](AI_USAGE.md) for exactly what the model does.
+The AI archives embed the model, so they are much larger. They unlock the
+Renamer tab and the AI settings section: naming is always an explicit action,
+never part of reconstruction. Developer and AI builds do not self-update -
+install the matching archive manually. See [AI_USAGE.md](AI_USAGE.md) for
+exactly what the model does.
 
 ### Build from source
 
@@ -177,6 +178,9 @@ BAKA.exe analyze sample.lua
 
 # Execute untrusted code inside the sandbox
 BAKA.exe run sample.lua --json
+
+# Record the environment log: calls, globals, output and chunks built at runtime
+BAKA.exe run sample.lua --trace full
 
 # Fetch a remote source with SSRF protection, then reconstruct
 BAKA.exe deobfuscate --url https://example.com/script.lua

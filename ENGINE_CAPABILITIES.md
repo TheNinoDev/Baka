@@ -494,6 +494,23 @@ side by side with the input under deterministic profiles.
 Limit: path-based evidence, not a formal proof. Non-terminating or
 environment-dependent programs are reported as unverified.
 
+### Runtime environment log - supported
+
+When tracing is enabled, the sandbox records function calls, global and table
+writes, standard-library calls, `print` output, yields and every text chunk the
+program passes to `load`/`loadstring`, with the source line of the operation.
+`BAKA run --trace [summary|full]` prints the log, `POST /api/v1/run` with
+`options.trace` returns it, and the workspace Runtime tab shows it. During
+reconstruction a bounded probe runs only when the rewritten program still
+references a loader; the chunks the original builds are reported as `dynamic`
+evidence without changing the verified output, and the workspace can load one
+into the editor for an explicit reconstruction.
+
+Limit: the log is observation-only and bounded. At most 32 chunks are recorded
+per run, a chunk larger than 64 KiB is kept as a prefix, and the event count is
+capped by `trace_cap`. A captured chunk is never injected into the
+reconstructed program automatically.
+
 ### Sandboxed Lua runtime - supported
 
 A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau
@@ -583,18 +600,22 @@ Reconstruction never calls a language model or cloud service: every rewrite is
 proven on the IR, and the output is verified by executing original and result in
 the sandbox.
 
-What exists is an optional naming layer. A build with the `slm` feature and
-`--slm-model <gguf>` on the command line, or the `slm-embedded` AI release
-archives, may suggest a readable name for a local whose spelling carries no
-meaning. The suggestion only sets a printer hint: it is sanitised, checked
-against keywords, globals, builtins and every other visible name, and it never
-changes program behaviour.
+What exists is a separate, explicit naming action. In the workspace's Renamer
+tab (AI builds) or through `POST /api/v1/rename`, a local embedded model, a local
+`.gguf` file, GROQ, OpenRouter or a custom endpoint chosen in the settings may
+suggest a readable name for a local whose spelling carries no meaning. The
+suggestion only sets a printer hint: it is sanitised, checked against keywords,
+globals, builtins and every other visible name, and it never changes program
+behaviour.
 
-The normal and developer archives contain no model and no llama.cpp, and naming
-is off. The AI archives embed SmolLM2, enable naming by default and accept
-`--no-slm` (CLI) or `slm_enabled: false` (API) to skip it. A source build with
-the `slm` feature needs a model file on the machine. Nothing is uploaded.
-Without the backend or an embedded model, the option is refused with a note.
+Naming runs only when the caller asks for it: `deobfuscate`, `analyze`, `verify`
+and `run` never invoke a namer, and the report's `rename` field is always null.
+The normal and developer archives contain no model; the AI archives embed
+SmolLM2 as the default local provider. A source build with the `slm` feature
+needs a model file on the machine. Hosted providers are opt-in, keep their key
+in the workspace's local storage and receive only the evidence for the locals
+being named. Without the backend or a configured provider, the action is
+refused with a note.
 
 ## Runtime library coverage
 

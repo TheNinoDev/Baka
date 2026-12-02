@@ -37,9 +37,15 @@ a public interface unless the network is trusted.
   "version": "0.4.1",
   "engine": "baka",
   "uptime_ms": 1234,
-  "requests": 7
+  "requests": 7,
+  "features": { "renamer": false, "desktop": false }
 }
 ```
+
+`features.renamer` is true only in a build that embeds the local naming model
+(the AI archives); `features.desktop` is true when the window host is
+available. The workspace uses `renamer` to decide whether to show the Renamer
+tab and the AI settings section.
 
 ## GET /api/v1/capabilities
 
@@ -158,10 +164,9 @@ CLI.
 | `fallback_on_mismatch` | bool | true | return the reprint on mismatch |
 | `compare_profiles` | int | 5 | 1-16 |
 | `max_steps` | int | 5000000 | 1000-500000000 |
-| `slm_model` | string | null | server-local GGUF path; overrides an embedded model; naming requires the `slm` feature or an AI build ([AI_USAGE.md](AI_USAGE.md)) |
-| `slm_device` | string | `auto` | `auto`, `cpu` or `gpu` |
-| `slm_threads` | int | null | CPU threads for a CPU model |
-| `slm_enabled` | bool | null | false skips naming even when the build embeds a model |
+| `dynamic` | bool | true | probe `load`/`loadstring` in the sandbox when a loader survives and return the captured chunks as evidence |
+| `trace` | string | `off` | `off`, `summary` or `full`; `/run` only |
+| `trace_cap` | int | 20000 | 64-2000000 trace events kept |
 
 Response: `DeobfuscateReport`.
 
@@ -178,7 +183,8 @@ Response: `DeobfuscateReport`.
 | `findings` | behavioural findings from analysis |
 | `metrics_before`, `metrics_after` | programme metrics |
 | `transform` | rounds, total changes, `evaluated_prefixes`, `evaluated_programs` and per-pass counters |
-| `rename` | naming summary, or null when naming did not run ([AI_USAGE.md](AI_USAGE.md)) |
+| `dynamic` | text chunks the original built and loaded during the bounded probe; evidence, never injected |
+| `rename` | always null during reconstruction; naming is an explicit action ([AI_USAGE.md](AI_USAGE.md)) |
 | `verification` | full verifier report, or null when disabled |
 | `fallback_used` | true when a failed rewrite was replaced by the reprint |
 | `timings` | parse/analyze/transform/rename/codegen/verify/total milliseconds |
@@ -292,12 +298,101 @@ Execute a script in the sandbox. Same request shape as `/deobfuscate`.
   "output": ["hi"],
   "error": null,
   "simulated": [],
-  "notes": []
+  "notes": [],
+  "trace": null
 }
 ```
 
 Statuses: `completed`, `error`, `budget_exceeded`, `timeout`, `cancelled`,
 `unsupported`.
+
+Set `options.trace` to `summary` or `full` to record the environment log. The
+response then carries an object with the same counters the workspace shows:
+
+```json
+{
+  "trace": {
+    "level": "full",
+    "events": [
+      { "kind": "global_read", "line": 2, "detail": "tostring", "depth": 0 },
+      { "kind": "call", "line": 2, "detail": "print", "depth": 1 }
+    ],
+    "counters": {
+      "calls": 4, "returns": 4, "stdlib_calls": 1, "global_reads": 3,
+      "global_writes": 0, "table_writes": 0, "errors": 0
+    },
+    "truncated": false,
+    "chunks": [
+      {
+        "bytes": 10, "lines": 1, "via_load": true, "compiled": true,
+        "truncated": false, "text": "return nil"
+      }
+    ],
+    "chunks_truncated": false
+  }
+}
+```
+
+`trace_cap` bounds the number of events. Each captured chunk is the text the
+program passed to `load` or `loadstring`, not a rewrite: reconstruction reports
+such chunks separately as `dynamic` evidence and never inserts them into the
+verified output. This is observation-only and may be refused or empty when the
+program never builds a chunk.
+
+## POST /api/v1/rename
+
+Suggest readable names for already-reconstructed locals. Naming is explicit and
+never runs as part of `/deobfuscate`, `/analyze`, `/verify` or `/run`.
+
+```json
+{
+  "source": "...",
+  "provider": {
+    "kind": "local",
+    "model": "smollm2-360m-instruct-q4_k_m.gguf",
+    "endpoint": null,
+    "key": null,
+    "headers": null,
+    "device": "auto",
+    "threads": 4
+  }
+}
+```
+
+`provider.kind` is `local` (embedded model in an AI build), `local-gguf` (a
+server-local `.gguf` path in `model`), `groq`, `openrouter` or `custom` (with
+`endpoint` and `key`). Hosted keys are supplied per request and are never
+stored by the server. Response: `RenameOutcome`.
+
+| Field | Meaning |
+| --- | --- |
+| `code` | the reprint with accepted hints applied |
+| `language` | detected dialect |
+| `namer` | backend description |
+| `model` | model identifier, when known |
+| `device` | `gpu`, `cpu` or null as reported by the backend |
+| `renamed` | accepted `{ from, to }` hints |
+| `skipped` | locals the namer declined |
+| `unavailable` | backend error, when the provider is not usable |
+| `elapsed_ms` | wall time |
+
+## POST /api/v1/rename/models
+
+Ask a hosted provider which model would be used. The body is the same provider
+object.
+
+```json
+{ "kind": "groq", "key": "..." }
+```
+
+Response: `ModelSelection`.
+
+| Field | Meaning |
+| --- | --- |
+| `provider` | backend that answered |
+| `selected` | model the workspace should use (a fast free model when available) |
+| `models` | every model the provider listed, with optional name and context |
+| `note` | why a fallback was chosen, when relevant |
 
 ## POST /api/v1/fetch
 

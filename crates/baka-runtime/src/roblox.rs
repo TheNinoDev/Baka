@@ -2342,7 +2342,7 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
         }
         "FireServer" | "FireClient" | "FireAllClients" | "InvokeServer" | "InvokeClient" => {
             i.note_simulated(&format!("{class}:{name} is recorded but not delivered"));
-            i.trace.push(TraceKind::Signal, 0, format!("{class}:{name}"), None);
+            i.trace.push(TraceKind::Signal, i.line, format!("{class}:{name}"), None);
             Ok(vec![])
         }
         "Fire" => {
@@ -2535,7 +2535,7 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
         }
         "Raycast" | "FindPartOnRay" | "FindPartOnRayWithIgnoreList" | "FindPartOnRayWithWhitelist" => {
             i.note_simulated("Workspace geometry queries return no hits in the analysis runtime");
-            i.trace.push(TraceKind::Call, 0, format!("{class}:{name}"), None);
+            i.trace.push(TraceKind::Call, i.line, format!("{class}:{name}"), None);
             if name == "FindPartOnRay" {
                 Ok(vec![Value::Nil, Value::Nil, Value::Nil])
             } else {
@@ -2736,7 +2736,7 @@ fn opaque_method(
                             }
                         }
                     }
-                    i.trace.push(TraceKind::Signal, 0, format!("Tween applied {} properties", applied.len()), None);
+                    i.trace.push(TraceKind::Signal, i.line, format!("Tween applied {} properties", applied.len()), None);
                 }
                 let completed_state = enum_item(i, "PlaybackState", "Completed");
                 fields
@@ -2887,3 +2887,4 @@ fn opaque_value(i: &Interp, kind: &str, fields: BTreeMap<String, Value>) -> Valu
         metatable: RefCell::new(mt),
     }))
 }
+

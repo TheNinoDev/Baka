@@ -235,6 +235,8 @@ dependencies = [
  "baka-core",
  "baka-diagnostics",
  "baka-fetch",
+ "baka-rename",
+ "baka-runtime",
  "baka-ui",
  "baka-update",
  "baka-verify",
@@ -256,6 +258,7 @@ dependencies = [
  "baka-core",
  "baka-desktop",
  "baka-fetch",
+ "baka-runtime",
  "baka-update",
  "baka-verify",
  "clap",
@@ -298,6 +301,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

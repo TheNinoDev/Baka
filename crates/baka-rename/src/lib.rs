@@ -12,12 +12,14 @@
 mod evidence;
 #[cfg(feature = "slm")]
 pub mod slm;
+pub mod prompt;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use baka_ir::{Module, VarId};
 
 pub use evidence::{collect_evidence, Evidence, MAX_EVIDENCE};
+pub use prompt::{clean_name, conversation, describe, EXAMPLES, SYSTEM};
 
 /// Options for the naming step.
 #[derive(Clone, Debug, Default)]
@@ -155,6 +157,21 @@ pub trait Namer {
 
     /// Human-readable description for the report.
     fn describe(&self) -> &'static str;
+
+    /// Model identifier or path, when the namer runs a model.
+    fn model(&self) -> Option<String> {
+        None
+    }
+
+    /// Device the model ran on, when the namer loads one.
+    fn device(&self) -> Option<String> {
+        None
+    }
+
+    /// Last transport or backend error, when the namer could not answer.
+    fn error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The default: no model, no suggestions, nothing changes.

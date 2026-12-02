@@ -30,12 +30,14 @@ baka-diagnostics <──┴─────────────────�
 loopback server and hosts the same workspace in a native Tauri window.
 `baka-update` is a leaf crate used by `baka-api` and `baka-cli`; it reads the
 fixed GitHub release channel and never touches the engine or the sandbox.
-`baka-rename` is an optional leaf between transform and codegen: it can ask a
-local GGUF model for readable names of already-reconstructed locals and stores
-accepted suggestions as printer hints. It is off in normal builds; the AI
-release archives embed SmolLM2 and enable it. It depends on `baka-ir`,
-`baka-analysis` and `baka-codegen`, and cannot change the verifier's result.
-The complete policy is in [AI_USAGE.md](AI_USAGE.md).
+`baka-rename` is an optional side crate used by `baka-core` only for the
+explicit naming action: it can ask an embedded/local GGUF model or a hosted
+provider for readable names of already-reconstructed locals and stores accepted
+suggestions as printer hints. It is absent from normal builds; the AI release
+archives embed SmolLM2 and unlock the Renamer tab. It depends on `baka-ir`,
+`baka-analysis` and `baka-codegen`, is never called by `deobfuscate`, `analyze`,
+`verify` or `run`, and cannot change the verifier's result. The complete policy
+is in [AI_USAGE.md](AI_USAGE.md).
 
 ## Parser
 
