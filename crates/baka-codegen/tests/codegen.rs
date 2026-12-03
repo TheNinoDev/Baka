@@ -94,6 +94,90 @@ fn strings_roundtrip_bytes() {
     }
 }
 
+/// Build a quoted literal that holds exactly `bytes`, using a three-digit
+/// decimal escape for everything that is not plainly printable.
+fn decimal_literal(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("\\{b:03}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Print `payload` through the codegen and read the value back through the
+/// parser, so a spelling that does not round-trip is caught.
+fn roundtrip_bytes(payload: &[u8]) -> (String, Vec<u8>) {
+    let src = format!("local s = {}\nreturn s", decimal_literal(payload));
+    let out = roundtrip(&src, CodegenConfig::default());
+    let m = lower_chunk(&parse(&out).unwrap()).unwrap();
+    let baka_ir::StmtKind::Local { values, .. } = &m.functions[0].body.stmts[0].kind else {
+        panic!("expected a local declaration\n{out}")
+    };
+    let lit = values[0].as_const().expect("literal value");
+    (out, lit.as_str().unwrap().to_vec())
+}
+
+#[test]
+fn long_payloads_use_a_long_bracket() {
+    let mut payload = Vec::new();
+    for _ in 0..4 {
+        payload.extend_from_slice(b"line one\n\"quoted\" \\slash; ");
+    }
+    let (out, bytes) = roundtrip_bytes(&payload);
+    assert!(out.contains("[[line one"), "{out}");
+    assert_eq!(bytes, payload);
+}
+
+#[test]
+fn long_bracket_level_avoids_the_terminator() {
+    let mut payload = Vec::new();
+    for _ in 0..6 {
+        payload.extend_from_slice(b"payload]]inside \"quoted\" \\ \n");
+    }
+    let (out, bytes) = roundtrip_bytes(&payload);
+    assert!(out.contains("[=["), "{out}");
+    assert_eq!(bytes, payload);
+}
+
+#[test]
+fn trailing_bracket_stays_quoted() {
+    let mut payload = Vec::new();
+    for _ in 0..6 {
+        payload.extend_from_slice(b"payload \"quoted\" \\ \n");
+    }
+    payload.push(b']');
+    let (out, bytes) = roundtrip_bytes(&payload);
+    assert!(out.contains("\"payload"), "{out}");
+    assert_eq!(bytes, payload);
+}
+
+#[test]
+fn leading_newline_is_doubled_in_a_long_bracket() {
+    let mut payload = vec![b'\n'];
+    for _ in 0..6 {
+        payload.extend_from_slice(b"line \"quoted\" \\ \n");
+    }
+    let (out, bytes) = roundtrip_bytes(&payload);
+    assert!(out.contains("[[\n\nline \"quoted\" \\"), "{out}");
+    assert_eq!(bytes, payload);
+}
+
+#[test]
+fn carriage_return_forces_the_quoted_form() {
+    let mut payload = Vec::new();
+    for _ in 0..4 {
+        payload.extend_from_slice(b"one\r\ntwo\n");
+    }
+    let (out, bytes) = roundtrip_bytes(&payload);
+    assert!(out.contains("\"one\\r\\ntwo"), "{out}");
+    assert_eq!(bytes, payload);
+}
+
 #[test]
 fn large_table_is_multiline_and_roundtrips() {
     let src = "local t = { a = 1, b = 2, c = 3, d = 4, ['e f'] = 5 } return t";

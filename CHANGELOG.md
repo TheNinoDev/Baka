@@ -7,6 +7,10 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Sandbox step budget on the CLI**: `BAKA run --max-steps N` raises or lowers
+  the interpreted-step limit (1,000 to 500,000,000) instead of always using the
+  five-million default, so a heavy but terminating script can be observed with
+  the runtime log.
 - **Workspace file picker**: the editor header and the empty-state panel have an
   Open action (Ctrl+O) that reads a `.lua`, `.luau` or text file through the
   native dialog and fills the input pane. Dropping a file and loading a URL
@@ -100,6 +104,9 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- A string literal that holds newlines or many escapes is printed as a long
+  bracket (`[[...]]`, `[=[...]=]`) when that spelling is shorter and provably
+  byte-exact, so a large encoded payload no longer grows by a third on output.
 - The `slm-embedded` AI feature now enables `gpu`, so the default AI build is
   GPU-capable. The release workflow builds the AI archives with plain
   `slm-embedded` and no longer passes `gpu` separately.

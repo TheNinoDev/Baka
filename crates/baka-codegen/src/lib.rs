@@ -1097,42 +1097,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_string(&mut self, s: &[u8]) {
-        self.push("\"");
-        let mut i = 0;
-        while i < s.len() {
-            let b = s[i];
-            match b {
-                b'"' => self.push("\\\""),
-                b'\\' => self.push("\\\\"),
-                b'\n' => self.push("\\n"),
-                b'\r' => self.push("\\r"),
-                b'\t' => self.push("\\t"),
-                7 => self.push("\\a"),
-                8 => self.push("\\b"),
-                11 => self.push("\\v"),
-                12 => self.push("\\f"),
-                0x20..=0x7e => self.out.push(b as char),
-                _ => {
-                    if b >= 0x80 {
-                        let rest = &s[i..];
-                        if let Ok(text) = std::str::from_utf8(rest) {
-                            if let Some(ch) = text.chars().next() {
-                                if !ch.is_control() {
-                                    let mut buf = [0u8; 4];
-                                    self.push(ch.encode_utf8(&mut buf));
-                                    i += ch.len_utf8() - 1;
-                                    i += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    self.push(&format!("\\{b:03}"));
-                }
+        let quoted = quoted_string(s);
+        if let Some(long) = long_bracket_string(s) {
+            if long.len() < quoted.len() {
+                self.push(&long);
+                return;
             }
-            i += 1;
         }
-        self.push("\"");
+        self.push(&quoted);
     }
 }
 
@@ -1521,6 +1493,93 @@ fn escape_interp(s: &[u8]) -> String {
         }
     }
     out
+}
+
+/// The quoted spelling of a byte string.
+///
+/// A decimal escape always carries three digits, so a following digit cannot be
+/// swallowed. Non-ASCII text is kept as UTF-8 when the remainder of the string
+/// is valid text; otherwise every byte is escaped, which keeps the output
+/// byte-exact for encoded payloads.
+fn quoted_string(s: &[u8]) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i];
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            7 => out.push_str("\\a"),
+            8 => out.push_str("\\b"),
+            11 => out.push_str("\\v"),
+            12 => out.push_str("\\f"),
+            0x20..=0x7e => out.push(b as char),
+            _ => {
+                if b >= 0x80 {
+                    let rest = &s[i..];
+                    if let Ok(text) = std::str::from_utf8(rest) {
+                        if let Some(ch) = text.chars().next() {
+                            if !ch.is_control() {
+                                let mut buf = [0u8; 4];
+                                out.push_str(ch.encode_utf8(&mut buf));
+                                i += ch.len_utf8();
+                                continue;
+                            }
+                        }
+                    }
+                }
+                out.push_str(&format!("\\{b:03}"));
+            }
+        }
+        i += 1;
+    }
+    out.push('"');
+    out
+}
+
+/// A long-bracket spelling of `s`, when it reproduces the bytes exactly.
+///
+/// The quoted form escapes every quote, backslash, newline and control byte, so
+/// an encoded payload grows by a third. A long bracket keeps those bytes as
+/// they are. It is only used for text that a long string round-trips without
+/// normalisation: valid UTF-8 without a carriage return or a control character
+/// other than tab and newline. The closing delimiter and a trailing `]` are
+/// refused, because either would form the delimiter across the boundary. A
+/// leading newline is doubled, since Lua skips the first newline after the
+/// opening bracket.
+fn long_bracket_string(s: &[u8]) -> Option<String> {
+    const MIN: usize = 64;
+    if s.len() < MIN || s.last() == Some(&b']') {
+        return None;
+    }
+    let text = std::str::from_utf8(s).ok()?;
+    if s.iter().any(|&b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f) {
+        return None;
+    }
+    let mut level = 0usize;
+    while level <= 8 {
+        let close = format!("]{}]", "=".repeat(level));
+        if !text.as_bytes().windows(close.len()).any(|w| w == close.as_bytes()) {
+            let mut out = String::with_capacity(text.len() + 2 * level + 4);
+            out.push('[');
+            out.extend(std::iter::repeat('=').take(level));
+            out.push('[');
+            if s.first() == Some(&b'\n') {
+                out.push('\n');
+            }
+            out.push_str(text);
+            out.push(']');
+            out.extend(std::iter::repeat('=').take(level));
+            out.push(']');
+            return Some(out);
+        }
+        level += 1;
+    }
+    None
 }
 
 // -- deterministic naming -------------------------------------------------

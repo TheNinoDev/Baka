@@ -97,3 +97,14 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p baka-cli --locked
+
+      # The binary is the artefact the release ships. Uploading it keeps
+      # diagnosis and manual testing on exactly the bytes CI built instead of a
+      # stale local build, and lets the release workflow reuse the same output.
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: baka-release
+          path: target/release/BAKA.exe
+          if-no-files-found: error
+          retention-days: 14
