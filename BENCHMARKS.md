@@ -40,6 +40,39 @@ The release workflow copies that binary to `BAKA-dev.exe`.
 | closed | 76 | one 400-iteration loop, foldable only by executing the whole chunk |
 | prefix | 105 | a decoder table built before an unknown host global, foldable by prefix evaluation |
 
+## Known-obfuscator coverage
+
+This is not a timing benchmark. The workloads above are synthetic and
+deterministic; they measure speed and structural coverage. This section records
+what BAKA actually recovers from real obfuscator output. It is updated by hand
+after a run, never inferred from a `verified` report.
+
+A sample enters the corpus only when both the obfuscator name and version are
+known. The rules and manifest are in [samples/README.md](samples/README.md).
+
+| Status | Meaning |
+| --- | --- |
+| **Reconstructed** | Readable Lua/Luau, payload decoded, differential verification against the original passes. |
+| **Partial** | Some structure is readable, but an encoded payload, VM or host-dependent part remains. |
+| **None** | No readable reconstruction; only a rewritten or simplified loader. |
+| **Not tested** | No sample in the corpus. Never a success claim. |
+
+| Obfuscator | Version | Sample | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| Luraph | 15.2 | [sample.lua](samples/luraph/15.2/sample.lua), 283,581 B, SHA-256 `f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d` | **None** | Output is 6,626 lines / 419,163 bytes. The payload remains an encoded VM blob, not Lua source. The script probes the executor/host surface and stops there; verification reproduces the original failure at 272 steps. |
+| MoonSec | V3 | - | Not tested | No sample in the corpus. |
+| IronBrew | 2 | - | Not tested | No sample in the corpus. |
+
+Reproduce the Luraph row with the developer binary:
+
+```powershell
+.\BAKA-dev.exe deobfuscate samples/luraph/15.2/sample.lua --stdout --stats
+```
+
+The sample hash is recorded in [samples/README.md](samples/README.md). A row
+moves to **Reconstructed** only in the release that ships the general technique
+and a regression test. Never upgrade a row because the report says `verified`.
+
 ## Results (5 runs, median)
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |

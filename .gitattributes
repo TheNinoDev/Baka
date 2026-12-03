@@ -1,0 +1,4 @@
+# Obfuscated samples are immutable test inputs. Disable line-ending
+# normalization so the recorded SHA-256 stays valid, and keep them out of
+# language statistics.
+samples/** -text linguist-vendored
