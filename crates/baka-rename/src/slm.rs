@@ -15,6 +15,7 @@
 //! discards anything that is not a plausible identifier, so a poor answer can
 //! only keep the original spelling.
 
+use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -196,7 +197,11 @@ impl SlmNamer {
             device_used: device_used.clone(),
             model_label: config.model.display().to_string(),
         };
-        eprintln!(
+        // The desktop window runs without a console, so stderr may be a closed
+        // handle. A diagnostic line must never abort a rename; ignore write
+        // errors instead of panicking through `eprintln!`.
+        let _ = writeln!(
+            std::io::stderr(),
             "slm: loaded {} on {device_used} in {:.1}s",
             config.model.display(),
             start.elapsed().as_secs_f64()

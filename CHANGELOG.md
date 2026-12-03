@@ -69,6 +69,16 @@ semantic versioning once the engine leaves 0.x.
   closes on an outside click, and stores provider settings locally. The General
   tab exposes the same pipeline controls as the CLI: initial analysis, loop
   unrolling, whole-program folding, indentation and the fixpoint round budget.
+- **Workspace parity with the CLI**: the Analysis tab shows every transform
+  counter and per-stage timing, the Verification tab renders findings,
+  fixed-point checks and per-case sandbox outcomes, and "Verify against input"
+  reruns the differential check on the displayed output. The Result pane
+  exports the raw JSON report, the Runtime tab exposes the trace level and event
+  cap, and the capability dialog lists input formats, engine limits and the
+  honesty notes.
+- **Engine limits in the workspace**: blank-line preservation, Luau type
+  emission, the dynamic loader probe, faithful fallback, compare profiles and
+  the sandbox step limit are exposed alongside the existing pipeline options.
 
 ### Changed
 
@@ -82,8 +92,19 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- A failed `analyze` job (outcome `ok: false`) shows the failure verdict and
+  diagnostics instead of reporting "Analysis complete".
+- Fetching a URL cannot overwrite the editor after Cancel or close, a job poll
+  gives up after five consecutive failures or 30 minutes, and "Stop waiting"
+  ends an unanswered wait without pretending the job was cancelled.
+- Reconstruction notes and the faithful-fallback banner render even when the
+  initial analysis is disabled, stale verification is cleared at the start of a
+  run, and manual verification always uses the input that produced the shown
+  output.
 - The fetch-URL dialog can always be cancelled, resets its input on close, and
   never blocks Cancel on validation.
+- Local model loading no longer aborts a rename when stderr is closed, which is
+  the normal state in the desktop window and any windowless service.
 - Reconstructing immediately after inserting the sample no longer produces a
   spurious parse error.
 - Trace events for global reads, standard-library calls, table writes and

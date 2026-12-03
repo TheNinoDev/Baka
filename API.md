@@ -155,6 +155,7 @@ CLI.
 | `analysis` | bool | true | collect pre-transform metrics |
 | `indent` | int | 2 | 1-8 |
 | `blank_lines` | bool | true | blank lines between blocks |
+| `emit_types` | bool | true | keep Luau type annotations in the output |
 | `max_rounds` | int | 16 | 1-64 |
 | `evaluate_calls` | bool | true | decoder evaluation |
 | `inline` | bool | true | single-return inlining |

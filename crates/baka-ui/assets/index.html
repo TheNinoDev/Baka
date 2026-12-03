@@ -90,12 +90,13 @@
             <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
             <button class="tab" data-tab="analysis" role="tab">Analysis</button>
             <button class="tab" data-tab="verify" role="tab">Verification</button>
-            <button class="tab" data-tab="runtime" role="tab">Runtime <span class="count" id="count-runtime"></span></button>
             <button class="tab" data-tab="rename" role="tab" id="tab-rename" hidden>Renamer</button>
+            <button class="tab" data-tab="runtime" role="tab">Runtime <span class="count" id="count-runtime"></span></button>
             <i class="tab-ink" id="tab-ink"></i>
           </div>
           <div class="pane-tools">
             <button class="icon-btn" id="btn-copy" title="Copy output"><svg class="ico"><use href="#i-copy"/></svg>Copy</button>
+            <button class="icon-btn" id="btn-json" title="Download the raw JSON report"><svg class="ico"><use href="#i-down"/></svg>JSON</button>
             <button class="icon-btn" id="btn-download" title="Download output"><svg class="ico"><use href="#i-down"/></svg>Save</button>
           </div>
         </div>
@@ -131,6 +132,14 @@
             <div id="analysis-body" class="analysis-body"></div>
           </div>
           <div class="view" id="view-verify" role="tabpanel">
+            <div class="rename-head">
+              <div class="rename-copy">
+                <span class="label">Differential check</span>
+                <div class="rename-title">Independent evidence for the current output</div>
+                <div class="rename-sub" id="verify-sub">Reparse, printer fixed point and sandboxed execution of the input and the output.</div>
+              </div>
+              <button class="btn" id="btn-verify" disabled><svg class="ico"><use href="#i-bolt"/></svg>Verify against input</button>
+            </div>
             <div class="empty" id="verify-empty"><p>No verification yet</p></div>
             <div id="verify-body" class="analysis-body"></div>
           </div>
@@ -142,6 +151,14 @@
                 <div class="rename-sub" id="runtime-sub">Runs the input in the sandbox and records calls, globals, output and every text chunk passed to load or loadstring.</div>
               </div>
               <button class="btn" id="btn-trace"><svg class="ico"><use href="#i-bolt"/></svg>Run with trace</button>
+            </div>
+            <div class="trace-controls">
+              <label class="field"><span>Trace level</span>
+                <select id="trace-level"><option value="full" selected>Full — every recorded event</option><option value="summary">Summary — counts only</option></select>
+              </label>
+              <label class="field"><span>Event cap (64 – 2,000,000)</span>
+                <input id="trace-cap" type="number" min="64" max="2000000" step="1000" value="20000" />
+              </label>
             </div>
             <div class="empty" id="runtime-empty">
               <div class="empty-mark"><svg class="ico"><use href="#i-bolt"/></svg></div>
@@ -191,6 +208,7 @@
       <span id="status-dot" class="dot"></span>
       <span id="status-text">Ready</span>
       <span id="progress-text" class="progress-text" hidden></span>
+      <button id="btn-stop" class="btn ghost stop-btn" hidden>Stop waiting</button>
       <span class="spacer"></span>
       <span class="stat">Local · offline</span>
       <span class="stat">Engine <span id="engine-version">—</span></span>
@@ -240,6 +258,8 @@
             <label class="field"><span>Dialect</span>
               <select id="opt-dialect"><option value="match-input">Match input</option><option value="lua">Lua</option><option value="luau">Luau</option></select>
             </label>
+            <label class="check"><span>Keep blank lines<small>Preserve the input's blank-line grouping</small></span><input type="checkbox" id="opt-blank" checked /></label>
+            <label class="check"><span>Emit Luau types<small>Keep type annotations in Luau output</small></span><input type="checkbox" id="opt-types" checked /></label>
           </div>
           <div class="settings-group">
             <div class="settings-group-title">Pipeline</div>
@@ -251,6 +271,8 @@
             <label class="check"><span>Unroll short loops<small>Literal bounds only</small></span><input type="checkbox" id="opt-unroll" checked /></label>
             <label class="check"><span>Fold whole program<small>Closed, pure chunks only</small></span><input type="checkbox" id="opt-whole" checked /></label>
             <label class="check"><span>Initial analysis<small>Facts and risk findings before rewriting</small></span><input type="checkbox" id="opt-analysis" checked /></label>
+            <label class="check"><span>Probe dynamic loaders<small>Capture chunks the script builds at runtime</small></span><input type="checkbox" id="opt-dynamic" checked /></label>
+            <label class="check"><span>Faithful fallback<small>Keep the input when verification fails</small></span><input type="checkbox" id="opt-fallback" checked /></label>
           </div>
           <div class="settings-group">
             <div class="settings-group-title">Limits</div>
@@ -260,6 +282,12 @@
               </label>
               <label class="field"><span>Max rounds</span>
                 <input type="number" id="opt-rounds" min="1" max="64" step="1" value="16" />
+              </label>
+              <label class="field"><span>Compare profiles</span>
+                <input type="number" id="opt-profiles" min="1" max="16" step="1" value="5" />
+              </label>
+              <label class="field"><span>Max sandbox steps</span>
+                <input type="number" id="opt-steps" min="1000" max="500000000" step="100000" value="5000000" />
               </label>
             </div>
           </div>
@@ -356,6 +384,7 @@
       <span class="label">Capability matrix</span>
       <h2>What the engine does</h2>
       <p class="dim">Generated from the engine's own constants. Nothing here is a marketing claim.</p>
+      <div id="cap-meta" class="cap-meta"></div>
       <div id="cap-list" class="cap-list"></div>
       <div class="dialog-actions"><button class="btn ghost" id="cap-close">Close</button></div>
     </div>

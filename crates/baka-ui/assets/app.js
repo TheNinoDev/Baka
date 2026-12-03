@@ -19,8 +19,11 @@
     jobId: null,
     es: null,
     poll: null,
+    pollBusy: false,
     report: null,
+    reportInput: "",
     analysis: null,
+    analysisOutcome: null,
     verification: null,
     lastKind: null,
     sourceLines: 0,
@@ -34,6 +37,7 @@
     aiModels: {},
     progressStart: 0,
     progressEta: null,
+    runSeq: 0,
     trace: null,
     dynamic: []
   };
@@ -231,8 +235,8 @@
 
   function loadDroppedFile(file) {
     if (!file) return;
-    if (file.size > 8 * 1024 * 1024) {
-      toast("That file is larger than 8 MB; paste it or use Load URL.", true);
+    if (file.size > 32 * 1024 * 1024) {
+      toast("That file is larger than the engine's 32 MB input limit; paste it or use Load URL.", true);
       return;
     }
     var reader = new FileReader();
@@ -470,6 +474,9 @@
     if (running) setVerdict("running", "Working…", "Running the engine.");
     $("btn-run").disabled = running;
     $("btn-analyze").disabled = running;
+    $("btn-stop").hidden = !running;
+    $("btn-stop").disabled = false;
+    $("btn-verify").disabled = running || !state.report;
     els.progress.classList.toggle("working", running);
     els.railDot.className = "dot" + (running ? " live" : "");
     els.statusDot.className = "dot" + (running ? " live" : "");
@@ -496,6 +503,7 @@
   }
 
   function setProgress(event) {
+    if (!state.running) return;
     var fraction = Math.max(0, Math.min(1, event.fraction || 0));
     var pct = fraction * 100;
     if (!state.progressStart) {
@@ -543,24 +551,49 @@
     return "request failed (HTTP " + status + ")";
   }
 
-  async function api(path, body) {
-    var res = await fetch("/api/v1" + path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {})
-    });
-    var data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
-    if (!res.ok) throw new Error(apiError(data, res.status));
-    return data;
+  async function api(path, body, timeoutMs) {
+    var ms = timeoutMs || 120000;
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, ms);
+    try {
+      var res = await fetch("/api/v1" + path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+        signal: controller.signal
+      });
+      var data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (!res.ok) throw new Error(apiError(data, res.status));
+      return data;
+    } catch (e) {
+      if (e && e.name === "AbortError") {
+        throw new Error("the engine did not answer within " + Math.round(ms / 1000) + " s");
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  async function apiGet(path) {
-    var res = await fetch("/api/v1" + path);
-    var data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
-    if (!res.ok) throw new Error(apiError(data, res.status));
-    return data;
+  async function apiGet(path, timeoutMs) {
+    var ms = timeoutMs || 30000;
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, ms);
+    try {
+      var res = await fetch("/api/v1" + path, { signal: controller.signal });
+      var data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (!res.ok) throw new Error(apiError(data, res.status));
+      return data;
+    } catch (e) {
+      if (e && e.name === "AbortError") {
+        throw new Error("the engine did not answer within " + Math.round(ms / 1000) + " s");
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function collectOptions() {
@@ -568,15 +601,21 @@
       mode: $("opt-mode").value,
       dialect: $("opt-dialect").value,
       verify: $("opt-verify").checked,
-      differential: $("opt-differential").checked,
+      differential: $("opt-verify").checked && $("opt-differential").checked,
       analysis: $("opt-analysis").checked,
       evaluate_calls: $("opt-evaluate").checked,
       closed_prefix: $("opt-prefix").checked,
       inline: $("opt-inline").checked,
       unroll: $("opt-unroll").checked,
       whole_program: $("opt-whole").checked,
+      blank_lines: $("opt-blank").checked,
+      emit_types: $("opt-types").checked,
+      dynamic: $("opt-dynamic").checked,
+      fallback_on_mismatch: $("opt-fallback").checked,
       indent: Number($("opt-indent").value) || 2,
-      max_rounds: Math.max(1, Math.min(64, Number($("opt-rounds").value) || 16))
+      max_rounds: Math.max(1, Math.min(64, Number($("opt-rounds").value) || 16)),
+      compare_profiles: Math.max(1, Math.min(16, Number($("opt-profiles").value) || 5)),
+      max_steps: Math.max(1000, Math.min(500000000, Number($("opt-steps").value) || 5000000))
     };
   }
 
@@ -588,6 +627,10 @@
     if (!source.trim()) { toast("Paste a script first.", true); return; }
     state.input = source;
     state.trace = null;
+    state.jobStarted = Date.now();
+    state.pollFailures = 0;
+    state.runSeq += 1;
+    prepareRun(kind);
     setRunning(true, kind === "analyze" ? "analyzing" : "reconstructing");
     els.progressBar.style.width = "4%";
     state.lastKind = kind;
@@ -607,12 +650,15 @@
 
   function subscribe(id, kind) {
     closeStreams();
+    var seq = state.runSeq;
     var es = new EventSource("/api/v1/jobs/" + encodeURIComponent(id) + "/events");
     state.es = es;
     es.addEventListener("progress", function (ev) {
+      if (seq !== state.runSeq || !state.running) return;
       try { setProgress(JSON.parse(ev.data)); } catch (e) { /* ignore malformed frame */ }
     });
     es.addEventListener("result", function (ev) {
+      if (seq !== state.runSeq || !state.running) return;
       var snapshot = null;
       try { snapshot = JSON.parse(ev.data); } catch (e) { snapshot = null; }
       closeStreams();
@@ -620,13 +666,14 @@
       else fail("the engine returned an unreadable result");
     });
     es.addEventListener("failed", function (ev) {
+      if (seq !== state.runSeq || !state.running) return;
       var snapshot = null;
       try { snapshot = JSON.parse(ev.data); } catch (e) { snapshot = null; }
       closeStreams();
       fail(snapshot && snapshot.error ? snapshot.error : "the engine reported a failure");
     });
     es.onerror = function () {
-      if (!state.running) return;
+      if (seq !== state.runSeq || !state.running) return;
       es.close();
       state.es = null;
       pollJob(id, kind);
@@ -635,9 +682,22 @@
 
   function pollJob(id, kind) {
     if (state.poll) clearInterval(state.poll);
+    var seq = state.runSeq;
     state.poll = setInterval(async function () {
+      if (seq !== state.runSeq) { clearInterval(state.poll); state.poll = null; return; }
+      if (!state.running) { clearInterval(state.poll); state.poll = null; return; }
+      if (state.pollBusy) return;
+      if (state.jobStarted && Date.now() - state.jobStarted > 30 * 60 * 1000) {
+        clearInterval(state.poll);
+        state.poll = null;
+        fail("the job did not finish within 30 minutes");
+        return;
+      }
+      state.pollBusy = true;
       try {
-        var snapshot = await apiGet("/jobs/" + encodeURIComponent(id));
+        var snapshot = await apiGet("/jobs/" + encodeURIComponent(id), 15000);
+        if (seq !== state.runSeq || !state.running) return;
+        state.pollFailures = 0;
         if (snapshot.events && snapshot.events.length) {
           setProgress(snapshot.events[snapshot.events.length - 1]);
         }
@@ -651,9 +711,17 @@
           fail(snapshot.error || "job failed");
         }
       } catch (e) {
-        clearInterval(state.poll);
-        state.poll = null;
-        fail(e.message);
+        if (seq !== state.runSeq || !state.running) return;
+        // A single slow poll is not a failed job; the SSE stream may still
+        // deliver the result.
+        state.pollFailures = (state.pollFailures || 0) + 1;
+        if (state.pollFailures >= 5) {
+          clearInterval(state.poll);
+          state.poll = null;
+          fail(e.message);
+        }
+      } finally {
+        state.pollBusy = false;
       }
     }, 350);
   }
@@ -661,6 +729,21 @@
   function closeStreams() {
     if (state.es) { state.es.close(); state.es = null; }
     if (state.poll) { clearInterval(state.poll); state.poll = null; }
+    state.pollBusy = false;
+  }
+
+  /* Clear evidence that belongs to the previous run, so a new analysis can
+     never be read against an old reconstruction's verification tab. */
+  function prepareRun(kind) {
+    state.verification = null;
+    els.verifyBody.innerHTML = "";
+    els.verifyEmpty.style.display = "flex";
+    els.verifyEmpty.innerHTML = "<p>No verification yet</p>";
+  }
+
+  function firstDiagnostic(bag) {
+    var items = (bag && bag.items) ? bag.items : [];
+    return items.length ? items[0].message : "";
   }
 
   function fail(message) {
@@ -672,11 +755,31 @@
     els.progressBar.style.width = "0%";
   }
 
+  function stopWaiting() {
+    if (!state.running) return;
+    state.runSeq += 1;
+    closeStreams();
+    setRunning(false);
+    setVerdict("unverified", "Stopped waiting", "The engine may still finish this job in the background.");
+    finishStatus("Stopped waiting · the job may finish in the background", "warn");
+    toast("Stopped waiting. The engine may still finish this job in the background.");
+  }
+
   function complete(snapshot, kind) {
     setRunning(false);
     if (snapshot.state === "error") { fail(snapshot.error || "job failed"); return; }
     if (kind === "analyze") {
-      renderAnalysis(snapshot.result);
+      var outcome = snapshot.result || null;
+      var failed = snapshot.ok === false || (outcome && outcome.ok === false);
+      renderAnalysis(outcome);
+      if (failed) {
+        var message = firstDiagnostic(outcome && outcome.diagnostics) || snapshot.error || "the analyser could not process this input";
+        setVerdict("error", "Analysis failed", message);
+        finishStatus("Analysis failed - " + message, "warn");
+        showTab("diagnostics");
+        toast(message, true);
+        return;
+      }
       finishStatus("Analysis complete", "ok");
       setVerdict("analysis", "Analyzed", "No rewrite was performed.");
       showTab("analysis");
@@ -745,7 +848,9 @@
   function renderReport(report) {
     if (!report) { fail("empty report"); return; }
     state.report = report;
+    state.reportInput = state.input || "";
     state.verification = report.verification || null;
+    $("btn-verify").disabled = false;
 
     setCode(report.code || "");
     renderDiff(state.input || "", report.code || "");
@@ -866,28 +971,32 @@
   }
 
   function renderAnalysisFromReport(report) {
-    if (!report.metrics_before) {
-      els.analysisEmpty.style.display = "flex";
-      return;
-    }
+    els.analysisBody.innerHTML = "";
     var m = report.metrics_before;
     var after = report.metrics_after;
+    // Timing and transform evidence belongs to this reconstruction even when
+    // the initial analysis was disabled, so the placeholder never covers it.
     els.analysisEmpty.style.display = "none";
-    els.analysisBody.innerHTML = "";
 
-    var metrics = document.createElement("div");
-    metrics.className = "metrics";
-    metrics.appendChild(metric("Functions", fmtNum(m.functions ? m.functions.length : 0)));
-    metrics.appendChild(metric("Statements", fmtNum(m.statements)));
-    metrics.appendChild(metric("Branches", fmtNum(m.branches)));
-    metrics.appendChild(metric("Loops", fmtNum(m.loops)));
-    metrics.appendChild(metric("Calls", fmtNum(m.calls)));
-    metrics.appendChild(metric("Cyclomatic", fmtNum(m.cyclomatic)));
-    metrics.appendChild(metric("Score", fmtNum(m.obfuscation_score) + "/100", true));
-    if (after) {
-      metrics.appendChild(metric("After", fmtNum(after.statements) + " stmts", true));
+    if (m) {
+      var metrics = document.createElement("div");
+      metrics.className = "metrics";
+      metrics.appendChild(metric("Functions", fmtNum(m.functions ? m.functions.length : 0)));
+      metrics.appendChild(metric("Lines", fmtNum(m.lines)));
+      metrics.appendChild(metric("Statements", fmtNum(m.statements)));
+      metrics.appendChild(metric("Expressions", fmtNum(m.expressions)));
+      metrics.appendChild(metric("Branches", fmtNum(m.branches)));
+      metrics.appendChild(metric("Loops", fmtNum(m.loops)));
+      metrics.appendChild(metric("Calls", fmtNum(m.calls)));
+      metrics.appendChild(metric("Strings", fmtNum(m.string_literals)));
+      metrics.appendChild(metric("Depth", fmtNum(m.max_depth)));
+      metrics.appendChild(metric("Cyclomatic", fmtNum(m.cyclomatic)));
+      metrics.appendChild(metric("Score", fmtNum(m.obfuscation_score) + "/100", true));
+      if (after) {
+        metrics.appendChild(metric("After", fmtNum(after.statements) + " stmts", true));
+      }
+      els.analysisBody.appendChild(metrics);
     }
-    els.analysisBody.appendChild(metrics);
 
     if (report.transform && report.transform.total_changes > 0) {
       var t = section("Reconstruction");
@@ -898,8 +1007,13 @@
       addKv(kv, "Dispatchers", fmtNum(report.transform.unflattened_dispatchers));
       addKv(kv, "Decoded calls", fmtNum(report.transform.evaluated_calls));
       addKv(kv, "Inlined sites", fmtNum(report.transform.inlined_sites));
-      addKv(kv, "Removed", fmtNum(report.transform.removed_statements));
+      addKv(kv, "Removed statements", fmtNum(report.transform.removed_statements));
       addKv(kv, "Folded branches", fmtNum(report.transform.folded_branches));
+      addKv(kv, "Substituted values", fmtNum(report.transform.substituted_values));
+      addKv(kv, "Recovered blocks", fmtNum(report.transform.recovered_blocks));
+      addKv(kv, "Folded table reads", fmtNum(report.transform.folded_table_reads));
+      addKv(kv, "Unrolled loops", fmtNum(report.transform.unrolled_loops));
+      addKv(kv, "Unrolled iterations", fmtNum(report.transform.unrolled_iterations));
       if (report.transform.evaluated_prefixes > 0) {
         addKv(kv, "Folded prefixes", fmtNum(report.transform.evaluated_prefixes));
       }
@@ -907,24 +1021,40 @@
         addKv(kv, "Evaluated programs", fmtNum(report.transform.evaluated_programs));
       }
       if (report.transform.passes && report.transform.passes.length) {
-        var chips = document.createElement("div");
-        chips.className = "chips";
+        var passRow = document.createElement("div");
+        passRow.className = "kv-row";
+        var passLabel = document.createElement("span");
+        passLabel.className = "label";
+        passLabel.textContent = "passes";
+        passRow.appendChild(passLabel);
+        var passChips = document.createElement("div");
+        passChips.className = "chips";
         report.transform.passes.forEach(function (p) {
           var chip = document.createElement("span");
           chip.className = "chip";
           chip.textContent = p[0] + " ×" + p[1];
-          chips.appendChild(chip);
+          passChips.appendChild(chip);
         });
-        var row = document.createElement("div");
-        var l = document.createElement("span");
-        l.className = "label";
-        l.textContent = "passes";
-        row.appendChild(l);
-        row.appendChild(chips);
-        kv.appendChild(row);
+        passRow.appendChild(passChips);
+        kv.appendChild(passRow);
       }
       t.appendChild(kv);
       els.analysisBody.appendChild(t);
+    }
+
+    if (report.timings) {
+      var times = section("Timings");
+      var tkv = document.createElement("dl");
+      tkv.className = "kv";
+      addKv(tkv, "Parse", fmtMs(report.timings.parse_ms));
+      addKv(tkv, "Analyze", fmtMs(report.timings.analyze_ms));
+      addKv(tkv, "Transform", fmtMs(report.timings.transform_ms));
+      addKv(tkv, "Codegen", fmtMs(report.timings.codegen_ms));
+      if (report.timings.rename_ms) addKv(tkv, "Naming", fmtMs(report.timings.rename_ms));
+      addKv(tkv, "Verify", fmtMs(report.timings.verify_ms));
+      addKv(tkv, "Total", fmtMs(report.timings.total_ms));
+      times.appendChild(tkv);
+      els.analysisBody.appendChild(times);
     }
 
     if (report.findings && report.findings.length) {
@@ -945,6 +1075,15 @@
         detail.className = "finding-detail";
         detail.textContent = finding.detail;
         body.appendChild(detail);
+        var bits = [];
+        if (finding.kind) bits.push(finding.kind);
+        if (finding.line) bits.push("line " + finding.line);
+        if (bits.length) {
+          var meta = document.createElement("div");
+          meta.className = "meta";
+          meta.textContent = bits.join(" · ");
+          body.appendChild(meta);
+        }
         if (finding.evidence && finding.evidence.length) {
           var chips = document.createElement("div");
           chips.className = "chips";
@@ -963,8 +1102,28 @@
       els.analysisBody.appendChild(f);
     }
 
+    if (report.fallback_used) {
+      var fallback = document.createElement("div");
+      fallback.className = "finding";
+      var fsev = document.createElement("span");
+      fsev.className = "sev warning";
+      fsev.textContent = "fallback";
+      fallback.appendChild(fsev);
+      var fbody = document.createElement("div");
+      var ftitle = document.createElement("div");
+      ftitle.className = "finding-title";
+      ftitle.textContent = "The faithful reprint was used";
+      fbody.appendChild(ftitle);
+      var fdetail = document.createElement("div");
+      fdetail.className = "finding-detail";
+      fdetail.textContent = "At least one proven rewrite changed behaviour under verification, so that rewrite was rejected and the input was preserved.";
+      fbody.appendChild(fdetail);
+      fallback.appendChild(fbody);
+      els.analysisBody.appendChild(fallback);
+    }
+
     if (report.notes && report.notes.length) {
-      var s = section("Notes");
+      var notes = section("Notes");
       var ul = document.createElement("ul");
       ul.className = "note-list";
       report.notes.forEach(function (note) {
@@ -972,8 +1131,13 @@
         li.textContent = note;
         ul.appendChild(li);
       });
-      s.appendChild(ul);
-      els.analysisBody.appendChild(s);
+      notes.appendChild(ul);
+      els.analysisBody.appendChild(notes);
+    } else if (!m && !(report.transform && report.transform.total_changes > 0)) {
+      var hint = document.createElement("div");
+      hint.className = "meta";
+      hint.textContent = "Initial analysis was disabled, so only the reconstruction evidence above is available.";
+      els.analysisBody.appendChild(hint);
     }
   }
 
@@ -1003,6 +1167,27 @@
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
+      var details = [];
+      if (chunk.capabilities) {
+        chunk.capabilities.forEach(function (cap) {
+          details.push(cap.api + (cap.line ? ":" + cap.line : "") + " (" + cap.severity + ")");
+        });
+      }
+      if (chunk.endpoints) {
+        chunk.endpoints.forEach(function (ep) {
+          details.push(ep.kind + " " + ep.value + (ep.line ? ":" + ep.line : ""));
+        });
+      }
+      if (details.length) {
+        var detailRow = document.createElement("tr");
+        var detailCell = document.createElement("td");
+        detailCell.colSpan = 5;
+        detailCell.className = "risk-sub";
+        detailCell.style.paddingLeft = (10 + depth * 16) + "px";
+        detailCell.textContent = details.join(" · ");
+        detailRow.appendChild(detailCell);
+        tbody.appendChild(detailRow);
+      }
       if (chunk.loaded && chunk.loaded.length) {
         appendLoadedRows(tbody, chunk.loaded, depth + 1);
       }
@@ -1121,6 +1306,7 @@
       return;
     }
     state.analysis = outcome.report;
+    state.analysisOutcome = outcome;
     var report = outcome.report;
     els.analysisEmpty.style.display = "none";
     els.analysisBody.innerHTML = "";
@@ -1129,12 +1315,16 @@
     var metrics = document.createElement("div");
     metrics.className = "metrics";
     metrics.appendChild(metric("Functions", fmtNum(report.functions.length)));
+    metrics.appendChild(metric("Lines", fmtNum(report.lines)));
     metrics.appendChild(metric("Statements", fmtNum(m.statements)));
     metrics.appendChild(metric("Expressions", fmtNum(m.expressions)));
     metrics.appendChild(metric("Branches", fmtNum(m.branches)));
     metrics.appendChild(metric("Loops", fmtNum(m.loops)));
+    metrics.appendChild(metric("Calls", fmtNum(m.calls)));
+    metrics.appendChild(metric("Depth", fmtNum(m.max_depth)));
     metrics.appendChild(metric("Cyclomatic", fmtNum(m.cyclomatic)));
     metrics.appendChild(metric("Strings", fmtNum(report.literals.distinct_strings)));
+    metrics.appendChild(metric("Literal bytes", fmtNum(report.literals.string_bytes)));
     metrics.appendChild(metric("Score", fmtNum(m.obfuscation_score) + "/100", true));
     els.analysisBody.appendChild(metrics);
 
@@ -1156,6 +1346,27 @@
         detail.className = "finding-detail";
         detail.textContent = finding.detail;
         body.appendChild(detail);
+        var bits = [];
+        if (finding.kind) bits.push(finding.kind);
+        if (finding.line) bits.push("line " + finding.line);
+        if (bits.length) {
+          var meta = document.createElement("div");
+          meta.className = "meta";
+          meta.textContent = bits.join(" · ");
+          body.appendChild(meta);
+        }
+        if (finding.evidence && finding.evidence.length) {
+          var chips = document.createElement("div");
+          chips.className = "chips";
+          chips.style.marginTop = "6px";
+          finding.evidence.slice(0, 12).forEach(function (e) {
+            var chip = document.createElement("span");
+            chip.className = "chip";
+            chip.textContent = e;
+            chips.appendChild(chip);
+          });
+          body.appendChild(chips);
+        }
         item.appendChild(body);
         f.appendChild(item);
       });
@@ -1276,6 +1487,25 @@
     els.analysisBody.appendChild(status);
   }
 
+  function caseOutcomeBlock(title, outcome) {
+    var box = document.createElement("div");
+    box.className = "case-block";
+    var h = document.createElement("h4");
+    h.textContent = title;
+    box.appendChild(h);
+    var kv = document.createElement("dl");
+    kv.className = "kv";
+    addKv(kv, "Status", outcome.status || "-");
+    addKv(kv, "Returns", (outcome.returns && outcome.returns.length) ? outcome.returns.join(" | ") : "-");
+    if (outcome.output && outcome.output.length) addKv(kv, "Output", outcome.output.join(" | "));
+    if (outcome.error) addKv(kv, "Error", outcome.error);
+    addKv(kv, "Steps", fmtNum(outcome.steps));
+    if (outcome.simulated && outcome.simulated.length) addKv(kv, "Simulated", outcome.simulated.join(", "));
+    if (outcome.unsupported && outcome.unsupported.length) addKv(kv, "Unsupported", outcome.unsupported.join(", "));
+    box.appendChild(kv);
+    return box;
+  }
+
   function renderVerification(v, report) {
     els.verifyBody.innerHTML = "";
     if (!v) {
@@ -1285,9 +1515,7 @@
       p1.textContent = "No verification was produced.";
       var p2 = document.createElement("p");
       p2.className = "dim";
-      p2.textContent = report && report.status === "unverified"
-        ? "Verification was disabled or inconclusive for this run."
-        : "Run Reconstruct with Verify enabled.";
+      p2.textContent = "Run Verify against input, or reconstruct again with Verify enabled.";
       els.verifyEmpty.appendChild(p1);
       els.verifyEmpty.appendChild(p2);
       return;
@@ -1314,11 +1542,37 @@
     addKv(kv, "Method", v.method || "—");
     addKv(kv, "Scope", v.scope || "—");
     addKv(kv, "Reparsed", v.reparsed ? "yes" : "no");
+    addKv(kv, "Re-lowered", v.relowered ? "yes" : "no");
     addKv(kv, "Printer fixed point", v.printer_fixed_point ? "yes" : "no");
     addKv(kv, "Cases", v.matched_cases + " matched · " + v.mismatched_cases + " mismatched · " + v.inconclusive_cases + " inconclusive");
     if (v.reparse_error) addKv(kv, "Reparse error", v.reparse_error);
+    if (v.relower_error) addKv(kv, "Relower error", v.relower_error);
     if (v.roundtrip_note) addKv(kv, "Round trip", v.roundtrip_note);
     els.verifyBody.appendChild(kv);
+
+    if (v.findings && v.findings.length) {
+      var findings = section("Verification findings");
+      v.findings.forEach(function (finding) {
+        var item = document.createElement("div");
+        item.className = "finding";
+        var sev = document.createElement("span");
+        sev.className = "sev " + (finding.severity === "error" ? "error" : (finding.severity === "warning" ? "warning" : "info"));
+        sev.textContent = finding.severity;
+        item.appendChild(sev);
+        var body = document.createElement("div");
+        var title = document.createElement("div");
+        title.className = "finding-title";
+        title.textContent = finding.kind;
+        body.appendChild(title);
+        var detail = document.createElement("div");
+        detail.className = "finding-detail";
+        detail.textContent = finding.message;
+        body.appendChild(detail);
+        item.appendChild(body);
+        findings.appendChild(item);
+      });
+      els.verifyBody.appendChild(findings);
+    }
 
     if (v.cases && v.cases.length) {
       var s = section("Executed profiles");
@@ -1352,6 +1606,22 @@
       wrap.appendChild(table);
       s.appendChild(wrap);
       els.verifyBody.appendChild(s);
+    }
+
+    if (v.cases && v.cases.length) {
+      var evidence = section("Case evidence");
+      v.cases.forEach(function (c) {
+        var label = document.createElement("div");
+        label.className = "risk-sub";
+        label.style.marginTop = "10px";
+        label.textContent = c.profile
+          + (c.varargs && c.varargs.length ? " (" + c.varargs.join(", ") + ")" : "")
+          + " · " + c.verdict + (c.detail ? " · " + c.detail : "");
+        evidence.appendChild(label);
+        evidence.appendChild(caseOutcomeBlock("Original", c.original || {}));
+        evidence.appendChild(caseOutcomeBlock("Output", c.transformed || {}));
+      });
+      els.verifyBody.appendChild(evidence);
     }
 
     if (v.findings && v.findings.length) {
@@ -1427,6 +1697,10 @@
       + (chunk.truncated ? " · prefix only" : "");
   }
 
+  function defaultRuntimeSub() {
+    return "Runs the input in the sandbox and records calls, globals, output and every text chunk passed to load or loadstring.";
+  }
+
   function renderRuntime(report, trace) {
     var chunks = [];
     if (report && report.dynamic) chunks = chunks.concat(report.dynamic);
@@ -1435,6 +1709,9 @@
     body.innerHTML = "";
     var total = chunks.length + traceChunks.length;
     els.countRuntime.textContent = total ? String(total) : "";
+    if (!trace) {
+      $("runtime-sub").textContent = defaultRuntimeSub();
+    }
     if (!total && !trace) {
       els.runtimeEmpty.style.display = "flex";
       body.hidden = true;
@@ -1456,11 +1733,29 @@
         addKv(kv, "Trace", t.level + " · " + t.events.length + " events"
           + (t.truncated ? " · capped" : ""));
         addKv(kv, "Calls", fmtNum(t.counters.calls) + " calls · " + fmtNum(t.counters.stdlib_calls) + " stdlib");
+        addKv(kv, "Returns", fmtNum(t.counters.returns));
         addKv(kv, "Globals", fmtNum(t.counters.global_reads) + " reads · " + fmtNum(t.counters.global_writes) + " writes");
+        addKv(kv, "Table writes", fmtNum(t.counters.table_writes));
+        addKv(kv, "Allocated", fmtNum(t.counters.strings) + " strings · " + fmtNum(t.counters.tables) + " tables · " + fmtNum(t.counters.closures) + " closures");
+        addKv(kv, "Errors", fmtNum(t.counters.errors));
+        addKv(kv, "Yields", fmtNum(t.counters.yields));
         addKv(kv, "Chunks", String(t.chunks.length) + (t.chunks_truncated ? " · capped" : ""));
       }
       head.appendChild(kv);
       body.appendChild(head);
+
+      if (trace.notes && trace.notes.length) {
+        var notes = section("Sandbox notes");
+        var nul = document.createElement("ul");
+        nul.className = "note-list";
+        trace.notes.forEach(function (note) {
+          var li = document.createElement("li");
+          li.textContent = note;
+          nul.appendChild(li);
+        });
+        notes.appendChild(nul);
+        body.appendChild(notes);
+      }
 
       if (trace.output && trace.output.length) {
         var out = section("Output");
@@ -1495,13 +1790,13 @@
         var wrap = document.createElement("div");
         wrap.className = "table-wrap";
         var table = document.createElement("table");
-        table.innerHTML = "<thead><tr><th>Kind</th><th>Line</th><th>Detail</th></tr></thead>";
+        table.innerHTML = "<thead><tr><th>Kind</th><th>Line</th><th>Depth</th><th>Detail</th></tr></thead>";
         var tbody = document.createElement("tbody");
         t.events.slice(0, 200).forEach(function (ev) {
           var tr = document.createElement("tr");
-          [ev.kind, ev.line ? String(ev.line) : "-", ev.detail].forEach(function (value, index) {
+          [ev.kind, ev.line ? String(ev.line) : "-", ev.depth == null ? "-" : String(ev.depth), ev.detail].forEach(function (value, index) {
             var td = document.createElement("td");
-            if (index === 1) td.className = "num";
+            if (index === 1 || index === 2) td.className = "num";
             td.textContent = value;
             tr.appendChild(td);
           });
@@ -1541,21 +1836,33 @@
     var source = els.source.value;
     if (!source.trim()) { toast("Paste a script first.", true); return; }
     state.input = source;
+    var seq = ++state.runSeq;
     setRunning(true, "tracing");
     try {
+      var level = $("trace-level").value === "summary" ? "summary" : "full";
+      var cap = parseInt($("trace-cap").value, 10);
+      if (!isFinite(cap)) cap = 20000;
+      cap = Math.max(64, Math.min(2000000, Math.floor(cap)));
       var trace = await api("/run", {
         source: source,
-        options: { trace: "full", trace_cap: 20000, analysis: false }
-      });
+        options: { trace: level, trace_cap: cap, analysis: false }
+      }, 600000);
+      if (seq !== state.runSeq) return;
       state.trace = trace;
-      renderRuntime(state.report, trace);
+      renderRuntime(null, trace);
       setRunning(false);
       var ok = trace.status === "completed";
+      var t = trace.trace || {};
+      var bits = ["level " + (t.level || level), fmtNum(t.events ? t.events.length : 0) + " events"];
+      if (t.truncated) bits.push("event cap reached");
+      if (t.chunks_truncated) bits.push("chunk cap reached");
+      $("runtime-sub").textContent = bits.join(" · ") + ". The sandbox ran the input and recorded what it built; this is evidence, not a rewrite.";
       setVerdict(ok ? "verified" : "unverified", "Traced",
         ok ? "The sandbox ran the input and captured its environment log." : "The sandbox stopped before normal completion.");
       finishStatus("Trace complete · " + fmtNum(trace.steps) + " steps", ok ? "ok" : "warn");
       showTab("runtime");
     } catch (e) {
+      if (seq !== state.runSeq) return;
       fail(e.message);
     }
   }
@@ -1565,39 +1872,62 @@
   async function openCapabilities() {
     var dialog = $("cap-dialog");
     var list = $("cap-list");
-    if (!list.childElementCount) {
-      list.textContent = "Loading…";
-      try {
-        var caps = await apiGet("/capabilities");
-        list.innerHTML = "";
-        caps.capabilities.forEach(function (cap) {
-          var row = document.createElement("div");
-          row.className = "cap";
-          var support = document.createElement("span");
-          support.className = "support " + cap.support;
-          support.textContent = cap.support;
-          row.appendChild(support);
-          var body = document.createElement("div");
-          var title = document.createElement("div");
-          title.className = "cap-title";
-          title.textContent = cap.title;
-          body.appendChild(title);
-          var detail = document.createElement("div");
-          detail.className = "cap-detail";
-          detail.textContent = cap.detail;
-          body.appendChild(detail);
-          if (cap.limit) {
-            var limit = document.createElement("div");
-            limit.className = "cap-limit";
-            limit.textContent = "Limit: " + cap.limit;
-            body.appendChild(limit);
-          }
-          row.appendChild(body);
-          list.appendChild(row);
-        });
-      } catch (e) {
-        list.textContent = "Could not load capabilities: " + e.message;
+    var meta = $("cap-meta");
+    list.textContent = "Loading…";
+    meta.innerHTML = "";
+    try {
+      var caps = await apiGet("/capabilities");
+      list.innerHTML = "";
+      var facts = [];
+      if (caps.formats && caps.formats.length) facts.push("Input formats: " + caps.formats.join(", "));
+      if (caps.limits) {
+        facts.push("Source limit: " + fmtBytes(caps.limits.max_source_bytes)
+          + " · request limit: " + fmtBytes(caps.limits.max_request_bytes)
+          + " · fetch limit: " + fmtBytes(caps.limits.max_fetch_bytes));
       }
+      if (facts.length) {
+        var fact = document.createElement("p");
+        fact.className = "dim";
+        fact.textContent = facts.join(" ");
+        meta.appendChild(fact);
+      }
+      if (caps.notes && caps.notes.length) {
+        var ul = document.createElement("ul");
+        ul.className = "note-list";
+        caps.notes.forEach(function (note) {
+          var li = document.createElement("li");
+          li.textContent = note;
+          ul.appendChild(li);
+        });
+        meta.appendChild(ul);
+      }
+      caps.capabilities.forEach(function (cap) {
+        var row = document.createElement("div");
+        row.className = "cap";
+        var support = document.createElement("span");
+        support.className = "support " + cap.support;
+        support.textContent = cap.support;
+        row.appendChild(support);
+        var body = document.createElement("div");
+        var title = document.createElement("div");
+        title.className = "cap-title";
+        title.textContent = cap.title;
+        body.appendChild(title);
+        var detail = document.createElement("div");
+        detail.className = "cap-detail";
+        detail.textContent = cap.detail;
+        body.appendChild(detail);
+        if (cap.limit) {
+          var limit = document.createElement("div");
+          limit.className = "cap-limit";
+          limit.textContent = "Limit: " + cap.limit;
+          body.appendChild(limit);
+        }
+        row.appendChild(body);
+        list.appendChild(row);
+      });
+    } catch (e) {
+      list.textContent = "Could not load capabilities: " + e.message;
     }
     dialog.showModal();
   }
@@ -1693,11 +2023,21 @@
 
   function saveState() {
     try {
+      var source = els.source.value;
       var payload = {
-        source: els.source.value.slice(0, 4 * 1024 * 1024),
         filename: els.filename.value,
-        options: collectOptions()
+        options: collectOptions(),
+        traceLevel: $("trace-level").value,
+        traceCap: $("trace-cap").value
       };
+      // A local-storage quota is far smaller than the engine limit. Persist the
+      // editor only when the whole text fits; never store a silently truncated
+      // tail, which would look like a complete script after a reload.
+      if (source.length <= 4 * 1024 * 1024) {
+        payload.source = source;
+      } else {
+        payload.sourceOmitted = true;
+      }
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch (e) { /* storage may be unavailable; ignore */ }
   }
@@ -1709,6 +2049,8 @@
       var payload = JSON.parse(raw);
       if (typeof payload.source === "string") els.source.value = payload.source;
       if (payload.filename) els.filename.value = payload.filename;
+      if (payload.traceLevel) $("trace-level").value = payload.traceLevel;
+      if (payload.traceCap) $("trace-cap").value = payload.traceCap;
       var o = payload.options || {};
       if (o.mode) $("opt-mode").value = o.mode;
       if (o.dialect) $("opt-dialect").value = o.dialect;
@@ -1720,8 +2062,14 @@
       if (typeof o.inline === "boolean") $("opt-inline").checked = o.inline;
       if (typeof o.unroll === "boolean") $("opt-unroll").checked = o.unroll;
       if (typeof o.whole_program === "boolean") $("opt-whole").checked = o.whole_program;
+      if (typeof o.blank_lines === "boolean") $("opt-blank").checked = o.blank_lines;
+      if (typeof o.emit_types === "boolean") $("opt-types").checked = o.emit_types;
+      if (typeof o.dynamic === "boolean") $("opt-dynamic").checked = o.dynamic;
+      if (typeof o.fallback_on_mismatch === "boolean") $("opt-fallback").checked = o.fallback_on_mismatch;
       if (typeof o.indent === "number") $("opt-indent").value = String(o.indent);
       if (typeof o.max_rounds === "number") $("opt-rounds").value = String(o.max_rounds);
+      if (typeof o.compare_profiles === "number") $("opt-profiles").value = String(o.compare_profiles);
+      if (typeof o.max_steps === "number") $("opt-steps").value = String(o.max_steps);
       return true;
     } catch (e) { return false; }
   }
@@ -2055,12 +2403,24 @@
 
   /* ---------- window chrome ---------- */
 
+  var windowFailAt = 0;
+
   function windowAction(path) {
     return fetch("/api/v1" + path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}"
-    }).catch(function () {});
+    }).then(function (res) {
+      if (!res.ok) throw new Error("window action failed");
+      return res;
+    }).catch(function () {
+      // A drag gesture can call this dozens of times; report the failure once
+      // per burst instead of flooding the toast area.
+      if (Date.now() - windowFailAt > 5000) {
+        windowFailAt = Date.now();
+        toast("The window action failed.", true);
+      }
+    });
   }
 
   function setMaxIcon() {
@@ -2143,6 +2503,7 @@
 
   $("btn-run").addEventListener("click", function () { startJob("deobfuscate"); });
   $("btn-analyze").addEventListener("click", function () { startJob("analyze"); });
+  $("btn-stop").addEventListener("click", stopWaiting);
   $("btn-trace").addEventListener("click", function () { runTrace(); });
 
   var tabs = document.querySelectorAll(".tab");
@@ -2150,6 +2511,58 @@
     tabs[t].addEventListener("click", function (ev) {
       showTab(ev.currentTarget.getAttribute("data-tab"));
     });
+  }
+
+  function downloadFile(name, text, type) {
+    var blob = new Blob([text], { type: type || "text/plain;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+  }
+
+  function baseFilename() {
+    var name = els.filename.value || "recovered";
+    return name.replace(/\.[a-z0-9]+$/i, "") || "recovered";
+  }
+
+  async function runManualVerify() {
+    if (!state.report || !state.report.code) { toast("Reconstruct a script first.", true); return; }
+    var target = state.report;
+    var original = state.reportInput || "";
+    if (!original) { toast("The input this output was built from is no longer available.", true); return; }
+    var button = $("btn-verify");
+    var seq = ++state.runSeq;
+    button.disabled = true;
+    var label = button.innerHTML;
+    button.textContent = "Verifying…";
+    try {
+      var options = collectOptions();
+      // A manual verification is an explicit request for the strongest check
+      // available, so it always runs both the structural and the differential
+      // comparison regardless of the reconstruction toggles.
+      options.verify = true;
+      options.differential = true;
+      var v = await api("/verify", {
+        original: original,
+        generated: target.code,
+        options: options
+      }, 600000);
+      if (seq !== state.runSeq || state.report !== target) return;
+      state.verification = v;
+      renderVerification(v, target);
+      showTab("verify");
+      toast("Verification " + v.status + ".");
+    } catch (e) {
+      if (seq === state.runSeq) toast(e.message, true);
+    } finally {
+      button.disabled = state.running || !state.report;
+      button.innerHTML = label;
+    }
   }
 
   $("btn-copy").addEventListener("click", async function () {
@@ -2168,18 +2581,25 @@
   $("btn-download").addEventListener("click", function () {
     var code = state.report ? state.report.code : "";
     if (!code) { toast("Nothing to save yet.", true); return; }
-    var name = els.filename.value || "recovered.lua";
-    if (!/\.[a-z0-9]+$/i.test(name)) name += ".lua";
-    var blob = new Blob([code], { type: "text/plain;charset=utf-8" });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement("a");
-    a.href = url;
-    a.download = name.replace(/\.[a-z0-9]+$/i, "") + ".recovered.lua";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+    var ext = state.report && state.report.output_dialect === "luau" ? ".luau" : ".lua";
+    downloadFile(baseFilename() + ".recovered" + ext, code);
   });
+
+  $("btn-json").addEventListener("click", function () {
+    var payload = null;
+    var suffix = "report";
+    if (state.lastKind === "analyze" && state.analysisOutcome) {
+      payload = state.analysisOutcome;
+      suffix = "analysis";
+    } else if (state.report) {
+      payload = state.report;
+      suffix = "report";
+    }
+    if (!payload) { toast("Nothing to export yet.", true); return; }
+    downloadFile(baseFilename() + "." + suffix + ".json", JSON.stringify(payload, null, 2), "application/json");
+  });
+
+  $("btn-verify").addEventListener("click", runManualVerify);
 
   $("btn-fetch").addEventListener("click", function () {
     var dialog = $("url-dialog");
@@ -2208,15 +2628,26 @@
     return text;
   }
 
+  // A fetch that is still in flight must never write into the editor after the
+  // dialog was cancelled or closed, so every open increments the sequence.
+  var fetchSeq = 0;
+
   $("url-confirm").addEventListener("click", async function (ev) {
     ev.preventDefault();
+    var button = $("url-confirm");
+    if (button.disabled) return;
     var raw = $("url-input").value.trim();
     if (!raw) { $("url-input").focus(); return; }
     var url = extractUrl(raw);
     $("url-input").value = url;
     var dialog = $("url-dialog");
+    var label = button.textContent;
+    var seq = ++fetchSeq;
+    button.disabled = true;
+    button.textContent = "Fetching…";
     try {
-      var doc = await api("/fetch", { url: url });
+      var doc = await api("/fetch", { url: url }, 120000);
+      if (seq !== fetchSeq) return;
       els.source.value = doc.source;
       try {
         var path = new URL(doc.final_url).pathname.split("/").filter(Boolean).pop();
@@ -2225,14 +2656,23 @@
       refreshSourceMeta();
       saveState();
       dialog.close();
-      toast("Fetched " + fmtBytes(doc.bytes) + " (" + doc.encoding + ").");
+      var meta = (doc.status || 200) + " · " + (doc.content_type || "unknown type") + " · " + fmtBytes(doc.bytes)
+        + " · sha256 " + String(doc.sha256 || "").slice(0, 16) + (doc.redirects && doc.redirects.length ? " · " + doc.redirects.length + " redirect(s)" : "");
+      toast("Fetched " + meta);
     } catch (e) {
-      toast(e.message, true);
+      if (seq === fetchSeq) toast(e.message, true);
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
     }
   });
 
-  $("url-cancel").addEventListener("click", function () { $("url-dialog").close(); });
+  $("url-cancel").addEventListener("click", function () {
+    fetchSeq += 1;
+    $("url-dialog").close();
+  });
   $("url-dialog").addEventListener("close", function () {
+    fetchSeq += 1;
     $("url-input").value = "";
   });
 
@@ -2263,11 +2703,19 @@
   $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
   $("about-install").addEventListener("click", installUpdate);
 
-  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-inline", "opt-unroll", "opt-whole", "opt-indent", "opt-rounds"].forEach(function (id) {
+  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-prefix", "opt-inline", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps"].forEach(function (id) {
     $(id).addEventListener("change", function () {
+      syncVerifyOptions();
       updateModeHint();
       saveState();
     });
+  });
+
+  function syncVerifyOptions() {
+    $("opt-differential").disabled = !$("opt-verify").checked;
+  }
+  ["trace-level", "trace-cap"].forEach(function (id) {
+    $(id).addEventListener("change", saveState);
   });
   els.filename.addEventListener("input", function () {
     clearTimeout(saveState._timer);
@@ -2317,6 +2765,7 @@
 
   restoreState();
   applyAiSettings();
+  syncVerifyOptions();
   updateModeHint();
   refreshSourceMeta();
   setCode("");

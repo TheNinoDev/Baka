@@ -270,6 +270,8 @@ pub struct OptionsRequest {
     pub analysis: Option<bool>,
     pub indent: Option<usize>,
     pub blank_lines: Option<bool>,
+    /// Keep Luau type annotations in the emitted source.
+    pub emit_types: Option<bool>,
     pub max_rounds: Option<u32>,
     pub evaluate_calls: Option<bool>,
     pub inline: Option<bool>,
@@ -334,6 +336,9 @@ impl OptionsRequest {
         }
         if let Some(v) = self.blank_lines {
             options.blank_lines = v;
+        }
+        if let Some(v) = self.emit_types {
+            options.emit_types = v;
         }
         if let Some(v) = self.max_rounds {
             options.transform.max_rounds = v.clamp(1, 64);
@@ -1076,5 +1081,17 @@ mod tests {
         assert_eq!(authority_host("[::1]"), Some("::1"));
         assert_eq!(authority_host("127.0.0.1"), Some("127.0.0.1"));
         assert_eq!(authority_host(""), None);
+    }
+
+    #[test]
+    fn emit_types_and_blank_lines_are_applied() {
+        let request: OptionsRequest = serde_json::from_value(serde_json::json!({
+            "emit_types": false,
+            "blank_lines": false
+        }))
+        .unwrap();
+        let options = request.to_engine().unwrap();
+        assert!(!options.emit_types);
+        assert!(!options.blank_lines);
     }
 }
