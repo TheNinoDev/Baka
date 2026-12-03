@@ -5004,6 +5004,22 @@ fn folds_string_byte_in_the_last_table_field() {
 }
 
 #[test]
+fn folds_a_string_method_multi_return_in_the_last_table_field() {
+    // A method call in the final field keeps every return, exactly like a
+    // direct call. Folding only its first value used to change the
+    // constructor from {97, 98, 99} to {97}.
+    let (code, _sig) = check_passes(
+        r#"local u = { ("abc"):byte(1, 3) }
+           return u[1], u[2], u[3], #u"#,
+    );
+    assert!(
+        !code.contains("byte"),
+        "the method multi-return field survived:
+{code}"
+    );
+}
+
+#[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }

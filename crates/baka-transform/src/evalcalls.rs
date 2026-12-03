@@ -467,6 +467,13 @@ fn eval_expr(
                         // method call has a separate all-values path.
                         expansion = fold_call_values(module, func, args, fold, cfg, cache, stats)
                             .or_else(|| fold_library_values(module, func, args, fold, cache));
+                    } else if let Expr::MethodCall { obj, method, args } = v {
+                        // A method call in the final field also keeps every
+                        // return; folding it to its first literal would change
+                        // the constructor's contents.
+                        eval_expr(module, obj, fold, cfg, cache, stats);
+                        eval_values(module, args, fold, cfg, cache, stats, None);
+                        expansion = fold_library_method(module, obj, method, args, fold, cache);
                     } else {
                         eval_expr(module, v, fold, cfg, cache, stats);
                     }

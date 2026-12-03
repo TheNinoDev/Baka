@@ -57,6 +57,14 @@ semantic versioning once the engine leaves 0.x.
   reports one `Lua` dialect for 5.1-5.4. Luau keeps its own surface and has no
   `string.gfind` or `math.mod`.
 
+### Fixed
+
+- **Trailing method multi-return**: a method call in the final array field of a
+  table constructor keeps every return, exactly like a direct call. Folding it
+  to its first value changed `{ ("abc"):byte(1, 3) }` from three entries to
+  one; the field now expands (`97, 98, 99`) before the surrounding constructor
+  is folded.
+
 ## [0.5.0] - 2026-12-03
 
 Minor release. Recovery gained nested pure-helper evaluation, partial literal and
