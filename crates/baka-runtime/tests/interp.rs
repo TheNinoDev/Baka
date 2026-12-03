@@ -816,12 +816,12 @@ fn roblox_path2d_control_point() {
            local full = Path2DControlPoint.new(
                UDim2.new(0, 10, 0, 20),
                UDim2.new(0, 1, 0, 2),
-               UDim2.new(0, 3, 0, 4),
+               UDim2.new(0, 3, 0, 4)
            )
            local twin = Path2DControlPoint.new(
                UDim2.new(0, 10, 0, 20),
                UDim2.new(0, 1, 0, 2),
-               UDim2.new(0, 3, 0, 4),
+               UDim2.new(0, 3, 0, 4)
            )
            return empty.Position.X.Offset, only.Position.Y.Offset,
                   only.LeftTangent.X.Scale, only.RightTangent.Y.Scale,
