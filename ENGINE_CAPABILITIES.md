@@ -502,6 +502,23 @@ requires that its table is a confined constructor: a captured table, a table
 passed to a call, a computed-key write through the table, or a whole-table
 replacement refuses the unroll.
 
+### Literal gmatch iteration unrolling - partial
+
+A `for ... in string.gmatch(subject, pattern)` loop is emitted once per match
+when both arguments are literal strings and the chunk never replaced the
+`string` library or one of its members. `string.gfind` is the same function. A
+pattern without a capture binds the whole match; with captures, each capture
+binds one loop variable, and a position capture binds its 1-based integer. An
+empty match at the end of the previous match advances one byte, exactly like
+the sandbox iterator, so the emitted sequence is the one the loop would have
+visited.
+
+Subject to the same 16/512 budget and statement cap as other unrolling, the
+body may not contain a `goto` or label, a `break` or `continue` that leaves the
+loop, or a closure that captures a loop variable. A pattern that does not
+compile, an unclosed capture or an expansion beyond the statement cap refuses
+the rewrite.
+
 ### Ordered ipairs iteration unrolling - partial
 
 A `for ... in ipairs(array)` loop is emitted once per element when the array

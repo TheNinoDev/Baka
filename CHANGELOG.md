@@ -21,6 +21,12 @@ semantic versioning once the engine leaves 0.x.
   the equivalent `string.sub(s, 2, 4)` call. Programs that can reach the shared
   string metatable through `getmetatable`, `debug` or `_G` refuse the fold,
   so an overridden method is never assumed to be the library one.
+- **Literal `gmatch` unrolling**: a `for` loop over
+  `string.gmatch(literal, literal)` (or the 5.1 `string.gfind` alias) is
+  emitted once per match, with capture and position values bound as literals.
+  `break`/`continue`, `goto`, a captured loop variable or an unclosed capture
+  refuses the rewrite; the resulting sequence is verified like every other
+  rewrite.
 - **Lua 5.1 aliases**: `table.getn`, `table.maxn`, `table.foreach`,
   `table.foreachi`, `string.gfind` and `math.mod` are present in the plain-Lua
   and dialect-neutral surfaces, so a 5.1 script runs even though the parser

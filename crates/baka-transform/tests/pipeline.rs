@@ -4793,6 +4793,48 @@ fn folds_lua_51_library_aliases_on_literal_arguments() {
 }
 
 #[test]
+fn unrolls_a_literal_gmatch_loop() {
+    let (code, sig) = check_passes(
+        r#"local out = {}
+           for piece in string.gmatch("a,b,c", "[^,]+") do
+             out[#out + 1] = piece
+           end
+           return table.concat(out, "|")"#,
+    );
+    assert!(sig.contains("a|b|c"), "{sig}");
+    assert!(!code.contains("gmatch"), "the gmatch loop survived:\n{code}");
+}
+
+#[test]
+fn unrolls_a_capturing_gmatch_loop() {
+    let (code, sig) = check_passes(
+        r#"local out = {}
+           for key, value in string.gmatch("a=1,b=2", "(%w+)=(%w+)") do
+             out[#out + 1] = key .. value
+           end
+           return table.concat(out, ",")"#,
+    );
+    assert!(sig.contains("a1,b2"), "{sig}");
+    assert!(!code.contains("gmatch"), "the gmatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_a_gmatch_loop_that_breaks() {
+    let (code, _sig) = check_passes(
+        r#"local out = {}
+           for piece in string.gmatch("a,b,c", "[^,]+") do
+             out[#out + 1] = piece
+             break
+           end
+           return #out"#,
+    );
+    assert!(
+        code.contains("gmatch"),
+        "a loop with an escaping break was unrolled:\n{code}"
+    );
+}
+
+#[test]
 fn folds_a_string_method_on_a_literal_local() {
     let (code, sig) = check_passes(
         r#"local s = "hello"
