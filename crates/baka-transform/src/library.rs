@@ -28,7 +28,15 @@ pub const ROOTS: &[&str] = &["string", "table", "math", "bit32", "utf8", "buffer
 
 /// Globals that constant evaluation resolves by name and therefore must not be
 /// replaced for folding to stay valid.
-const FOLDED_GLOBALS: &[&str] = &["tostring", "tonumber", "rawget", "rawlen", "select"];
+const FOLDED_GLOBALS: &[&str] = &[
+    "tostring",
+    "tonumber",
+    "rawget",
+    "rawlen",
+    "select",
+    "load",
+    "loadstring",
+];
 
 /// Pure one-part globals: they read their arguments and have no side effects.
 /// They may be folded and do not make a literal table escape.
@@ -456,19 +464,21 @@ pub fn read_is_pure(e: &Expr, libs: &LibraryKnowledge) -> bool {
             InterpPartIr::Expr(e) => read_is_pure(e, libs),
         }),
         Expr::Call { func, args } => {
-            // Loading a literal chunk that is itself proven pure has no
-            // observable effect; the function it returns carries no state
-            // beyond the sandbox environment.
+            // Compiling a chunk never runs it. A pristine `load` or
+            // `loadstring` with a literal source and literal name, mode and
+            // environment arguments therefore has no observable effect: it
+            // either returns a function or nil plus a message. This is what
+            // lets dead-code elimination drop a loader after its calls were
+            // folded, e.g. `local f = load("return n * 2", "c", "t", {n=21})`.
             match (func.as_ref(), args.as_slice()) {
-                (Expr::Global(g), [source])
-                    if (g == "load" || g == "loadstring") =>
+                (Expr::Global(g), [source, rest @ ..])
+                    if (g == "load" || g == "loadstring")
+                        && libs.pristine
+                        && libs.environment_plain
+                        && args.len() <= 4
+                        && matches!(source.as_literal(), Some(Literal::Str(_))) =>
                 {
-                    match source.as_literal() {
-                        Some(Literal::Str(bytes)) => {
-                            crate::evalcalls::pure_load_source(&bytes)
-                        }
-                        _ => false,
-                    }
+                    rest.iter().all(|a| a.as_literal().is_some())
                 }
                 _ => false,
             }

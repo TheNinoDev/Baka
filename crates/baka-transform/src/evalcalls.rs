@@ -2500,23 +2500,6 @@ fn load_candidates(
     out
 }
 
-/// Whether a literal load source is proven pure and can therefore be treated
-/// as a read-only expression when its resulting function is unused.
-pub(crate) fn pure_load_source(source: &[u8]) -> bool {
-    let text = match std::str::from_utf8(source) {
-        Ok(t) => t,
-        Err(_) => return false,
-    };
-    let chunk = match baka_parser::parse(text) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let loaded = match baka_ir::lower_chunk(&chunk) {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    pure_loaded_module(&loaded, None)
-}
 
 /// A loaded chunk may only use the same deterministic library surface as a
 /// decode closure, may not write any global or library, and may not observe
