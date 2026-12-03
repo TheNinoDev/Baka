@@ -23,8 +23,9 @@ default = []
 slm = ["baka-rename/slm"]
 # Offload the naming model to a Vulkan accelerator when the build has one.
 gpu = ["slm", "baka-rename/gpu"]
-# Forward the embedded-model AI build. Naming remains an explicit action.
-slm-embedded = ["slm", "baka-rename/embedded-model"]
+# The embedded-model AI build. It always includes the Vulkan backend, so the
+# default AI build is GPU-capable. Naming remains an explicit action.
+slm-embedded = ["slm", "gpu", "baka-rename/embedded-model"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

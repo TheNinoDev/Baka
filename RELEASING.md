@@ -46,16 +46,16 @@ their extra commands or model.
 cargo test --workspace --locked
 cargo build --release -p baka-cli --locked
 cargo build --release -p baka-cli --features dev --locked
-# The AI builds include the Vulkan backend; set VULKAN_SDK to a local SDK first.
-cargo build --release -p baka-cli --features slm-embedded,gpu --locked
-cargo build --release -p baka-cli --features dev,slm-embedded,gpu --locked
+# The AI builds enable the Vulkan backend by default; set VULKAN_SDK first.
+cargo build --release -p baka-cli --features slm-embedded --locked
+cargo build --release -p baka-cli --features dev,slm-embedded --locked
 .\target\release\BAKA.exe bench --runs 5
 ```
 
-The AI builds compile llama.cpp's Vulkan backend, so `VULKAN_SDK` must point at
-an installed Vulkan SDK (the release workflow installs it with Chocolatey). The
-runtime driver comes from the graphics card. Without `gpu`, the embedded model
-only runs on the CPU.
+The AI builds compile llama.cpp's Vulkan backend by default, so `VULKAN_SDK`
+must point at an installed Vulkan SDK (the release workflow installs it with
+Chocolatey). The runtime driver comes from the graphics card. A build with `slm`
+but without `gpu` is CPU-only.
 
 On Windows the first clean GPU build can stop in the Vulkan shader
 ExternalProject because MSBuild runs its install step before configure. Rerun

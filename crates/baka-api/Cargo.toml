@@ -12,8 +12,9 @@ dev = []
 slm = ["baka-core/slm"]
 # Offload the naming model to a Vulkan accelerator when the build has one.
 gpu = ["slm", "baka-core/gpu"]
-# The AI release variant, with the embedded SmolLM2 model.
-slm-embedded = ["slm", "baka-core/slm-embedded"]
+# The AI release variant, with the embedded SmolLM2 model and the Vulkan
+# backend enabled by default.
+slm-embedded = ["slm", "gpu", "baka-core/slm-embedded"]
 
 [dependencies]
 baka-core = { path = "../baka-core" }

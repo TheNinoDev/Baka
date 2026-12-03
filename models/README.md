@@ -24,20 +24,20 @@ The script writes
 `models/smollm2-360m-instruct-q4_k_m.gguf` and verifies every part plus the final
 SHA-256. The full file is ignored by git; only the parts are tracked.
 
-An AI build assembles the parts itself, so the loose file is not needed:
+An AI build assembles the parts itself and compiles the Vulkan backend by
+default, so the loose file is not needed:
 
 ```powershell
 cargo build --release -p baka-cli --features slm-embedded
-.\target\release\BAKA.exe deobfuscate script.lua   # naming is on by default
-.\target\release\BAKA.exe deobfuscate script.lua --no-slm
+.\target\release\BAKA.exe ui   # use the Renamer tab; naming is always explicit
 ```
 
-To use the reassembled file with a plain `slm` build instead:
+To use the reassembled file with a plain `slm` build instead, select
+**Local — custom GGUF file** in **Settings → AI**, then use the Renamer tab:
 
 ```powershell
 cargo build --release -p baka-cli --features slm
-.\target\release\BAKA.exe deobfuscate script.lua `
-  --slm-model .\models\smollm2-360m-instruct-q4_k_m.gguf
+.\target\release\BAKA.exe ui
 ```
 
 ## Checksums

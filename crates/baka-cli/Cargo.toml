@@ -12,9 +12,10 @@ dev = ["baka-api/dev"]
 slm = ["baka-core/slm", "baka-api/slm"]
 # Offload the naming model to a Vulkan accelerator (needs VULKAN_SDK to build).
 gpu = ["slm", "baka-core/gpu", "baka-api/gpu"]
-# Build the AI release variant: backend plus the embedded SmolLM2 model. Naming
-# is an explicit action in the workspace, never part of reconstruction.
-slm-embedded = ["slm", "baka-core/slm-embedded", "baka-api/slm-embedded"]
+# Build the AI release variant: backend plus the embedded SmolLM2 model. The
+# Vulkan backend is part of this default so every AI bundle is GPU-capable.
+# Naming is an explicit action in the workspace, never part of reconstruction.
+slm-embedded = ["slm", "gpu", "baka-core/slm-embedded", "baka-api/slm-embedded"]
 
 [[bin]]
 name = "BAKA"

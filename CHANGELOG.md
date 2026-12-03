@@ -57,9 +57,9 @@ semantic versioning once the engine leaves 0.x.
 - **GPU preference for the local model**: when both an integrated and a
   dedicated accelerator are present, the local backend prefers the dedicated
   device, then the one with the most free memory, and reports the chosen device
-  instead of silently falling back to the CPU. The AI release archives now
-  compile the Vulkan backend, so the embedded model uses the graphics card when
-  one is available and names the CPU only when it must.
+  instead of silently falling back to the CPU. The AI build enables the Vulkan
+  backend by default, so the embedded model uses the graphics card when one is
+  available and names the CPU only when it must.
 - **Workspace progress**: the status bar shows percent complete and a smoothed
   time-remaining estimate driven by real stage boundaries, plus the current
   stage detail.
@@ -84,6 +84,9 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- The `slm-embedded` AI feature now enables `gpu`, so the default AI build is
+  GPU-capable. The release workflow builds the AI archives with plain
+  `slm-embedded` and no longer passes `gpu` separately.
 - Naming is manual in every build: `deobfuscate`, `analyze`, `verify` and `run`
   never invoke a namer, the report's `rename` field is always null, and the CLI
   `--slm-*` options were removed in favour of the explicit rename action.

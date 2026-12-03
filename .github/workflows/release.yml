@@ -69,7 +69,7 @@ jobs:
       - name: Build AI binary
         shell: pwsh
         run: |
-          cargo build --release -p baka-cli --features slm-embedded,gpu --locked
+          cargo build --release -p baka-cli --features slm-embedded --locked
           if ($LASTEXITCODE -ne 0) {
             # CMake's Vulkan shader ExternalProject can run its install step
             # before configure when MSBuild builds in parallel. Finish that one
@@ -82,7 +82,7 @@ jobs:
             if (-not $buildDir) { exit 1 }
             cmake --build $buildDir --target ggml-vulkan --config Release --parallel 1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cargo build --release -p baka-cli --features slm-embedded,gpu --locked
+            cargo build --release -p baka-cli --features slm-embedded --locked
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Copy-Item target/release/BAKA.exe dist/BAKA-ai.exe
@@ -90,7 +90,7 @@ jobs:
       - name: Build developer AI binary
         shell: pwsh
         run: |
-          cargo build --release -p baka-cli --features dev,slm-embedded,gpu --locked
+          cargo build --release -p baka-cli --features dev,slm-embedded --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/BAKA.exe dist/BAKA-dev-ai.exe
 

@@ -126,10 +126,12 @@ cargo build --release -p baka-cli
 ```
 
 Add `--features slm-embedded` for the AI build. It concatenates and embeds the
-model parts tracked under `models/`; the normal build has no model and no
-llama.cpp. The build produces one self-contained executable. The optional
-desktop window uses the WebView2 runtime that ships with Windows 11 (and current
-Windows 10); the CLI and headless API do not need it.
+model parts tracked under `models/` and always compiles the Vulkan backend, so
+the default AI build is GPU-capable; the normal build has no model and no
+llama.cpp. The AI build needs the Vulkan SDK when compiling (set `VULKAN_SDK`).
+The build produces one self-contained executable. The optional desktop window
+uses the WebView2 runtime that ships with Windows 11 (and current Windows 10);
+the CLI and headless API do not need it.
 
 ## Front ends
 
