@@ -26,10 +26,19 @@ jobs:
       - name: Run benchmark
         shell: pwsh
         run: |
-          $json = .\target\release\BAKA.exe bench --runs 5 --json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $json | Out-File -FilePath bench.json -Encoding utf8
-          $json
+          # The release CLI is a window-subsystem binary, so a direct PowerShell
+          # pipeline can close before it finishes. Start-Process waits and lets
+          # the process write the file itself.
+          $process = Start-Process -FilePath '.\target\release\BAKA.exe' `
+            -ArgumentList 'bench','--runs','5','--json' `
+            -RedirectStandardOutput 'bench.json' `
+            -RedirectStandardError 'bench.err' `
+            -NoNewWindow -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-Content bench.err
+            exit $process.ExitCode
+          }
+          Get-Content bench.json
 
       - name: Upload result
         uses: actions/upload-artifact@v4
