@@ -6,7 +6,7 @@
 //! user at the constructs the transform pipeline can recover.
 
 use baka_ir::*;
-use baka_parser::{BinOp, Span};
+use baka_parser::{BinOp, SourceMap, Span};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,7 +45,11 @@ impl Finding {
 
 pub fn detect(module: &Module, source: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let line_of = |span: Span| line_at(source, span.start as usize);
+    // Every statement asks for its line. Counting newlines from the start of the
+    // source for each of them is quadratic: a single-line three-megabyte payload
+    // scans gigabytes. The map is built once and answered by binary search.
+    let lines = SourceMap::new(source);
+    let line_of = |span: Span| lines.line_col(span.start).0;
     let mut dynamic: BTreeSet<String> = BTreeSet::new();
     let mut debug: BTreeSet<String> = BTreeSet::new();
     let mut encoded: Vec<(u32, Vec<u8>, String)> = Vec::new();
@@ -57,7 +61,7 @@ pub fn detect(module: &Module, source: &str) -> Vec<Finding> {
     for f in &module.functions {
         scan_block(
             &f.body,
-            source,
+            &lines,
             &mut dynamic,
             &mut debug,
             &mut encoded,
@@ -164,13 +168,8 @@ pub fn detect(module: &Module, source: &str) -> Vec<Finding> {
     findings
 }
 
-fn line_at(source: &str, offset: usize) -> u32 {
-    let end = offset.min(source.len());
-    1 + source.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() as u32
-}
-
 struct Scan<'a> {
-    source: &'a str,
+    lines: &'a SourceMap,
     cur_line: u32,
     dynamic: &'a mut BTreeSet<String>,
     debug: &'a mut BTreeSet<String>,
@@ -185,14 +184,14 @@ struct Scan<'a> {
     reported: BTreeSet<u32>,
 }
 
-fn scan_block<'a>(block: &'a Block, source: &'a str, dynamic: &'a mut BTreeSet<String>, debug: &'a mut BTreeSet<String>, encoded: &'a mut Vec<(u32, Vec<u8>, String)>, pools: &'a mut Vec<(usize, u32)>, decoder_loops: &'a mut Vec<(u32, BTreeSet<String>, usize)>, opaque: &'a mut Vec<(u32, String)>, flatten: &'a mut Vec<(u32, usize, usize)>) {
-    let mut scan = Scan { source, cur_line: 0, dynamic, debug, encoded, pools, decoder_loops, opaque, flatten, reported: BTreeSet::new() };
+fn scan_block<'a>(block: &'a Block, lines: &'a SourceMap, dynamic: &'a mut BTreeSet<String>, debug: &'a mut BTreeSet<String>, encoded: &'a mut Vec<(u32, Vec<u8>, String)>, pools: &'a mut Vec<(usize, u32)>, decoder_loops: &'a mut Vec<(u32, BTreeSet<String>, usize)>, opaque: &'a mut Vec<(u32, String)>, flatten: &'a mut Vec<(u32, usize, usize)>) {
+    let mut scan = Scan { lines, cur_line: 0, dynamic, debug, encoded, pools, decoder_loops, opaque, flatten, reported: BTreeSet::new() };
     scan.visit_block(block, 0);
 }
 
 impl<'a> Scan<'a> {
     fn line(&self, span: Span) -> u32 {
-        line_at(self.source, span.start as usize)
+        self.lines.line_col(span.start).0
     }
 
     fn visit_block(&mut self, b: &Block, depth: u32) {
