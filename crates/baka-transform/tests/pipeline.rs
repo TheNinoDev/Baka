@@ -4835,6 +4835,107 @@ fn refuses_to_unroll_a_gmatch_loop_that_breaks() {
 }
 
 #[test]
+fn unrolls_a_literal_gfind_loop_on_lua() {
+    // The 5.1 alias reaches the same iterator on the Lua and unknown surfaces.
+    let (code, _sig) = check_passes(
+        r#"local out = {}
+           for piece in string.gfind("a:b", ":") do
+             out[#out + 1] = piece
+           end
+           return table.concat(out)"#,
+    );
+    assert!(!code.contains("gfind"), "the gfind loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_to_unroll_gfind_on_a_luau_chunk() {
+    // string.gfind is a Lua 5.1 alias. A proven Luau chunk does not have it,
+    // so the call must keep raising instead of being replaced by its matches.
+    let src = r#"local n: number = 1
+        local out = {}
+        for piece in string.gfind("a,b", ",") do
+          out[#out + 1] = piece
+        end
+        return n"#;
+    let mut module = lower(src);
+    assert_eq!(module.language.as_str(), "luau");
+    let config = TransformConfig {
+        whole_program: false,
+        closed_prefix: false,
+        ..TransformConfig::default()
+    };
+    transform(&mut module, &config);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(
+        code.contains("gfind"),
+        "gfind was unrolled on a Luau chunk:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_pure_vararg_helper() {
+    let (code, _sig) = check_passes(
+        r#"local function count(...)
+             return select("#", ...)
+           end
+           return count(1, 2, 3)"#,
+    );
+    assert!(!code.contains("select"), "the vararg helper survived:\n{code}");
+}
+
+#[test]
+fn folds_a_vararg_helper_that_builds_a_table() {
+    let (code, _sig) = check_passes(
+        r#"local function packn(...)
+             return table.pack(...).n
+           end
+           return packn("a", "b", "c")"#,
+    );
+    assert!(
+        !code.contains("table.pack"),
+        "the vararg table helper survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_to_fold_a_vararg_helper_with_runtime_arguments() {
+    let (code, _sig) = check_passes(
+        r#"local function count(...)
+             return select("#", ...)
+           end
+           return count(...)"#,
+    );
+    assert!(
+        code.contains("select"),
+        "a vararg helper with runtime arguments was folded:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_library_multi_return_in_the_last_table_field() {
+    let (code, _sig) = check_passes(
+        r#"local u = { 1, table.unpack({ 5, 6 }) }
+           return u[1], u[2], u[3]"#,
+    );
+    assert!(
+        !code.contains("unpack"),
+        "the multi-return field survived:\n{code}"
+    );
+}
+
+#[test]
+fn folds_string_byte_in_the_last_table_field() {
+    let (code, _sig) = check_passes(
+        r#"local u = { string.byte("abc", 1, 3) }
+           return u[1], u[2], u[3], #u"#,
+    );
+    assert!(
+        !code.contains("string.byte"),
+        "the byte multi-return field survived:\n{code}"
+    );
+}
+
+#[test]
 fn folds_a_string_method_on_a_literal_local() {
     let (code, sig) = check_passes(
         r#"local s = "hello"

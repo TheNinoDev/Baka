@@ -159,7 +159,12 @@ a table constructor whose keys and values are all literals. A helper that
 returns several values is folded when the call site observes only the first (a
 parenthesised call, a non-final value or a non-final call argument), and a
 trailing call in a local, assignment, return, argument or final table-field
-list is expanded into all its literal values.
+list is expanded into all its literal values. A vararg helper is evaluated when
+the call site supplies only literal arguments, because the sandbox binds
+exactly those values; only the main chunk's varargs are runtime state. A
+trailing table-constructor field also expands a multi-return library call such
+as `table.unpack` or `string.byte`, because Lua keeps every value of the final
+field.
 
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own

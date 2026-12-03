@@ -766,8 +766,12 @@ fn gmatch_literals<'a>(
         return None;
     }
     let path = libraries.path_of(func)?;
+    // string.gfind is the Lua 5.1 alias; on a proven Luau chunk the member is
+    // absent, so calling it would raise instead of producing an iterator.
     let is_gmatch = matches!(path.as_slice(), [root, name]
-        if root.as_str() == "string" && (name.as_str() == "gmatch" || name.as_str() == "gfind"));
+        if root.as_str() == "string"
+            && (name.as_str() == "gmatch"
+                || (name.as_str() == "gfind" && !libraries.luau)));
     if !is_gmatch {
         return None;
     }
