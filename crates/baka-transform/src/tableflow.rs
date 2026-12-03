@@ -50,12 +50,68 @@ enum Prototype {
 /// Bound on a prototype chain. A cycle is refused rather than followed.
 const MAX_PROTOTYPE_DEPTH: u8 = 8;
 
+/// Bound on the element count a modelled `table.move` may carry. A larger
+/// span is simply not applied; the binding is dropped instead.
+const MAX_MOVE: i64 = 1 << 20;
+
 fn plain(entries: PartialTable) -> TableState {
     TableState { entries, prototype: None }
 }
 
 fn is_setmetatable(func: &Expr) -> bool {
     matches!(func, Expr::Global(name) if name == "setmetatable")
+}
+
+fn is_table_move(func: &Expr, libs: &LibraryKnowledge) -> bool {
+    if !libs.pristine {
+        return false;
+    }
+    let Some(path) = libs.path_of(func) else {
+        return false;
+    };
+    path.len() == 2 && path[0] == "table" && path[1] == "move"
+}
+
+/// The integer value of a literal number. `table.move` accepts a float with an
+/// exact integer value, so both literal number forms qualify.
+fn literal_int(expr: &Expr) -> Option<i64> {
+    match expr.as_literal()? {
+        Literal::Int(i) => Some(*i),
+        Literal::Num(n)
+            if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 =>
+        {
+            Some(*n as i64)
+        }
+        _ => None,
+    }
+}
+
+/// The tracked receiver and integer bounds of a modelled statement
+/// `table.move(t, from, to, target)`. Only the four-argument form, where the
+/// destination is the source table, is modelled.
+fn table_move_target(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+) -> Option<(VarId, i64, i64, i64)> {
+    let Expr::Call { func, args } = expr else {
+        return None;
+    };
+    if !is_table_move(func, libs) {
+        return None;
+    }
+    let [receiver, from, to, target] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Var(var) = receiver else {
+        return None;
+    };
+    Some((
+        aliases.canonical(*var),
+        literal_int(from)?,
+        literal_int(to)?,
+        literal_int(target)?,
+    ))
 }
 
 /// The `__index` value of a metatable constructor, when the constructor has
@@ -74,6 +130,13 @@ fn metatable_index(meta: &Expr) -> Option<&Expr> {
         }
         _ => None,
     }
+}
+
+/// A metatable the pass can model: an empty one (no metamethods) or exactly
+/// one `__index` whose value is a table or a tracked local.
+fn modelled_metatable(meta: &Expr) -> bool {
+    matches!(meta, Expr::Table(entries) if entries.is_empty())
+        || metatable_index(meta).and_then(prototype_of).is_some()
 }
 
 fn prototype_of(value: &Expr) -> Option<Prototype> {
@@ -512,13 +575,16 @@ fn scan_statement_expr(
                         }
                         _ => false,
                     };
-                    if receiver_tracked
-                        && metatable_index(meta).and_then(prototype_of).is_some()
-                    {
+                    if receiver_tracked && modelled_metatable(meta) {
                         scan_metatable(meta, candidates, aliases, libs, escaped);
                         return;
                     }
                 }
+            }
+            // A modelled in-place table.move writes only literal integers;
+            // it does not hand the tracked table out.
+            if is_table_move(func, libs) && table_move_target(expr, aliases, libs).is_some() {
+                return;
             }
         }
     }
@@ -713,6 +779,7 @@ fn fold_block(
                 // on t itself; the call also returns t, but that result is
                 // discarded here.
                 apply_setmetatable(expr, aliases, libs, env);
+                apply_table_move(expr, aliases, libs, env);
             }
             StmtKind::Do(inner) => fold_block(inner, candidates, aliases, libs, env, stats),
             StmtKind::If { branches, else_block } => {
@@ -745,7 +812,7 @@ fn fold_block(
                 // including after the body wrote to a tracked table. Drop those
                 // bindings before folding the condition; loop_body removes them
                 // again for the body itself.
-                for var in written_tables(body, aliases) {
+                for var in written_tables(body, aliases, libs) {
                     env.remove(&var);
                 }
                 fold_expr(cond, candidates, aliases, libs, env, stats);
@@ -827,6 +894,74 @@ fn apply_setmetatable(
     }
 }
 
+/// Apply a modelled statement `table.move(t, from, to, target)` to the
+/// tracked contents of `t`. Lua copies the source range as if into a temporary,
+/// so overlapping moves must read from a snapshot. A call that matches the
+/// modelled shape but cannot be applied (a span too large for the tracking
+/// model) drops the binding, because keeping its stale contents would fold a
+/// wrong value later.
+fn apply_table_move(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Some((root, from, to, target)) = table_move_target(expr, aliases, libs) else {
+        return;
+    };
+    if !env.contains_key(&root) {
+        return;
+    }
+    let span = match to.checked_sub(from).and_then(|distance| distance.checked_add(1)) {
+        Some(span) if span <= 0 => return,
+        Some(span) if span <= MAX_MOVE => span,
+        Some(_) => {
+            env.remove(&root);
+            return;
+        }
+        None => {
+            env.remove(&root);
+            return;
+        }
+    };
+    let entries = {
+        let Some(state) = env.get(&root) else {
+            return;
+        };
+        state.entries.clone()
+    };
+    // Option<Option<Literal>>: the outer None removes a key, an inner None
+    // records that the copied value is not provably literal.
+    let mut moved: Vec<(Key, Option<Option<Literal>>)> = Vec::with_capacity(span as usize);
+    for offset in 0..span {
+        let (Some(source), Some(destination)) =
+            (from.checked_add(offset), target.checked_add(offset))
+        else {
+            env.remove(&root);
+            return;
+        };
+        let value = match entries.get(&Key::Int(source)) {
+            Some(Some(Literal::Nil)) | None => None,
+            Some(Some(value)) => Some(Some(value.clone())),
+            Some(None) => Some(None),
+        };
+        moved.push((Key::Int(destination), value));
+    }
+    let Some(state) = env.get_mut(&root) else {
+        return;
+    };
+    for (key, value) in moved {
+        match value {
+            Some(value) => {
+                state.entries.insert(key, value);
+            }
+            None => {
+                state.entries.remove(&key);
+            }
+        }
+    }
+}
+
 fn apply_writes(
     targets: &[Place],
     values: &[Expr],
@@ -900,7 +1035,7 @@ fn loop_body(
     env: &mut BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
 ) {
-    let written = written_tables(body, aliases);
+    let written = written_tables(body, aliases, libs);
     let mut inner = env.clone();
     for var in &written {
         inner.remove(var);
@@ -911,21 +1046,21 @@ fn loop_body(
     }
 }
 
-fn written_tables(block: &Block, aliases: &Aliases) -> BTreeSet<VarId> {
+fn written_tables(block: &Block, aliases: &Aliases, libs: &LibraryKnowledge) -> BTreeSet<VarId> {
     let mut out = BTreeSet::new();
     collect_writes(block, aliases, &mut out);
     // Installing or replacing a metatable changes the observable read
-    // behaviour of its receiver, so a loop body that does it invalidates the
-    // binding after the loop exactly like a store.
+    // behaviour of its receiver, and table.move writes cells; a loop body
+    // that does either invalidates the binding after the loop exactly like a
+    // store.
     baka_analysis::walk::each_block_expr(block, &mut |expr| {
         let Expr::Call { func, args } = expr else {
             return;
         };
-        if !is_setmetatable(func) {
-            return;
-        }
-        if let Some(Expr::Var(var)) = args.first() {
-            out.insert(aliases.canonical(*var));
+        if is_setmetatable(func) || is_table_move(func, libs) {
+            if let Some(Expr::Var(var)) = args.first() {
+                out.insert(aliases.canonical(*var));
+            }
         }
     });
     out

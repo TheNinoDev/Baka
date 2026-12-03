@@ -154,7 +154,10 @@ it, and storing nil reveals it again. The prototype may be an inline
 constructor or a tracked local whose live contents the walk follows, so a
 prototype mutated before the read folds to the value seen at that point.
 `setmetatable(t, meta)` as a statement installs the prototype on an existing
-tracked table.
+tracked table. A statement `table.move(t, from, to, target)` with literal
+integer bounds and no fifth argument applies the move to the tracked cells,
+reading from a snapshot so an overlapping range matches Lua's temporary-copy
+semantics.
 
 Limit: tracking stops at any escape (passing, returning, capturing or storing
 the table), a computed-key write, a write inside a loop, or a branch join where
@@ -163,7 +166,8 @@ array `1..n` whose cells are all literal. A metatable is modelled only when it
 has exactly one `__index` field whose value is a table or a tracked local; a
 function `__index`, `__newindex`, any other metamethod, a prototype cycle, a
 metatable that escapes, `debug.setmetatable` and `setmetatable(t, nil)` all
-refuse the fold.
+refuse the fold. `table.move` is only followed for the four-argument in-place
+form with literal integer bounds below 2^20.
 
 ### Pure string/decoder evaluation - partial
 

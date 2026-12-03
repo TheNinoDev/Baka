@@ -5061,9 +5061,9 @@ fn a_raw_write_shadows_the_prototype() {
            t.x = 7
            return t.x"#,
     );
-    assert!(code.contains("7"), "the raw write was lost:\n{code}");
+    assert!(code.contains("return 7"), "the raw write was lost:\n{code}");
     assert!(
-        !code.contains("t.x"),
+        !code.contains("return t.x"),
         "the shadowed read survived:\n{code}"
     );
 }
@@ -5116,6 +5116,63 @@ fn refuses_a_metatable_with_other_metamethods() {
     assert!(
         code.contains("t.x"),
         "a table with __newindex was folded:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_literal_table_move() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           table.move(t, 1, 2, 3)
+           return t[3], t[4]"#,
+    );
+    assert!(
+        code.contains("return 1, 2"),
+        "the moved cells were not folded:\n{code}"
+    );
+}
+
+#[test]
+fn a_table_move_overlap_reads_the_snapshot() {
+    // Lua copies the source range as if into a temporary, so the second and
+    // later destination cells must not observe the earlier writes.
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3, 4 }
+           table.move(t, 1, 3, 2)
+           return t[2], t[3], t[4]"#,
+    );
+    assert!(
+        code.contains("return 1, 2, 3"),
+        "the overlapping move was not folded from the snapshot:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_table_move_with_a_fifth_destination_argument() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           local u = {}
+           table.move(t, 1, 2, 1, u)
+           return u[1]"#,
+    );
+    assert!(
+        code.contains("u[1]"),
+        "a five-argument table.move was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_table_move_with_a_computed_bound() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           local i = 1
+           i = 2
+           table.move(t, i, 2, 3)
+           return t[3]"#,
+    );
+    assert!(
+        code.contains("t[3]"),
+        "a table.move with a computed bound was folded:\n{code}"
     );
 }
 

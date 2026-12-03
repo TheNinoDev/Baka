@@ -65,6 +65,12 @@ semantic versioning once the engine leaves 0.x.
   again, and a statement `setmetatable(t, meta)` installs it on an existing
   tracked table. A function `__index`, `__newindex`, any other metamethod, a
   cycle, `debug.setmetatable` or `setmetatable(t, nil)` refuses the fold.
+- **`table.move` folding**: a statement `table.move(t, from, to, target)`
+  with literal integer bounds now moves the tracked cells, reading from a
+  snapshot so an overlapping range matches Lua's temporary-copy semantics. The
+  five-argument destination form, a computed bound and a span above 2^20 are
+  refused. The move also invalidates the binding inside a loop, exactly like a
+  store.
 - **Dead loader removal**: after every call of a literal `load` or
   `loadstring` function is folded, dead-code elimination now drops the loader
   itself when the global is pristine and every argument is literal. Compiling a
