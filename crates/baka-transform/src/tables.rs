@@ -440,7 +440,7 @@ fn fold_block(block: &mut Block, group: &KnownTables, stats: &mut TableStats) {
             StmtKind::Assign { targets, values } => {
                 for t in targets {
                     if let Place::Index { obj, key } = t {
-                        fold_expr(obj, group, stats);
+                        fold_expr_at(obj, group, stats, false);
                         fold_expr(key, group, stats);
                     }
                 }

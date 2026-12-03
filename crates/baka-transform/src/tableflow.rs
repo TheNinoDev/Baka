@@ -501,7 +501,7 @@ fn fold_block(
                 }
                 for target in targets.iter_mut() {
                     if let Place::Index { obj, key } = target {
-                        fold_expr(obj, candidates, aliases, libs, env, stats);
+                        fold_expr_at(obj, candidates, aliases, libs, env, stats, false);
                         fold_expr(key, candidates, aliases, libs, env, stats);
                     }
                 }
@@ -722,12 +722,31 @@ fn fold_expr(
     env: &BTreeMap<VarId, PartialTable>,
     stats: &mut TableFlowStats,
 ) {
+    fold_expr_at(expr, candidates, aliases, libs, env, stats, true);
+}
+
+/// `allow_read` is false for the receiver of an index or call. A read that is
+/// proven nil would fold to `nil`, but the reference runtime names that read in
+/// the error (`attempt to index a nil value (field 'missing')`), so replacing
+/// it would change an observable message. The receiver chain stays intact and
+/// only the expressions inside it are folded.
+fn fold_expr_at(
+    expr: &mut Expr,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &BTreeMap<VarId, PartialTable>,
+    stats: &mut TableFlowStats,
+    allow_read: bool,
+) {
     if let Expr::Index(obj, key) = expr {
-        fold_expr(obj, candidates, aliases, libs, env, stats);
+        fold_expr_at(obj, candidates, aliases, libs, env, stats, false);
         fold_expr(key, candidates, aliases, libs, env, stats);
-        if let Some(value) = resolve_index(obj, key, aliases, libs, env) {
-            *expr = Expr::Const(value);
-            stats.folded_reads += 1;
+        if allow_read {
+            if let Some(value) = resolve_index(obj, key, aliases, libs, env) {
+                *expr = Expr::Const(value);
+                stats.folded_reads += 1;
+            }
         }
         return;
     }
@@ -749,7 +768,7 @@ fn fold_expr(
     }
     match expr {
         Expr::Call { func, args } => {
-            fold_expr(func, candidates, aliases, libs, env, stats);
+            fold_expr_at(func, candidates, aliases, libs, env, stats, false);
             for arg in args.iter_mut() {
                 fold_expr(arg, candidates, aliases, libs, env, stats);
             }
@@ -758,7 +777,7 @@ fn fold_expr(
             }
         }
         Expr::MethodCall { obj, method, args } => {
-            fold_expr(obj, candidates, aliases, libs, env, stats);
+            fold_expr_at(obj, candidates, aliases, libs, env, stats, false);
             for arg in args.iter_mut() {
                 fold_expr(arg, candidates, aliases, libs, env, stats);
             }
