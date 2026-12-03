@@ -166,6 +166,13 @@ pub fn matrix() -> Vec<Capability> {
         Some("Refused when the loop variable is assigned anywhere else, a closure captures the loop variable or a body-declared local, a goto or label occurs in the body (a goto loop admits only its own label and trailing back edge), break/continue can leave the loop, the bound is dynamic, the goto label is defined or targeted more than once, or the trip count exceeds the applicable budget (16, or 128 when the body writes no global and only calls proven pure library members). A field cell is refused when the table is captured, passed to a call, indexed with a computed key, or replaced as a whole."),
     );
     add(
+        "gmatch-unrolling",
+        "Literal gmatch iteration unrolling",
+        Support::Partial,
+        "A for-in loop over string.gmatch(subject, pattern), or the 5.1 alias string.gfind, is emitted once per match when both arguments are literal strings and the chunk never replaced the string library or one of its members. A pattern without a capture binds the whole match; with captures, each capture binds one loop variable and a position capture binds its 1-based integer. Empty matches advance exactly like the sandbox iterator, so the emitted sequence is the one the loop would visit. The same statement and iteration budgets as other unrolling apply.",
+        Some("Refused when the body contains a goto or label, a break or continue that leaves the loop, or a closure that captures a loop variable; when a pattern does not compile or leaves a capture unclosed; or when the expansion exceeds the budget."),
+    );
+    add(
         "ipairs-unrolling",
         "Ordered ipairs iteration unrolling",
         Support::Partial,
