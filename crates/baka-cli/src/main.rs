@@ -1105,6 +1105,9 @@ fn run_script(args: RunArgs) -> u8 {
                 }
                 if let Some(error) = &report.error {
                     println!("error    {error}");
+                    for frame in &report.traceback {
+                        println!("         at {frame}");
+                    }
                 }
                 for note in &report.simulated {
                     println!("note     simulated: {note}");

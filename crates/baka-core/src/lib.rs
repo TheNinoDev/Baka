@@ -1006,6 +1006,10 @@ pub struct SandboxReport {
     pub returns: Vec<String>,
     pub output: Vec<String>,
     pub error: Option<String>,
+    /// Call-stack entries from the innermost frame outwards, when the run
+    /// stopped with a Lua error. Empty for every other status.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub traceback: Vec<String>,
     pub simulated: Vec<String>,
     pub notes: Vec<String>,
     /// Environment log for an explicit traced run: events and the text chunks
@@ -1090,6 +1094,11 @@ fn run_sandboxed_impl(
         returns: result.returns.iter().map(value_text).collect(),
         output: result.output.clone(),
         error: result.error.as_ref().map(|e| format!("{:?}: {}", e.kind, e.message)),
+        traceback: result
+            .error
+            .as_ref()
+            .map(|e| e.traceback.clone())
+            .unwrap_or_default(),
         simulated: result.simulated.iter().cloned().collect(),
         notes: Vec::new(),
         trace: if options.trace == baka_runtime::TraceLevel::Off {

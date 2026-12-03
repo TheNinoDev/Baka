@@ -7,6 +7,9 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Run traceback**: when a sandboxed run fails, `BAKA run`, the JSON report and
+  `POST /api/v1/run` now include the Lua call stack (innermost frame first)
+  next to the error, instead of only the message.
 - **Sandbox step budget on the CLI**: `BAKA run --max-steps N` raises or lowers
   the interpreted-step limit (1,000 to 500,000,000) instead of always using the
   five-million default, so a heavy but terminating script can be observed with
