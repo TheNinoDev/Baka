@@ -220,8 +220,8 @@ BAKA.exe ui
 
 The bundled monochrome workspace opens in its own native window (Tauri hosting
 the system WebView2), never in a browser tab: live progress, diagnostics with
-jump-to-line, analysis tables, a verification view, the capability matrix, URL
-loading and local persistence. The workspace is embedded in the binary and
+jump-to-line, analysis tables, a verification view, the capability matrix, file
+opening and drag-and-drop, URL loading and local persistence. The workspace is embedded in the binary and
 served from a loopback address that stops with the window. It checks for a newer
 release at startup; the About dialog shows the result and, when one exists, an
 Update now button that installs it and reopens the window.
