@@ -40,12 +40,12 @@ The release workflow copies that binary to `BAKA-dev.exe`.
 | closed | 76 | one 400-iteration loop, foldable only by executing the whole chunk |
 | prefix | 105 | a decoder table built before an unknown host global, foldable by prefix evaluation |
 
-## Known-obfuscator coverage (not a timing benchmark)
+## Known-obfuscator coverage
 
-The workloads above are synthetic and deterministic; they measure speed and
-structural coverage. This section records what BAKA actually recovers from real
-obfuscator output. It is updated by hand after a run, never inferred from a
-`verified` report.
+This is not a timing benchmark. The workloads above are synthetic and
+deterministic; they measure speed and structural coverage. This section records
+what BAKA actually recovers from real obfuscator output. It is updated by hand
+after a run, never inferred from a `verified` report.
 
 A sample enters the corpus only when both the obfuscator name and version are
 known. The rules and manifest are in [samples/README.md](samples/README.md).
