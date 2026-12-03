@@ -21,6 +21,10 @@ semantic versioning once the engine leaves 0.x.
   the equivalent `string.sub(s, 2, 4)` call. Programs that can reach the shared
   string metatable through `getmetatable`, `debug` or `_G` refuse the fold,
   so an overridden method is never assumed to be the library one.
+- **Pure one-part globals**: `rawget`, `rawlen` and `select` fold from literal
+  arguments and no longer count as an escape for a tracked literal table, so
+  `rawget(t, 2)` and `rawlen(t)` fold alongside `#t`. A chunk that replaces one
+  of those globals disables the fold.
 - **Vararg helper folding**: a pure helper declared with `...` now folds
   when every call argument is a literal, so `select("#", ...)` and
   `table.pack(...).n` decoders evaluate. A call with runtime arguments keeps

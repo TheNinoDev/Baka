@@ -143,7 +143,9 @@ to a read-only standard-library member is materialised as a constructor at the
 call, so a substitution map built cell by cell still folds `string.gsub`. A
 secondary local name (`local u = t`, including chains) is resolved to the same
 table, so reads and writes through either name see one state; using any name as
-a value still escapes the group.
+a value still escapes the group. `rawget`, `rawlen` and `select` are pure
+globals: they fold on literal arguments, and a tracked table passed to `rawget`
+or `rawlen` is still read, not escaped.
 
 Limit: tracking stops at any escape (passing, returning, capturing or storing
 the table), a computed-key write, a write inside a loop, or a branch join where

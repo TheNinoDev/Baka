@@ -85,7 +85,7 @@ pub fn matrix() -> Vec<Capability> {
         "table-flow",
         "Flow-sensitive table folding",
         Support::Partial,
-        "A single-definition literal table is tracked through literal-key stores, including the t[#t + 1] append idiom, and literal-key reads, #t and table.concat are folded from the tracked contents.",
+        "A single-definition literal table is tracked through literal-key stores, including the t[#t + 1] append idiom, and literal-key reads, #t and table.concat are folded from the tracked contents. Passing the table to rawget or rawlen is a pure read and does not end tracking.",
         Some("Folding stops at any escape, computed-key write, non-literal value, loop write or branch join that disagrees. #t is folded only for a clean dense array 1..n."),
     );
     add(

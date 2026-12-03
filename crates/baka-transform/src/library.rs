@@ -28,7 +28,11 @@ pub const ROOTS: &[&str] = &["string", "table", "math", "bit32", "utf8", "buffer
 
 /// Globals that constant evaluation resolves by name and therefore must not be
 /// replaced for folding to stay valid.
-const FOLDED_GLOBALS: &[&str] = &["tostring", "tonumber"];
+const FOLDED_GLOBALS: &[&str] = &["tostring", "tonumber", "rawget", "rawlen", "select"];
+
+/// Pure one-part globals: they read their arguments and have no side effects.
+/// They may be folded and do not make a literal table escape.
+const PURE_GLOBALS: &[&str] = &["rawget", "rawlen", "select"];
 
 /// Calls that can mutate the first argument or the global environment.
 const MUTATORS: &[&[&str]] = &[
@@ -88,6 +92,9 @@ impl LibraryKnowledge {
     /// object identity or the host environment are allowed. Output-producing
     /// and mutation-capable members are excluded as well.
     pub fn call_is_foldable(path: &[String]) -> bool {
+        if path.len() == 1 {
+            return PURE_GLOBALS.contains(&path[0].as_str());
+        }
         if path.len() != 2 || !ROOTS.contains(&path[0].as_str()) {
             return false;
         }
@@ -107,6 +114,9 @@ impl LibraryKnowledge {
     /// argument. Mutation-capable members keep the escape rule because they
     /// write through the table they are given.
     pub fn call_reads_only(path: &[String]) -> bool {
+        if path.len() == 1 {
+            return PURE_GLOBALS.contains(&path[0].as_str());
+        }
         if path.len() != 2 || !ROOTS.contains(&path[0].as_str()) {
             return false;
         }

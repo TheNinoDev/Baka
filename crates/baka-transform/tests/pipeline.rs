@@ -4875,10 +4875,10 @@ fn refuses_to_unroll_gfind_on_a_luau_chunk() {
 #[test]
 fn folds_a_pure_vararg_helper() {
     let (code, _sig) = check_passes(
-        r#"local function count(...)
+        r##"local function count(...)
              return select("#", ...)
            end
-           return count(1, 2, 3)"#,
+           return count(1, 2, 3)"##,
     );
     assert!(!code.contains("select"), "the vararg helper survived:\n{code}");
 }
@@ -4900,10 +4900,10 @@ fn folds_a_vararg_helper_that_builds_a_table() {
 #[test]
 fn refuses_to_fold_a_vararg_helper_with_runtime_arguments() {
     let (code, _sig) = check_passes(
-        r#"local function count(...)
+        r##"local function count(...)
              return select("#", ...)
            end
-           return count(...)"#,
+           return count(...)"##,
     );
     assert!(
         code.contains("select"),
@@ -4932,6 +4932,37 @@ fn folds_string_byte_in_the_last_table_field() {
     assert!(
         !code.contains("string.byte"),
         "the byte multi-return field survived:\n{code}"
+    );
+}
+
+#[test]
+fn folds_rawget_and_rawlen_on_literal_tables() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           return rawget(t, 2), rawlen(t), #t"#,
+    );
+    assert!(!code.contains("rawget"), "rawget survived:\n{code}");
+    assert!(!code.contains("rawlen"), "rawlen survived:\n{code}");
+}
+
+#[test]
+fn folds_select_on_literal_arguments() {
+    let (code, _sig) = check_passes(
+        r##"return select("#", "a", "b"), select(2, "a", "b")"##,
+    );
+    assert!(!code.contains("select"), "select survived:\n{code}");
+}
+
+#[test]
+fn refuses_to_fold_a_replaced_rawget() {
+    let (code, _sig) = check_passes(
+        r#"rawget = function(t, k) return 99 end
+           local t = { 1, 2, 3 }
+           return rawget(t, 2)"#,
+    );
+    assert!(
+        code.contains("rawget"),
+        "a replaced rawget was folded as the library one:\n{code}"
     );
 }
 
