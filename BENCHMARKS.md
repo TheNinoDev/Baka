@@ -15,10 +15,13 @@ binary itself, so they can be reproduced without extra tooling.
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
 | Binary | BAKA.exe, 16.0 MB (BAKA-dev.exe, 16.3 MB) |
 
-Reproduce with the developer build, which is the only one that ships `bench`:
+Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
+developer binary (the only one that ships `bench`), runs five repetitions and
+uploads the JSON result as the `benchmark` artifact. A local run of an existing
+binary is allowed for diagnosis, never as release evidence.
 
 ```powershell
-cargo build --release -p baka-cli --features dev
+# Local diagnosis only:
 .\\target\\release\\BAKA.exe bench --runs 5
 .\\target\\release\\BAKA.exe bench --runs 1 --json
 ```

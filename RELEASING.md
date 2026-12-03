@@ -3,12 +3,23 @@
 BAKA uses semantic versioning with a `vX.Y.Z` tag. While the major version is
 `0`, a minor release may change the report schema or a recovery precondition.
 
+Releases are frequent and small rather than rare and huge:
+
+- **Patch (`0.0.Z`)** - fixes, documentation, tests and contained improvements.
+  Ship one whenever a meaningful set of fixes is on `main`; do not hoard them.
+- **Minor (`0.Y.0`)** - the normal feature release: new recovery capabilities,
+  libraries or schema changes.
+- **Major (`X.0.0`)** - breaking or architectural changes, or a product-level
+  milestone.
+
 Every release state is published, never just tagged locally. A release is done
 only when all of the following are true:
 
 1. the workspace version, changelog and documentation describe the same version;
-2. the binaries were built from that tree and the full test suite passed;
-3. the benchmark suite was rerun and its numbers are recorded;
+2. CI is green on the exact commit that is tagged, and the release workflow
+   builds all four archives from it;
+3. the benchmark workflow was run for that release line and the numbers are
+   recorded;
 4. four checksummed Windows archives are attached to the GitHub release;
 5. the source, tag and release notes are on GitHub.
 
@@ -36,63 +47,48 @@ their extra commands or model.
 - Rename `## [Unreleased]` in `CHANGELOG.md` to
   `## [X.Y.Z] - YYYY-MM-DD`, add a short release summary and update the link
   definitions at the bottom of the file.
-- Update version references in `README.md`, `API.md`, `ROADMAP.md` and
-  `ENGINE_CAPABILITIES.md`.
-- Update `RELEASING.md` only if the process itself changed.
+- Sweep every document for drift: `README.md`, `API.md`, `ARCHITECTURE.md`,
+  `AI_USAGE.md`, `BENCHMARKS.md`, `ENGINE_CAPABILITIES.md`, `ROADMAP.md` and
+  this file. Fix version references, stale commands and capability claims in the
+  same commit.
+- Commit the prepared tree before verifying it.
 
-### 2. Verify
+### 2. Verify on CI
 
-```powershell
-cargo test --workspace --locked
-cargo build --release -p baka-cli --locked
-cargo build --release -p baka-cli --features dev --locked
-# The AI builds enable the Vulkan backend by default; set VULKAN_SDK first.
-cargo build --release -p baka-cli --features slm-embedded --locked
-cargo build --release -p baka-cli --features dev,slm-embedded --locked
-.\target\release\BAKA.exe bench --runs 5
-```
+Do not build or test locally. Push the prepared commit to `main` and wait for
+`.github/workflows/ci.yml` to pass on that exact SHA. CI runs the full workspace
+test suite, checks the AI build with the Vulkan backend and builds the release
+binary.
 
-The AI builds compile llama.cpp's Vulkan backend by default, so `VULKAN_SDK`
-must point at an installed Vulkan SDK (the release workflow installs it with
-Chocolatey). The runtime driver comes from the graphics card. A build with `slm`
-but without `gpu` is CPU-only.
+Dispatch the `Benchmark` workflow for the same commit and copy the numbers into
+`BENCHMARKS.md` when they differ meaningfully from the previous release. Commit
+that documentation update, push it, and wait for CI on the final SHA. A
+regression is a release blocker until it is understood.
 
-On Windows the first clean GPU build can stop in the Vulkan shader
-ExternalProject because MSBuild runs its install step before configure. Rerun
-the same build; the release workflow finishes that target serially and retries
-automatically.
-
-Record the benchmark result in `BENCHMARKS.md` when it differs meaningfully
-from the previous release. A regression is a release blocker until it is
-understood.
+The release workflow installs the Vulkan SDK with Chocolatey and builds the AI
+archives from the tagged commit. The runtime driver comes from the graphics
+card. On Windows the first clean GPU build can stop in the Vulkan shader
+ExternalProject because MSBuild runs its install step before configure; the
+workflow finishes that target serially and retries automatically. A local
+reproduction is diagnosis only.
 
 The AI builds concatenate the model parts under
 `models/smollm2-360m-instruct-q4_k_m/` at compile time. The assembled
 `models/smollm2-360m-instruct-q4_k_m.gguf` is not required and is ignored by
 git. If a part is missing, the build fails with the path it expected.
 
-Run the AI binary once without a model flag to confirm the embedded model works:
-
-```powershell
-.\target\release\BAKA.exe deobfuscate script.lua --stdout --stats
-```
-
-The stderr summary must contain a `rename (local model)` line, and
-`--no-slm` must remove it.
-
 ### 3. Package
 
 The release workflow builds and packages all four archives on a clean Windows
-runner. Local packaging is only a reproducibility check; the workflow is the
+runner. Local packaging is not part of the process; the workflow is the
 published artefact.
 
-### 4. Commit, tag and publish
+### 4. Tag and publish
+
+The release commit is already on `main` and green. Tag exactly that commit:
 
 ```powershell
-git add -A
-git commit -m "release: vX.Y.Z"
 git tag -a "vX.Y.Z" -m "BAKA vX.Y.Z"
-git push origin main
 git push origin "vX.Y.Z"
 gh release create "vX.Y.Z" --title "BAKA vX.Y.Z" `
   --notes "Release assets are built by GitHub Actions." --verify-tag

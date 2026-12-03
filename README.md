@@ -365,9 +365,10 @@ The suite contains 533 test functions across 14 crates, including:
 Analyzed scripts are never executed on the host. The sandbox has bounded steps,
 stack depth, memory, string and output budgets, and no filesystem, process or
 network access. `require` returns an empty table with an unsupported note,
-`loadfile`/`dofile`/`setfenv` are refused, and network fetching is a separate
-hardened client with SSRF protection, per-hop redirect validation and a body
-cap. The API binds to loopback by default and runs engine work on fixed pools.
+`loadfile` and `dofile` are refused, `getfenv`/`setfenv` are modelled over live
+closures, and network fetching is a separate hardened client with SSRF
+protection, per-hop redirect validation and a body cap. The API binds to
+loopback by default and runs engine work on fixed pools.
 
 Bugs in a deobfuscator are still bugs. Do not execute reconstructed output from
 an untrusted source outside a sandbox.
@@ -396,20 +397,32 @@ docs:
   ROADMAP.md        milestones, failure backlog and known limits
   BENCHMARKS.md     reproducible performance history
   API.md            HTTP API reference
+  AI_USAGE.md       what the optional local model does and does not do
   CHANGELOG.md      release history
-  RELEASING.md      release checklist
+  RELEASING.md      release checklist and version cadence
+  AGENTS.md         binding operating rules for maintainers and agents
+  CONTRIBUTING.md   issue and pull request workflow
+  SECURITY.md       private vulnerability reporting
 ```
 
 ## Contributing
 
 Issues and pull requests are welcome. Before changing the engine, read
-[AGENTS.md](AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md). The hard rules
-are short: never execute untrusted code outside the sandbox, never fake a
-result, never add an obfuscator signature or a sample-specific fix, and keep
-the capability matrix current.
+[CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and
+[ARCHITECTURE.md](ARCHITECTURE.md). The hard rules are short: never execute
+untrusted code outside the sandbox, never fake a result, never add an obfuscator
+signature or a sample-specific fix, and keep the capability matrix current.
 
-Every pull request is expected to keep the workspace warning-free, keep
-`cargo test --workspace` green and include a refusal test for any new rewrite.
+- [Software issue](https://github.com/TheNinoDev/Baka/issues/new?template=software.yml) -
+  a defect, regression, documentation error or feature in BAKA itself.
+- [Obfuscation issue](https://github.com/TheNinoDev/Baka/issues/new?template=obfuscation.yml) -
+  a sample that is still unreadable or only simplified; attach the original and
+  the BAKA output.
+- [Security report](SECURITY.md) - privately, never as a public issue.
+
+Every pull request is expected to keep the workspace warning-free and include a
+refusal test for any new rewrite. CI runs the full workspace suite and the AI
+build check; a green GitHub Actions run is the only accepted test evidence.
 
 ## License
 

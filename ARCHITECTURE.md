@@ -190,15 +190,18 @@ If verification returns `Mismatch` or `Failed` and `fallback_on_mismatch` is on,
 
 ## Testing
 
-`cargo test --workspace` runs the per-crate unit and integration suites,
-including the 268-case transform pipeline, the randomized obfuscation families
-and the engine-level differential suite. The runtime also carries an optional
-Lua oracle: `crates/baka-runtime/tests/lua_oracle.rs` runs every snippet in
+CI runs `cargo test --workspace --locked` on every push to `main` and every pull
+request; a green GitHub Actions run is the only accepted evidence. The
+per-crate unit and integration suites include the transform pipeline, the
+randomized obfuscation families and the engine-level differential suite. The
+runtime also carries an optional Lua oracle:
+`crates/baka-runtime/tests/lua_oracle.rs` runs every snippet in
 `tests/data/lua_conformance.lua.txt` under a real Lua 5.4 executable and under
 the sandbox and requires identical stdout. It is skipped and passes when no Lua
-binary is available; `BAKA_LUA` points it at a specific interpreter. Library
-error wording is not part of the contract, so the corpus compares outcomes and
-values rather than message text.
+binary is available; `BAKA_LUA` points it at a specific interpreter. The Luau
+differential suite (`luau_reference.rs`) works the same way with `BAKA_LUAU`.
+Library error wording is not part of the Lua contract, so the corpus compares
+outcomes and values rather than message text.
 
 ## Runtime
 
