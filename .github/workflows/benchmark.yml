@@ -1,0 +1,39 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: release benchmark
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build developer binary
+        run: cargo build --release -p baka-cli --features dev --locked
+
+      - name: Run benchmark
+        shell: pwsh
+        run: |
+          $json = .\target\release\BAKA.exe bench --runs 5 --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json | Out-File -FilePath bench.json -Encoding utf8
+          $json
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: bench.json
+          if-no-files-found: error
