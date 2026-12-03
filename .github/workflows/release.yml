@@ -74,13 +74,11 @@ jobs:
             # CMake's Vulkan shader ExternalProject can run its install step
             # before configure when MSBuild builds in parallel. Finish that one
             # target serially and retry the full build.
-            $buildDir = Get-ChildItem target/release/build -Directory -Filter 'llama-cpp-sys-2-*' |
-              ForEach-Object { Join-Path $_.FullName 'out/build' } |
-              Where-Object { Test-Path (Join-Path $_ 'CMakeCache.txt') } |
-              Where-Object { Select-String -Path (Join-Path $_ 'CMakeCache.txt') -Pattern '^GGML_VULKAN:BOOL=ON' -Quiet } |
+            $cache = Get-ChildItem target/release/build -Recurse -Filter 'CMakeCache.txt' |
+              Where-Object { Select-String -Path $_.FullName -Pattern '^GGML_VULKAN:BOOL=ON' -Quiet } |
               Select-Object -First 1
-            if (-not $buildDir) { exit 1 }
-            cmake --build $buildDir --target ggml-vulkan --config Release --parallel 1
+            if (-not $cache) { exit 1 }
+            cmake --build $cache.Directory.FullName --target ggml-vulkan --config Release --parallel 1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release -p baka-cli --features slm-embedded --locked
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
