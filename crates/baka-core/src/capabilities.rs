@@ -15,7 +15,10 @@ pub enum Support {
     Partial,
     /// Recognized but not reconstructed; the construct is preserved.
     Detected,
-    /// Not implemented. The input is preserved unchanged.
+    /// Specified and scheduled but not implemented yet. The input is preserved
+    /// unchanged, and the schedule is tracked in ROADMAP.md.
+    Planned,
+    /// Not implemented and not planned. The input is preserved unchanged.
     Unsupported,
 }
 
@@ -138,8 +141,15 @@ pub fn matrix() -> Vec<Capability> {
         "vm",
         "VM interpretation recovery",
         Support::Partial,
-        "A self-contained interpreter that decodes a byte string and returns a primitive is executed in the sandbox by whole-program evaluation and replaced by that primitive, without knowing its instruction set. The randomized suite builds programs for a random opcode map and embeds them in while, repeat, table-cell, handler-table and nested-function shapes. Interpreters whose result is a table, a closure or a runtime-dependent value are preserved unchanged, and the instruction semantics are not lifted back to readable source.",
+        "A self-contained interpreter that decodes a byte string and returns a primitive is executed in the sandbox by whole-program evaluation and replaced by that primitive, without knowing its instruction set. The randomized suite builds programs for a random opcode map and embeds them in while, repeat, table-cell, handler-table and nested-function shapes. Interpreters whose result is a table, a closure or a runtime-dependent value are preserved unchanged. Lifting the instruction semantics back to readable source is the separate, planned `vm-lifting` capability.",
         Some("Requires a closed, deterministic chunk with a primitive result. A VM whose opcodes stay encoded behind runtime input, that writes globals, or whose decoded payload is loaded and then reaches the host environment is not reconstructed; the decoded payload itself is recovered as a literal when the decoder call can be folded."),
+    );
+    add(
+        "vm-lifting",
+        "VM instruction lifting",
+        Support::Planned,
+        "Planned: recover a decoded instruction set into readable MIR from the interpreter's own data flow, so a VM-protected payload is emitted as ordinary Lua instead of being executed only for its result. The proof must establish each handler's effect without an opcode table and then verify the lifted program against the interpreter on generated inputs. The current engine executes a closed, deterministic interpreter to its primitive result and preserves every other VM unchanged.",
+        Some("Not implemented yet. Tracked as milestone M3 in ROADMAP.md; until the lifting proof exists the input is preserved rather than guessed."),
     );
     add(
         "inlining",
@@ -188,7 +198,7 @@ pub fn matrix() -> Vec<Capability> {
         "Sandboxed Lua runtime",
         Support::Supported,
         "A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau buffers, vectors and bit32, metatables and a deterministic Roblox simulation. The library tables are shaped to the detected dialect: a Lua chunk has no Luau-only member or global and no Roblox layer, a Luau chunk has no io, package, load, integer-only math helpers or Lua debug introspection, and an undetected chunk keeps the union. Number-to-text follows %.14g formatting, and bit32 follows Luau's unsigned 32-bit semantics. Every string shares one live metatable whose __index is the string library, so getmetatable(\"abc\"), custom string members and __metatable protection behave like Lua. Numbers, booleans, functions, threads and nil share one metatable per type, and debug.getmetatable/debug.setmetatable read and replace them without honouring __metatable. Roblox utf8.graphemes, utf8.nfcnormalize and utf8.nfdnormalize use real grapheme clusters and canonical normalization; standalone Luau has only the byte-oriented 5.4 utf8 set. math.noise reproduces Luau's Perlin field exactly, math.frexp/ldexp are portable and exact across the subnormal range, math.clamp matches Luau's NaN behaviour, and string.format implements Luau's %*. <= and >= prefer __le and fall back to the swapped __lt comparison.",
-        Some("Coroutines are eager: yield returns its arguments and the first resume runs the body to completion, so status reports dead and a second resume is refused; such a run is marked simulated. Userdata environments and upvalueid/upvaluejoin exist as unsupported functions, as do host I/O entry points. Resource limits and unsupported APIs are reported explicitly as budget, timeout or unsupported statuses."),
+        Some("Coroutines are eager: yield returns its arguments and the first resume runs the body to completion, so status reports dead and a second resume is refused; such a run is marked simulated. Coroutine suspension is planned in ROADMAP.md (M4). Host I/O entry points stay unavailable by sandbox design, and unsupported APIs are reported explicitly as budget, timeout or unsupported statuses."),
     );
     add(
         "luau-buffer",

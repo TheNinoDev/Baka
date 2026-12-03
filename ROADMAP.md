@@ -4,8 +4,10 @@ Status of BAKA against the product goal: an exceptional, universal Lua/Luau
 semantic recovery engine that runs entirely locally.
 
 Legend: DONE = implemented and tested; PARTIAL = implemented with documented
-limits; NEXT = planned and actionable; RESEARCH = requires investigation before
-a design can be promised.
+limits; NEXT = planned and actionable; PLANNED = specified, scheduled and not
+implemented yet, so the input is preserved unchanged; RESEARCH = a question
+inside a planned milestone that still needs investigation before its design is
+fixed.
 
 ## Current state (v0.5.0)
 
@@ -42,7 +44,7 @@ a design can be promised.
 | Randomized obfuscation regression suite | DONE | nine generated families (dispatchers, state machines, loops, decoders, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers), default 309 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
-| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; instruction semantics are not lifted to readable source |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; lifting the instruction semantics to readable source is the planned `vm-lifting` capability in M3 |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
 
@@ -66,11 +68,14 @@ a design can be promised.
   programs.
 - Track a per-capability score in `BENCHMARKS.md` so regressions are visible.
 
-### M3 - VM research (IN PROGRESS)
+### M3 - VM instruction lifting (PLANNED)
 
-Goal: recover semantics of a bytecode interpreter without an opcode table.
+Goal: recover the semantics of a bytecode interpreter without an opcode table and
+emit equivalent readable source. Lifting is a planned capability, not an
+exclusion: the `vm-lifting` entry in the capability matrix says `planned` until it
+lands.
 
-Implemented: a closed interpreter that decodes a byte string and returns a
+Implemented today: a closed interpreter that decodes a byte string and returns a
 primitive is executed once by whole-program evaluation and replaced by that
 primitive. The randomized suite builds a random opcode map and embeds it in
 while, repeat, table-cell, handler-table and nested-function shapes, so the
@@ -78,14 +83,16 @@ recovery does not depend on a known instruction set. A decoder call inside a
 larger program is folded to the literal payload it produces even when the loaded
 chunk itself reads the host environment.
 
-Still research:
+Planned work:
 
 1. Lift the decoded instruction stream to readable MIR instead of its result.
 2. Recover opcode effects when the VM's state depends on runtime input.
 3. Verify the lifted program against the interpreter on generated inputs.
 
-Until then BAKA preserves such scripts rather than guessing, and the capability
-matrix says exactly which subset is covered.
+The open research questions are how to prove a handler's effect from the
+interpreter's own data flow and how to bound that proof. Until the milestone
+lands, BAKA preserves such scripts rather than guessing, and the capability
+matrix says exactly which subset is covered today.
 
 ### M4 - runtime fidelity (IN PROGRESS)
 
@@ -111,7 +118,7 @@ and the identity text of an object).
 
 Next:
 
-- Suspend and resume coroutines instead of eager execution.
+- PLANNED - Suspend and resume coroutines instead of eager execution.
 - Userdata environments remain unsupported; ordinary closure upvalues are
   exposed through the four `debug` entry points.
 - Remaining Roblox surface: animation and physics beyond their documented
@@ -289,8 +296,8 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-005 | `repeat/until` dispatchers | fixed: traced like while dispatchers |
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
-| F-008 | `yield` does not suspend | open (documented): `yield` returns its arguments, the first `resume` runs the body to completion, `status` is then `dead` and a second `resume` answers `cannot resume dead coroutine`; the run is marked simulated |
-| F-009 | VM bytecode is not lifted | open (research): closed deterministic VMs now fold to their primitive result; opcode semantics are still not lifted |
+| F-008 | `yield` does not suspend | open (planned: M4): `yield` returns its arguments, the first `resume` runs the body to completion, `status` is then `dead` and a second `resume` answers `cannot resume dead coroutine`; the run is marked simulated |
+| F-009 | VM bytecode is not lifted | open (planned: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result; recovering opcode semantics as readable source is the planned next step |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |
 | F-011 | Direct table iteration refuses whole-program folding | open by design: iteration order is unspecified; an order-independent integer fold over a confined table is certified by its `Int` result in whole-program, prefix and helper-call evaluation, including `pairs`, `next` and Luau generalized iteration, while every other direct-iteration shape stays refused |

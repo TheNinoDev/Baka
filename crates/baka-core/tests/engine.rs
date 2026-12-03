@@ -136,6 +136,10 @@ fn capability_matrix_is_explicit_about_vm_support() {
     // semantics are not lifted, so this is a partial capability.
     assert_eq!(vm.support, Support::Partial);
     assert!(vm.detail.contains("primitive"), "{}", vm.detail);
+    let lifting = matrix.iter().find(|c| c.id == "vm-lifting").expect("lifting entry");
+    // Lifting is a real planned capability, not a permanent exclusion.
+    assert_eq!(lifting.support, Support::Planned);
+    assert!(lifting.detail.contains("Planned"), "{}", lifting.detail);
     let ai = matrix.iter().find(|c| c.id == "ai").expect("ai entry");
     assert_eq!(ai.support, Support::Unsupported);
 }

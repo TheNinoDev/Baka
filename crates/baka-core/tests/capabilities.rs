@@ -17,6 +17,7 @@ fn support_name(support: Support) -> &'static str {
         Support::Supported => "supported",
         Support::Partial => "partial",
         Support::Detected => "detected",
+        Support::Planned => "planned",
         Support::Unsupported => "unsupported",
     }
 }
@@ -38,7 +39,7 @@ fn document_matrix_matches_the_engine_constants() {
         let Some((title, support)) = rest.rsplit_once(" - ") else {
             continue;
         };
-        if matches!(support, "supported" | "partial" | "detected" | "unsupported") {
+        if matches!(support, "supported" | "partial" | "detected" | "planned" | "unsupported") {
             sections.push((title.trim().to_string(), support.to_string()));
         }
     }

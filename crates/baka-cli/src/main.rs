@@ -1526,6 +1526,7 @@ fn run_capabilities(json: bool) -> u8 {
             baka_core::Support::Supported => "supported",
             baka_core::Support::Partial => "partial",
             baka_core::Support::Detected => "detected",
+            baka_core::Support::Planned => "planned",
             baka_core::Support::Unsupported => "unsupported",
         };
         println!("\n{:<12} {}", support, cap.title);

@@ -248,7 +248,7 @@ body.dropping .input-pane::after{content:"Drop a Lua or Luau file";position:abso
 .cap{display:grid;grid-template-columns:96px minmax(0,1fr);gap:14px;padding:13px 2px;border-bottom:1px solid var(--hair)}
 .cap-title{font-weight:600;font-size:13px}.cap-detail{margin-top:2px;color:var(--ink2);font-size:12px}.cap-limit{margin-top:4px;color:var(--ink3);font-size:11.5px}
 .support{align-self:start;padding:3px 0;border-radius:5px;background:rgba(255,255,255,.06);font:700 9.5px var(--mono);letter-spacing:.07em;text-transform:uppercase;text-align:center;color:var(--ink2)}
-.support.supported{background:rgba(52,211,153,.13);color:var(--ok)}.support.partial{background:rgba(245,185,66,.13);color:var(--amber)}.support.unsupported{color:var(--ink3)}
+.support.supported{background:rgba(52,211,153,.13);color:var(--ok)}.support.partial{background:rgba(245,185,66,.13);color:var(--amber)}.support.planned{background:rgba(138,180,255,.11);color:#8ab4ff}.support.unsupported{color:var(--ink3)}
 .btn.icon{position:relative}
 .update-dot{position:absolute;top:4px;right:4px;width:7px;height:7px;border-radius:50%;background:var(--red2);box-shadow:0 0 0 2px var(--s2),0 0 10px rgba(229,51,75,.8)}
 .about-facts{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 0;border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}

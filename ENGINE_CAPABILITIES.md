@@ -14,7 +14,8 @@ drift apart without an obvious diff. The `baka-core` test
 | supported | Implemented, exercised by tests, no known semantic caveats beyond the stated limit |
 | partial | Implemented for a proven subset; everything outside the subset is preserved |
 | detected | Recognised and reported, but not transformed |
-| unsupported | Not implemented; the engine says so instead of guessing |
+| planned | Specified and scheduled in [ROADMAP.md](ROADMAP.md); not implemented yet, so the input is preserved unchanged |
+| unsupported | Not implemented and not planned; the engine says so instead of guessing |
 
 ## Matrix
 
@@ -410,14 +411,28 @@ is executed in the sandbox by whole-program evaluation and replaced by that
 primitive, without knowing its instruction set. The randomized suite builds
 programs for a random opcode map and embeds them in while, repeat, table-cell,
 handler-table and nested-function shapes. Interpreters whose result is a table, a
-closure or a runtime-dependent value are preserved unchanged, and the
-instruction semantics are not lifted back to readable source.
+closure or a runtime-dependent value are preserved unchanged. Lifting the
+instruction semantics back to readable source is the separate, planned
+`vm-lifting` capability.
 
 Limit: requires a closed, deterministic chunk with a primitive result. A VM whose
 opcodes stay encoded behind runtime input, that writes globals, or whose decoded
 payload is loaded and then reaches the host environment is not reconstructed; the
 decoded payload itself is recovered as a literal when the decoder call can be
 folded.
+
+### VM instruction lifting - planned
+
+Planned: recover a decoded instruction set into readable MIR from the
+interpreter's own data flow, so a VM-protected payload is emitted as ordinary Lua
+instead of being executed only for its result. The proof must establish each
+handler's effect without an opcode table and then verify the lifted program
+against the interpreter on generated inputs. The current engine executes a
+closed, deterministic interpreter to its primitive result and preserves every
+other VM unchanged.
+
+Limit: not implemented yet. Tracked as milestone M3 in [ROADMAP.md](ROADMAP.md);
+until the lifting proof exists the input is preserved rather than guessed.
 
 ### Pure helper inlining - partial
 
@@ -767,6 +782,7 @@ Documented limitations inside the runtime:
   `cannot resume dead coroutine`. Code whose observable result depends on
   suspension (a producer driven by repeated resume, or a state machine that
   continues after a yield) is marked simulated instead of being replayed.
+  Suspension and resumption are planned in [ROADMAP.md](ROADMAP.md) (M4).
 - `os.time` and `os.clock` return deterministic sandbox values.
 - `io` and `require` of host modules do not touch the filesystem or network.
 - Loaded chunks with a non-table environment or binary bytecode are refused.
@@ -779,6 +795,7 @@ Documented limitations inside the runtime:
 - Whole-program evaluation refuses direct table iteration because Lua and Luau
   leave iteration order unspecified.
 - Raycasts, terrain, physics and real DataModel services return empty results.
+  Broadening that surface is planned in [ROADMAP.md](ROADMAP.md) (M4).
 
 ## Verification methodology
 
@@ -799,7 +816,9 @@ formal equivalence proof, and the report says so.
 BAKA does not:
 
 - execute downloaded scripts outside the sandbox;
-- lift a bytecode VM;
+- lift a bytecode VM yet: generic lifting is the planned `vm-lifting`
+  capability in [ROADMAP.md](ROADMAP.md); until it lands the VM is preserved
+  rather than guessed;
 - call a cloud service, or use a language model to decide what a script means
   (the optional local naming hint only suggests identifiers for code that was
   already reconstructed deterministically; see [AI_USAGE.md](AI_USAGE.md));
