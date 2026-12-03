@@ -51,19 +51,20 @@ their extra commands or model.
   `AI_USAGE.md`, `BENCHMARKS.md`, `ENGINE_CAPABILITIES.md`, `ROADMAP.md` and
   this file. Fix version references, stale commands and capability claims in the
   same commit.
-- Commit the prepared tree before verifying it.
+- Commit the prepared tree on a short-lived release branch.
 
 ### 2. Verify on CI
 
-Do not build or test locally. Push the prepared commit to `main` and wait for
-`.github/workflows/ci.yml` to pass on that exact SHA. CI runs the full workspace
-test suite, checks the AI build with the Vulkan backend and builds the release
-binary.
+Do not build or test locally. Push the release branch, open a pull request into
+`main` and wait for the required `test and release build` check to pass. Review
+the full diff, resolve every thread and merge. `main` is protected, so the
+release preparation follows the same rule as any other change.
 
-Dispatch the `Benchmark` workflow for the same commit and copy the numbers into
-`BENCHMARKS.md` when they differ meaningfully from the previous release. Commit
-that documentation update, push it, and wait for CI on the final SHA. A
-regression is a release blocker until it is understood.
+Dispatch the `Benchmark` workflow for the merged commit and copy the numbers into
+`BENCHMARKS.md` when they differ meaningfully from the previous release. Open a
+small follow-up pull request for that documentation update, merge it and wait
+for CI on the final SHA. A regression is a release blocker until it is
+understood.
 
 The release workflow installs the Vulkan SDK with Chocolatey and builds the AI
 archives from the tagged commit. The runtime driver comes from the graphics
