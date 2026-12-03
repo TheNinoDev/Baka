@@ -57,6 +57,11 @@ an installed Vulkan SDK (the release workflow installs it with Chocolatey). The
 runtime driver comes from the graphics card. Without `gpu`, the embedded model
 only runs on the CPU.
 
+On Windows the first clean GPU build can stop in the Vulkan shader
+ExternalProject because MSBuild runs its install step before configure. Rerun
+the same build; the release workflow finishes that target serially and retries
+automatically.
+
 Record the benchmark result in `BENCHMARKS.md` when it differs meaningfully
 from the previous release. A regression is a release blocker until it is
 understood.
