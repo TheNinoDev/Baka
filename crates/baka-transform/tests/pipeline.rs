@@ -4779,6 +4779,20 @@ return table.concat(out)"#,
 }
 
 #[test]
+fn folds_lua_51_library_aliases_on_literal_arguments() {
+    // The parser reports one Lua dialect for 5.1-5.4, so a 5.1 decoder may call
+    // table.getn or math.mod. Both are pure and fold from literal arguments.
+    let (code, sig) = check_passes(
+        r#"local t = { 4, 5, 6 }
+           return table.getn(t), math.mod(7, 4), table.maxn({ 1, 2, 3 })"#,
+    );
+    assert!(sig.contains("3"), "{sig}");
+    assert!(!code.contains("getn"), "the alias call survived:\n{code}");
+    assert!(!code.contains("mod"), "the alias call survived:\n{code}");
+    assert!(!code.contains("maxn"), "the alias call survived:\n{code}");
+}
+
+#[test]
 fn folds_a_string_method_on_a_literal_local() {
     let (code, sig) = check_passes(
         r#"local s = "hello"
