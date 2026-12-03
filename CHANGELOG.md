@@ -3,7 +3,15 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-03
+
+Minor release. Recovery gained nested pure-helper evaluation, partial literal and
+flow-sensitive table folding and longer payload loops. Runtime diagnostics now
+carry the reference index origin, the failure line and column and a traceback,
+while the sandbox understands Luau vectors and closure upvalues, records a
+bounded environment log and reports loader chunks. The workspace gained a native
+file picker, smoothed progress, a settings dialog and a Runtime tab, and the AI
+archives prefer a GPU and name code only through an explicit action.
 
 ### Added
 
@@ -1180,7 +1188,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.5.0
 [0.4.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.4.1
 [0.4.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.4.0
 [0.3.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.3.1

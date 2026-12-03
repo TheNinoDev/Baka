@@ -34,7 +34,7 @@ a public interface unless the network is trusted.
 ```json
 {
   "status": "ok",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "engine": "baka",
   "uptime_ms": 1234,
   "requests": 7,
@@ -65,7 +65,7 @@ an explicit `?force=1` still checks.
 
 ```json
 {
-  "current": "0.4.1",
+  "current": "0.5.0",
   "latest": "0.5.0",
   "available": true,
   "release": {

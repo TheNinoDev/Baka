@@ -7,7 +7,7 @@ Legend: DONE = implemented and tested; PARTIAL = implemented with documented
 limits; NEXT = planned and actionable; RESEARCH = requires investigation before
 a design can be promised.
 
-## Current state (v0.4.1)
+## Current state (v0.5.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -136,6 +136,21 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.5.0 capability release
+
+- Nested pure helpers and handler return forms, partial literal tables,
+  flow-sensitive table aliases and 512-iteration pure payload loops extend
+  deterministic reconstruction.
+- The sandbox implements Luau vectors and Lua closure-upvalue introspection,
+  reports the reference index origin, the failing line and column and a
+  traceback, keeps the newest environment-log events and reports text built by a
+  runtime loader.
+- The workspace opens local files, shows smoothed progress, exposes the full
+  pipeline and verification in Settings, and can load a captured loader chunk.
+- AI builds enable the GPU backend by default and rename only through the
+  explicit Renamer action, using an embedded model, a local GGUF or a hosted
+  provider.
 
 ### Post-0.4.0 recovery
 
