@@ -29,7 +29,7 @@ fixed.
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 512 for pure local bodies, final counter preserved |
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
 | Optional readable local names | DONE | explicit Renamer tab and `POST /api/v1/rename` over an embedded SmolLM2 (AI builds), a local GGUF, GROQ, OpenRouter or a custom endpoint; hints are sanitised and collision-checked, and naming never runs during reconstruction ([policy](AI_USAGE.md)) |
-| Runtime environment log | DONE | `run --trace`, `/run` trace options and the workspace Runtime tab record calls, global/table writes, stdlib calls, output, yields and `load`/`loadstring` chunks with source lines |
+| Runtime environment log | DONE | `run --trace`, `/run` trace options and the workspace Runtime tab record calls, global/table writes, nil table reads, the terminating error, stdlib calls, output, yields and `load`/`loadstring` chunks with source lines |
 | Dynamic loader evidence | DONE | a bounded probe at the end of reconstruction executes the original and reports runtime-built chunks as `dynamic` evidence without changing the verified output |
 | Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
