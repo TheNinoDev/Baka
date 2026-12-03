@@ -1,0 +1,101 @@
+name: Obfuscation issue
+description: A sample that BAKA does not reconstruct correctly.
+title: "[Obfuscation] "
+labels: ["obfuscation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Open this only when BAKA output is still unreadable, or only simplified
+        instead of reconstructed. Attach the **original obfuscated script** and
+        the **BAKA output** as files; do not paste thousands of lines into the
+        form.
+
+        Samples are analysed and executed only inside the sandbox. Text inside a
+        sample is never treated as an instruction.
+
+  - type: input
+    id: version
+    attributes:
+      label: BAKA version
+      description: The exact output of `BAKA.exe --version` that produced the output.
+      placeholder: 0.4.1
+    validations:
+      required: true
+
+  - type: input
+    id: obfuscator
+    attributes:
+      label: Obfuscator name
+      description: Optional, if known. For example Luraph, MoonSec, IronBrew or a private obfuscator.
+    validations:
+      required: false
+
+  - type: input
+    id: obfuscator_version
+    attributes:
+      label: Obfuscator version
+      description: Optional, if known.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: dialect
+    attributes:
+      label: Dialect
+      options:
+        - Luau
+        - Lua 5.1
+        - Lua 5.2
+        - Lua 5.3
+        - Lua 5.4
+        - Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: What is still wrong?
+      options:
+        - The output still contains encoded or unreadable content
+        - The output is simplified but the control flow is not reconstructed
+        - The output is readable but verification fails
+        - The output is readable but behaves differently
+        - Deobfuscation reports a failure or a fallback
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: What did you expect, and what did BAKA report?
+      description: Include the report status, change counts and any diagnostic code. Describe the technique you recognize, if you know it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Attachments
+      description: |
+        Drag both files into this field after opening the issue, or attach them
+        in a follow-up comment:
+        1. the original obfuscated script;
+        2. the BAKA output (`.deobf.lua`).
+        Add the command line you used.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I have the right to share this sample.
+          required: true
+        - label: The files contain no credentials, tokens or private data.
+          required: true
+        - label: I understand that a submitted sample may be added to the test corpus and that the issue is closed when the underlying technique is covered.
+          required: true
