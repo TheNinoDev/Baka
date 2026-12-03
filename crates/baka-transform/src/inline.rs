@@ -29,16 +29,16 @@
 //!
 //! Substitution removes the parameter names a runtime error can report
 //! (`attempt to index a nil value (local 'p')`). When a returned expression
-//! performs an operation that names an operand, the site is inlined only if the
-//! substituted expression folds to a constant, which proves the operation can
-//! no longer fail; otherwise the call is kept and the message stays identical.
-//! A call target is the exception: an argument that is provably a function (a
-//! closure literal or a local only ever assigned one) cannot fail the call, so
-//! nested helpers such as `outer(inner)` still inline.
+//! reads a field of an operand, the site is inlined only if the substituted
+//! expression folds to a constant, which proves the operation can no longer
+//! fail; otherwise the call is kept and the message stays identical. A call
+//! target is the exception: an argument that is provably a function (a closure
+//! literal or a local only ever assigned one) cannot fail the call, so nested
+//! helpers such as `outer(inner)` still inline.
 
 use baka_analysis::collect;
 use baka_ir::*;
-use baka_parser::{BinOp, UnOp};
+use baka_parser::UnOp;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -390,7 +390,8 @@ fn inline_stmt(st: &mut Statement, cands: &Candidates, stats: &mut InlineStats) 
             // Target prefixes are evaluated before the values.
             for t in targets.iter_mut() {
                 if let Place::Index { obj, key } = t {
-                    inline_expr(obj, cands, stats, true);
+                    // A failing store names its receiver.
+                    inline_expr_at(obj, cands, stats, true, true);
                     inline_expr(key, cands, stats, true);
                 }
             }
@@ -527,7 +528,7 @@ fn inline_statement(e: &mut Expr, cands: &Candidates, stats: &mut InlineStats) {
         Expr::Call { func, args } => {
             inline_args(args, cands, stats);
             inline_expr(func, cands, stats, true);
-            let Some(mut replaced) = candidate_call(func, args, cands, true) else {
+            let Some(mut replaced) = candidate_call(func, args, cands, true, false) else {
                 return;
             };
             // The substitution may itself contain calls. Rewriting it can turn
@@ -541,7 +542,7 @@ fn inline_statement(e: &mut Expr, cands: &Candidates, stats: &mut InlineStats) {
             }
         }
         Expr::MethodCall { obj, args, .. } => {
-            inline_expr(obj, cands, stats, true);
+            inline_expr_at(obj, cands, stats, true, true);
             inline_args(args, cands, stats);
         }
         _ => inline_expr(e, cands, stats, true),
@@ -554,33 +555,49 @@ fn inline_expr(
     stats: &mut InlineStats,
     single: bool,
 ) {
+    inline_expr_at(e, cands, stats, single, false);
+}
+
+/// `origin` marks a position whose sandbox failure message names the expression
+/// (an index receiver or a method receiver). Inlining a call there must not
+/// replace an unnamed call result with a variable or field whose name the next
+/// failure would print.
+fn inline_expr_at(
+    e: &mut Expr,
+    cands: &Candidates,
+    stats: &mut InlineStats,
+    single: bool,
+    origin: bool,
+) {
     match e {
         Expr::Call { func, args } => {
             inline_args(args, cands, stats);
-            if let Some(replacement) = candidate_call(func, args, cands, single) {
+            if let Some(replacement) = candidate_call(func, args, cands, single, origin) {
                 *e = replacement;
                 stats.sites += 1;
                 // The substituted expression may itself contain calls.
-                inline_expr(e, cands, stats, single);
+                inline_expr_at(e, cands, stats, single, origin);
                 return;
             }
-            inline_expr(func, cands, stats, true);
+            inline_expr_at(func, cands, stats, true, true);
         }
         Expr::MethodCall { obj, args, .. } => {
-            inline_expr(obj, cands, stats, true);
+            inline_expr_at(obj, cands, stats, true, true);
             inline_args(args, cands, stats);
         }
         Expr::Index(a, b) => {
-            inline_expr(a, cands, stats, true);
-            inline_expr(b, cands, stats, true);
+            inline_expr_at(a, cands, stats, true, true);
+            inline_expr_at(b, cands, stats, true, false);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            inline_expr(lhs, cands, stats, true);
-            inline_expr(rhs, cands, stats, true);
+            inline_expr_at(lhs, cands, stats, true, false);
+            inline_expr_at(rhs, cands, stats, true, false);
         }
-        Expr::Unary { operand, .. } => inline_expr(operand, cands, stats, true),
+        Expr::Unary { operand, .. } => {
+            inline_expr_at(operand, cands, stats, true, false);
+        }
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
-            inline_expr(inner, cands, stats, true);
+            inline_expr_at(inner, cands, stats, true, origin);
         }
         Expr::Table(entries) => {
             let Some((tail, head)) = entries.split_last_mut() else {
@@ -588,11 +605,13 @@ fn inline_expr(
             };
             for entry in head {
                 match entry {
-                    TableEntry::Value(v) => inline_expr(v, cands, stats, true),
-                    TableEntry::Named { value, .. } => inline_expr(value, cands, stats, true),
+                    TableEntry::Value(v) => inline_expr_at(v, cands, stats, true, false),
+                    TableEntry::Named { value, .. } => {
+                        inline_expr_at(value, cands, stats, true, false)
+                    }
                     TableEntry::Indexed { key, value } => {
-                        inline_expr(key, cands, stats, true);
-                        inline_expr(value, cands, stats, true);
+                        inline_expr_at(key, cands, stats, true, false);
+                        inline_expr_at(value, cands, stats, true, false);
                     }
                 }
             }
@@ -604,22 +623,24 @@ fn inline_expr(
                         entries.extend(replacement.into_iter().map(TableEntry::Value));
                     }
                 }
-                TableEntry::Named { value, .. } => inline_expr(value, cands, stats, true),
+                TableEntry::Named { value, .. } => {
+                    inline_expr_at(value, cands, stats, true, false)
+                }
                 TableEntry::Indexed { key, value } => {
-                    inline_expr(key, cands, stats, true);
-                    inline_expr(value, cands, stats, true);
+                    inline_expr_at(key, cands, stats, true, false);
+                    inline_expr_at(value, cands, stats, true, false);
                 }
             }
         }
         Expr::IfExpr { cond, then_body, else_body } => {
-            inline_expr(cond, cands, stats, true);
-            inline_expr(then_body, cands, stats, true);
-            inline_expr(else_body, cands, stats, true);
+            inline_expr_at(cond, cands, stats, true, false);
+            inline_expr_at(then_body, cands, stats, true, origin);
+            inline_expr_at(else_body, cands, stats, true, origin);
         }
         Expr::Interp(parts) => {
             for p in parts.iter_mut() {
                 if let InterpPartIr::Expr(x) = p {
-                    inline_expr(x, cands, stats, true);
+                    inline_expr_at(x, cands, stats, true, false);
                 }
             }
         }
@@ -664,6 +685,7 @@ fn candidate_call(
     args: &[Expr],
     cands: &Candidates,
     single: bool,
+    origin: bool,
 ) -> Option<Expr> {
     let Expr::Var(v) = func else {
         return None;
@@ -688,6 +710,11 @@ fn candidate_call(
     ) {
         return None;
     }
+    // The original operation reported a call result without an origin. A local,
+    // global or named field in that position would be named by the next failure.
+    if origin && has_printable_origin(&substituted) {
+        return None;
+    }
     Some(substituted)
 }
 
@@ -699,9 +726,8 @@ enum Origin {
     /// The function operand of a call, where a non-function value raises a
     /// message such as `attempt to call a nil value (local 'p')`.
     Call,
-    /// An operand whose reference error message names the expression: an index
-    /// receiver, a method receiver, or the operand of arithmetic, concatenation
-    /// or length.
+    /// An index or method receiver, where the sandbox reports an origin such as
+    /// `attempt to index a nil value (local 'p')`.
     Other,
 }
 
@@ -715,12 +741,11 @@ struct OriginUse {
     non_call: bool,
 }
 
-/// Record where `e` uses one of `params` in a position whose reference error
-/// message names the expression. Comparisons and the boolean operators never
-/// name an operand (they raise a value-type message or only select a value), so
-/// the recursion resets to `Origin::Value` there. Parentheses and the synthetic
-/// if-expression closure already lose the name in the reference output, so they
-/// count as `Origin::Other` rather than `Origin::Call`.
+/// Record where `e` uses one of `params` in a position whose sandbox failure
+/// message names the expression: an index or method receiver. A call target is
+/// tracked separately because an argument that is provably a function cannot
+/// fail the call. Every other position is a plain value whose evaluation cannot
+/// raise from the parameter itself.
 fn scan_origin_uses(e: &Expr, params: &[VarId], origin: Origin, out: &mut OriginUse) {
     match e {
         Expr::Var(v) => {
@@ -753,34 +778,15 @@ fn scan_origin_uses(e: &Expr, params: &[VarId], origin: Origin, out: &mut Origin
                 scan_origin_uses(arg, params, Origin::Value, out);
             }
         }
-        Expr::FastPow { base, .. } => scan_origin_uses(base, params, Origin::Other, out),
-        Expr::Binary { op, lhs, rhs } => {
-            let origin = if matches!(
-                op,
-                BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or
-            ) {
-                Origin::Value
-            } else {
-                Origin::Other
-            };
-            scan_origin_uses(lhs, params, origin, out);
-            scan_origin_uses(rhs, params, origin, out);
+        // Arithmetic, concatenation, length and exponentiation errors are not
+        // modelled with an origin by the sandbox, so substituting an operand
+        // there does not change an observable message.
+        Expr::FastPow { base, .. } => scan_origin_uses(base, params, Origin::Value, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            scan_origin_uses(lhs, params, Origin::Value, out);
+            scan_origin_uses(rhs, params, Origin::Value, out);
         }
-        Expr::Unary { op, operand } => {
-            let origin = if matches!(op, UnOp::Not) {
-                Origin::Value
-            } else {
-                Origin::Other
-            };
-            scan_origin_uses(operand, params, origin, out);
-        }
+        Expr::Unary { operand, .. } => scan_origin_uses(operand, params, Origin::Value, out),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
             scan_origin_uses(inner, params, Origin::Other, out);
         }
@@ -819,6 +825,18 @@ fn is_provably_callable(e: &Expr, callable: &BTreeSet<VarId>) -> bool {
     match e {
         Expr::Closure(_) => true,
         Expr::Var(v) => callable.contains(v),
+        _ => false,
+    }
+}
+
+/// An expression whose value, when it is nil or otherwise unusable, is reported
+/// with a source origin by the reference interpreters. A call result carries no
+/// origin, so substituting one of these into a position the call occupied would
+/// add a name to a failure that had none.
+fn has_printable_origin(e: &Expr) -> bool {
+    match e {
+        Expr::Var(_) | Expr::Global(_) => true,
+        Expr::Index(_, key) => matches!(key.as_ref(), Expr::Const(Literal::Str(_))),
         _ => false,
     }
 }

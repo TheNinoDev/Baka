@@ -1120,6 +1120,13 @@ fn raising_program(index: u64) -> &'static str {
                else\n\
                \x20 print(\"other\")\n\
                end",
+        // Replacing the receiver with its propagated nil literal would drop
+        // `(local 't')` from the failure message.
+        12 => "local t = nil\nprint(t.x)",
+        // A call result carries no origin; inlining the helper would name `t`.
+        13 => "local t = nil\n\
+               local function id(x) return x end\n\
+               print(id(t).x)",
         _ => unreachable!("no raising program {index}"),
     }
 }
@@ -1154,7 +1161,7 @@ fn hazard_templates_are_semantically_stable() {
 
 #[test]
 fn raising_programs_keep_the_same_error() {
-    for index in 0..12u64 {
+    for index in 0..14u64 {
         let source = raising_program(index);
         let seed = 0xE5A1_0000 + index;
         let original = run(source, seed);

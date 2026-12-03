@@ -99,8 +99,10 @@ impl<'a> Propagator<'a> {
                 }
                 for t in targets.iter_mut() {
                     if let Place::Index { obj, key } = t {
-                        self.expr(obj, env);
-                        self.expr(key, env);
+                        // A failing store names its receiver, e.g.
+                        // `attempt to index a nil value (local 't')`.
+                        self.expr_at(obj, env, true);
+                        self.expr_at(key, env, false);
                     }
                 }
                 let bind: Vec<Option<Literal>> = (0..targets.len())
@@ -291,59 +293,75 @@ impl<'a> Propagator<'a> {
     }
 
     fn expr(&mut self, e: &mut Expr, env: &Env) {
+        self.expr_at(e, env, false);
+    }
+
+    /// `origin` marks a position whose sandbox failure message names the
+    /// expression: an index receiver, a method receiver or an assignment target
+    /// receiver. Replacing a variable there with its literal value would drop
+    /// the name from a failure message, so the read is kept; everywhere else the
+    /// substitution is observable-free.
+    fn expr_at(&mut self, e: &mut Expr, env: &Env, origin: bool) {
         match e {
             Expr::Var(v) => {
-                if let Some(lit) = env.get(v) {
-                    *e = Expr::Const(lit.clone());
-                    self.substitutions += 1;
-                    return;
+                if !origin {
+                    if let Some(lit) = env.get(v) {
+                        *e = Expr::Const(lit.clone());
+                        self.substitutions += 1;
+                        return;
+                    }
                 }
             }
             Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => return,
             Expr::Index(obj, key) => {
-                self.expr(obj, env);
-                self.expr(key, env);
+                self.expr_at(obj, env, true);
+                self.expr_at(key, env, false);
             }
             Expr::Call { func, args } => {
-                self.expr(func, env);
+                self.expr_at(func, env, true);
                 for a in args.iter_mut() {
-                    self.expr(a, env);
+                    self.expr_at(a, env, false);
                 }
             }
             Expr::MethodCall { obj, args, .. } => {
-                self.expr(obj, env);
+                self.expr_at(obj, env, true);
                 for a in args.iter_mut() {
-                    self.expr(a, env);
+                    self.expr_at(a, env, false);
                 }
             }
             Expr::Table(entries) => {
                 for entry in entries.iter_mut() {
                     match entry {
-                        TableEntry::Value(v) => self.expr(v, env),
-                        TableEntry::Named { value, .. } => self.expr(value, env),
+                        TableEntry::Value(v) => self.expr_at(v, env, false),
+                        TableEntry::Named { value, .. } => self.expr_at(value, env, false),
                         TableEntry::Indexed { key, value } => {
-                            self.expr(key, env);
-                            self.expr(value, env);
+                            self.expr_at(key, env, false);
+                            self.expr_at(value, env, false);
                         }
                     }
                 }
             }
             Expr::Binary { lhs, rhs, .. } => {
-                self.expr(lhs, env);
-                self.expr(rhs, env);
+                // Arithmetic and concatenation errors are not modelled with an
+                // origin by the sandbox, so an operand substitution cannot
+                // change an observable message.
+                self.expr_at(lhs, env, false);
+                self.expr_at(rhs, env, false);
             }
-            Expr::FastPow { base, .. } => self.expr(base, env),
-            Expr::Unary { operand, .. } => self.expr(operand, env),
-            Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => self.expr(inner, env),
+            Expr::FastPow { base, .. } => self.expr_at(base, env, false),
+            Expr::Unary { operand, .. } => self.expr_at(operand, env, false),
+            Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+                self.expr_at(inner, env, origin)
+            }
             Expr::IfExpr { cond, then_body, else_body } => {
-                self.expr(cond, env);
-                self.expr(then_body, env);
-                self.expr(else_body, env);
+                self.expr_at(cond, env, false);
+                self.expr_at(then_body, env, origin);
+                self.expr_at(else_body, env, origin);
             }
             Expr::Interp(parts) => {
                 for part in parts.iter_mut() {
                     if let InterpPartIr::Expr(x) = part {
-                        self.expr(x, env);
+                        self.expr_at(x, env, false);
                     }
                 }
             }
