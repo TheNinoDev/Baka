@@ -16,6 +16,7 @@ pub mod roblox_json;
 pub mod stdlib;
 pub mod trace;
 pub mod value;
+mod vector;
 
 pub use error::{ErrorKind, Flow, LuaError, LuaResult, RuntimeError};
 pub use interp::{ExecResult, Interp, RuntimeConfig, RunStatus};

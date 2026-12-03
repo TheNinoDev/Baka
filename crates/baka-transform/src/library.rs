@@ -24,7 +24,7 @@ use baka_ir::*;
 use std::collections::BTreeMap;
 
 /// Library tables whose pure members may be evaluated on literals.
-pub const ROOTS: &[&str] = &["string", "table", "math", "bit32", "utf8", "buffer"];
+pub const ROOTS: &[&str] = &["string", "table", "math", "bit32", "utf8", "buffer", "vector"];
 
 /// Globals that constant evaluation resolves by name and therefore must not be
 /// replaced for folding to stay valid.

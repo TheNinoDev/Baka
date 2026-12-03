@@ -320,8 +320,8 @@ Corpus rules and update policy are in
 
 The authoritative matrix lives in
 [ENGINE_CAPABILITIES.md](ENGINE_CAPABILITIES.md) and is printed by
-`BAKA-dev.exe capabilities`. It tracks 21 capabilities with explicit limits
-(7 supported, 13 partial, 1 unsupported) across parsing, MIR, analysis,
+`BAKA-dev.exe capabilities`. It tracks 25 capabilities with explicit limits
+(10 supported, 14 partial, 1 unsupported) across parsing, MIR, analysis,
 transforms, runtime fidelity, verification, fetching and the front ends.
 
 Recovery highlights:

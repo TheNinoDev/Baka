@@ -187,7 +187,7 @@ pub fn matrix() -> Vec<Capability> {
         "runtime",
         "Sandboxed Lua runtime",
         Support::Supported,
-        "A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau buffers and bit32, metatables and a deterministic Roblox simulation. The library tables are shaped to the detected dialect: a Lua chunk has no Luau-only member or global and no Roblox layer, a Luau chunk has no io, package, load, integer-only math helpers or Lua debug introspection, and an undetected chunk keeps the union. Number-to-text follows %.14g formatting, and bit32 follows Luau's unsigned 32-bit semantics. Every string shares one live metatable whose __index is the string library, so getmetatable(\"abc\"), custom string members and __metatable protection behave like Lua. Numbers, booleans, functions, threads and nil share one metatable per type, and debug.getmetatable/debug.setmetatable read and replace them without honouring __metatable. Roblox utf8.graphemes, utf8.nfcnormalize and utf8.nfdnormalize use real grapheme clusters and canonical normalization; standalone Luau has only the byte-oriented 5.4 utf8 set. math.noise reproduces Luau's Perlin field exactly, math.frexp/ldexp are portable and exact across the subnormal range, math.clamp matches Luau's NaN behaviour, and string.format implements Luau's %*. <= and >= prefer __le and fall back to the swapped __lt comparison.",
+        "A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau buffers, vectors and bit32, metatables and a deterministic Roblox simulation. The library tables are shaped to the detected dialect: a Lua chunk has no Luau-only member or global and no Roblox layer, a Luau chunk has no io, package, load, integer-only math helpers or Lua debug introspection, and an undetected chunk keeps the union. Number-to-text follows %.14g formatting, and bit32 follows Luau's unsigned 32-bit semantics. Every string shares one live metatable whose __index is the string library, so getmetatable(\"abc\"), custom string members and __metatable protection behave like Lua. Numbers, booleans, functions, threads and nil share one metatable per type, and debug.getmetatable/debug.setmetatable read and replace them without honouring __metatable. Roblox utf8.graphemes, utf8.nfcnormalize and utf8.nfdnormalize use real grapheme clusters and canonical normalization; standalone Luau has only the byte-oriented 5.4 utf8 set. math.noise reproduces Luau's Perlin field exactly, math.frexp/ldexp are portable and exact across the subnormal range, math.clamp matches Luau's NaN behaviour, and string.format implements Luau's %*. <= and >= prefer __le and fall back to the swapped __lt comparison.",
         Some("Coroutines are eager: yield returns its arguments and the first resume runs the body to completion, so status reports dead and a second resume is refused; such a run is marked simulated. Userdata environments and upvalueid/upvaluejoin exist as unsupported functions, as do host I/O entry points. Resource limits and unsupported APIs are reported explicitly as budget, timeout or unsupported statuses."),
     );
     add(
@@ -196,6 +196,13 @@ pub fn matrix() -> Vec<Capability> {
         Support::Supported,
         "buffer.create, fromstring, tostring, len, copy, fill, readstring, writestring, readbits, writebits and the fixed-width integer and float accessors run on a real byte-buffer value with Luau's zero-based offsets, bounds errors, truncating integer writes and native byte order.",
         Some("Buffers are non-primitive, so whole-program evaluation refuses to fold a returned buffer; a string or number derived from one can still fold."),
+    );
+    add(
+        "luau-vector",
+        "Luau vector library",
+        Support::Supported,
+        "vector.create, the component-wise arithmetic operators (+ - * / // and unary minus), x/X, y/Y, z/Z component reads, and magnitude, normalize, cross, dot, angle, floor, ceil, abs, sign, clamp, max, min, lerp, zero and one run on a real three-component value with single-precision components. type and typeof report vector, equality compares by value, and the missing/invalid argument, index, compare, length, call and concatenation errors match the reference interpreter.",
+        Some("Components are immutable: a component write raises the reference error instead of storing. The vector library and value type are absent from the Lua surface."),
     );
     add(
         "roblox",

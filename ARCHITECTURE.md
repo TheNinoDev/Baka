@@ -217,6 +217,11 @@ outcomes and values rather than message text.
   Luau-compatible zero-based offsets, bounds errors, truncating integer writes,
   IEEE-754 floats and native byte order. Allocation is capped by the sandbox
   string budget, and a buffer has reference identity rather than value identity.
+- Vectors are a first-class Luau value: three `f32` components behind a builtin
+  metatable with component-wise arithmetic, `type`/`typeof` = `"vector"`,
+  component equality (so `rawequal`, `==`, `table.find` and table keys compare
+  by value), and the reference argument/index/compare/concat errors. The
+  library and the type are absent from the Lua surface, like `buffer`.
 - Roblox: deterministic `Instance` world with stable identity, properties,
   signals, tasks, vectors, CFrames, JSON, and honest empty results for
   raycasts/terrain/geometry. Unknown members return nil with a simulation note.

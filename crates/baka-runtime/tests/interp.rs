@@ -2901,3 +2901,239 @@ fn a_loaded_chunk_env_upvalue_persists_across_calls() {
     assert_eq!(r[2], 2);
     assert_eq!(r[3], 2);
 }
+
+// ---------------------------------------------------------------------------
+// Luau vector
+// ---------------------------------------------------------------------------
+
+// The expected strings below were captured from the reference `luau.exe`
+// (Luau 0.6xx) by running the same expressions. The vector is a new Luau value
+// type: `f32` components, `tostring` in `x, y, z` form, `type` returning
+// "vector", and component names that are errors rather than nil fields.
+
+#[test]
+fn luau_vectors_are_single_precision_values() {
+    let r = luau_returns(
+        r#"local v = vector.create(1, 2, 3)
+           return type(v), typeof(v), tostring(v),
+                  tostring(vector.create(0.1, 1/3, 1e20)),
+                  tostring(vector.create(-0.0, 0.0, -1.0)),
+                  v.x, v.X, v.y, v.z,
+                  vector.zero == vector.zero,
+                  vector.zero == vector.create(0, 0, 0),
+                  vector.one == vector.create(1, 1, 1)"#,
+    );
+    assert_eq!(r[0], "vector");
+    assert_eq!(r[1], "vector");
+    assert_eq!(r[2], "1, 2, 3");
+    assert_eq!(
+        r[3],
+        "0.10000000149011612, 0.3333333432674408, 100000002004087730000"
+    );
+    assert_eq!(r[4], "-0, 0, -1");
+    assert_eq!(r[5], 1.0);
+    assert_eq!(r[6], 1.0);
+    assert_eq!(r[7], 2.0);
+    assert_eq!(r[8], 3.0);
+    assert_eq!(r[9], true);
+    assert_eq!(r[10], true);
+    assert_eq!(r[11], true);
+}
+
+#[test]
+fn luau_vector_arithmetic_is_component_wise() {
+    let r = luau_returns(
+        r#"local v = vector.create(1, 2, 3)
+           return tostring(v * 2), tostring(2 * v), tostring(v / 2), tostring(2 / v),
+                  tostring(v // 2), tostring(vector.create(-1, 1, 3) // 2),
+                  tostring(vector.create(-1, 1, 3) // -2), tostring(-v),
+                  tostring(v + vector.one), tostring(v - vector.one),
+                  tostring(v // 0), tostring(0 / v),
+                  tostring(v * vector.create(2, 3, 4)),
+                  tostring(v / vector.create(2, 3, 4))"#,
+    );
+    assert_eq!(r[0], "2, 4, 6");
+    assert_eq!(r[1], "2, 4, 6");
+    assert_eq!(r[2], "0.5, 1, 1.5");
+    assert_eq!(r[3], "2, 1, 0.6666666865348816");
+    assert_eq!(r[4], "0, 1, 1");
+    assert_eq!(r[5], "-1, 0, 1");
+    assert_eq!(r[6], "0, -1, -2");
+    assert_eq!(r[7], "-1, -2, -3");
+    assert_eq!(r[8], "2, 3, 4");
+    assert_eq!(r[9], "0, 1, 2");
+    assert_eq!(r[10], "inf, inf, inf");
+    assert_eq!(r[11], "0, 0, 0");
+    assert_eq!(r[12], "2, 6, 12");
+    assert_eq!(r[13], "0.5, 0.6666666865348816, 0.75");
+}
+
+#[test]
+fn luau_vector_library_matches_the_reference() {
+    let r = luau_returns(
+        r#"return vector.magnitude(vector.create(1, 1, 1)),
+                  vector.magnitude(vector.create(3, 4, 0)),
+                  tostring(vector.normalize(vector.create(1, 1, 1))),
+                  vector.dot(vector.create(1, 2, 3), vector.one),
+                  tostring(vector.cross(vector.create(1, 2, 3), vector.one)),
+                  vector.angle(vector.create(1, 0, 0), vector.create(0, 1, 0)),
+                  vector.angle(vector.create(1, 0, 0), vector.create(0, 1, 0), vector.create(0, 0, 1)),
+                  vector.angle(vector.create(1, 1, 1), vector.create(1, 2, 3)),
+                  tostring(vector.floor(vector.create(1.5, -1.5, 2.9))),
+                  tostring(vector.ceil(vector.create(1.5, -1.5, 2.9))),
+                  tostring(vector.abs(vector.create(-1, 2, -3))),
+                  tostring(vector.sign(vector.create(-2, 0, 3))),
+                  tostring(vector.clamp(vector.create(-1, 0.5, 9), vector.zero, vector.one)),
+                  tostring(vector.max(vector.create(1, 2, 3), vector.one)),
+                  tostring(vector.min(vector.create(1, 2, 3), vector.one)),
+                  tostring(vector.lerp(vector.zero, vector.one, 0.25)),
+                  tostring(vector.normalize(vector.zero)),
+                  tostring(vector.max(vector.create(0/0, 1, 1), vector.one)),
+                  tostring(vector.min(vector.one, vector.create(0/0, 1, 1))),
+                  tostring(vector.max(vector.create(-0.0, -0.0, 0.0), vector.create(0.0, -0.0, -0.0)))"#,
+    );
+    assert_eq!(r[0].as_f64().unwrap(), 1.7320507764816284);
+    assert_eq!(r[1].as_f64().unwrap(), 5.0);
+    assert_eq!(
+        r[2],
+        "0.5773502588272095, 0.5773502588272095, 0.5773502588272095"
+    );
+    assert_eq!(r[3].as_f64().unwrap(), 6.0);
+    assert_eq!(r[4], "-1, 2, -1");
+    assert_eq!(r[5].as_f64().unwrap(), std::f64::consts::FRAC_PI_2);
+    assert_eq!(r[6].as_f64().unwrap(), std::f64::consts::FRAC_PI_2);
+    assert_eq!(r[7].as_f64().unwrap(), 0.3875966866551806);
+    assert_eq!(r[8], "1, -2, 2");
+    assert_eq!(r[9], "2, -1, 3");
+    assert_eq!(r[10], "1, 2, 3");
+    assert_eq!(r[11], "-1, 0, 1");
+    assert_eq!(r[12], "0, 0.5, 1");
+    assert_eq!(r[13], "1, 2, 3");
+    assert_eq!(r[14], "1, 1, 1");
+    assert_eq!(r[15], "0.25, 0.25, 0.25");
+    assert_eq!(r[16], "nan, nan, nan");
+    // Luau's component `max`/`min` keep the first operand when the comparison
+    // is false, so a NaN survives in the first position and is discarded in
+    // the second; `-0` also wins over `+0` when it is the first operand.
+    assert_eq!(r[17], "nan, 1, 1");
+    assert_eq!(r[18], "1, 1, 1");
+    assert_eq!(r[19], "-0, -0, 0");
+}
+
+#[test]
+fn luau_vector_errors_match_the_reference() {
+    let r = luau_returns(
+        r#"local v = vector.create(1, 2, 3)
+           local function e(f, ...)
+             local ok, message = pcall(f, ...)
+             return ok, message
+           end
+           local i1, m1 = e(function() return v.w end)
+           local i2, m2 = e(function() return v[1] end)
+           local i3, m3 = e(function() return v[true] end)
+           local i4, m4 = e(function() v.x = 5 end)
+           local i5, m5 = e(vector.create)
+           local i6, m6 = e(vector.create, "x", 2, 3)
+           local i7, m7 = e(vector.dot, v)
+           local i8, m8 = e(vector.magnitude, 1)
+           local i9, m9 = e(vector.clamp, v, vector.one, vector.zero)
+           local i10, m10 = e(vector.angle, v, vector.one, 1)
+           local i11, m11 = e(function() return #v end)
+           local i12, m12 = e(function() return v < v end)
+           local i13, m13 = e(function() return v() end)
+           local i14, m14 = e(function() return v .. "!" end)
+           local i15, m15 = e(function() return "!" .. v end)
+           local i16, m16 = e(function() return v % 2 end)
+           local i17, m17 = e(function() return v ^ 2 end)
+           return i1, m1, i2, m2, i3, m3, i4, m4, i5, m5, i6, m6,
+                  i7, m7, i8, m8, i9, m9, i10, m10, i11, m11, i12, m12,
+                  i13, m13, i14, m14, i15, m15, i16, m16, i17, m17"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "attempt to index vector with 'w'");
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "attempt to index vector with '1'");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "invalid argument #2 (string expected, got boolean)");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "attempt to index vector with 'x'");
+    assert_eq!(r[8], false);
+    assert_eq!(r[9], "missing argument #1 to 'create' (number expected)");
+    assert_eq!(r[10], false);
+    assert_eq!(
+        r[11],
+        "invalid argument #1 to 'create' (number expected, got string)"
+    );
+    assert_eq!(r[12], false);
+    assert_eq!(r[13], "missing argument #2 to 'dot' (vector expected)");
+    assert_eq!(r[14], false);
+    assert_eq!(
+        r[15],
+        "invalid argument #1 to 'magnitude' (vector expected, got number)"
+    );
+    assert_eq!(r[16], false);
+    assert_eq!(
+        r[17],
+        "invalid argument #3 to 'clamp' (max.x must be greater than or equal to min.x)"
+    );
+    assert_eq!(r[18], false);
+    assert_eq!(
+        r[19],
+        "invalid argument #3 to 'angle' (vector expected, got number)"
+    );
+    assert_eq!(r[20], false);
+    assert_eq!(r[21], "attempt to get length of a vector value");
+    assert_eq!(r[22], false);
+    assert_eq!(r[23], "attempt to compare vector < vector");
+    assert_eq!(r[24], false);
+    assert_eq!(r[25], "attempt to call a vector value");
+    assert_eq!(r[26], false);
+    assert_eq!(r[27], "attempt to concatenate vector with string");
+    assert_eq!(r[28], false);
+    assert_eq!(r[29], "attempt to concatenate string with vector");
+    assert_eq!(r[30], false);
+    assert_eq!(
+        r[31],
+        "attempt to perform arithmetic (mod) on vector and number"
+    );
+    assert_eq!(r[32], false);
+    assert_eq!(
+        r[33],
+        "attempt to perform arithmetic (pow) on vector and number"
+    );
+}
+
+#[test]
+fn luau_vector_is_absent_from_the_lua_surface() {
+    let r = lua_returns(r#"return type(vector)"#);
+    assert_eq!(r[0], "nil");
+}
+
+#[test]
+fn luau_vectors_are_value_keys_and_compare_components() {
+    let r = luau_returns(
+        r#"local a = vector.create(1, 2, 3)
+           local b = vector.create(1, 2, 3)
+           local nan = vector.create(0/0, 0, 0)
+           local t = {}
+           t[a] = "first"
+           t[b] = "second"
+           local z = {}
+           z[vector.create(-0.0, 0.0, 0.0)] = 1
+           local ok, message = pcall(function() t[nan] = 1 end)
+           local key = next(t)
+           return rawequal(a, b), a == b, table.find({a}, b), t[b],
+                  z[vector.create(0.0, -0.0, -0.0)], nan == nan,
+                  rawequal(nan, nan), ok, message, tostring(key)"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], 1);
+    assert_eq!(r[3], "second");
+    assert_eq!(r[4], 1);
+    assert_eq!(r[5], false);
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], false);
+    assert_eq!(r[8], "table index is NaN");
+    assert_eq!(r[9], "1, 2, 3");
+}

@@ -27,9 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 pub(crate) const ALLOWED_GLOBALS: &[&str] = &[
-    "string", "table", "math", "bit32", "utf8", "buffer", "bit", "select", "type", "tonumber",
-    "ipairs", "rawget", "rawset", "rawequal", "rawlen", "getmetatable", "setmetatable", "assert",
-    "pcall", "unpack",
+    "string", "table", "math", "bit32", "utf8", "buffer", "vector", "bit", "select", "type",
+    "tonumber", "ipairs", "rawget", "rawset", "rawequal", "rawlen", "getmetatable", "setmetatable",
+    "assert", "pcall", "unpack",
 ];
 
 /// Globals that abort the running program instead of reading host state.

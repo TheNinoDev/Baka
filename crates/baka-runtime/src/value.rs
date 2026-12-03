@@ -88,6 +88,10 @@ impl Value {
             Value::Str(_) => "string",
             Value::Table(_) => "table",
             Value::Function(_) | Value::Native(_) | Value::Builtin(_) => "function",
+            // A Luau `vector` is a builtin value type with its own `type()`
+            // name. Every other userdata stays a generic `userdata`, which is
+            // what the Lua and Roblox layers report.
+            Value::UserData(u) if matches!(&u.kind, UserDataKind::Vector(..)) => "vector",
             Value::UserData(_) => "userdata",
             Value::Buffer(_) => "buffer",
             Value::Thread(_) => "thread",
@@ -162,7 +166,16 @@ impl Value {
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Native(a), Value::Native(b)) => Rc::ptr_eq(a, b),
             (Value::Builtin(a), Value::Builtin(b)) => Rc::ptr_eq(a, b),
-            (Value::UserData(a), Value::UserData(b)) => Rc::ptr_eq(a, b),
+            // A Luau vector is a value type: raw equality (and therefore
+            // `rawequal` and `table.find`) compares components, not identity.
+            // Component `==` is false for NaN, matching the reference.
+            (Value::UserData(a), Value::UserData(b)) => match (&a.kind, &b.kind) {
+                (
+                    UserDataKind::Vector(ax, ay, az),
+                    UserDataKind::Vector(bx, by, bz),
+                ) => ax == bx && ay == by && az == bz,
+                _ => Rc::ptr_eq(a, b),
+            },
             (Value::Buffer(a), Value::Buffer(b)) => Rc::ptr_eq(a, b),
             (Value::Thread(a), Value::Thread(b)) => Rc::ptr_eq(a, b),
             _ => false,
@@ -606,6 +619,10 @@ pub enum LuaKey {
     Int(i64),
     Num(u64),
     Str(Rc<[u8]>),
+    /// A Luau vector key, stored as the three `f32` bit patterns. Component
+    /// `==` treats `-0` and `+0` as equal, so `Eq`/`Ord` below compare with
+    /// float equality and keep the stored bits for `next`/`pairs`.
+    Vector(u32, u32, u32),
     Ref(u8, usize),
 }
 
@@ -625,11 +642,23 @@ impl LuaKey {
                 }
             }
             Value::Str(s) => Some(LuaKey::Str(s.clone())),
+            Value::UserData(u) => match &u.kind {
+                UserDataKind::Vector(x, y, z) => {
+                    // Luau refuses a vector containing NaN as a table index:
+                    // component `==` is false for NaN, so it can never be a
+                    // usable key. `set_index` reports "table index is NaN".
+                    if x.is_nan() || y.is_nan() || z.is_nan() {
+                        None
+                    } else {
+                        Some(LuaKey::Vector(x.to_bits(), y.to_bits(), z.to_bits()))
+                    }
+                }
+                _ => Some(LuaKey::Ref(4, Rc::as_ptr(u) as *const u8 as usize)),
+            },
             Value::Table(t) => Some(LuaKey::Ref(1, Rc::as_ptr(t) as *const u8 as usize)),
             Value::Function(f) => Some(LuaKey::Ref(2, Rc::as_ptr(f) as *const u8 as usize)),
             Value::Native(f) => Some(LuaKey::Ref(3, Rc::as_ptr(f) as *const u8 as usize)),
             Value::Builtin(f) => Some(LuaKey::Ref(6, Rc::as_ptr(f) as *const u8 as usize)),
-            Value::UserData(u) => Some(LuaKey::Ref(4, Rc::as_ptr(u) as *const u8 as usize)),
             Value::Thread(t) => Some(LuaKey::Ref(5, Rc::as_ptr(t) as *const u8 as usize)),
             Value::Buffer(b) => Some(LuaKey::Ref(7, Rc::as_ptr(b) as *const u8 as usize)),
         }
@@ -641,6 +670,17 @@ impl LuaKey {
             LuaKey::Int(i) => Value::Int(*i),
             LuaKey::Num(bits) => Value::Num(f64::from_bits(*bits)),
             LuaKey::Str(s) => Value::Str(s.clone()),
+            // A key read back through `next`/`pairs` must still behave like a
+            // vector, so it carries no explicit metatable; `Interp::metamethod`
+            // falls back to the type metatable for a vector userdata.
+            LuaKey::Vector(x, y, z) => Value::UserData(Rc::new(UserData {
+                kind: UserDataKind::Vector(
+                    f32::from_bits(*x),
+                    f32::from_bits(*y),
+                    f32::from_bits(*z),
+                ),
+                metatable: RefCell::new(None),
+            })),
             LuaKey::Ref(_, _) => Value::Nil,
         }
     }
@@ -653,6 +693,11 @@ impl PartialEq for LuaKey {
             (LuaKey::Int(a), LuaKey::Int(b)) => a == b,
             (LuaKey::Num(a), LuaKey::Num(b)) => a == b,
             (LuaKey::Str(a), LuaKey::Str(b)) => a == b,
+            (LuaKey::Vector(ax, ay, az), LuaKey::Vector(bx, by, bz)) => {
+                f32::from_bits(*ax) == f32::from_bits(*bx)
+                    && f32::from_bits(*ay) == f32::from_bits(*by)
+                    && f32::from_bits(*az) == f32::from_bits(*bz)
+            }
             (LuaKey::Ref(ta, a), LuaKey::Ref(tb, b)) => ta == tb && a == b,
             _ => false,
         }
@@ -674,6 +719,11 @@ impl Ord for LuaKey {
                 LuaKey::Bool(_) => 0,
                 LuaKey::Int(_) | LuaKey::Num(_) => 1,
                 LuaKey::Str(_) => 2,
+                // Refs use ranks 4..=10 (3 + tag), so 11 is a free group for
+                // vectors. The rank only decides map iteration order, which
+                // Lua leaves unspecified; it must not alias another type
+                // because `cmp` falls through to `Equal` for mixed groups.
+                LuaKey::Vector(..) => 11,
                 LuaKey::Ref(t, _) => 3 + *t,
             }
         }
@@ -685,6 +735,18 @@ impl Ord for LuaKey {
             (LuaKey::Bool(a), LuaKey::Bool(b)) => a.cmp(b),
             (LuaKey::Int(a), LuaKey::Int(b)) => a.cmp(b),
             (LuaKey::Num(a), LuaKey::Num(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            // Component float equality, so `-0` and `+0` are the same key and
+            // the ordering stays consistent with `PartialEq` for the BTreeMap.
+            (LuaKey::Vector(ax, ay, az), LuaKey::Vector(bx, by, bz)) => {
+                let component = |a: u32, b: u32| {
+                    f32::from_bits(a)
+                        .partial_cmp(&f32::from_bits(b))
+                        .unwrap_or(Ordering::Equal)
+                };
+                component(*ax, *bx)
+                    .then_with(|| component(*ay, *by))
+                    .then_with(|| component(*az, *bz))
+            }
             // `from_value` canonicalises every integral float to `Int`, so an
             // Int/Num pair is never numerically equal. The comparison must still
             // be total, because a BTreeMap treats `Equal` as the same key:
@@ -1086,6 +1148,9 @@ impl std::fmt::Debug for UserData {
 #[derive(Debug)]
 pub enum UserDataKind {
     Instance(InstanceRef),
+    /// A Luau `vector`: three single-precision components. It is not a Roblox
+    /// `Vector3`; the two are distinct value types with different surfaces.
+    Vector(f32, f32, f32),
     Vector3(f64, f64, f64),
     Vector2(f64, f64),
     Color3(f64, f64, f64),
@@ -1142,6 +1207,7 @@ impl UserData {
     pub fn type_name(&self) -> &str {
         match &self.kind {
             UserDataKind::Instance(_) => "Instance",
+            UserDataKind::Vector(..) => "vector",
             UserDataKind::Vector3(..) => "Vector3",
             UserDataKind::Vector2(..) => "Vector2",
             UserDataKind::Color3(..) => "Color3",

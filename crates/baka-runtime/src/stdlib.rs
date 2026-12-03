@@ -140,6 +140,7 @@ pub fn install(interp: &mut Interp) {
         interp.register_in(&buffer_lib, name, f);
     }
     interp.set_global("buffer", Value::Table(buffer_lib));
+    crate::vector::install(interp);
 
     let str_value = Value::Table(string_lib.clone());
     interp.set_global("string", str_value);
@@ -361,8 +362,9 @@ fn install_lua_surface(interp: &mut Interp) {
     if let Some(coroutine) = global_table(interp, "coroutine") {
         coroutine.borrow_mut().set_str("finally", Value::Nil);
     }
-    // `typeof` is a Luau/Roblox global and `buffer` a Luau value type.
-    for name in ["buffer", "typeof"] {
+    // `typeof` is a Luau/Roblox global, `buffer` and `vector` are Luau value
+    // types.
+    for name in ["buffer", "typeof", "vector"] {
         interp.globals.borrow_mut().set_str(name, Value::Nil);
     }
 }
@@ -519,6 +521,8 @@ fn l_warn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 fn l_type(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let v = arg(&args, 0);
     let name = match &v {
+        // A Luau vector is a first-class value type, not a generic userdata.
+        Value::UserData(u) if matches!(&u.kind, UserDataKind::Vector(..)) => "vector",
         Value::UserData(_) => "userdata",
         other => other.type_name(),
     };

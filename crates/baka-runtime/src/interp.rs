@@ -781,7 +781,16 @@ impl<'a> Interp<'a> {
                         return Some(mm);
                     }
                 }
-                None
+                // A vector read back from a table key has no explicit
+                // metatable; its behaviour is the builtin vector one, so the
+                // type metatable still applies.
+                let type_mt = self.type_metatables.borrow().get(u.type_name()).cloned()?;
+                let mm = type_mt.borrow().get_str(name);
+                if mm.is_nil() {
+                    None
+                } else {
+                    Some(mm)
+                }
             }
             // Every value of a primitive type shares one metatable, which is
             // normally installed with the library (`string`) or by
@@ -807,7 +816,9 @@ impl<'a> Interp<'a> {
     pub fn raw_metatable(&self, v: &Value) -> Option<TableRef> {
         match v {
             Value::Table(t) => t.borrow().metatable.clone(),
-            Value::UserData(u) => u.metatable.borrow().clone(),
+            Value::UserData(u) => u.metatable.borrow().clone().or_else(|| {
+                self.type_metatables.borrow().get(u.type_name()).cloned()
+            }),
             other => self.type_metatables.borrow().get(other.type_name()).cloned(),
         }
     }
@@ -2153,11 +2164,13 @@ impl<'a> Interp<'a> {
             let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.first().map(|v| v.truthy()).unwrap_or(false));
         }
-        Err(lua_err(format!(
-            "attempt to compare {} with {}",
-            a.type_name(),
-            b.type_name()
-        )))
+        // Lua names the two operand types ("attempt to compare X with Y");
+        // Luau prints the operator instead ("attempt to compare X < Y").
+        Err(lua_err(if self.luau {
+            format!("attempt to compare {} < {}", a.type_name(), b.type_name())
+        } else {
+            format!("attempt to compare {} with {}", a.type_name(), b.type_name())
+        }))
     }
 
     fn order_le(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
@@ -2175,11 +2188,11 @@ impl<'a> Interp<'a> {
                 return Ok(!r.first().map(|v| v.truthy()).unwrap_or(false));
             }
         }
-        Err(lua_err(format!(
-            "attempt to compare {} with {}",
-            a.type_name(),
-            b.type_name()
-        )))
+        Err(lua_err(if self.luau {
+            format!("attempt to compare {} <= {}", a.type_name(), b.type_name())
+        } else {
+            format!("attempt to compare {} with {}", a.type_name(), b.type_name())
+        }))
     }
 
     fn arith(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
@@ -2214,6 +2227,25 @@ impl<'a> Interp<'a> {
             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
         }
         let bad = if self.coerce_number(a).is_none() { a } else { b };
+        if self.luau {
+            // Luau names the operation and both operand types instead of
+            // naming a single "value" of the offending type.
+            let op_name = match op {
+                BinOp::Add => "add",
+                BinOp::Sub => "sub",
+                BinOp::Mul => "mul",
+                BinOp::Div => "div",
+                BinOp::IDiv => "idiv",
+                BinOp::Mod => "mod",
+                BinOp::Pow => "pow",
+                _ => "add",
+            };
+            return Err(lua_err(format!(
+                "attempt to perform arithmetic ({op_name}) on {} and {}",
+                a.type_name(),
+                b.type_name()
+            )));
+        }
         Err(lua_err(format!("attempt to perform arithmetic on a {} value", bad.type_name())))
     }
 
@@ -2279,6 +2311,15 @@ impl<'a> Interp<'a> {
                     let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
                     return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                 }
+                // Lua 5.4 names the offending value ("a table value"); Luau
+                // prints both operand types ("table with string").
+                if self.luau {
+                    return Err(lua_err(format!(
+                        "attempt to concatenate {} with {}",
+                        a.type_name(),
+                        b.type_name()
+                    )));
+                }
                 let bad = if as_bytes(a).is_some() { b } else { a };
                 Err(lua_err(format!("attempt to concatenate a {} value", bad.type_name())))
             }
@@ -2299,7 +2340,11 @@ impl<'a> Interp<'a> {
                     let r = self.call_value(&mm, vec![v.clone(), v.clone()])?;
                     return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                 }
-                Err(lua_err(format!("attempt to perform arithmetic on a {} value", v.type_name())))
+                Err(lua_err(if self.luau {
+                    format!("attempt to perform arithmetic (unm) on {}", v.type_name())
+                } else {
+                    format!("attempt to perform arithmetic on a {} value", v.type_name())
+                }))
             }
             UnOp::Len => match v {
                 Value::Str(s) => Ok(Value::Int(s.len() as i64)),

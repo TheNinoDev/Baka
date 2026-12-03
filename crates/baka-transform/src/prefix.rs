@@ -1023,6 +1023,7 @@ pub(crate) fn key_literal(key: &LuaKey) -> Option<Literal> {
                 Some(Literal::Str(s.to_vec()))
             }
         }
+        LuaKey::Vector(..) => None,
         LuaKey::Ref(_, _) => None,
     }
 }

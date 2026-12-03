@@ -538,7 +538,7 @@ reconstructed program automatically.
 ### Sandboxed Lua runtime - supported
 
 A step- and memory-limited interpreter with Lua 5.1-5.4 libraries, Luau
-buffers, coroutines, metatables and a deterministic Roblox simulation. Every
+buffers, vectors, coroutines, metatables and a deterministic Roblox simulation. Every
 string shares one live metatable whose `__index` is the string library, so
 `getmetatable("abc")`, members added to that table and `__metatable` protection
 behave like Lua. Numbers, booleans, functions, threads and nil each share one
@@ -551,7 +551,7 @@ to the swapped `__lt` comparison.
 The library tables are shaped to the detected dialect. A Lua chunk receives the
 Lua 5.1-5.4 union without any Luau-only member (`math.round`, `table.freeze`,
 `string.split`, `debug.info`, `coroutine.finally`) or global (`typeof`,
-`buffer`, and the whole Roblox layer), while a Luau chunk receives the Luau
+`buffer`, `vector`, and the whole Roblox layer), while a Luau chunk receives the Luau
 library without `io`, `package`, `load`, `loadfile`, `dofile`, the integer-only
 math helpers or Lua's `debug` introspection. A Roblox chunk additionally gets
 the Roblox `utf8` extensions (`utf8.graphemes`, `utf8.nfcnormalize`,
@@ -592,6 +592,22 @@ Limit: buffers are non-primitive, so whole-program evaluation never folds a
 returned buffer; a string or number derived from one can still fold. Allocation
 is capped by the sandbox string budget, and multi-byte values use native byte
 order exactly as Luau does.
+
+### Luau vector library - supported
+
+`vector.create`, the component-wise arithmetic operators (`+`, `-`, `*`, `/`,
+`//`, unary minus), component reads (`x`/`X`, `y`/`Y`, `z`/`Z`) and the
+functions `magnitude`, `normalize`, `cross`, `dot`, `angle`, `floor`, `ceil`,
+`abs`, `sign`, `clamp`, `max`, `min`, `lerp`, `zero` and `one` run on a real
+three-component value. Components are single precision, so every arithmetic
+result rounds exactly like the reference, and `tostring` prints the promoted
+values with Luau number formatting. `type`/`typeof` report `vector`, equality
+compares components, and `pcall` observes the same missing/invalid argument,
+index, compare, length, call and concatenation errors as the reference.
+
+Limit: components are immutable, so a component write raises the reference
+error instead of storing. Both the library and the value type are absent from
+the Lua surface.
 
 ### Roblox environment simulation - partial
 

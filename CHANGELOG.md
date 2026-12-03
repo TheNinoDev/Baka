@@ -12,6 +12,17 @@ semantic versioning once the engine leaves 0.x.
   native dialog and fills the input pane. Dropping a file and loading a URL
   already worked; opening one no longer requires an external editor or a copy
   through the clipboard.
+- **Luau `vector` value type**: the sandbox now implements `vector.create`, the
+  component-wise arithmetic operators (`+`, `-`, `*`, `/`, `//`, unary minus),
+  component reads (`x`/`X`, `y`/`Y`, `z`/`Z`) and `magnitude`, `normalize`,
+  `cross`, `dot`, `angle`, `floor`, `ceil`, `abs`, `sign`, `clamp`, `max`,
+  `min`, `lerp`, `zero` and `one` on a real three-component value with
+  single-precision components. `type`/`typeof` report `vector`, `==`,
+  `rawequal`, `table.find` and table keys compare components by value, and
+  `pcall` observes the reference missing/invalid argument, index, compare,
+  length, call and concatenation errors. The library and the value type are
+  absent from the Lua surface. A decoder that derives key material from vector
+  components now executes with the reference rounding.
 - **Nested pure helpers and handler forms**: a proven-pure decoder may call
   another proven-pure helper (recursively, with cycle refusal), so a payload
   split over several closures still folds. Dispatch tables accept handlers

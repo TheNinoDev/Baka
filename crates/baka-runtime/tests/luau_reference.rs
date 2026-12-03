@@ -363,6 +363,22 @@ const CASES: &[(&str, &str)] = &[
          table.sort(recs, function(a, b) return a.n < b.n end)\n\
          print(recs[1].n, recs[2].n, recs[3].n)",
     ),
+    (
+        "vectors",
+        "local v = vector.create(1, 2, 3)\n\
+         print(v, vector.zero, vector.one, vector.create(0.1, 1 / 3, 1e20))\n\
+         print(v * 2, 2 * v, v / 2, 2 / v, v // 2, v + vector.one, v - vector.one)\n\
+         print(-v, v * vector.create(2, 3, 4), v / vector.create(2, 3, 4))\n\
+         print(vector.magnitude(v), vector.dot(v, vector.one), vector.cross(v, vector.one))\n\
+         print(vector.normalize(v), vector.floor(vector.create(1.5, -1.5, 2.9)))\n\
+         print(vector.ceil(vector.create(1.5, -1.5, 2.9)), vector.abs(vector.create(-1, 2, -3)))\n\
+         print(vector.sign(vector.create(-2, 0, 3)), vector.clamp(vector.create(-1, 0.5, 9), vector.zero, vector.one))\n\
+         print(vector.max(v, vector.one), vector.min(v, vector.one), vector.lerp(vector.zero, vector.one, 0.25))\n\
+         print(vector.angle(vector.create(1, 0, 0), vector.create(0, 1, 0)))\n\
+         print(type(v), typeof(v), v.x, v.X, v.y, v.z)\n\
+         print(v == vector.create(1, 2, 3), v == vector.zero, vector.zero == vector.create(0, 0, 0))\n\
+         print(vector.create(-0.0, 0.0, -1.0), vector.normalize(vector.zero))\n",
+    ),
 ];
 
 #[test]
@@ -904,8 +920,37 @@ fn sort_block(rng: &mut Rng) -> String {
     .replace("io_write(r.n)", "print(r.n)")
 }
 
+fn vector_block(rng: &mut Rng) -> String {
+    // Small integer components keep every arithmetic result exact in `f32`,
+    // so the reference and the sandbox must round identically. Transcendental
+    // helpers (`normalize`, `angle`) stay out of the randomized family and are
+    // covered by the curated case.
+    let mk = |rng: &mut Rng| {
+        format!(
+            "vector.create({}, {}, {})",
+            rng.range(-9, 9),
+            rng.range(-9, 9),
+            rng.range(-9, 9)
+        )
+    };
+    let a = mk(rng);
+    let b = mk(rng);
+    let c = mk(rng);
+    let scalar = rng.range(-4, 4);
+    format!(
+        "local a, b, c = {a}, {b}, {c}\n\
+         print(a, b, c)\n\
+         print(a + b, a - c, a * {scalar}, {scalar} * a, a / {scalar}, a // {scalar})\n\
+         print(a * b, a / b, a // b, -a)\n\
+         print(vector.magnitude(a), vector.dot(a, b), vector.cross(a, b))\n\
+         print(vector.floor(a / {scalar}), vector.ceil(a / {scalar}), vector.abs(a), vector.sign(a))\n\
+         print(vector.max(a, b), vector.min(a, b), vector.lerp(a, b, 0.25))\n\
+         print(a == b, a == {a}, vector.zero == vector.create(0, 0, 0))\n"
+    )
+}
+
 fn random_program(rng: &mut Rng) -> String {
-    let families: [fn(&mut Rng) -> String; 15] = [
+    let families: [fn(&mut Rng) -> String; 16] = [
         numeric_block,
         float_block,
         string_block,
@@ -921,8 +966,9 @@ fn random_program(rng: &mut Rng) -> String {
         metatable_block,
         typeof_block,
         sort_block,
+        vector_block,
     ];
-    let mut order: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     for index in (1..order.len()).rev() {
         let swap = rng.below((index as u64) + 1) as usize;
         order.swap(index, swap);
