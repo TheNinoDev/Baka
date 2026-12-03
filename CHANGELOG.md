@@ -11,7 +11,8 @@ carry the reference index origin, the failure line and column and a traceback,
 while the sandbox understands Luau vectors and closure upvalues, records a
 bounded environment log and reports loader chunks. The workspace gained a native
 file picker, smoothed progress, a settings dialog and a Runtime tab, and the AI
-archives prefer a GPU and name code only through an explicit action.
+archives prefer a GPU and name code only through an explicit action. The
+capability matrix now distinguishes scheduled work from permanent exclusions.
 
 ### Added
 
@@ -73,13 +74,15 @@ archives prefer a GPU and name code only through an explicit action.
   payload built byte by byte still folds when whole-program evaluation is
   unavailable.
 - **Runtime environment log (`run --trace`, `/run` options, workspace Runtime
-  tab)**: the sandbox records function calls, global and table writes,
+  tab)**: the sandbox records function calls, global reads and table writes,
   standard-library calls, `print` output, yields and every text chunk the
   program passes to `load`/`loadstring`, each with the source line of the
-  operation. `BAKA run --trace [summary|full]` prints it; `POST /api/v1/run`
-  accepts `options.trace` and `options.trace_cap` and returns the log in
-  `trace`. The workspace gained a Runtime tab that lists events, output and
-  captured chunks, and can load a captured chunk into the editor for an
+  operation. A global resolved through a table captured from `getfenv` is named
+  as well, so a failure reached through a VM's environment table can be tied to
+  the missing global. `BAKA run --trace [summary|full]` prints it; `POST
+  /api/v1/run` accepts `options.trace` and `options.trace_cap` and returns the
+  log in `trace`. The workspace gained a Runtime tab that lists events, output
+  and captured chunks, and can load a captured chunk into the editor for an
   explicit reconstruction. The log is observation-only and bounded (32 chunks,
   64 KiB per chunk, `trace_cap` events).
 - **Dynamic loader evidence**: when deterministic rewriting finishes while the
@@ -126,6 +129,10 @@ archives prefer a GPU and name code only through an explicit action.
 
 ### Changed
 
+- The capability matrix gained a `planned` support level beside `supported`,
+  `partial`, `detected` and `unsupported`. VM instruction lifting and coroutine
+  suspension are now listed as scheduled roadmap work whose input is preserved
+  unchanged until it lands, instead of reading like permanent exclusions.
 - The runtime log keeps its most recent events when the cap is reached and the
   CLI and workspace show that tail, because a failure is explained by the
   events just before it, not by the first ones after startup.

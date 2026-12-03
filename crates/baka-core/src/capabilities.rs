@@ -190,7 +190,7 @@ pub fn matrix() -> Vec<Capability> {
         "environment-log",
         "Runtime environment log",
         Support::Supported,
-        "When tracing is enabled, the sandbox records function calls, global and table writes, standard-library calls, print output, yields and every text chunk the program passes to load/loadstring, with the source line of the operation. Reconstruction enables a bounded probe only when a loader remains after deterministic rewriting, so the chunks a script builds are reported as evidence without changing the verified output.",
+        "When tracing is enabled, the sandbox records function calls, global reads and writes, table writes, standard-library calls, print output, yields and every text chunk the program passes to load/loadstring, with the source line of the operation. A global resolved through a table captured from getfenv is named too, which is how a VM usually reaches the host environment. Reconstruction enables a bounded probe only when a loader remains after deterministic rewriting, so the chunks a script builds are reported as evidence without changing the verified output.",
         Some("The log is observation-only and bounded: at most 32 chunks are recorded per run and a chunk larger than 64 KiB is kept as a prefix. Captured chunks are never injected into the reconstructed program; the caller can choose to reconstruct one explicitly."),
     );
     add(

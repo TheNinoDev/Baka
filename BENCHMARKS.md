@@ -37,7 +37,7 @@ The release workflow copies that binary to `BAKA-dev.exe`.
 | decoder | 2,041 | 60 encoded strings through a pure decoder closure |
 | dispatcher | 2,932 | 48-state literal dispatcher with a default break |
 | mixed | 6,042 | 40 blocks of branches, loops and assignments |
-| closed | 76 | one 400-iteration loop, foldable only by executing the whole chunk |
+| closed | 76 | one 400-iteration loop with a loop-carried update, folded by bounded unrolling and constant propagation |
 | prefix | 105 | a decoder table built before an unknown host global, foldable by prefix evaluation |
 
 ## Known-obfuscator coverage
@@ -78,39 +78,42 @@ and a regression test. Never upgrade a row because the report says `verified`.
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 7.92 ms | 7.50 ms | 8.62 ms | 2,002 | 1.46 MB/s | verified |
-| functions | 27.09 ms | 25.29 ms | 28.21 ms | 602 | 0.48 MB/s | verified |
-| decoder | 21.17 ms | 19.63 ms | 25.10 ms | 124 | 0.10 MB/s | verified |
-| dispatcher | 3.52 ms | 3.15 ms | 3.69 ms | 149 | 0.83 MB/s | verified |
-| mixed | 6.66 ms | 6.31 ms | 7.03 ms | 1,002 | 0.91 MB/s | verified |
-| closed | 3.25 ms | 2.94 ms | 3.64 ms | 1 | 0.02 MB/s | verified |
-| prefix | 2.73 ms | 2.63 ms | 2.80 ms | 3 | 0.04 MB/s | verified |
+| arith | 7.15 ms | 6.78 ms | 7.41 ms | 2,002 | 1.61 MB/s | verified |
+| functions | 23.29 ms | 22.76 ms | 24.32 ms | 602 | 0.56 MB/s | verified |
+| decoder | 19.94 ms | 19.24 ms | 21.65 ms | 124 | 0.10 MB/s | verified |
+| dispatcher | 3.25 ms | 3.20 ms | 3.33 ms | 149 | 0.90 MB/s | verified |
+| mixed | 5.94 ms | 5.89 ms | 6.30 ms | 1,002 | 1.02 MB/s | verified |
+| closed | 6.72 ms | 6.64 ms | 7.68 ms | 2,403 | 0.01 MB/s | verified |
+| prefix | 3.03 ms | 3.01 ms | 3.19 ms | 3 | 0.03 MB/s | verified |
 
-Aggregate: 35,836 bytes in 72.34 ms, 0.50 MB/s per full pipeline pass including
-verification. Every workload verified. The `closed` and `prefix` workloads are
-tiny but verification-bound: the sandbox runs the original loop and the literal
-output for every profile.
+Aggregate: 35,836 bytes in 69.33 ms, 0.52 MB/s per full pipeline pass including
+verification. Every workload verified. The `closed` workload is now bound by
+the unroller and constant propagation rather than whole-program execution, while
+`prefix` remains verification-bound: the sandbox runs the original loop and the
+literal output for every profile.
 
 ## Stage breakdown (1 run)
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.05 | 0.71 | 2.58 | 0.02 | 3.40 | 8.29 |
-| functions | 1.19 | 1.19 | 11.69 | 2.65 | 9.70 | 27.09 |
-| decoder | 0.13 | 0.03 | 4.92 | 0.05 | 14.93 | 20.15 |
-| dispatcher | 0.13 | 0.05 | 0.45 | 0.01 | 2.20 | 2.94 |
-| mixed | 0.46 | 0.31 | 3.09 | 0.05 | 2.38 | 6.56 |
-| closed | 0.02 | 0.00 | 0.21 | 0.01 | 2.83 | 3.10 |
-| prefix | 0.03 | 0.00 | 0.48 | 0.03 | 2.06 | 2.65 |
+| arith | 1.09 | 0.03 | 1.96 | 0.02 | 2.88 | 6.57 |
+| functions | 0.96 | 0.05 | 10.32 | 2.10 | 8.32 | 22.39 |
+| decoder | 0.09 | 0.01 | 5.02 | 0.03 | 14.66 | 19.93 |
+| dispatcher | 0.18 | 0.01 | 0.45 | 0.01 | 2.27 | 3.05 |
+| mixed | 0.32 | 0.02 | 2.40 | 0.05 | 2.58 | 5.59 |
+| closed | 0.03 | 0.00 | 3.83 | 0.02 | 2.55 | 6.51 |
+| prefix | 0.03 | 0.00 | 0.48 | 0.02 | 2.25 | 2.84 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
-checks). Transform dominates the helper workload because 120 calls are inlined.
+checks). Transform dominates the helper workload because 120 calls are inlined,
+and the closed workload because its 400-iteration loop is unrolled and folded.
 
 ## Regression history
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-03 | v0.5.0 release line: nested helper inlining, table folding, reference-accurate diagnostics, planned-capability matrix | 5-run medians 7.15 ms (arith), 23.29 ms (functions), aggregate 69.33 ms with every workload verified; the closed loop now unrolls structurally (2,403 rewrites) instead of folding only through whole-program execution |
 | 2026-12-02 | Executable `getfenv`/`setfenv` function environments | within run-to-run noise: 5-run medians 7.92 ms (arith), 27.09 ms (functions), aggregate 72.34 ms with every workload verified; native-call frame bookkeeping adds one reference clone per call |
 | 2026-12-02 | Scope-aware library dialect inference | no measurable regression on any workload: 5-run medians 8.63 ms (arith), 26.49 ms (functions), aggregate 72.94 ms with every workload verified |
 | 2026-12-01 | Reference Lua differential corpus widened to 16 families | 3,000 randomized programs match Lua 5.4.6 byte for byte, including `string.pack`, `utf8`, pattern captures, `__index` chains and integer/float edge cases |

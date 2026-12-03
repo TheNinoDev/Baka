@@ -3289,3 +3289,29 @@ fn luau_has_no_upvalue_introspection() {
     assert_eq!(r[2], "nil");
     assert_eq!(r[3], "nil");
 }
+
+#[test]
+fn trace_names_a_global_read_through_a_captured_environment() {
+    // A VM resolves globals through a table captured from getfenv, so the read
+    // is an ordinary index at the MIR level. The runtime log must still name it.
+    let config = RuntimeConfig {
+        trace: baka_runtime::TraceLevel::Full,
+        ..Default::default()
+    };
+    let result = execute(
+        "local env = getfenv()\nreturn env.math.pi",
+        &config,
+    )
+    .expect("parse");
+    assert!(result.error.is_none(), "unexpected error: {:?}", result.error);
+    assert!(
+        result
+            .trace
+            .events
+            .iter()
+            .any(|event| event.kind == baka_runtime::TraceKind::GlobalRead
+                && event.detail == "math"),
+        "no global read for math: {:?}",
+        result.trace.events
+    );
+}

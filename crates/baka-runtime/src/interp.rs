@@ -1951,6 +1951,15 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// True when `table` is a live environment, so a read through it is a global
+    /// read even though it is written as an ordinary index in the source. A VM
+    /// that keeps a captured `getfenv()` table resolves globals this way.
+    fn is_environment_table(&self, table: &TableRef) -> bool {
+        Rc::ptr_eq(table, &self.globals)
+            || Rc::ptr_eq(table, &self.thread_env)
+            || self.frame_envs.iter().any(|env| Rc::ptr_eq(table, env))
+    }
+
     fn index_error(&self, obj: &Value, key: &Value, origin: Option<&str>) -> String {
         if self.luau {
             let key_text = match key {
@@ -1989,6 +1998,22 @@ impl<'a> Interp<'a> {
                         Some(kn) => kn,
                         None => return Ok(Value::Nil),
                     };
+                    // A captured getfenv() table is how a VM usually resolves
+                    // globals. Recording the key names the global that a later
+                    // failure was reached through, which direct `Expr::Global`
+                    // tracing cannot see.
+                    if self.trace.level == TraceLevel::Full && self.is_environment_table(t) {
+                        if let Value::Str(s) = &k {
+                            if let Ok(name) = std::str::from_utf8(s) {
+                                self.trace.push(
+                                    TraceKind::GlobalRead,
+                                    self.line,
+                                    name.to_string(),
+                                    None,
+                                );
+                            }
+                        }
+                    }
                     let v = t.borrow().get(&key_n);
                     if !v.is_nil() {
                         return Ok(v);

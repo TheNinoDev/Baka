@@ -202,8 +202,8 @@ fn prefix() -> String {
     src
 }
 
-/// A fully closed chunk that structural passes cannot unroll: the sandbox must
-/// execute the loop once to collapse the program to its returned literal.
+/// A fully closed chunk with a loop-carried update: bounded unrolling and
+/// constant propagation collapse it to one literal return.
 fn closed() -> String {
     let mut src = String::from("local v = 3\nfor i = 1, 400 do\n");
     src.push_str("  v = (v * 7 + i * 13) % 1000003\n");

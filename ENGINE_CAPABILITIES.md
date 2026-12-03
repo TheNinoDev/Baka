@@ -535,15 +535,17 @@ environment-dependent programs are reported as unverified.
 
 ### Runtime environment log - supported
 
-When tracing is enabled, the sandbox records function calls, global and table
-writes, standard-library calls, `print` output, yields and every text chunk the
-program passes to `load`/`loadstring`, with the source line of the operation.
-`BAKA run --trace [summary|full]` prints the log, `POST /api/v1/run` with
-`options.trace` returns it, and the workspace Runtime tab shows it. During
-reconstruction a bounded probe runs only when the rewritten program still
-references a loader; the chunks the original builds are reported as `dynamic`
-evidence without changing the verified output, and the workspace can load one
-into the editor for an explicit reconstruction.
+When tracing is enabled, the sandbox records function calls, global reads and
+writes, table writes, standard-library calls, `print` output, yields and every
+text chunk the program passes to `load`/`loadstring`, with the source line of the
+operation. A global resolved through a table captured from `getfenv` is named
+too, which is how a VM usually reaches the host environment. `BAKA run --trace
+[summary|full]` prints the log, `POST /api/v1/run` with `options.trace` returns
+it, and the workspace Runtime tab shows it. During reconstruction a bounded
+probe runs only when the rewritten program still references a loader; the chunks
+the original builds are reported as `dynamic` evidence without changing the
+verified output, and the workspace can load one into the editor for an explicit
+reconstruction.
 
 Limit: the log is observation-only and bounded. At most 32 chunks are recorded
 per run, a chunk larger than 64 KiB is kept as a prefix, and the event count is
