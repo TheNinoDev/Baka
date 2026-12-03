@@ -123,6 +123,10 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- A runtime index failure names the expression that was nil, as the reference
+  interpreters do: Lua prints `attempt to index a nil value (local 't')` or
+  `(field 'x')`, and Luau prints `attempt to index nil with 'x'` for the key
+  that was read.
 - The window-subsystem release binary now keeps an inherited stdout handle (a
   pipe or a redirected file) instead of replacing it with the parent console, so
   `BAKA deobfuscate script.lua --stdout > out.lua`, piped commands and CI

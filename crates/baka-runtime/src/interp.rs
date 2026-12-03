@@ -1438,7 +1438,8 @@ impl<'a> Interp<'a> {
             Expr::Index(obj, key) => {
                 let o = self.eval(obj)?;
                 let k = self.eval(key)?;
-                self.get_index(&o, &k)
+                let origin = self.index_origin(obj);
+                self.get_index_at(&o, &k, origin)
             }
             Expr::Call { .. } | Expr::MethodCall { .. } => {
                 let mut vals = self.eval_multi(e)?;
@@ -1561,7 +1562,8 @@ impl<'a> Interp<'a> {
             Expr::MethodCall { obj, method, args } => {
                 let o = self.eval(obj)?;
                 let key = Value::Str(Rc::from(method.clone().into_boxed_slice()));
-                let f = self.get_index(&o, &key)?;
+                let origin = self.index_origin(obj);
+                let f = self.get_index_at(&o, &key, origin)?;
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 call_args.push(o);
                 call_args.extend(self.eval_list(args)?);
@@ -1913,9 +1915,72 @@ impl<'a> Interp<'a> {
 
     // -- indexing -----------------------------------------------------------
 
+    /// Name the expression a failing index operation came from, in the form the
+    /// reference interpreters use: `local 't'`, `upvalue 'f'`, `global 'g'` or
+    /// `field 'x'`. Returns `None` when the expression has no printable origin.
+    fn index_origin(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Global(name) => Some(format!("global '{name}'")),
+            Expr::Var(id) => {
+                let var = self.module.var(*id);
+                if var.synthetic || var.name.is_empty() {
+                    return None;
+                }
+                let upvalue = self
+                    .active_funcs
+                    .last()
+                    .and_then(|f| f.as_ref())
+                    .is_some_and(|f| self.module.function(f.func).upvalues.contains(id));
+                let name = &var.name;
+                if upvalue {
+                    Some(format!("upvalue '{name}'"))
+                } else {
+                    Some(format!("local '{name}'"))
+                }
+            }
+            Expr::Index(_, key) => match key.as_const() {
+                Some(Literal::Str(s)) => {
+                    String::from_utf8(s.clone()).ok().map(|s| format!("field '{s}'"))
+                }
+                Some(Literal::Int(_)) => Some("field 'integer index'".to_string()),
+                Some(_) => Some("field '?'".to_string()),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn index_error(&self, obj: &Value, key: &Value, origin: Option<&str>) -> String {
+        if self.luau {
+            let key_text = match key {
+                Value::Str(s) => format!("'{}'", String::from_utf8_lossy(s)),
+                other => other.type_name().to_string(),
+            };
+            return format!("attempt to index {} with {}", obj.type_name(), key_text);
+        }
+        match origin {
+            Some(origin) => format!("attempt to index a {} value ({origin})", obj.type_name()),
+            None => format!("attempt to index a {} value", obj.type_name()),
+        }
+    }
+
     pub(crate) fn get_index(&mut self, obj: &Value, key: &Value) -> LuaResult<Value> {
+        self.get_index_at(obj, key, None)
+    }
+
+    /// Index a value and, for a failure, name the expression the object came
+    /// from. Lua reports `attempt to index a nil value (local 't')` while Luau
+    /// reports `attempt to index nil with 'x'`; both name the operation that
+    /// actually failed instead of only the types involved.
+    pub(crate) fn get_index_at(
+        &mut self,
+        obj: &Value,
+        key: &Value,
+        origin: Option<String>,
+    ) -> LuaResult<Value> {
         let mut cur = obj.clone();
         let k = key.clone();
+        let mut first = true;
         for _ in 0..100 {
             match &cur {
                 Value::Table(t) => {
@@ -1932,6 +1997,7 @@ impl<'a> Interp<'a> {
                         Some(mm) => {
                             if matches!(mm, Value::Table(_)) {
                                 cur = mm;
+                                first = false;
                                 continue;
                             }
                             let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
@@ -1950,13 +2016,15 @@ impl<'a> Interp<'a> {
                         Some(mm) => {
                             if matches!(mm, Value::Table(_)) {
                                 cur = mm;
+                                first = false;
                                 continue;
                             }
                             let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
                             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                         }
                         None => {
-                            return Err(lua_err("attempt to index a string value"));
+                            let origin = if first { origin.as_deref() } else { None };
+                            return Err(lua_err(self.index_error(&cur, &k, origin)));
                         }
                     }
                 }
@@ -1967,6 +2035,7 @@ impl<'a> Interp<'a> {
                     if let Some(mm) = self.metamethod(&cur, "__index") {
                         if matches!(mm, Value::Table(_)) {
                             cur = mm;
+                            first = false;
                             continue;
                         }
                         let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
@@ -1982,12 +2051,14 @@ impl<'a> Interp<'a> {
                     if let Some(mm) = self.metamethod(other, "__index") {
                         if matches!(mm, Value::Table(_)) {
                             cur = mm;
+                            first = false;
                             continue;
                         }
                         let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
                         return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                     }
-                    return Err(lua_err(format!("attempt to index a {} value", other.type_name())));
+                    let origin = if first { origin.as_deref() } else { None };
+                    return Err(lua_err(self.index_error(&cur, &k, origin)));
                 }
             }
         }

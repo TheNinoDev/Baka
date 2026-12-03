@@ -3139,3 +3139,50 @@ fn luau_vectors_are_value_keys_and_compare_components() {
     assert_eq!(r[8], "table index is NaN");
     assert_eq!(r[9], "1, 2, 3");
 }
+
+#[test]
+fn lua_index_errors_name_the_origin() {
+    let r = returns(
+        r#"local t
+           local u = {}
+           local function e(f) local ok, message = pcall(f) return ok, message end
+           local i1, m1 = e(function() return t.x end)
+           local i2, m2 = e(function() return u.a.b end)
+           local i3, m3 = e(function() return u[1].b end)
+           local i4, m4 = e(function() return _G.missing.field end)
+           return i1, m1, i2, m2, i3, m3, i4, m4"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "attempt to index a nil value (upvalue 't')");
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "attempt to index a nil value (field 'a')");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "attempt to index a nil value (field 'integer index')");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "attempt to index a nil value (field 'missing')");
+}
+
+#[test]
+fn luau_index_errors_name_the_key() {
+    let r = luau_returns(
+        r#"local t
+           local function e(f) local ok, message = pcall(f) return ok, message end
+           local i1, m1 = e(function() return t.x end)
+           local i2, m2 = e(function() return t[1] end)
+           local i3, m3 = e(function() return t[true] end)
+           local i4, m4 = e(function() return t:m() end)
+           local n = 5
+           local i5, m5 = e(function() return n.x end)
+           return i1, m1, i2, m2, i3, m3, i4, m4, i5, m5"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "attempt to index nil with 'x'");
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "attempt to index nil with number");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "attempt to index nil with boolean");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "attempt to index nil with 'm'");
+    assert_eq!(r[8], false);
+    assert_eq!(r[9], "attempt to index number with 'x'");
+}
