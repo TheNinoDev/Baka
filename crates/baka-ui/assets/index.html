@@ -25,6 +25,8 @@
     <symbol id="i-max" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
     <symbol id="i-restore" viewBox="0 0 24 24"><rect x="8" y="8" width="10" height="10" rx="1.5"/><path d="M6 15V7a2 2 0 0 1 2-2h8"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.2 4.2L19 7.5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
   </svg>
 
   <div class="app">
@@ -85,17 +87,23 @@
         </div>
       </section>
 
+      <div class="splitter" id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize the input and result panes" aria-valuemin="30" aria-valuemax="70" aria-valuenow="46" tabindex="0" title="Drag to resize · double-click to reset">
+        <span></span>
+      </div>
+
       <section class="pane output-pane">
         <div class="pane-head tabbar">
-          <div class="tabs" id="tabs" role="tablist">
-            <button class="tab active" data-tab="code" role="tab">Result</button>
-            <button class="tab" data-tab="diff" role="tab">Diff</button>
-            <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
-            <button class="tab" data-tab="analysis" role="tab">Analysis</button>
-            <button class="tab" data-tab="verify" role="tab">Verification</button>
-            <button class="tab" data-tab="rename" role="tab" id="tab-rename" hidden>Renamer</button>
-            <button class="tab" data-tab="runtime" role="tab">Runtime <span class="count" id="count-runtime"></span></button>
-            <i class="tab-ink" id="tab-ink"></i>
+          <div class="tabs-wrap" id="tabs-wrap">
+            <div class="tabs" id="tabs" role="tablist">
+              <button class="tab active" data-tab="code" role="tab">Result</button>
+              <button class="tab" data-tab="diff" role="tab">Diff</button>
+              <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
+              <button class="tab" data-tab="analysis" role="tab">Analysis</button>
+              <button class="tab" data-tab="verify" role="tab">Verification</button>
+              <button class="tab" data-tab="rename" role="tab" id="tab-rename" hidden>Renamer</button>
+              <button class="tab" data-tab="runtime" role="tab">Runtime <span class="count" id="count-runtime"></span></button>
+              <i class="tab-ink" id="tab-ink"></i>
+            </div>
           </div>
           <div class="pane-tools">
             <button class="icon-btn" id="btn-copy" title="Copy output"><svg class="ico"><use href="#i-copy"/></svg>Copy</button>
@@ -233,7 +241,7 @@
   </dialog>
 
   <dialog id="settings-dialog" class="dialog settings-dialog">
-    <div class="dialog-body settings-body">
+    <div class="dialog-body settings-body" tabindex="-1">
       <div class="settings-head">
         <div><span class="label">BAKA</span><h2>Settings</h2></div>
         <button class="icon-btn settings-x" id="settings-x" aria-label="Close settings"><svg class="ico"><use href="#i-close"/></svg></button>
