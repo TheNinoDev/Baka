@@ -270,8 +270,18 @@
       if (!optionEls.length) return;
       var index = active;
       for (var step = 0; step < optionEls.length; step += 1) {
-        index = (index + delta + optionEls.length) % optionEls.length;
+        index = ((index + delta) % optionEls.length + optionEls.length) % optionEls.length;
         if (!optionEls[index].classList.contains("is-disabled")) { setActive(index); return; }
+      }
+    }
+
+    function edge(last) {
+      if (!optionEls.length) return;
+      var index = last ? optionEls.length - 1 : 0;
+      var step = last ? -1 : 1;
+      for (var i = 0; i < optionEls.length; i += 1) {
+        if (!optionEls[index].classList.contains("is-disabled")) { setActive(index); return; }
+        index += step;
       }
     }
 
@@ -333,7 +343,7 @@
       menu.style.left = Math.round(left) + "px";
       menu.style.top = Math.round(top) + "px";
 
-      selectOpen = { menu: menu, wrap: wrap, trigger: trigger, close: close, move: move, commitActive: commitActive, typeahead: typeahead };
+      selectOpen = { menu: menu, wrap: wrap, trigger: trigger, close: close, move: move, edge: edge, commitActive: commitActive, typeahead: typeahead };
       setActive(select.selectedIndex);
     }
 
@@ -418,7 +428,7 @@
       selectOpen.move(ev.key === "ArrowDown" ? 1 : -1);
     } else if (ev.key === "Home" || ev.key === "End") {
       ev.preventDefault();
-      selectOpen.move(ev.key === "Home" ? -9999 : 9999);
+      selectOpen.edge(ev.key === "End");
     } else if (ev.key === "Enter" || ev.key === " ") {
       ev.preventDefault();
       selectOpen.commitActive();
@@ -813,7 +823,7 @@
     var key = "baka.split.v1";
 
     function setSplit(pct, persist) {
-      pct = Math.max(28, Math.min(72, pct));
+      pct = Math.max(30, Math.min(70, pct));
       work.style.setProperty("--input-pct", pct.toFixed(2) + "%");
       splitter.setAttribute("aria-valuenow", String(Math.round(pct)));
       if (persist) { try { localStorage.setItem(key, String(pct)); } catch (e) { /* ignore */ } }
