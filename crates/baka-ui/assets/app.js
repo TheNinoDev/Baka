@@ -132,6 +132,323 @@
     toast._timer = setTimeout(function () { els.toast.classList.remove("show"); }, 4200);
   }
 
+  /* ---------- custom selects ---------- */
+
+  var selectOpen = null;
+  var selectSeq = 0;
+
+  function initSelects() {
+    var selects = document.querySelectorAll("select");
+    for (var i = 0; i < selects.length; i += 1) enhanceSelect(selects[i]);
+  }
+
+  function enhanceSelect(select) {
+    if (select.getAttribute("data-enhanced") === "custom") return;
+    select.setAttribute("data-enhanced", "custom");
+    select.classList.add("native-select");
+
+    var fieldLabel = "";
+    var labelEl = select.closest("label.field");
+    if (labelEl) {
+      var nameEl = labelEl.querySelector("span");
+      fieldLabel = nameEl ? nameEl.textContent.trim() : "";
+      var field = document.createElement("div");
+      field.className = labelEl.className;
+      while (labelEl.firstChild) field.appendChild(labelEl.firstChild);
+      labelEl.parentNode.replaceChild(field, labelEl);
+    }
+
+    var wrap = document.createElement("span");
+    wrap.className = "select";
+    select.parentNode.insertBefore(wrap, select);
+    wrap.appendChild(select);
+
+    var trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "select-trigger";
+    trigger.setAttribute("role", "combobox");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    if (fieldLabel) trigger.setAttribute("aria-label", fieldLabel);
+
+    var label = document.createElement("span");
+    label.className = "select-label";
+    trigger.appendChild(label);
+
+    var chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    chevron.setAttribute("class", "ico select-chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    var chevronUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    chevronUse.setAttribute("href", "#i-chevron");
+    chevron.appendChild(chevronUse);
+    trigger.appendChild(chevron);
+
+    var menu = document.createElement("div");
+    menu.className = "select-menu";
+    menu.id = "baka-select-" + (++selectSeq);
+    menu.setAttribute("role", "listbox");
+    if (fieldLabel) menu.setAttribute("aria-label", fieldLabel);
+    trigger.setAttribute("aria-controls", menu.id);
+
+    var optionEls = [];
+    for (var oi = 0; oi < select.options.length; oi += 1) {
+      var option = select.options[oi];
+      var item = document.createElement("div");
+      item.className = "select-option";
+      item.id = menu.id + "-" + oi;
+      item.setAttribute("role", "option");
+      item.dataset.value = option.value;
+      if (option.disabled) {
+        item.classList.add("is-disabled");
+        item.setAttribute("aria-disabled", "true");
+      }
+
+      var text = document.createElement("span");
+      text.className = "so-text";
+      var parts = option.textContent.split(" — ");
+      var title = document.createElement("span");
+      title.className = "so-label";
+      title.textContent = parts[0];
+      text.appendChild(title);
+      if (parts.length > 1) {
+        var hint = document.createElement("span");
+        hint.className = "so-hint";
+        hint.textContent = parts.slice(1).join(" — ");
+        text.appendChild(hint);
+      }
+
+      var check = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      check.setAttribute("class", "ico select-check");
+      check.setAttribute("aria-hidden", "true");
+      var checkUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+      checkUse.setAttribute("href", "#i-check");
+      check.appendChild(checkUse);
+
+      item.appendChild(text);
+      item.appendChild(check);
+      menu.appendChild(item);
+      optionEls.push(item);
+    }
+
+    wrap.appendChild(trigger);
+    (select.closest("dialog") || document.body).appendChild(menu);
+
+    function sync() {
+      var current = select.options[select.selectedIndex];
+      label.textContent = current ? current.textContent.replace(/\s+/g, " ").trim() : "";
+      for (var i = 0; i < optionEls.length; i += 1) {
+        var on = !!select.options[i] && select.options[i].selected;
+        optionEls[i].classList.toggle("selected", on);
+        optionEls[i].setAttribute("aria-selected", on ? "true" : "false");
+      }
+    }
+
+    function syncDisabled() {
+      var off = !!select.disabled;
+      wrap.classList.toggle("is-disabled", off);
+      trigger.disabled = off;
+      trigger.setAttribute("aria-disabled", off ? "true" : "false");
+      if (off && selectOpen && selectOpen.menu === menu) close();
+    }
+
+    var active = -1;
+
+    function setActive(index) {
+      if (index < 0 || index >= optionEls.length) return;
+      if (optionEls[index].classList.contains("is-disabled")) return;
+      active = index;
+      for (var i = 0; i < optionEls.length; i += 1) optionEls[i].classList.toggle("active", i === index);
+      trigger.setAttribute("aria-activedescendant", optionEls[index].id);
+      var item = optionEls[index];
+      var top = item.offsetTop;
+      var bottom = top + item.offsetHeight;
+      if (top < menu.scrollTop) menu.scrollTop = top;
+      else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+    }
+
+    function move(delta) {
+      if (!optionEls.length) return;
+      var index = active;
+      for (var step = 0; step < optionEls.length; step += 1) {
+        index = ((index + delta) % optionEls.length + optionEls.length) % optionEls.length;
+        if (!optionEls[index].classList.contains("is-disabled")) { setActive(index); return; }
+      }
+    }
+
+    function edge(last) {
+      if (!optionEls.length) return;
+      var index = last ? optionEls.length - 1 : 0;
+      var step = last ? -1 : 1;
+      for (var i = 0; i < optionEls.length; i += 1) {
+        if (!optionEls[index].classList.contains("is-disabled")) { setActive(index); return; }
+        index += step;
+      }
+    }
+
+    function commit(value) {
+      var changed = select.value !== value;
+      if (changed) {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      close();
+      trigger.focus();
+    }
+
+    function commitActive() {
+      if (active < 0) return;
+      commit(optionEls[active].dataset.value);
+    }
+
+    var typeBuffer = "";
+    var typeTimer = null;
+    function typeahead(ch) {
+      typeBuffer += ch.toLowerCase();
+      clearTimeout(typeTimer);
+      typeTimer = setTimeout(function () { typeBuffer = ""; }, 600);
+      for (var step = 1; step <= optionEls.length; step += 1) {
+        var index = (Math.max(active, -1) + step) % optionEls.length;
+        var item = optionEls[index];
+        if (item.classList.contains("is-disabled")) continue;
+        if (item.textContent.toLowerCase().indexOf(typeBuffer) === 0) { setActive(index); return; }
+      }
+    }
+
+    function open() {
+      if (select.disabled) return;
+      if (selectOpen && selectOpen.menu !== menu) selectOpen.close();
+      var host = select.closest("dialog") || document.body;
+      if (menu.parentNode !== host) host.appendChild(menu);
+
+      var rect = trigger.getBoundingClientRect();
+      var vw = document.documentElement.clientWidth;
+      var vh = document.documentElement.clientHeight;
+      menu.style.minWidth = Math.round(rect.width) + "px";
+      menu.style.maxWidth = Math.min(440, vw - 16) + "px";
+      menu.style.maxHeight = Math.min(320, vh - 20) + "px";
+      menu.style.left = "0px";
+      menu.style.top = "0px";
+      menu.classList.add("open");
+      wrap.classList.add("open");
+      trigger.setAttribute("aria-expanded", "true");
+
+      var box = menu.getBoundingClientRect();
+      var left = Math.max(8, Math.min(rect.left, vw - box.width - 8));
+      var below = vh - rect.bottom - 10;
+      var above = rect.top - 10;
+      var flip = box.height > below && above > below;
+      menu.classList.toggle("above", flip);
+      var top = flip ? rect.top - box.height - 6 : rect.bottom + 6;
+      top = Math.max(8, Math.min(top, vh - box.height - 8));
+      menu.style.left = Math.round(left) + "px";
+      menu.style.top = Math.round(top) + "px";
+
+      selectOpen = { menu: menu, wrap: wrap, trigger: trigger, close: close, move: move, edge: edge, commitActive: commitActive, typeahead: typeahead };
+      setActive(select.selectedIndex);
+    }
+
+    function close() {
+      menu.classList.remove("open", "above");
+      wrap.classList.remove("open");
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.removeAttribute("aria-activedescendant");
+      active = -1;
+      for (var i = 0; i < optionEls.length; i += 1) optionEls[i].classList.remove("active");
+      if (selectOpen && selectOpen.menu === menu) selectOpen = null;
+    }
+
+    trigger.addEventListener("click", function () {
+      if (selectOpen && selectOpen.menu === menu) close();
+      else open();
+    });
+
+    trigger.addEventListener("keydown", function (ev) {
+      if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+      if (selectOpen && selectOpen.menu === menu) return; // the document handler moves
+      ev.preventDefault();
+      ev.stopPropagation();
+      open();
+    });
+
+    menu.addEventListener("pointermove", function (ev) {
+      var item = ev.target.closest(".select-option");
+      if (!item || item.classList.contains("is-disabled")) return;
+      setActive(optionEls.indexOf(item));
+    });
+
+    menu.addEventListener("click", function (ev) {
+      var item = ev.target.closest(".select-option");
+      if (!item || item.classList.contains("is-disabled")) return;
+      commit(item.dataset.value);
+    });
+
+    var dialog = select.closest("dialog");
+    if (dialog) dialog.addEventListener("close", close);
+
+    var valueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    if (valueDesc && valueDesc.get && valueDesc.set) {
+      Object.defineProperty(select, "value", {
+        configurable: true,
+        enumerable: valueDesc.enumerable,
+        get: function () { return valueDesc.get.call(select); },
+        set: function (value) { valueDesc.set.call(select, value); sync(); }
+      });
+    }
+
+    var disabledDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "disabled");
+    if (disabledDesc && disabledDesc.get && disabledDesc.set) {
+      Object.defineProperty(select, "disabled", {
+        configurable: true,
+        enumerable: disabledDesc.enumerable,
+        get: function () { return disabledDesc.get.call(select); },
+        set: function (value) { disabledDesc.set.call(select, value); syncDisabled(); }
+      });
+    }
+
+    select.addEventListener("change", sync);
+    sync();
+    syncDisabled();
+  }
+
+  document.addEventListener("pointerdown", function (ev) {
+    if (!selectOpen) return;
+    if (selectOpen.wrap.contains(ev.target) || selectOpen.menu.contains(ev.target)) return;
+    selectOpen.close();
+  }, true);
+
+  document.addEventListener("keydown", function (ev) {
+    if (!selectOpen) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      var control = selectOpen;
+      control.close();
+      control.trigger.focus();
+    } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      selectOpen.move(ev.key === "ArrowDown" ? 1 : -1);
+    } else if (ev.key === "Home" || ev.key === "End") {
+      ev.preventDefault();
+      selectOpen.edge(ev.key === "End");
+    } else if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      selectOpen.commitActive();
+    } else if (ev.key === "Tab") {
+      selectOpen.close();
+    } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      selectOpen.typeahead(ev.key);
+    }
+  });
+
+  document.addEventListener("scroll", function (ev) {
+    if (!selectOpen) return;
+    if (selectOpen.menu.contains(ev.target)) return;
+    selectOpen.close();
+  }, true);
+
+  window.addEventListener("resize", function () {
+    if (selectOpen) selectOpen.close();
+  });
+
   /* ---------- syntax highlighting ---------- */
 
   function highlight(code) {
@@ -459,6 +776,29 @@
 
   /* ---------- tabs ---------- */
 
+  function updateTabScroll() {
+    var strip = $("tabs");
+    var wrap = $("tabs-wrap");
+    if (!strip || !wrap) return;
+    var max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+    wrap.classList.toggle("can-left", strip.scrollLeft > 2);
+    wrap.classList.toggle("can-right", max > 2 && strip.scrollLeft < max - 2);
+  }
+
+  function revealTab(name) {
+    var strip = $("tabs");
+    if (!strip) return;
+    var tab = strip.querySelector('.tab[data-tab="' + name + '"]');
+    if (!tab || tab.hidden) return;
+    var left = tab.offsetLeft;
+    var right = left + tab.offsetWidth;
+    var viewLeft = strip.scrollLeft;
+    var viewRight = viewLeft + strip.clientWidth;
+    if (left < viewLeft) strip.scrollLeft = Math.max(0, left - 10);
+    else if (right > viewRight) strip.scrollLeft = right - strip.clientWidth + 10;
+    updateTabScroll();
+  }
+
   function showTab(name) {
     state.tab = name;
     var tabs = document.querySelectorAll(".tab");
@@ -469,9 +809,68 @@
     for (var j = 0; j < views.length; j += 1) {
       views[j].classList.toggle("active", views[j].id === "view-" + name);
     }
+    revealTab(name);
     placeInk();
+    updateTabScroll();
     stagger($("view-" + name));
     if (name === "rename") maybeStartRename();
+  }
+
+  function initSplitter() {
+    var splitter = $("splitter");
+    var work = document.querySelector(".work");
+    if (!splitter || !work) return;
+    var key = "baka.split.v1";
+
+    function setSplit(pct, persist) {
+      pct = Math.max(30, Math.min(70, pct));
+      work.style.setProperty("--input-pct", pct.toFixed(2) + "%");
+      splitter.setAttribute("aria-valuenow", String(Math.round(pct)));
+      if (persist) { try { localStorage.setItem(key, String(pct)); } catch (e) { /* ignore */ } }
+    }
+
+    var saved = 46.5;
+    try {
+      var raw = localStorage.getItem(key);
+      if (raw) saved = parseFloat(raw);
+    } catch (e) { /* start at the default */ }
+    if (isFinite(saved)) setSplit(saved, false);
+
+    var dragging = false;
+    splitter.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0) return;
+      dragging = true;
+      document.body.classList.add("resizing");
+      splitter.setPointerCapture(ev.pointerId);
+      ev.preventDefault();
+    });
+    splitter.addEventListener("pointermove", function (ev) {
+      if (!dragging) return;
+      var box = work.getBoundingClientRect();
+      setSplit(((ev.clientX - box.left) / box.width) * 100, false);
+    });
+    function stopDrag(ev) {
+      if (!dragging) return;
+      dragging = false;
+      document.body.classList.remove("resizing");
+      try { splitter.releasePointerCapture(ev.pointerId); } catch (e) { /* already released */ }
+      var now = parseFloat(splitter.getAttribute("aria-valuenow"));
+      if (isFinite(now)) setSplit(now, true);
+    }
+    splitter.addEventListener("pointerup", stopDrag);
+    splitter.addEventListener("pointercancel", stopDrag);
+    splitter.addEventListener("dblclick", function () { setSplit(46.5, true); });
+    splitter.addEventListener("keydown", function (ev) {
+      var now = parseFloat(splitter.getAttribute("aria-valuenow"));
+      if (!isFinite(now)) now = 46.5;
+      var step = ev.shiftKey ? 6 : 2;
+      if (ev.key === "ArrowLeft") setSplit(now - step, true);
+      else if (ev.key === "ArrowRight") setSplit(now + step, true);
+      else if (ev.key === "Home") setSplit(30, true);
+      else if (ev.key === "End") setSplit(70, true);
+      else return;
+      ev.preventDefault();
+    });
   }
 
   /* ---------- status ---------- */
@@ -827,6 +1226,7 @@
   }
 
   function placeInk() {
+    updateTabScroll();
     var a = document.querySelector(".tab.active");
     var ink = $("tab-ink");
     if (!a || !ink) return;
@@ -2257,6 +2657,10 @@
   function openSettings(tab) {
     showSettingsTab(tab || "general");
     $("settings-dialog").showModal();
+    requestAnimationFrame(function () {
+      var body = $("settings-dialog").querySelector(".settings-body");
+      if (body) body.focus({ preventScroll: true });
+    });
   }
 
   function closeSettings() {
@@ -2522,6 +2926,35 @@
     });
   }
 
+  var tabsEl = $("tabs");
+  if (tabsEl) {
+    tabsEl.addEventListener("scroll", updateTabScroll, { passive: true });
+    tabsEl.addEventListener("wheel", function (ev) {
+      if (tabsEl.scrollWidth <= tabsEl.clientWidth + 1) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      ev.preventDefault();
+      tabsEl.scrollLeft += ev.deltaY;
+    }, { passive: false });
+    tabsEl.addEventListener("keydown", function (ev) {
+      var list = Array.prototype.slice.call(document.querySelectorAll(".tab")).filter(function (tab) {
+        return !tab.hidden;
+      });
+      var current = list.indexOf(document.activeElement);
+      if (current === -1) return;
+      var next = current;
+      if (ev.key === "ArrowRight") next = (current + 1) % list.length;
+      else if (ev.key === "ArrowLeft") next = (current - 1 + list.length) % list.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = list.length - 1;
+      else return;
+      ev.preventDefault();
+      list[next].focus();
+      showTab(list[next].getAttribute("data-tab"));
+    });
+    window.addEventListener("resize", updateTabScroll);
+    requestAnimationFrame(updateTabScroll);
+  }
+
   function downloadFile(name, text, type) {
     var blob = new Blob([text], { type: type || "text/plain;charset=utf-8" });
     var url = URL.createObjectURL(blob);
@@ -2772,6 +3205,8 @@
 
   /* ---------- boot ---------- */
 
+  initSelects();
+  initSplitter();
   restoreState();
   applyAiSettings();
   syncVerifyOptions();
