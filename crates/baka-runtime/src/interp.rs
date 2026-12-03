@@ -902,6 +902,49 @@ impl<'a> Interp<'a> {
         self.run_function_with_env(fid, args, Frame::root())
     }
 
+    /// Run a function and immediately call the one closure it returns.
+    ///
+    /// Compile-time factory folding uses this: the outer call is proven to
+    /// return exactly one closure and the inner call observes literal
+    /// arguments only. Both stages share one sandbox instance, so the returned
+    /// closure keeps the environment it captured during the outer call.
+    pub fn run_function_call_returned_with_env(
+        &mut self,
+        fid: FuncId,
+        args: Vec<Value>,
+        env: Rc<Frame>,
+        inner_args: Vec<Value>,
+    ) -> ExecResult {
+        let started = Instant::now();
+        let func = Value::Function(Rc::new(LuaFunction {
+            id: self.next_func_id(),
+            func: fid,
+            env,
+            global_env: RefCell::new(None),
+            captures: RefCell::new(Vec::new()),
+            name: None,
+            chunk: None,
+        }));
+        let mut result = (|| {
+            let returns = self.call_value(&func, args)?;
+            let callee = match returns.as_slice() {
+                [Value::Function(f)] => Value::Function(f.clone()),
+                _ => {
+                    return Err(lua_err(
+                        "compile-time factory did not return exactly one closure",
+                    ))
+                }
+            };
+            self.call_value(&callee, inner_args)
+        })();
+        if result.is_ok() {
+            if let Err(e) = self.drain_tasks() {
+                result = Err(e);
+            }
+        }
+        self.conclude(started, result)
+    }
+
     /// Run a function whose captured upvalues live in an explicit environment.
     /// Compile-time evaluation uses this to bind proven-constant captures.
     pub fn run_function_with_env(

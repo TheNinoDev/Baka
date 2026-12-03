@@ -212,6 +212,7 @@ pub fn run(module: &mut Module) -> EvalStats {
                         metatables_reachable,
                         0,
                         helper.as_ref().map(|helper| &helper.sanitized),
+                        true,
                     )?;
                     Some((
                         CallKey::Var(*v),
@@ -279,6 +280,7 @@ pub fn run(module: &mut Module) -> EvalStats {
                 metatables_reachable,
                 0,
                 helper.as_ref().map(|helper| &helper.sanitized),
+                true,
             ) {
                 candidates.insert(
                     CallKey::Closure(fid),
@@ -504,6 +506,19 @@ fn fold_call_values(
     cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
     stats: &mut EvalStats,
 ) -> Option<Vec<Literal>> {
+    // `factory(args)(payload)`: the callee is itself a call. Both argument
+    // lists are folded to constants, then the factory runs and the returned
+    // closure runs in the same sandbox. A failed proof falls through to the
+    // ordinary path so the inner call can still be simplified.
+    if let Some((inner_func, inner_args)) = returned_callee(func) {
+        eval_values(module, inner_args, fold, cfg, cache, stats, None);
+        eval_values(module, args, fold, cfg, cache, stats, None);
+        if let Some(values) =
+            fold_returned_call(module, inner_func, inner_args, args, fold, cache, stats)
+        {
+            return Some(values);
+        }
+    }
     eval_expr(module, func, fold, cfg, cache, stats);
     eval_values(module, args, fold, cfg, cache, stats, None);
     let candidate = match func {
@@ -929,6 +944,20 @@ fn fold_library_method_first(
     Some(lits.remove(0))
 }
 
+/// A callee that is itself a call, optionally wrapped in the truncation that
+/// parenthesised or type-asserted syntax adds. This is exactly the shape
+/// `factory(args)(payload)`; the inner call's function value is the callee.
+fn returned_callee(e: &mut Expr) -> Option<(&mut Expr, &mut Vec<Expr>)> {
+    let inner = match e {
+        Expr::Truncate(inner) => inner.as_mut(),
+        other => other,
+    };
+    match inner {
+        Expr::Call { func, args } => Some((func.as_mut(), args)),
+        _ => None,
+    }
+}
+
 fn cache_key(kind: &CandidateKind, args: &[ArgValue]) -> String {
     let mut key = match kind {
         CandidateKind::Closure { fid, .. } => format!("f{fid}"),
@@ -939,20 +968,36 @@ fn cache_key(kind: &CandidateKind, args: &[ArgValue]) -> String {
         }
     };
     for a in args {
-        key.push('|');
-        match a {
-            ArgValue::Lit(l) => key.push_str(&l.key_bits()),
-            ArgValue::Table(pairs) => {
-                key.push_str("t{");
-                for (k, v) in pairs {
-                    key.push_str(&k.key_bits());
-                    key.push(':');
-                    key.push_str(&v.key_bits());
-                    key.push(',');
-                }
-                key.push('}');
+        push_arg_key(&mut key, a);
+    }
+    key
+}
+
+fn push_arg_key(key: &mut String, a: &ArgValue) {
+    key.push('|');
+    match a {
+        ArgValue::Lit(l) => key.push_str(&l.key_bits()),
+        ArgValue::Table(pairs) => {
+            key.push_str("t{");
+            for (k, v) in pairs {
+                key.push_str(&k.key_bits());
+                key.push(':');
+                key.push_str(&v.key_bits());
+                key.push(',');
             }
+            key.push('}');
         }
+    }
+}
+
+fn returned_cache_key(fid: FuncId, outer: &[ArgValue], inner: &[ArgValue]) -> String {
+    let mut key = format!("r{fid}");
+    for a in outer {
+        push_arg_key(&mut key, a);
+    }
+    key.push('>');
+    for a in inner {
+        push_arg_key(&mut key, a);
     }
     key
 }
@@ -1071,6 +1116,185 @@ fn evaluate(
         values,
         monotone: result.watched_monotone,
     })
+}
+
+/// Collect every `return <closure>` in a function body. A return with any
+/// other shape contributes nothing, so a factory that also returns a table or
+/// a library member never reaches the two-stage fold.
+fn returned_closures(block: &Block, out: &mut BTreeSet<FuncId>) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Return { values } => {
+                if let [Expr::Closure(fid)] = values.as_slice() {
+                    out.insert(*fid);
+                }
+            }
+            StmtKind::Do(inner) => returned_closures(inner, out),
+            StmtKind::If { branches, else_block } => {
+                for (_, inner) in branches {
+                    returned_closures(inner, out);
+                }
+                if let Some(inner) = else_block {
+                    returned_closures(inner, out);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::NumericFor { body, .. }
+            | StmtKind::GenericFor { body, .. } => returned_closures(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// The closure a factory returns on every path, when the factory has exactly
+/// one return statement and that statement returns exactly one closure.
+///
+/// The runtime refuses anything else, but the transform needs the shape before
+/// it executes: a function that returns a library member must never be called
+/// as if it were a factory, because the member could read time or randomness.
+fn sole_returned_closure(func: &Function) -> Option<FuncId> {
+    let mut returns = Vec::new();
+    collect_return_shapes(&func.body, &mut returns);
+    match returns.as_slice() {
+        [Some(fid)] => Some(*fid),
+        _ => None,
+    }
+}
+
+fn collect_return_shapes(block: &Block, out: &mut Vec<Option<FuncId>>) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Return { values } => out.push(match values.as_slice() {
+                [Expr::Closure(fid)] => Some(*fid),
+                _ => None,
+            }),
+            StmtKind::Do(inner) => collect_return_shapes(inner, out),
+            StmtKind::If { branches, else_block } => {
+                for (_, inner) in branches {
+                    collect_return_shapes(inner, out);
+                }
+                if let Some(inner) = else_block {
+                    collect_return_shapes(inner, out);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::NumericFor { body, .. }
+            | StmtKind::GenericFor { body, .. } => collect_return_shapes(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Run a proven factory and call the single closure it returns with literal
+/// arguments. Both stages share the sandbox that verifies the rewrite.
+fn evaluate_returned(
+    module: &Module,
+    fid: FuncId,
+    captures: &[Capture],
+    outer: &[ArgValue],
+    inner: &[ArgValue],
+) -> Option<Vec<Literal>> {
+    let outer_values: Vec<Value> = outer.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
+    let inner_values: Vec<Value> = inner.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
+    let mut captured: Vec<(VarId, Value)> = Vec::new();
+    let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
+    let mut helpers: Vec<(VarId, FuncId)> = Vec::new();
+    for capture in captures {
+        match capture {
+            Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
+            Capture::Table(v, pairs) => captured.push((*v, table_value(pairs)?)),
+            Capture::Library(v, path) => libraries.push((*v, path.clone())),
+            Capture::Helper(v, fid) => helpers.push((*v, *fid)),
+        }
+    }
+    let config = baka_runtime::RuntimeConfig {
+        max_steps: STEPS_PER_EVALUATION,
+        trace: baka_runtime::TraceLevel::Off,
+        capture_output: false,
+        roblox: false,
+        ..Default::default()
+    };
+    let result = baka_runtime::call_module_function_returning_closure_with_captures(
+        module,
+        fid,
+        outer_values,
+        &captured,
+        &libraries,
+        &helpers,
+        inner_values,
+        &config,
+    );
+    all_literals(&result)
+}
+
+/// Fold `factory(args)(payload)` when the factory is a certified candidate
+/// and its only return value is a closure. The outer argument list and the
+/// inner argument list must both be compile-time constants.
+fn fold_returned_call(
+    module: &Module,
+    inner_func: &Expr,
+    inner_args: &[Expr],
+    outer_args: &[Expr],
+    fold: &Fold<'_>,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) -> Option<Vec<Literal>> {
+    let (fid, captures) = match inner_func {
+        Expr::Var(v) => match fold.candidates.get(&CallKey::Var(*v)) {
+            Some(Candidate { kind: CandidateKind::Closure { fid, captures }, .. }) => {
+                (*fid, captures)
+            }
+            _ => return None,
+        },
+        Expr::Closure(fid) => match fold.candidates.get(&CallKey::Closure(*fid)) {
+            Some(Candidate { kind: CandidateKind::Closure { fid, captures }, .. }) => {
+                (*fid, captures)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // Every return must be exactly this closure shape. A factory that also
+    // returns a literal or a library member is not called here.
+    sole_returned_closure(module.function(fid))?;
+
+    let mut bytes = 0usize;
+    let mut outer = Vec::with_capacity(inner_args.len());
+    for arg in inner_args {
+        let value = constant_argument(arg)?;
+        bytes += arg_size(&value);
+        outer.push(value);
+    }
+    let mut inner = Vec::with_capacity(outer_args.len());
+    for arg in outer_args {
+        let value = constant_argument(arg)?;
+        bytes += arg_size(&value);
+        inner.push(value);
+    }
+    if bytes > MAX_ARGUMENT_BYTES {
+        return None;
+    }
+
+    let key = returned_cache_key(fid, &outer, &inner);
+    let result = if let Some(hit) = cache.get(&key) {
+        hit.clone()
+    } else {
+        let value = if cache.len() >= MAX_EVALUATIONS {
+            None
+        } else {
+            evaluate_returned(module, fid, captures, &outer, &inner)
+        };
+        if cache.len() < MAX_EVALUATIONS {
+            cache.insert(key, value.clone());
+        }
+        value
+    };
+    if result.is_none() {
+        stats.failures += 1;
+    }
+    result
 }
 
 /// Evaluate a proven-pure loaded chunk with literal call arguments.
@@ -1259,6 +1483,7 @@ fn candidate_captures_inner(
                 metatables_reachable,
                 0,
                 None,
+                false,
             )?;
             captures.push(Capture::Helper(*v, *helper));
             captures.extend(nested);
@@ -1315,6 +1540,7 @@ fn callback_safety(
     metatables_reachable: bool,
     depth: u32,
     sanitized: Option<&Block>,
+    allow_returned: bool,
 ) -> Option<BTreeSet<usize>> {
     if depth > 8 {
         return None;
@@ -1372,6 +1598,14 @@ fn callback_safety(
         }
         _ => {}
     });
+    // A factory returns its closure to the caller. That is safe only when the
+    // caller is the immediate invocation this evaluator folds, so the flag is
+    // set for the outer candidate and never for a nested callback.
+    if allow_returned {
+        let mut returned = BTreeSet::new();
+        returned_closures(body, &mut returned);
+        allowed.extend(returned);
+    }
     if !ok || !seen.is_subset(&allowed) {
         return None;
     }
@@ -1399,6 +1633,7 @@ fn callback_safety(
             metatables_reachable,
             depth + 1,
             None,
+            false,
         )?;
     }
     Some(string_params)

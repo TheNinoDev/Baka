@@ -168,6 +168,13 @@ trailing table-constructor field also expands a multi-return library call such
 as `table.unpack` or `string.byte`, because Lua keeps every value of the final
 field.
 
+A factory whose single return is a closure evaluates when the call is immediate
+(`make(args)(payload)`) and both argument lists are literal. The factory runs,
+its returned closure runs in the same sandbox, and the final primitive is
+inlined. The returned closure body passes the same purity proof; a factory that
+can return a library member, a table or a closure that writes a global is
+refused.
+
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
 library, and Luau `buffer` is supported the same way, so buffer-backed decoders

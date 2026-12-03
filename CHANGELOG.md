@@ -21,6 +21,11 @@ semantic versioning once the engine leaves 0.x.
   the equivalent `string.sub(s, 2, 4)` call. Programs that can reach the shared
   string metatable through `getmetatable`, `debug` or `_G` refuse the fold,
   so an overridden method is never assumed to be the library one.
+- **Factory closure calls**: `make(args)(payload)` folds when the factory has
+  exactly one return of a single closure, both argument lists are literal, and
+  the returned closure body passes the same purity proof. A factory that can
+  return a library member or a closure that writes a global is refused, and a
+  returned closure with local state (a counter) still evaluates exactly once.
 - **Pure one-part globals**: `rawget`, `rawlen` and `select` fold from literal
   arguments and no longer count as an escape for a tracked literal table, so
   `rawget(t, 2)` and `rawlen(t)` fold alongside `#t`. A chunk that replaces one

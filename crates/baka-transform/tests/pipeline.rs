@@ -4967,6 +4967,67 @@ fn refuses_to_fold_a_replaced_rawget() {
 }
 
 #[test]
+fn folds_an_immediately_called_factory_closure() {
+    let (code, _sig) = check_passes(
+        r#"local function make(n)
+             return function() return n end
+           end
+           return make(42)()"#,
+    );
+    assert!(!code.contains("make"), "the factory call survived:
+{code}");
+    assert!(code.contains("42"), "the folded value is missing:
+{code}");
+}
+
+#[test]
+fn folds_a_factory_closure_with_local_state() {
+    let (code, _sig) = check_passes(
+        r#"local function counter()
+             local n = 0
+             return function()
+               n = n + 1
+               return n
+             end
+           end
+           return counter()()"#,
+    );
+    assert!(!code.contains("counter"), "the stateful factory survived:
+{code}");
+}
+
+#[test]
+fn refuses_a_factory_that_returns_a_library_member() {
+    let (code, _sig) = check_passes(
+        r#"local function get() return math.random end
+           return get()()"#,
+    );
+    assert!(
+        code.contains("get"),
+        "a factory returning a nondeterministic library member was folded:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_a_factory_closure_that_writes_a_global() {
+    let (code, _sig) = check_passes(
+        r#"local function make()
+             return function()
+               leaked = 1
+               return 2
+             end
+           end
+           return make()()"#,
+    );
+    assert!(
+        code.contains("make"),
+        "a factory closure with a global write was folded:
+{code}"
+    );
+}
+
+#[test]
 fn folds_a_string_method_on_a_literal_local() {
     let (code, sig) = check_passes(
         r#"local s = "hello"

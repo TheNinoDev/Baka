@@ -172,6 +172,38 @@ pub fn call_module_function_with_captures(
     config: &RuntimeConfig,
 ) -> ExecResult {
     let mut interp = Interp::new(module, "", config.clone());
+    let env = captured_root_env(&mut interp, module, captures, libraries, helpers);
+    interp.run_function_with_env(fid, args, env)
+}
+
+/// Invoke a lowered function that returns exactly one closure, then call that
+/// closure with a second argument list in the same sandbox.
+///
+/// This is the compile-time form of a decoder factory used immediately, such
+/// as `make(key)(payload)`. The transform proves the factory has one return
+/// of a single closure; the runtime refuses anything else instead of guessing.
+pub fn call_module_function_returning_closure_with_captures(
+    module: &baka_ir::Module,
+    fid: baka_ir::FuncId,
+    args: Vec<Value>,
+    captures: &[(baka_ir::VarId, Value)],
+    libraries: &[(baka_ir::VarId, Vec<String>)],
+    helpers: &[(baka_ir::VarId, baka_ir::FuncId)],
+    inner_args: Vec<Value>,
+    config: &RuntimeConfig,
+) -> ExecResult {
+    let mut interp = Interp::new(module, "", config.clone());
+    let env = captured_root_env(&mut interp, module, captures, libraries, helpers);
+    interp.run_function_call_returned_with_env(fid, args, env, inner_args)
+}
+
+fn captured_root_env(
+    interp: &mut Interp,
+    module: &baka_ir::Module,
+    captures: &[(baka_ir::VarId, Value)],
+    libraries: &[(baka_ir::VarId, Vec<String>)],
+    helpers: &[(baka_ir::VarId, baka_ir::FuncId)],
+) -> Rc<Frame> {
     let env = Frame::root();
     for (var, value) in captures {
         env.declare(*var as u32, value.clone());
@@ -194,7 +226,7 @@ pub fn call_module_function_with_captures(
         };
         env.declare(*var as u32, Value::Function(Rc::new(function)));
     }
-    interp.run_function_with_env(fid, args, env)
+    env
 }
 
 /// Invoke a pristine standard-library function by its global path.
