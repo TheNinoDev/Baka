@@ -25,6 +25,10 @@ pub struct LuaError {
     pub message: String,
     pub value: Value,
     pub line: u32,
+    /// 1-based byte column of the operation that failed, when it is known.
+    /// Minified programs put the whole script on one line, so the line alone
+    /// cannot locate a failure.
+    pub column: u32,
     pub traceback: Vec<String>,
     /// Resource exhaustion and cancellation are not catchable by pcall.
     pub fatal: bool,
@@ -50,6 +54,7 @@ impl LuaError {
             value: Value::str(message.clone()),
             message,
             line: 0,
+            column: 0,
             traceback: Vec::new(),
             fatal: false,
             kind: ErrorKind::Runtime,
@@ -65,6 +70,7 @@ impl LuaError {
             value: Value::str(format!("'{}' is not available in the analysis runtime", api)),
             message: format!("'{}' is not available in the analysis runtime", api),
             line: 0,
+            column: 0,
             traceback: Vec::new(),
             fatal: false,
             kind: ErrorKind::Unsupported,
@@ -79,6 +85,7 @@ impl LuaError {
             value: Value::str(message.clone()),
             message,
             line: 0,
+            column: 0,
             traceback: Vec::new(),
             fatal: true,
             kind,
@@ -88,7 +95,9 @@ impl LuaError {
 
 impl std::fmt::Display for LuaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.line > 0 {
+        if self.line > 0 && self.column > 0 {
+            write!(f, "line {}, column {}: {}", self.line, self.column, self.message)
+        } else if self.line > 0 {
             write!(f, "line {}: {}", self.line, self.message)
         } else {
             write!(f, "{}", self.message)
@@ -104,18 +113,22 @@ pub struct RuntimeError {
     pub message: String,
     pub kind: ErrorKind,
     pub line: u32,
+    /// 1-based byte column of the failing operation, or 0 when unknown.
+    pub column: u32,
     pub traceback: Vec<String>,
 }
 
 impl From<LuaError> for RuntimeError {
     fn from(e: LuaError) -> Self {
-        Self { message: e.message, kind: e.kind, line: e.line, traceback: e.traceback }
+        Self { message: e.message, kind: e.kind, line: e.line, column: e.column, traceback: e.traceback }
     }
 }
 
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.line > 0 {
+        if self.line > 0 && self.column > 0 {
+            write!(f, "{} (line {}, column {})", self.message, self.line, self.column)
+        } else if self.line > 0 {
             write!(f, "{} (line {})", self.message, self.line)
         } else {
             f.write_str(&self.message)

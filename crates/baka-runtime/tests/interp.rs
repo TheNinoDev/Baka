@@ -3186,3 +3186,13 @@ fn luau_index_errors_name_the_key() {
     assert_eq!(r[8], false);
     assert_eq!(r[9], "attempt to index number with 'x'");
 }
+
+#[test]
+fn runtime_errors_report_the_failing_column() {
+    let result = run("local t\nreturn t.x\n");
+    let error = result.error.expect("the run must fail");
+    assert_eq!(error.line, 2);
+    assert!(error.column > 0, "expected a column, got {error:?}");
+    assert_eq!(error.message, "attempt to index a nil value (local 't')");
+    assert!(!error.traceback.is_empty());
+}

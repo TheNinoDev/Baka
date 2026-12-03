@@ -7,6 +7,9 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Failure location**: `BAKA run`, the JSON report and `POST /api/v1/run`
+  include the source line and byte column of a runtime failure. A minified
+  script that puts everything on one line can now be located from the report.
 - **Run traceback**: when a sandboxed run fails, `BAKA run`, the JSON report and
   `POST /api/v1/run` now include the Lua call stack (innermost frame first)
   next to the error, instead of only the message.
@@ -107,6 +110,9 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- The runtime log keeps its most recent events when the cap is reached and the
+  CLI and workspace show that tail, because a failure is explained by the
+  events just before it, not by the first ones after startup.
 - A string literal that holds newlines or many escapes is printed as a long
   bracket (`[[...]]`, `[=[...]=]`) when that spelling is shorter and provably
   byte-exact, so a large encoded payload no longer grows by a third on output.
@@ -126,7 +132,8 @@ semantic versioning once the engine leaves 0.x.
 - A runtime index failure names the expression that was nil, as the reference
   interpreters do: Lua prints `attempt to index a nil value (local 't')` or
   `(field 'x')`, and Luau prints `attempt to index nil with 'x'` for the key
-  that was read.
+  that was read. Constant folding keeps a read that is the receiver of an index
+  or call, so a folded `nil` cannot erase the field name from the message.
 - The window-subsystem release binary now keeps an inherited stdout handle (a
   pipe or a redirected file) instead of replacing it with the parent console, so
   `BAKA deobfuscate script.lua --stdout > out.lua`, piped commands and CI

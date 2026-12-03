@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,7 +78,10 @@ pub struct TraceCounters {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Trace {
     pub level: TraceLevel,
-    pub events: Vec<TraceEvent>,
+    /// The most recent events when `cap` is exceeded, oldest first. A failed
+    /// run is diagnosed from the events just before the failure, so dropping
+    /// the newest ones would hide the cause of a crash in a long run.
+    pub events: VecDeque<TraceEvent>,
     pub counters: TraceCounters,
     pub truncated: bool,
     /// Text chunks the program built and loaded while it ran.
@@ -99,7 +103,7 @@ impl Trace {
     pub fn new(level: TraceLevel, cap: usize) -> Trace {
         Trace {
             level,
-            events: Vec::new(),
+            events: VecDeque::new(),
             counters: TraceCounters::default(),
             truncated: false,
             chunks: Vec::new(),
@@ -149,27 +153,27 @@ impl Trace {
             _ => {}
         }
         if self.level == TraceLevel::Full {
-            if self.events.len() < self.cap {
-                self.events.push(TraceEvent { kind, line, detail: detail.into(), depth });
-            } else {
-                self.truncated = true;
-            }
+            self.record(TraceEvent { kind, line, detail: detail.into(), depth });
         }
+    }
+
+    fn record(&mut self, event: TraceEvent) {
+        if self.events.len() >= self.cap {
+            self.events.pop_front();
+            self.truncated = true;
+        }
+        self.events.push_back(event);
     }
 
     pub fn note_unsupported(&mut self, api: &str) {
         if self.level != TraceLevel::Off {
             self.counters.errors += 0;
-            if self.events.len() < self.cap {
-                self.events.push(TraceEvent {
-                    kind: TraceKind::Unsupported,
-                    line: 0,
-                    detail: api.to_string(),
-                    depth: None,
-                });
-            } else {
-                self.truncated = true;
-            }
+            self.record(TraceEvent {
+                kind: TraceKind::Unsupported,
+                line: 0,
+                detail: api.to_string(),
+                depth: None,
+            });
         }
     }
 
@@ -183,5 +187,23 @@ impl Trace {
         out.sort();
         out.dedup();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_most_recent_events() {
+        let mut trace = Trace::new(TraceLevel::Full, 64);
+        for i in 0..70 {
+            trace.push(TraceKind::Call, i, format!("event {i}"), None);
+        }
+        assert_eq!(trace.events.len(), 64);
+        assert_eq!(trace.events[0].detail, "event 6");
+        assert_eq!(trace.events[63].detail, "event 69");
+        assert!(trace.truncated);
+        assert_eq!(trace.counters.calls, 70);
     }
 }

@@ -1006,6 +1006,14 @@ pub struct SandboxReport {
     pub returns: Vec<String>,
     pub output: Vec<String>,
     pub error: Option<String>,
+    /// 1-based source line of the failing operation, when the run stopped with
+    /// a Lua error on a known line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_line: Option<u32>,
+    /// 1-based byte column of the failing operation. A minified program puts
+    /// every statement on one line, so this is often the only locator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_column: Option<u32>,
     /// Call-stack entries from the innermost frame outwards, when the run
     /// stopped with a Lua error. Empty for every other status.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1094,6 +1102,8 @@ fn run_sandboxed_impl(
         returns: result.returns.iter().map(value_text).collect(),
         output: result.output.clone(),
         error: result.error.as_ref().map(|e| format!("{:?}: {}", e.kind, e.message)),
+        error_line: result.error.as_ref().map(|e| e.line).filter(|line| *line > 0),
+        error_column: result.error.as_ref().map(|e| e.column).filter(|column| *column > 0),
         traceback: result
             .error
             .as_ref()

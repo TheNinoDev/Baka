@@ -1148,6 +1148,7 @@ impl<'a> Interp<'a> {
                 Err(Flow::Error(mut e)) => {
                     if e.line == 0 {
                         e.line = op.line;
+                        e.column = self.map.line_col(op.span.start).1;
                     }
                     if e.traceback.is_empty() {
                         e.traceback = self.traceback();

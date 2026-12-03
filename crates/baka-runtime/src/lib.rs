@@ -75,6 +75,7 @@ pub fn execute_chunk_as(
                 message: format!("lowering error: {}", e.message),
                 kind: ErrorKind::Internal,
                 line: 0,
+                column: 0,
                 traceback: Vec::new(),
             }),
             trace: Trace::new(TraceLevel::Off, 64),

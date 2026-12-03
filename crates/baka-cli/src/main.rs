@@ -1123,7 +1123,13 @@ fn run_script(args: RunArgs) -> u8 {
                     println!("returns  {}", report.returns.join(", "));
                 }
                 if let Some(error) = &report.error {
-                    println!("error    {error}");
+                    match (report.error_line, report.error_column) {
+                        (Some(line), Some(column)) => {
+                            println!("error    {error} (line {line}, column {column})")
+                        }
+                        (Some(line), None) => println!("error    {error} (line {line})"),
+                        _ => println!("error    {error}"),
+                    }
                     for frame in &report.traceback {
                         println!("         at {frame}");
                     }
@@ -1150,11 +1156,13 @@ fn run_script(args: RunArgs) -> u8 {
                         c.calls, c.returns, c.stdlib_calls, c.global_reads,
                         c.global_writes, c.table_writes, c.errors
                     );
-                    for event in trace.events.iter().take(40) {
-                        println!("  {:<10} {:>5}  {}", format!("{:?}", event.kind), event.line, event.detail);
+                    let shown = 40.min(trace.events.len());
+                    let skipped = trace.events.len() - shown;
+                    if skipped > 0 {
+                        println!("  ... {skipped} earlier events not shown");
                     }
-                    if trace.events.len() > 40 {
-                        println!("  ... {} more events", trace.events.len() - 40);
+                    for event in trace.events.iter().skip(skipped) {
+                        println!("  {:<10} {:>5}  {}", format!("{:?}", event.kind), event.line, event.detail);
                     }
                     for (index, chunk) in trace.chunks.iter().enumerate() {
                         println!(

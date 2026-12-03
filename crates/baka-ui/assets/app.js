@@ -1799,7 +1799,8 @@
         var table = document.createElement("table");
         table.innerHTML = "<thead><tr><th>Kind</th><th>Line</th><th>Depth</th><th>Detail</th></tr></thead>";
         var tbody = document.createElement("tbody");
-        t.events.slice(0, 200).forEach(function (ev) {
+        var start = Math.max(0, t.events.length - 200);
+        t.events.slice(start).forEach(function (ev) {
           var tr = document.createElement("tr");
           [ev.kind, ev.line ? String(ev.line) : "-", ev.depth == null ? "-" : String(ev.depth), ev.detail].forEach(function (value, index) {
             var td = document.createElement("td");
@@ -1812,10 +1813,10 @@
         table.appendChild(tbody);
         wrap.appendChild(table);
         evs.appendChild(wrap);
-        if (t.events.length > 200) {
+        if (start > 0) {
           var more = document.createElement("p");
           more.className = "dim";
-          more.textContent = (t.events.length - 200) + " more events not shown; use the JSON report for the whole log.";
+          more.textContent = start + " earlier events not shown; the log keeps the events closest to the end of the run.";
           evs.appendChild(more);
         }
         body.appendChild(evs);

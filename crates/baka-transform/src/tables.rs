@@ -492,30 +492,41 @@ fn fold_block(block: &mut Block, group: &KnownTables, stats: &mut TableStats) {
 }
 
 fn fold_expr(e: &mut Expr, group: &KnownTables, stats: &mut TableStats) {
+    fold_expr_at(e, group, stats, true);
+}
+
+/// `allow_read` is false for the receiver of an index or call. A read that is
+/// proven nil would fold to `nil`, but the reference runtime names that read in
+/// the error (`attempt to index a nil value (field 'missing')`), so replacing
+/// it would change an observable message. The receiver chain stays intact and
+/// only the expressions inside it are folded.
+fn fold_expr_at(e: &mut Expr, group: &KnownTables, stats: &mut TableStats, allow_read: bool) {
     if let Expr::Index(obj, key) = e {
-        let literal_key = key.as_literal().and_then(|lit| normalize_key(&lit));
-        let replacement = match (obj.as_ref(), literal_key) {
-            (Expr::Var(v), Some(key)) => group.read(*v, &key),
-            _ => None,
-        };
-        if let Some(lit) = replacement {
-            *e = Expr::Const(lit);
-            stats.folded_reads += 1;
-            return;
+        if allow_read {
+            let literal_key = key.as_literal().and_then(|lit| normalize_key(&lit));
+            let replacement = match (obj.as_ref(), literal_key) {
+                (Expr::Var(v), Some(key)) => group.read(*v, &key),
+                _ => None,
+            };
+            if let Some(lit) = replacement {
+                *e = Expr::Const(lit);
+                stats.folded_reads += 1;
+                return;
+            }
         }
-        fold_expr(obj, group, stats);
+        fold_expr_at(obj, group, stats, false);
         fold_expr(key, group, stats);
         return;
     }
     match e {
         Expr::Call { func, args } => {
-            fold_expr(func, group, stats);
+            fold_expr_at(func, group, stats, false);
             for a in args {
                 fold_expr(a, group, stats);
             }
         }
         Expr::MethodCall { obj, args, .. } => {
-            fold_expr(obj, group, stats);
+            fold_expr_at(obj, group, stats, false);
             for a in args {
                 fold_expr(a, group, stats);
             }
