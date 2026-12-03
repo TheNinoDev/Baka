@@ -2,7 +2,8 @@
 
 Thanks for helping BAKA. This page is the short version. The binding rules for
 agents and maintainers are in [AGENTS.md](AGENTS.md); the release process is in
-[RELEASING.md](RELEASING.md).
+[RELEASING.md](RELEASING.md). The same guidance is mirrored in the
+[wiki](https://github.com/TheNinoDev/Baka/wiki).
 
 ## Ground rules
 
@@ -29,11 +30,13 @@ executed only inside the sandbox.
 
 ## Pull requests
 
-- Small fixes, documentation and contained features can go directly to `main`
-  once CI is green.
-- Larger or risky work goes on a branch and through a pull request. Review
-  happens through the pull request, never on a bare branch.
+- `main` is protected. Every change, including documentation and releases, goes
+  through a short-lived branch and a pull request.
 - Keep commits focused and descriptive. Do not leave finished work uncommitted.
+- Review happens through the pull request, never on a bare branch. Read the full
+  diff, every changed file, the checks and the discussion.
+- Do not merge with a red or missing CI run or an unresolved review thread.
+  Delete the branch after merge.
 - CI is the only build and test evidence. Do not ask a reviewer to trust a local
   `cargo test` run; the workspace suite, the AI build check and the release build
   run on GitHub Actions.

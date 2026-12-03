@@ -50,9 +50,9 @@ No network service, language model or cloud API is involved in reconstruction
 2. **Ask immediately.** If an instruction is ambiguous, ask in the chat before
    starting instead of guessing. If a question is only a side note, put it on
    the task list and keep working.
-3. **Commit each completed change immediately.** Small, focused commits on
-   `main` (or a branch for work that needs review); never leave a finished fix
-   uncommitted.
+3. **Commit each completed change immediately.** Small, focused commits on a
+   short-lived branch; every change goes through a pull request into protected
+   `main`. Never leave a finished change uncommitted.
 4. **CI is the only build and test evidence.** Do not run `cargo build`,
    `cargo test`, `cargo check` or the benchmark suite on a developer machine.
    Push, let GitHub Actions run and cite the run. Running an existing binary to
@@ -160,9 +160,12 @@ workspace test suite. A red run blocks the change.
 
 - Commit every finished change immediately. Small, focused commits; never leave
   completed work uncommitted at the end of a session.
-- Small fixes, documentation and contained features go directly to `main` once
-  CI is green. Larger, experimental or risky work goes on a branch and through a
-  pull request.
+- `main` is protected by a repository ruleset. Every change goes through a
+  short-lived branch and a pull request that runs the `test and release build`
+  check; direct pushes are not part of the workflow. Releases follow the same
+  rule.
+- Push the branch as soon as the change is coherent, open the pull request and
+  wait for a green run before merging. Resolve every review thread.
 - Never review a bare branch: a branch is reviewed through its pull request.
 - Review every pull request completely: read the full diff, every changed file,
   the checks and the discussion. Never skim the description.
@@ -173,7 +176,9 @@ workspace test suite. A red run blocks the change.
 
 ## GitHub issues and pull requests
 
-GitHub is the external work queue: <https://github.com/TheNinoDev/Baka>.
+GitHub is the external work queue: <https://github.com/TheNinoDev/Baka>. The
+public issue, development, release and security guides live in the wiki:
+<https://github.com/TheNinoDev/Baka/wiki>.
 
 - Check the queue at the start of a session, after every completed task and
   before ending a session:
