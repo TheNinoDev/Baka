@@ -222,6 +222,19 @@ fn expands_nested_multi_return_helpers_without_dropping_values() {
 }
 
 #[test]
+fn keeps_a_helper_call_whose_function_argument_may_be_nil() {
+    // `f` is declared without a function value, so substituting it into the
+    // helper's call target would replace `attempt to call a nil value (local
+    // 'p')` with a message naming `f` or no name at all.
+    let src = "local f\nlocal function call(p) return p() end\nprint(call(f))";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(stats.sites, 0, "the nil-capable call was inlined:\n{code}");
+    assert!(code.contains("call(f)"), "{code}");
+}
+
+#[test]
 fn expands_a_multi_return_helper_into_call_arguments() {
     let src = "local function pair(x, y) return x, y end print(pair(5, 6))";
     let mut module = lower(src);

@@ -32,6 +32,9 @@
 //! performs an operation that names an operand, the site is inlined only if the
 //! substituted expression folds to a constant, which proves the operation can
 //! no longer fail; otherwise the call is kept and the message stays identical.
+//! A call target is the exception: an argument that is provably a function (a
+//! closure literal or a local only ever assigned one) cannot fail the call, so
+//! nested helpers such as `outer(inner)` still inline.
 
 use baka_analysis::collect;
 use baka_ir::*;
@@ -56,12 +59,13 @@ struct Candidate {
     /// Every parameter occurs at most once across all returned expressions, so
     /// splicing the whole list never duplicates an argument expression.
     expandable: bool,
-    /// The returned expressions perform an operation that can name a parameter
-    /// in a runtime error (an index, call, arithmetic, length or concatenation
-    /// that fails). Substituting an argument whose value fails that operation
-    /// would lose the name, so such a site is inlined only when the substituted
-    /// return expression folds to a constant and can no longer raise.
-    origin_sensitive: bool,
+    /// Where the returned expressions use a parameter in a position whose
+    /// reference error message names the expression. Substituting an argument
+    /// whose value fails that operation would lose the name, so such a site is
+    /// inlined only when the substituted return expression folds to a constant
+    /// and can no longer raise, or when every such use is a call target and the
+    /// argument is provably a function.
+    origins: OriginUse,
 }
 
 impl Candidate {
@@ -86,6 +90,9 @@ impl Candidate {
 struct Candidates {
     by_var: BTreeMap<VarId, Candidate>,
     stable_vars: BTreeSet<VarId>,
+    /// Locals whose single definition is a closure literal. Such a read always
+    /// yields a function, so it is safe at a substituted call target.
+    callable_vars: BTreeSet<VarId>,
 }
 
 impl Candidates {
@@ -122,9 +129,11 @@ pub fn run(module: &mut Module) -> InlineStats {
         .filter(|(_, vf)| !vf.captured_write)
         .map(|(id, _)| id as VarId)
         .collect();
+    let callable_vars: BTreeSet<VarId> = facts.closure_of_var.keys().copied().collect();
     let mut candidates = Candidates {
         by_var: BTreeMap::new(),
         stable_vars,
+        callable_vars,
     };
     for (v, gid) in &facts.closure_of_var {
         let g = &module.functions[*gid as usize];
@@ -148,8 +157,10 @@ pub fn run(module: &mut Module) -> InlineStats {
         // discards them, so they must be pure reads that cannot raise before
         // they can be dropped. An expanding site preserves every expression and
         // only needs each parameter to occur once across the whole list.
-        let origin_sensitive =
-            body.iter().any(|value| names_param_in_error(value, &g.params, false));
+        let mut origins = OriginUse::default();
+        for value in &body {
+            scan_origin_uses(value, &g.params, Origin::Value, &mut origins);
+        }
         let single_safe =
             body[1..].iter().all(droppable) && params_used_at_most_once(&body[0], &g.params);
         let expandable = params_used_at_most_once_across(&body, &g.params);
@@ -170,7 +181,7 @@ pub fn run(module: &mut Module) -> InlineStats {
                 params: g.params.clone(),
                 single_safe,
                 expandable,
-                origin_sensitive,
+                origins,
             },
         );
     }
@@ -640,11 +651,7 @@ fn expanded_call(e: &Expr, cands: &Candidates) -> Option<Vec<Expr>> {
         map.insert(*param, args.get(index).cloned().unwrap_or_else(Expr::nil));
     }
     let values: Vec<Expr> = candidate.values.iter().map(|value| substitute(value, &map)).collect();
-    // A substituted parameter name is gone from the printed output, so a site
-    // whose expression can still raise would report a different error. Only a
-    // fully constant result proves the operation cannot raise.
-    if candidate.origin_sensitive && values.iter().any(|value| crate::const_eval::eval(value).is_none())
-    {
+    if !substitution_preserves_error(candidate, args, &values, &cands.callable_vars) {
         return None;
     }
     Some(values)
@@ -673,36 +680,82 @@ fn candidate_call(
         map.insert(*param, args.get(index).cloned().unwrap_or_else(Expr::nil));
     }
     let substituted = substitute(value, &map);
-    if candidate.origin_sensitive && crate::const_eval::eval(&substituted).is_none() {
+    if !substitution_preserves_error(
+        candidate,
+        args,
+        std::slice::from_ref(&substituted),
+        &cands.callable_vars,
+    ) {
         return None;
     }
     Some(substituted)
 }
 
-/// Does evaluating `e` perform an operation that can raise an error naming one
-/// of `params`? `origin` marks a position the reference error message reports
-/// by name (`attempt to index a nil value (local 'p')`): an index receiver, a
-/// call target, an arithmetic, concatenation or length operand and the receiver
-/// of a method call. A comparison raises a value-type message with no origin,
-/// and the boolean operators only select an operand, so neither names one.
-fn names_param_in_error(e: &Expr, params: &[VarId], origin: bool) -> bool {
+/// The position of an expression relative to the operation around it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A plain value position: no operation names the expression.
+    Value,
+    /// The function operand of a call, where a non-function value raises a
+    /// message such as `attempt to call a nil value (local 'p')`.
+    Call,
+    /// An operand whose reference error message names the expression: an index
+    /// receiver, a method receiver, or the operand of arithmetic, concatenation
+    /// or length.
+    Other,
+}
+
+#[derive(Clone, Default)]
+struct OriginUse {
+    /// At least one parameter occurs where an error names it.
+    any: bool,
+    /// Parameters used as a call target.
+    call: BTreeSet<VarId>,
+    /// A parameter occurs in an origin that is not a call target.
+    non_call: bool,
+}
+
+/// Record where `e` uses one of `params` in a position whose reference error
+/// message names the expression. Comparisons and the boolean operators never
+/// name an operand (they raise a value-type message or only select a value), so
+/// the recursion resets to `Origin::Value` there. Parentheses and the synthetic
+/// if-expression closure already lose the name in the reference output, so they
+/// count as `Origin::Other` rather than `Origin::Call`.
+fn scan_origin_uses(e: &Expr, params: &[VarId], origin: Origin, out: &mut OriginUse) {
     match e {
-        Expr::Var(v) => origin && params.contains(v),
-        Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => false,
+        Expr::Var(v) => {
+            if origin == Origin::Value || !params.contains(v) {
+                return;
+            }
+            out.any = true;
+            match origin {
+                Origin::Call => {
+                    out.call.insert(*v);
+                }
+                Origin::Other => out.non_call = true,
+                Origin::Value => {}
+            }
+        }
+        Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => {}
         Expr::Index(obj, key) => {
-            names_param_in_error(obj, params, true) || names_param_in_error(key, params, false)
+            scan_origin_uses(obj, params, Origin::Other, out);
+            scan_origin_uses(key, params, Origin::Value, out);
         }
         Expr::Call { func, args } => {
-            names_param_in_error(func, params, true)
-                || args.iter().any(|arg| names_param_in_error(arg, params, false))
+            scan_origin_uses(func, params, Origin::Call, out);
+            for arg in args {
+                scan_origin_uses(arg, params, Origin::Value, out);
+            }
         }
         Expr::MethodCall { obj, args, .. } => {
-            names_param_in_error(obj, params, true)
-                || args.iter().any(|arg| names_param_in_error(arg, params, false))
+            scan_origin_uses(obj, params, Origin::Other, out);
+            for arg in args {
+                scan_origin_uses(arg, params, Origin::Value, out);
+            }
         }
-        Expr::FastPow { base, .. } => names_param_in_error(base, params, true),
+        Expr::FastPow { base, .. } => scan_origin_uses(base, params, Origin::Other, out),
         Expr::Binary { op, lhs, rhs } => {
-            let names = !matches!(
+            let origin = if matches!(
                 op,
                 BinOp::Eq
                     | BinOp::Ne
@@ -712,34 +765,95 @@ fn names_param_in_error(e: &Expr, params: &[VarId], origin: bool) -> bool {
                     | BinOp::Ge
                     | BinOp::And
                     | BinOp::Or
-            );
-            names_param_in_error(lhs, params, names) || names_param_in_error(rhs, params, names)
+            ) {
+                Origin::Value
+            } else {
+                Origin::Other
+            };
+            scan_origin_uses(lhs, params, origin, out);
+            scan_origin_uses(rhs, params, origin, out);
         }
         Expr::Unary { op, operand } => {
-            names_param_in_error(operand, params, !matches!(op, UnOp::Not))
+            let origin = if matches!(op, UnOp::Not) {
+                Origin::Value
+            } else {
+                Origin::Other
+            };
+            scan_origin_uses(operand, params, origin, out);
         }
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
-            names_param_in_error(inner, params, origin)
+            scan_origin_uses(inner, params, Origin::Other, out);
         }
-        Expr::Table(entries) => entries.iter().any(|entry| match entry {
-            TableEntry::Value(value) | TableEntry::Named { value, .. } => {
-                names_param_in_error(value, params, false)
+        Expr::Table(entries) => {
+            for entry in entries {
+                match entry {
+                    TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                        scan_origin_uses(value, params, Origin::Value, out);
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        scan_origin_uses(key, params, Origin::Value, out);
+                        scan_origin_uses(value, params, Origin::Value, out);
+                    }
+                }
             }
-            TableEntry::Indexed { key, value } => {
-                names_param_in_error(key, params, false)
-                    || names_param_in_error(value, params, false)
-            }
-        }),
+        }
         Expr::IfExpr { cond, then_body, else_body } => {
-            names_param_in_error(cond, params, false)
-                || names_param_in_error(then_body, params, origin)
-                || names_param_in_error(else_body, params, origin)
+            scan_origin_uses(cond, params, Origin::Value, out);
+            scan_origin_uses(then_body, params, Origin::Other, out);
+            scan_origin_uses(else_body, params, Origin::Other, out);
         }
-        Expr::Interp(parts) => parts.iter().any(|part| match part {
-            InterpPartIr::Expr(inner) => names_param_in_error(inner, params, false),
-            InterpPartIr::Str(_) => false,
-        }),
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPartIr::Expr(inner) = part {
+                    scan_origin_uses(inner, params, Origin::Value, out);
+                }
+            }
+        }
     }
+}
+
+/// A value that is a function whenever it can be read: a closure literal, or a
+/// local whose only definition is one (a reassignment would add a second
+/// definition and remove the variable from the fact).
+fn is_provably_callable(e: &Expr, callable: &BTreeSet<VarId>) -> bool {
+    match e {
+        Expr::Closure(_) => true,
+        Expr::Var(v) => callable.contains(v),
+        _ => false,
+    }
+}
+
+/// Substituting a parameter removes its name from the printed output, so a
+/// substituted expression that can still raise would report a different error.
+/// A call target is the one exception with a cheap proof: when the argument is
+/// provably a function, the call cannot fail on its target, so every other use
+/// of that parameter is a plain value. Every remaining origin requires the
+/// substituted expression to fold to a constant, which proves it cannot raise.
+fn substitution_preserves_error(
+    candidate: &Candidate,
+    args: &[Expr],
+    values: &[Expr],
+    callable: &BTreeSet<VarId>,
+) -> bool {
+    if !candidate.origins.any {
+        return true;
+    }
+    if !candidate.origins.non_call {
+        let every_call_is_function = candidate.origins.call.iter().all(|param| {
+            candidate
+                .params
+                .iter()
+                .position(|q| q == param)
+                .and_then(|index| args.get(index))
+                .is_some_and(|arg| is_provably_callable(arg, callable))
+        });
+        if every_call_is_function {
+            return true;
+        }
+    }
+    values
+        .iter()
+        .all(|value| crate::const_eval::eval(value).is_some())
 }
 
 fn substitute(e: &Expr, map: &BTreeMap<VarId, Expr>) -> Expr {
