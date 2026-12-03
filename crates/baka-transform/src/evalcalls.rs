@@ -452,7 +452,13 @@ fn eval_expr(
             match last {
                 TableEntry::Value(v) => {
                     if let Expr::Call { func, args } = v {
-                        expansion = fold_call_values(module, func, args, fold, cfg, cache, stats);
+                        // The final positional field keeps every value, so a
+                        // library multi-return such as table.unpack or
+                        // string.byte expands exactly like a trailing call in
+                        // an expression list. Only direct calls qualify: a
+                        // method call has a separate all-values path.
+                        expansion = fold_call_values(module, func, args, fold, cfg, cache, stats)
+                            .or_else(|| fold_library_values(module, func, args, fold, cache));
                     } else {
                         eval_expr(module, v, fold, cfg, cache, stats);
                     }
@@ -1196,9 +1202,11 @@ fn candidate_captures_inner(
         Some(f) => f,
         None => return None,
     };
-    if func.vararg {
-        return None;
-    }
+    // A vararg helper can be evaluated like any other pure helper: the
+    // sandbox receives exactly the literal arguments the call site supplies,
+    // so `...` is bound to the same values it would see at runtime. Only the
+    // main chunk's varargs are runtime state; whole-program evaluation has
+    // its own rule for those.
     // For a certified helper the iterator expression is cleared on this copy,
     // so `pairs` itself stays banned everywhere else in the body. The executed
     // module keeps the real loop and the returned Int is the certificate.

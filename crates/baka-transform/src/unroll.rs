@@ -237,6 +237,15 @@ fn unroll_block(
                     env = Env::default();
                     continue;
                 }
+                if let Some((copies, iterations)) =
+                    unroll_gmatch(vars, exprs, body, captured, libraries, span)
+                {
+                    stats.loops += 1;
+                    stats.iterations += iterations;
+                    out.extend(copies);
+                    env = Env::default();
+                    continue;
+                }
             }
             StmtKind::NumericFor { var, start, limit, step, body } => {
                 unroll_block(body, captured, libraries, ipairs, confined, gotos, &env, stats);
@@ -741,6 +750,123 @@ fn unroll_ipairs(
         copies.push(Statement::new(StmtKind::Do(Block { stmts: statements }), span));
     }
     Some((copies, values.len() as u64))
+}
+
+/// Resolve a direct string.gmatch or string.gfind call with literal subject
+/// and pattern. Alias resolution comes from LibraryKnowledge, which also
+/// proves the library table and its members were never replaced.
+fn gmatch_literals<'a>(
+    expr: &'a Expr,
+    libraries: &LibraryKnowledge,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let Expr::Call { func, args } = expr else {
+        return None;
+    };
+    if !libraries.pristine || args.len() != 2 {
+        return None;
+    }
+    let path = libraries.path_of(func)?;
+    // string.gfind is the Lua 5.1 alias; on a proven Luau chunk the member is
+    // absent, so calling it would raise instead of producing an iterator.
+    let is_gmatch = matches!(path.as_slice(), [root, name]
+        if root.as_str() == "string"
+            && (name.as_str() == "gmatch"
+                || (name.as_str() == "gfind" && !libraries.luau)));
+    if !is_gmatch {
+        return None;
+    }
+    let Expr::Const(Literal::Str(source)) = &args[0] else {
+        return None;
+    };
+    let Expr::Const(Literal::Str(pattern)) = &args[1] else {
+        return None;
+    };
+    Some((source, pattern))
+}
+
+/// Unroll a for-in string.gmatch(subject, pattern) loop whose subject and
+/// pattern are literal strings.
+///
+/// The iterator reaches the end when the sandbox's pattern engine says the
+/// literal pattern has no further match, so the complete iteration sequence is
+/// statically known. Each iteration declares the loop variables from the
+/// captures (or from the whole match when the pattern has no capture) and then
+/// runs a copy of the body. A body that could escape the loop, a captured loop
+/// variable and an oversized expansion refuse the rewrite.
+fn unroll_gmatch(
+    vars: &[VarId],
+    exprs: &[Expr],
+    body: &Block,
+    captured: &BTreeSet<VarId>,
+    libraries: &LibraryKnowledge,
+    span: baka_parser::Span,
+) -> Option<(Vec<Statement>, u64)> {
+    if vars.is_empty() || exprs.len() != 1 {
+        return None;
+    }
+    let (source, pattern) = gmatch_literals(&exprs[0], libraries)?;
+    if vars.iter().any(|var| captured.contains(var)) {
+        return None;
+    }
+    if has_goto_or_label(body) || escapes_loop(body, false) {
+        return None;
+    }
+    let cap = if can_extend_unroll(libraries, &Expr::Const(Literal::Bool(true)), body) {
+        MAX_ITERATIONS
+    } else {
+        MAX_PLAIN_ITERATIONS
+    };
+    let matches = baka_runtime::pattern::gmatch_all(source, pattern, cap as usize + 1).ok()?;
+    if matches.len() as i128 > cap {
+        return None;
+    }
+    if (count_statements(body) as i128 + 1).saturating_mul(matches.len() as i128)
+        > MAX_EMITTED_STATEMENTS
+    {
+        return None;
+    }
+    let mut body_vars = BTreeSet::new();
+    collect_body_vars(body, &mut body_vars);
+    for var in vars {
+        body_vars.remove(var);
+    }
+    if body_vars.iter().any(|var| captured.contains(var)) {
+        return None;
+    }
+
+    let mut copies = Vec::with_capacity(matches.len());
+    for found in &matches {
+        let mut values = Vec::new();
+        if found.captures.is_empty() {
+            values.push(Literal::Str(found.whole(source).to_vec()));
+        } else {
+            for capture in &found.captures {
+                match capture {
+                    Some(baka_runtime::pattern::CaptureValue::Text(bytes)) => {
+                        values.push(Literal::Str(bytes.clone()));
+                    }
+                    Some(baka_runtime::pattern::CaptureValue::Position(position)) => {
+                        values.push(Literal::Int(*position as i64 + 1));
+                    }
+                    // An unclosed capture is an error when the iterator yields
+                    // its values, so the loop cannot be unrolled here.
+                    None => return None,
+                }
+            }
+        }
+        values.truncate(vars.len());
+        let mut statements = Vec::with_capacity(body.stmts.len() + 1);
+        statements.push(Statement::new(
+            StmtKind::Local {
+                vars: vars.to_vec(),
+                values: values.into_iter().map(Expr::Const).collect(),
+            },
+            span,
+        ));
+        statements.extend(body.stmts.iter().cloned());
+        copies.push(Statement::new(StmtKind::Do(Block { stmts: statements }), span));
+    }
+    Some((copies, matches.len() as u64))
 }
 
 fn int_literal(expr: &Expr) -> Option<i64> {

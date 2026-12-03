@@ -85,14 +85,14 @@ pub fn matrix() -> Vec<Capability> {
         "table-flow",
         "Flow-sensitive table folding",
         Support::Partial,
-        "A single-definition literal table is tracked through literal-key stores, including the t[#t + 1] append idiom, and literal-key reads, #t and table.concat are folded from the tracked contents.",
+        "A single-definition literal table is tracked through literal-key stores, including the t[#t + 1] append idiom, and literal-key reads, #t and table.concat are folded from the tracked contents. Passing the table to rawget or rawlen is a pure read and does not end tracking.",
         Some("Folding stops at any escape, computed-key write, non-literal value, loop write or branch join that disagrees. #t is folded only for a clean dense array 1..n."),
     );
     add(
         "string-decoder",
         "Pure string/decoder evaluation",
         Support::Partial,
-        "Closures proven independent of program state are executed in the sandbox against literal arguments, including fully literal table constructors, and their primitive result is inlined. Named helpers and immediately invoked function expressions are both supported. Captured locals that hold literals are bound directly, and a capture that aliases a pristine standard library (for example local S = string) resolves to the sandbox's own library. A helper whose body is one order-independent pairs reduction and whose last statement returns the integer accumulator is evaluated as well; the returned Int certifies that every entry was an exact integer.",
+        "Closures proven independent of program state are executed in the sandbox against literal arguments, including fully literal table constructors, and their primitive result is inlined. Named helpers and immediately invoked function expressions are both supported. Captured locals that hold literals are bound directly, and a capture that aliases a pristine standard library (for example local S = string) resolves to the sandbox's own library. A helper whose body is one order-independent pairs reduction and whose last statement returns the integer accumulator is evaluated as well; the returned Int certifies that every entry was an exact integer. A vararg helper is evaluated when the call site supplies only literal arguments, and a trailing table-constructor field expands a multi-return library call such as table.unpack or string.byte.",
         Some("Only closures whose captures are literals or pristine library aliases, with no global writes and only whitelisted deterministic library calls. A table argument must be a constructor whose keys and values are all literals. A reduction helper must return the accumulator itself, must not write its parameter and must not contain a second iteration; a float entry makes the result a float and refuses the fold. Library mutation is detected through alias-aware reachability, so an unrelated user-global write does not disable evaluation. Decoders that need runtime state, IO or randomness are left intact."),
     );
     add(
@@ -164,6 +164,13 @@ pub fn matrix() -> Vec<Capability> {
         Support::Partial,
         "A numeric for whose start, limit and step are integer literals, a while loop whose induction cell is compared with a literal bound, a repeat/until loop whose post-body condition tests such a cell, or a label with a trailing conditional back edge is emitted once per iteration with the cell replaced by its literal value. The cell is a local, or a literal field of a local table that is a confined constructor and is never captured, passed, returned or replaced as a whole. Each form must contain exactly one v = v + step update. A repeat body always runs once, matching the post-body test, and a goto loop runs its body before testing the back edge. The final counter value is preserved, including a final field value. Up to 16 iterations are expanded for any body; a body that writes no global and only calls proven pure library members may expand up to 128 iterations, which exposes literal bytecode interpreter loops and library-driven payload builders to constant and table folding.",
         Some("Refused when the loop variable is assigned anywhere else, a closure captures the loop variable or a body-declared local, a goto or label occurs in the body (a goto loop admits only its own label and trailing back edge), break/continue can leave the loop, the bound is dynamic, the goto label is defined or targeted more than once, or the trip count exceeds the applicable budget (16, or 128 when the body writes no global and only calls proven pure library members). A field cell is refused when the table is captured, passed to a call, indexed with a computed key, or replaced as a whole."),
+    );
+    add(
+        "gmatch-unrolling",
+        "Literal gmatch iteration unrolling",
+        Support::Partial,
+        "A for-in loop over string.gmatch(subject, pattern), or the 5.1 alias string.gfind, is emitted once per match when both arguments are literal strings and the chunk never replaced the string library or one of its members. A pattern without a capture binds the whole match; with captures, each capture binds one loop variable and a position capture binds its 1-based integer. Empty matches advance exactly like the sandbox iterator, so the emitted sequence is the one the loop would visit. The same statement and iteration budgets as other unrolling apply.",
+        Some("Refused when the body contains a goto or label, a break or continue that leaves the loop, or a closure that captures a loop variable; when a pattern does not compile or leaves a capture unclosed; or when the expansion exceeds the budget."),
     );
     add(
         "ipairs-unrolling",

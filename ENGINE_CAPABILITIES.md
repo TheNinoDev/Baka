@@ -143,7 +143,9 @@ to a read-only standard-library member is materialised as a constructor at the
 call, so a substitution map built cell by cell still folds `string.gsub`. A
 secondary local name (`local u = t`, including chains) is resolved to the same
 table, so reads and writes through either name see one state; using any name as
-a value still escapes the group.
+a value still escapes the group. `rawget`, `rawlen` and `select` are pure
+globals: they fold on literal arguments, and a tracked table passed to `rawget`
+or `rawlen` is still read, not escaped.
 
 Limit: tracking stops at any escape (passing, returning, capturing or storing
 the table), a computed-key write, a write inside a loop, or a branch join where
@@ -159,7 +161,12 @@ a table constructor whose keys and values are all literals. A helper that
 returns several values is folded when the call site observes only the first (a
 parenthesised call, a non-final value or a non-final call argument), and a
 trailing call in a local, assignment, return, argument or final table-field
-list is expanded into all its literal values.
+list is expanded into all its literal values. A vararg helper is evaluated when
+the call site supplies only literal arguments, because the sandbox binds
+exactly those values; only the main chunk's varargs are runtime state. A
+trailing table-constructor field also expands a multi-return library call such
+as `table.unpack` or `string.byte`, because Lua keeps every value of the final
+field.
 
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
@@ -245,7 +252,11 @@ refused when the captured output has more lines than the program has
 expressions, so a compact output loop is not expanded into hundreds of prints.
 The evaluation environment is the union of the Lua and Luau libraries, so a
 syntactically ambiguous chunk sees Luau members such as `buffer` and
-`string.split` even when a deployment Lua runtime would not provide them.
+`string.split` even when a deployment Lua runtime would not provide them. A
+chunk detected as plain Lua keeps the 5.1 aliases too (`table.getn`,
+`table.maxn`, `table.foreach`, `table.foreachi`, `string.gfind`, `math.mod`),
+because the parser reports one dialect for 5.1-5.4 and a removed alias would
+break an older script while an extra name never changes a newer one.
 Every folded result is still differentially verified against the input.
 
 ### Closed-prefix evaluation - partial
@@ -497,6 +508,23 @@ loop is not replaced by many observable side effects. A field cell additionally
 requires that its table is a confined constructor: a captured table, a table
 passed to a call, a computed-key write through the table, or a whole-table
 replacement refuses the unroll.
+
+### Literal gmatch iteration unrolling - partial
+
+A `for ... in string.gmatch(subject, pattern)` loop is emitted once per match
+when both arguments are literal strings and the chunk never replaced the
+`string` library or one of its members. `string.gfind` is the same function. A
+pattern without a capture binds the whole match; with captures, each capture
+binds one loop variable, and a position capture binds its 1-based integer. An
+empty match at the end of the previous match advances one byte, exactly like
+the sandbox iterator, so the emitted sequence is the one the loop would have
+visited.
+
+Subject to the same 16/512 budget and statement cap as other unrolling, the
+body may not contain a `goto` or label, a `break` or `continue` that leaves the
+loop, or a closure that captures a loop variable. A pattern that does not
+compile, an unclosed capture or an expansion beyond the statement cap refuses
+the rewrite.
 
 ### Ordered ipairs iteration unrolling - partial
 

@@ -21,6 +21,30 @@ semantic versioning once the engine leaves 0.x.
   the equivalent `string.sub(s, 2, 4)` call. Programs that can reach the shared
   string metatable through `getmetatable`, `debug` or `_G` refuse the fold,
   so an overridden method is never assumed to be the library one.
+- **Pure one-part globals**: `rawget`, `rawlen` and `select` fold from literal
+  arguments and no longer count as an escape for a tracked literal table, so
+  `rawget(t, 2)` and `rawlen(t)` fold alongside `#t`. A chunk that replaces one
+  of those globals disables the fold.
+- **Vararg helper folding**: a pure helper declared with `...` now folds
+  when every call argument is a literal, so `select("#", ...)` and
+  `table.pack(...).n` decoders evaluate. A call with runtime arguments keeps
+  the helper, and whole-program evaluation still refuses main-chunk varargs.
+- **Table-field multi-return**: the final positional field of a table
+  constructor now expands a multi-return library call, so
+  `{ 1, table.unpack({ 5, 6 }) }` and `{ string.byte("abc", 1, 3) }`
+  become literal tables.
+- **Literal `gmatch` unrolling**: a `for` loop over
+  `string.gmatch(literal, literal)` (or the 5.1 `string.gfind` alias on a Lua
+  or unknown surface) is emitted once per match, with capture and position
+  values bound as literals. `break`/`continue`, `goto`, a captured loop
+  variable or an unclosed capture refuses the rewrite; a proven Luau chunk
+  keeps `gfind` because the member is absent there. The resulting sequence is
+  verified like every other rewrite.
+- **Lua 5.1 aliases**: `table.getn`, `table.maxn`, `table.foreach`,
+  `table.foreachi`, `string.gfind` and `math.mod` are present in the plain-Lua
+  and dialect-neutral surfaces, so a 5.1 script runs even though the parser
+  reports one `Lua` dialect for 5.1-5.4. Luau keeps its own surface and has no
+  `string.gfind` or `math.mod`.
 
 ## [0.5.0] - 2026-12-03
 

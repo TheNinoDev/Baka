@@ -464,6 +464,86 @@ pub fn find_all(src: &[u8], pat: &[u8], max: usize) -> LuaResult<Vec<MatchResult
     Ok(out)
 }
 
+/// Every value string.gmatch(src, pat) would yield, up to max matches.
+///
+/// The scan is the one gmatch_iter performs in the sandbox: the pattern is
+/// matched with gmatch semantics (a leading caret is an ordinary character, not
+/// an anchor) and an empty match at the end of the previous match is skipped so
+/// the scan still advances. The caller supplies a bound because both the match
+/// count and the pattern engine's backtracking are inputs from untrusted code.
+pub fn gmatch_all(src: &[u8], pat: &[u8], max: usize) -> LuaResult<Vec<MatchResult>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut last_match: Option<usize> = None;
+    while pos <= src.len() {
+        let m = loop {
+            match find_raw(src, pat, pos)? {
+                Some(m) if m.end == m.start && Some(m.end) == last_match => {
+                    // Identical to the iterator: an empty match at the end of
+                    // the previous one advances one byte instead of yielding.
+                    if m.end >= src.len() {
+                        break None;
+                    }
+                    pos = m.end + 1;
+                }
+                other => break other,
+            }
+        };
+        let Some(m) = m else { break };
+        pos = if m.end == m.start { m.end + 1 } else { m.end };
+        last_match = Some(m.end);
+        out.push(m);
+        if out.len() >= max {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(source: &str, pattern: &str) -> Vec<String> {
+        gmatch_all(source.as_bytes(), pattern.as_bytes(), 256)
+            .expect("pattern")
+            .iter()
+            .map(|m| {
+                if m.captures.is_empty() {
+                    return String::from_utf8_lossy(m.whole(source.as_bytes())).into_owned();
+                }
+                m.captures
+                    .iter()
+                    .map(|capture| match capture {
+                        Some(CaptureValue::Text(bytes)) => {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        }
+                        Some(CaptureValue::Position(position)) => {
+                            (position + 1).to_string()
+                        }
+                        None => "<open>".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gmatch_all_reproduces_the_iterator_sequence() {
+        assert_eq!(texts("a,b,c", "[^,]+"), ["a", "b", "c"]);
+        assert_eq!(texts("a1b2", "(%a)(%d)"), ["a|1", "b|2"]);
+        // Lua yields one empty match per position, including the end.
+        assert_eq!(texts("abc", ""), ["", "", "", ""]);
+        // A position capture counts from one and advances through the end.
+        assert_eq!(texts("abc", "()"), ["1", "2", "3", "4"]);
+        // gmatch treats a leading caret as an ordinary character.
+        assert_eq!(texts("^a^b", "^"), ["^", "^"]);
+        // No match means no iteration.
+        assert!(texts("abc", "x").is_empty());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CaptureValue {
     Text(Vec<u8>),
