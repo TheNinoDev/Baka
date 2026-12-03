@@ -174,6 +174,10 @@ impl Value {
                     UserDataKind::Vector(ax, ay, az),
                     UserDataKind::Vector(bx, by, bz),
                 ) => ax == bx && ay == by && az == bz,
+                // A `debug.upvalueid` handle is a light userdata: two calls
+                // that name the same upvalue cell produce equal handles even
+                // though each call builds a new value.
+                (UserDataKind::Upvalue(a), UserDataKind::Upvalue(b)) => a == b,
                 _ => Rc::ptr_eq(a, b),
             },
             (Value::Buffer(a), Value::Buffer(b)) => Rc::ptr_eq(a, b),
@@ -281,7 +285,10 @@ pub struct LuaFunction {
     /// upvalues per closure, so a later `declare` of the same VarId in a loop
     /// must not retarget an existing closure; seeding the callee frame with
     /// these cells preserves that identity while still sharing mutations.
-    pub captures: Vec<(u32, Cell)>,
+    ///
+    /// Interior mutability is required because `debug.upvaluejoin` retargets a
+    /// live closure's upvalue to another closure's cell.
+    pub captures: RefCell<Vec<(u32, Cell)>>,
     pub name: Option<String>,
     /// Set when this function was compiled from load/loadstring.
     pub chunk: Option<Rc<LoadedChunk>>,
@@ -623,6 +630,9 @@ pub enum LuaKey {
     /// `==` treats `-0` and `+0` as equal, so `Eq`/`Ord` below compare with
     /// float equality and keep the stored bits for `next`/`pairs`.
     Vector(u32, u32, u32),
+    /// A `debug.upvalueid` handle: the address of the upvalue cell. Lua uses a
+    /// light userdata for the same purpose, so keys compare by that address.
+    Upvalue(usize),
     Ref(u8, usize),
 }
 
@@ -653,6 +663,7 @@ impl LuaKey {
                         Some(LuaKey::Vector(x.to_bits(), y.to_bits(), z.to_bits()))
                     }
                 }
+                UserDataKind::Upvalue(cell) => Some(LuaKey::Upvalue(*cell)),
                 _ => Some(LuaKey::Ref(4, Rc::as_ptr(u) as *const u8 as usize)),
             },
             Value::Table(t) => Some(LuaKey::Ref(1, Rc::as_ptr(t) as *const u8 as usize)),
@@ -681,6 +692,7 @@ impl LuaKey {
                 ),
                 metatable: RefCell::new(None),
             })),
+            LuaKey::Upvalue(cell) => UserData::new(UserDataKind::Upvalue(*cell)),
             LuaKey::Ref(_, _) => Value::Nil,
         }
     }
@@ -698,6 +710,7 @@ impl PartialEq for LuaKey {
                     && f32::from_bits(*ay) == f32::from_bits(*by)
                     && f32::from_bits(*az) == f32::from_bits(*bz)
             }
+            (LuaKey::Upvalue(a), LuaKey::Upvalue(b)) => a == b,
             (LuaKey::Ref(ta, a), LuaKey::Ref(tb, b)) => ta == tb && a == b,
             _ => false,
         }
@@ -720,10 +733,12 @@ impl Ord for LuaKey {
                 LuaKey::Int(_) | LuaKey::Num(_) => 1,
                 LuaKey::Str(_) => 2,
                 // Refs use ranks 4..=10 (3 + tag), so 11 is a free group for
-                // vectors. The rank only decides map iteration order, which
-                // Lua leaves unspecified; it must not alias another type
-                // because `cmp` falls through to `Equal` for mixed groups.
+                // vectors and 12 for upvalue handles. The rank only decides map
+                // iteration order, which Lua leaves unspecified; it must not
+                // alias another type because `cmp` falls through to `Equal` for
+                // mixed groups.
                 LuaKey::Vector(..) => 11,
+                LuaKey::Upvalue(_) => 12,
                 LuaKey::Ref(t, _) => 3 + *t,
             }
         }
@@ -768,6 +783,7 @@ impl Ord for LuaKey {
                 }
             }
             (LuaKey::Str(a), LuaKey::Str(b)) => a.cmp(b),
+            (LuaKey::Upvalue(a), LuaKey::Upvalue(b)) => a.cmp(b),
             (LuaKey::Ref(_, a), LuaKey::Ref(_, b)) => a.cmp(b),
             _ => Ordering::Equal,
         }
@@ -1197,6 +1213,10 @@ pub enum UserDataKind {
     Signal(Rc<Signal>),
     Connection { signal: Rc<Signal>, id: u64 },
     Opaque { kind: String, fields: RefCell<BTreeMap<String, Value>> },
+    /// A `debug.upvalueid` handle. Lua reports a light userdata that is the
+    /// address of the shared upvalue cell; ours stores that address so two
+    /// handles to the same cell compare equal and act as the same table key.
+    Upvalue(usize),
 }
 
 impl UserData {
@@ -1237,6 +1257,7 @@ impl UserData {
             UserDataKind::Signal(_) => "RBXScriptSignal",
             UserDataKind::Connection { .. } => "RBXScriptConnection",
             UserDataKind::Opaque { kind, .. } => kind,
+            UserDataKind::Upvalue(_) => "userdata",
         }
     }
 }
@@ -1400,6 +1421,7 @@ pub fn tostring(v: &Value, luau: bool) -> String {
             UserDataKind::Vector3(x, y, z) => format!("{x}, {y}, {z}"),
             UserDataKind::Vector2(x, y) => format!("{x}, {y}"),
             UserDataKind::Color3(r, g, b) => format!("{r}, {g}, {b}"),
+            UserDataKind::Upvalue(cell) => format!("userdata: 0x{cell:08x}"),
             _ => format!("{}: 0x{:08x}", u.type_name(), Rc::as_ptr(u) as *const u8 as usize),
         },
         Value::Thread(t) => format!("thread: 0x{:08x}", Rc::as_ptr(t) as *const u8 as usize),

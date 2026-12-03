@@ -38,7 +38,19 @@ fn arg_num(args: &[Value], i: usize, fname: &str) -> LuaResult<f64> {
 }
 
 fn arg_int(interp: &Interp<'_>, args: &[Value], i: usize, fname: &str) -> LuaResult<i64> {
-    interp.check_int(&arg(args, i), fname, i + 1)
+    match args.get(i) {
+        Some(v) => interp.check_int(v, fname, i + 1),
+        // An absent argument is not an explicit nil: Lua reports "got no
+        // value", Luau reports a missing argument.
+        None if interp.luau => Err(lua_err(format!(
+            "missing argument #{} to '{fname}' (number expected)",
+            i + 1
+        ))),
+        None => Err(lua_err(format!(
+            "bad argument #{} to '{fname}' (number expected, got no value)",
+            i + 1
+        ))),
+    }
 }
 
 fn arg_table(args: &[Value], i: usize, fname: &str) -> LuaResult<TableRef> {
@@ -277,8 +289,10 @@ pub fn install(interp: &mut Interp) {
     interp.register_in(&debug_lib, "gethook", d_unsupported);
     interp.register_in(&debug_lib, "getlocal", d_unsupported);
     interp.register_in(&debug_lib, "setlocal", d_unsupported);
-    interp.register_in(&debug_lib, "getupvalue", d_unsupported);
-    interp.register_in(&debug_lib, "setupvalue", d_unsupported);
+    interp.register_in(&debug_lib, "getupvalue", d_getupvalue);
+    interp.register_in(&debug_lib, "setupvalue", d_setupvalue);
+    interp.register_in(&debug_lib, "upvalueid", d_upvalueid);
+    interp.register_in(&debug_lib, "upvaluejoin", d_upvaluejoin);
     interp.register_in(&debug_lib, "getregistry", d_getregistry);
     interp.register_in(&debug_lib, "getmetatable", d_getmetatable);
     interp.register_in(&debug_lib, "setmetatable", d_setmetatable);
@@ -348,14 +362,7 @@ fn install_lua_surface(interp: &mut Interp) {
         // expose interpreter internals stay unsupported functions so the
         // library shape matches while the sandbox refuses the action.
         debug.borrow_mut().set_str("info", Value::Nil);
-        for name in [
-            "debug",
-            "getuservalue",
-            "setcstacklimit",
-            "setuservalue",
-            "upvalueid",
-            "upvaluejoin",
-        ] {
+        for name in ["debug", "getuservalue", "setcstacklimit", "setuservalue"] {
             interp.register_in(&debug, name, d_unsupported);
         }
     }
@@ -1247,7 +1254,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         func: loaded.module.main,
         env: Frame::root(),
         global_env: RefCell::new(None),
-        captures: env_capture.into_iter().collect(),
+        captures: RefCell::new(env_capture.into_iter().collect()),
         name: Some("loaded chunk".to_string()),
         chunk: Some(loaded),
     }))])
@@ -4217,6 +4224,142 @@ fn d_traceback(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
     }
     one(Value::string(out))
+}
+
+/// The upvalue slots `debug` exposes for a closure, in the order the IR
+/// recorded them (first use in the source). `captures` also carries every other
+/// visible cell so an intermediate closure can ferry a deeper capture; only the
+/// function's own upvalue list is observable. A slot the closure did not
+/// capture gets a cell of its own and keeps it, so repeated calls name the same
+/// upvalue instead of a fresh temporary.
+fn closure_upvalues(i: &Interp<'_>, v: &Value) -> Vec<(u32, Cell)> {
+    let Value::Function(f) = v else {
+        // A native or builtin function is a C function and has no upvalues.
+        return Vec::new();
+    };
+    let func = i.module.function(f.func);
+    let mut captures = f.captures.borrow_mut();
+    let mut out = Vec::with_capacity(func.upvalues.len());
+    for id in &func.upvalues {
+        if let Some((_, cell)) = captures.iter().find(|(captured, _)| captured == id) {
+            out.push((*id, cell.clone()));
+        } else {
+            let cell: Cell = Rc::new(RefCell::new(Value::Nil));
+            captures.push((*id, cell.clone()));
+            out.push((*id, cell));
+        }
+    }
+    out
+}
+
+/// `luaL_checktype(L, arg, LUA_TFUNCTION)` with the reference message.
+fn function_arg(args: &[Value], index: usize, fname: &str) -> LuaResult<Value> {
+    match args.get(index) {
+        Some(v @ (Value::Function(_) | Value::Native(_) | Value::Builtin(_))) => Ok(v.clone()),
+        _ => Err(lua_err(format!(
+            "bad argument #{} to '{fname}' (function expected, got {})",
+            index + 1,
+            arg_description(args, index)
+        ))),
+    }
+}
+
+/// The upvalue at the 1-based index `n`, or `None` when it is out of range.
+fn upvalue_slot(ups: &[(u32, Cell)], n: i64) -> Option<(u32, Cell)> {
+    if n < 1 {
+        return None;
+    }
+    ups.get((n - 1) as usize).cloned()
+}
+
+/// `debug.getupvalue(f, n)`: the upvalue name and current value. An invalid
+/// index, or a C function, returns no values, matching the reference.
+fn d_getupvalue(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let function = function_arg(&args, 0, "debug.getupvalue")?;
+    let n = arg_int(i, &args, 1, "debug.getupvalue")?;
+    let ups = closure_upvalues(i, &function);
+    match upvalue_slot(&ups, n) {
+        Some((id, cell)) => Ok(vec![
+            Value::string(i.module.var(id).name.clone()),
+            cell.borrow().clone(),
+        ]),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// `debug.setupvalue(f, n, value)`: replace the upvalue's cell contents. An
+/// invalid index leaves the closure untouched and returns no values.
+fn d_setupvalue(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.len() < 3 {
+        return Err(lua_err("bad argument #3 to 'debug.setupvalue' (value expected)"));
+    }
+    let function = function_arg(&args, 0, "debug.setupvalue")?;
+    let n = arg_int(i, &args, 1, "debug.setupvalue")?;
+    let value = args[2].clone();
+    let ups = closure_upvalues(i, &function);
+    match upvalue_slot(&ups, n) {
+        Some((id, cell)) => {
+            *cell.borrow_mut() = value;
+            Ok(vec![Value::string(i.module.var(id).name.clone())])
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// `debug.upvalueid(f, n)`: a light userdata naming the shared upvalue cell.
+/// Two handles for the same cell compare equal and act as the same table key.
+fn d_upvalueid(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let function = function_arg(&args, 0, "debug.upvalueid")?;
+    let n = arg_int(i, &args, 1, "debug.upvalueid")?;
+    let ups = closure_upvalues(i, &function);
+    match upvalue_slot(&ups, n) {
+        Some((_, cell)) => {
+            let id = Rc::as_ptr(&cell) as *const u8 as usize;
+            one(UserData::new(UserDataKind::Upvalue(id)))
+        }
+        // The reference pushes a nil value for an invalid index (the light
+        // userdata is NULL), so it is one return value, not zero.
+        None => one(Value::Nil),
+    }
+}
+
+/// `debug.upvaluejoin(f1, n1, f2, n2)`: make the first closure's upvalue refer
+/// to the second closure's cell, so writes through either name are shared.
+fn d_upvaluejoin(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let first = function_arg(&args, 0, "debug.upvaluejoin")?;
+    let n1 = arg_int(i, &args, 1, "debug.upvaluejoin")?;
+    let first_ups = closure_upvalues(i, &first);
+    let Some((id1, _)) = upvalue_slot(&first_ups, n1) else {
+        return Err(lua_err("bad argument #2 to 'debug.upvaluejoin' (invalid upvalue index)"));
+    };
+    let second = function_arg(&args, 2, "debug.upvaluejoin")?;
+    let n2 = arg_int(i, &args, 3, "debug.upvaluejoin")?;
+    let second_ups = closure_upvalues(i, &second);
+    let Some((_, cell2)) = upvalue_slot(&second_ups, n2) else {
+        return Err(lua_err("bad argument #4 to 'debug.upvaluejoin' (invalid upvalue index)"));
+    };
+    if let Value::Function(first_fn) = &first {
+        {
+            let mut captures = first_fn.captures.borrow_mut();
+            if let Some(entry) = captures.iter_mut().find(|(captured, _)| *captured == id1) {
+                entry.1 = cell2.clone();
+            }
+        }
+        // A running closure has already bound its upvalue cells into its live
+        // frame. The reference retargets the closure's upvalue slot, so a read
+        // later in the same call observes the joined cell; retarget the active
+        // frame as well. (A suspended caller keeps its bound cells, which is the
+        // documented limitation.)
+        let running = i.active_funcs.iter().rev().find_map(|entry| entry.as_ref());
+        if let Some(active) = running {
+            if Rc::ptr_eq(active, first_fn) {
+                if let Some(slot) = i.frame.slots.borrow_mut().get_mut(&id1) {
+                    *slot = cell2;
+                }
+            }
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn d_getinfo(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {

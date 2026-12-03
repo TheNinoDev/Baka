@@ -916,7 +916,7 @@ impl<'a> Interp<'a> {
             func: fid,
             env,
             global_env: RefCell::new(None),
-            captures: Vec::new(),
+            captures: RefCell::new(Vec::new()),
             name: None,
             chunk: None,
         }));
@@ -1042,7 +1042,7 @@ impl<'a> Interp<'a> {
             func: main,
             env: Frame::root(),
             global_env: RefCell::new(Some(self.globals.clone())),
-            captures: Vec::new(),
+            captures: RefCell::new(Vec::new()),
             name: Some("main chunk".into()),
             chunk: None,
         });
@@ -1472,7 +1472,7 @@ impl<'a> Interp<'a> {
                     func: *fid,
                     env: self.frame.clone(),
                     global_env: RefCell::new(global_env),
-                    captures,
+                    captures: RefCell::new(captures),
                     name,
                     chunk: self.chunk.clone(),
                 })))
@@ -1843,7 +1843,7 @@ impl<'a> Interp<'a> {
         };
         let frame = Frame::child(lf.env.clone(), varargs);
         // Bind the exact cells captured when the closure was created.
-        for (id, cell) in &lf.captures {
+        for (id, cell) in lf.captures.borrow().iter() {
             frame.slots.borrow_mut().insert(*id, cell.clone());
         }
         // A loaded chunk's main function has no closure captures, so its

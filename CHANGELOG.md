@@ -7,6 +7,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **`debug.upvalue*`**: a Lua chunk can read, replace, identify and join a
+  closure's upvalues through `debug.getupvalue`, `debug.setupvalue`,
+  `debug.upvalueid` and `debug.upvaluejoin`. They operate on the real shared
+  cell, so a value written through one closure is visible through every closure
+  that captures the variable; a handle compares equal for the same cell and
+  works as a table key. The four entry points exist only on the Lua surface,
+  matching the smaller Luau `debug` library, and a native function reports no
+  upvalues exactly as the reference does.
 - **Failure location**: `BAKA run`, the JSON report and `POST /api/v1/run`
   include the source line and byte column of a runtime failure. A minified
   script that puts everything on one line can now be located from the report.

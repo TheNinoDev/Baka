@@ -99,6 +99,9 @@ Perlin field bit for bit, `math.frexp`/`ldexp` are portable and exact across
 the subnormal range, `math.clamp` matches Luau's NaN behaviour, `string.format`
 implements Luau's `%*`, and Roblox `utf8.graphemes`/`nfcnormalize`/
 `nfdnormalize` use real grapheme clusters and canonical normalization.
+Closures expose their shared upvalue cells through `debug.getupvalue`,
+`debug.setupvalue`, `debug.upvalueid` and `debug.upvaluejoin`; the Lua surface
+gains the four entry points while Luau keeps its smaller `debug` library.
 Dialect inference treats the `math` names Luau inherits from Lua 5.1/5.2
 (`atan2`, `frexp`, `ldexp`, `log10`, `cosh`, `sinh`, `tanh`, `pow`) as neutral
 evidence instead of proof of Luau. Differential probes of the reference
@@ -109,9 +112,8 @@ and the identity text of an object).
 Next:
 
 - Suspend and resume coroutines instead of eager execution.
-- Userdata environments and `debug.getupvalue`/`setupvalue` as well as
-  `debug.upvalueid`/`upvaluejoin` remain unsupported; implement them over the
-  existing cell-captured upvalues.
+- Userdata environments remain unsupported; ordinary closure upvalues are
+  exposed through the four `debug` entry points.
 - Remaining Roblox surface: animation and physics beyond their documented
   deterministic results.
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.

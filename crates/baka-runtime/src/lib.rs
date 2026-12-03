@@ -188,7 +188,7 @@ pub fn call_module_function_with_captures(
             func: *helper,
             env: env.clone(),
             global_env: RefCell::new(None),
-            captures: Vec::new(),
+            captures: RefCell::new(Vec::new()),
             name,
             chunk: None,
         };
@@ -329,7 +329,7 @@ pub fn call_library_function_with_callbacks(
                 func: *fid,
                 env: env.clone(),
                 global_env: RefCell::new(None),
-                captures: Vec::new(),
+                captures: RefCell::new(Vec::new()),
                 name: None,
                 chunk: None,
             };
@@ -340,7 +340,7 @@ pub fn call_library_function_with_callbacks(
             func: callback.fid,
             env,
             global_env: RefCell::new(None),
-            captures: Vec::new(),
+            captures: RefCell::new(Vec::new()),
             name: None,
             chunk: None,
         };

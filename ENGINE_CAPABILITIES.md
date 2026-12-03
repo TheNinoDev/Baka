@@ -546,7 +546,11 @@ metatable too, and `debug.getmetatable`/`debug.setmetatable` read and replace
 them without honouring a `__metatable` guard, so a metamethod installed on a
 primitive type applies to every value of it exactly as in the reference
 interpreter. Ordering comparisons prefer `__le` for `<=`/`>=` and fall back
-to the swapped `__lt` comparison.
+to the swapped `__lt` comparison. Closures expose their real shared upvalue
+cells through `debug.getupvalue`, `debug.setupvalue`, `debug.upvalueid` and
+`debug.upvaluejoin`: a handle compares equal for the same cell, works as a
+table key, and joining two closures shares subsequent writes. The four entry
+points are part of the Lua surface only, as in the reference.
 
 The library tables are shaped to the detected dialect. A Lua chunk receives the
 Lua 5.1-5.4 union without any Luau-only member (`math.round`, `table.freeze`,

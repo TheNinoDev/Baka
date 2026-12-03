@@ -3196,3 +3196,96 @@ fn runtime_errors_report_the_failing_column() {
     assert_eq!(error.message, "attempt to index a nil value (local 't')");
     assert!(!error.traceback.is_empty());
 }
+
+#[test]
+fn debug_upvalues_expose_and_mutate_the_captured_cell() {
+    let r = lua_returns(
+        r#"local x = 10
+           local function g() return x end
+           local function h() return x end
+           local name, value = debug.getupvalue(g, 1)
+           local missing = select('#', debug.getupvalue(g, 2))
+           local c_missing = select('#', debug.getupvalue(print, 1))
+           local id_shared = debug.upvalueid(g, 1) == debug.upvalueid(h, 1)
+           local id_other = debug.upvalueid(g, 1) == debug.upvalueid(function() return name end, 1)
+           local before = g()
+           local setname = debug.setupvalue(h, 1, 99)
+           local after = g()
+           local ids = {}
+           ids[debug.upvalueid(g, 1)] = "cell"
+           local keyed = ids[debug.upvalueid(h, 1)]
+           local ok_join = pcall(debug.upvaluejoin, g, 1, function() return 7 end, 1)
+           return name, value, missing, c_missing, id_shared, id_other, before,
+                  setname, after, keyed, ok_join, type(debug.upvalueid(g, 1))"#,
+    );
+    assert_eq!(r[0], "x");
+    assert_eq!(r[1], 10);
+    assert_eq!(r[2], 0);
+    assert_eq!(r[3], 0);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], false);
+    assert_eq!(r[6], 10);
+    assert_eq!(r[7], "x");
+    assert_eq!(r[8], 99);
+    assert_eq!(r[9], "cell");
+    assert_eq!(r[10], false);
+    assert_eq!(r[11], "userdata");
+}
+
+#[test]
+fn debug_upvaluejoin_shares_the_cell() {
+    let r = lua_returns(
+        r#"local a, b = 1, 2
+           local function f() return a end
+           local function g() return b end
+           debug.upvaluejoin(f, 1, g, 1)
+           local first = f()
+           local name = debug.getupvalue(f, 1)
+           local same = debug.upvalueid(f, 1) == debug.upvalueid(g, 1)
+           b = 42
+           return first, name, same, f()"#,
+    );
+    assert_eq!(r[0], 2);
+    assert_eq!(r[1], "a");
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], 42);
+}
+
+#[test]
+fn debug_upvalue_errors_match_the_reference() {
+    let r = lua_returns(
+        r#"local function e(...) local ok, message = pcall(...) return ok, message end
+           local function f() return 1 end
+           local x = 1
+           local function g() return x end
+           local a, b = e(debug.getupvalue, 1, 1)
+           local c, d = e(debug.getupvalue, f)
+           local i, j = e(debug.setupvalue, f, 1)
+           local k, l = e(debug.upvaluejoin, f, 1, f, 2)
+           local m, n = e(debug.upvaluejoin, g, 1, g, 2)
+           local invalid = debug.upvalueid(g, 2)
+           local o = select('#', invalid)
+           return a, b, c, d, i, j, k, l, m, n, o, type(invalid)"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], "bad argument #1 to 'debug.getupvalue' (function expected, got number)");
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], "bad argument #2 to 'debug.getupvalue' (number expected, got no value)");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "bad argument #3 to 'debug.setupvalue' (value expected)");
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "bad argument #2 to 'debug.upvaluejoin' (invalid upvalue index)");
+    assert_eq!(r[8], false);
+    assert_eq!(r[9], "bad argument #4 to 'debug.upvaluejoin' (invalid upvalue index)");
+    assert_eq!(r[10], 1);
+    assert_eq!(r[11], "nil");
+}
+
+#[test]
+fn luau_has_no_upvalue_introspection() {
+    let r = luau_returns("return type(debug.getupvalue), type(debug.setupvalue), type(debug.upvalueid), type(debug.upvaluejoin)");
+    assert_eq!(r[0], "nil");
+    assert_eq!(r[1], "nil");
+    assert_eq!(r[2], "nil");
+    assert_eq!(r[3], "nil");
+}
