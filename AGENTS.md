@@ -176,7 +176,9 @@ workspace test suite. A red run blocks the change.
 
 ## GitHub issues and pull requests
 
-GitHub is the external work queue: <https://github.com/TheNinoDev/Baka>.
+GitHub is the external work queue: <https://github.com/TheNinoDev/Baka>. The
+public issue, development, release and security guides live in the wiki:
+<https://github.com/TheNinoDev/Baka/wiki>.
 
 - Check the queue at the start of a session, after every completed task and
   before ending a session:

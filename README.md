@@ -409,9 +409,11 @@ docs:
 
 Issues and pull requests are welcome. Before changing the engine, read
 [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and
-[ARCHITECTURE.md](ARCHITECTURE.md). The hard rules are short: never execute
-untrusted code outside the sandbox, never fake a result, never add an obfuscator
-signature or a sample-specific fix, and keep the capability matrix current.
+[ARCHITECTURE.md](ARCHITECTURE.md). The [wiki](https://github.com/TheNinoDev/Baka/wiki)
+holds the short issue, development, release and security guides. The hard rules
+are short: never execute untrusted code outside the sandbox, never fake a
+result, never add an obfuscator signature or a sample-specific fix, and keep
+the capability matrix current.
 
 - [Software issue](https://github.com/TheNinoDev/Baka/issues/new?template=software.yml) -
   a defect, regression, documentation error or feature in BAKA itself.

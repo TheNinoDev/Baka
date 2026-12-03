@@ -2,7 +2,8 @@
 
 Thanks for helping BAKA. This page is the short version. The binding rules for
 agents and maintainers are in [AGENTS.md](AGENTS.md); the release process is in
-[RELEASING.md](RELEASING.md).
+[RELEASING.md](RELEASING.md). The same guidance is mirrored in the
+[wiki](https://github.com/TheNinoDev/Baka/wiki).
 
 ## Ground rules
 
