@@ -12,6 +12,10 @@ semantic versioning once the engine leaves 0.x.
   run records an `error` event carrying the message. A VM that resolves a class
   through a copied environment table now shows which entry was absent directly
   before the index that failed.
+- **`Path2DControlPoint`**: the Roblox 2D path control point is modelled with
+  its three documented constructors, the `Position`, `LeftTangent` and
+  `RightTangent` UDim2 fields and value equality, so a payload that builds a
+  path point no longer stops on a missing global.
 
 ## [0.5.0] - 2026-12-03
 

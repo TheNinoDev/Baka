@@ -638,8 +638,9 @@ the Lua surface.
 Instances, properties, signals, vectors, CFrames, task scheduling, JSON and
 deterministic geometry stubs are available to analysis. The value types
 `NumberSequence`, `NumberSequenceKeypoint`, `ColorSequence`,
-`ColorSequenceKeypoint`, `Rect`, `Font`, `PhysicalProperties`, `TweenInfo`,
-`DateTime`, `Faces`, `Axes`, `Vector3int16`, `Vector2int16`, `Region3`,
+`ColorSequenceKeypoint`, `Rect`, `Path2DControlPoint`, `Font`,
+`PhysicalProperties`, `TweenInfo`, `DateTime`, `Faces`, `Axes`, `Vector3int16`,
+`Vector2int16`, `Region3`,
 `Region3int16` and `Ray` are modelled with their documented constructors,
 fields and equality, and the sequence, font and slice properties of Beam,
 Trail, ParticleEmitter and GUI objects carry them. `Rect:Contains`,
@@ -736,8 +737,9 @@ The sandbox implements the following as real behaviour, not stubs:
 - Roblox: `Instance`, `Vector3`, `Vector2`, `Vector3int16`, `Vector2int16`,
   `CFrame`, `Color3`, `UDim`, `UDim2`, `BrickColor`, `NumberRange`,
   `NumberSequence`, `NumberSequenceKeypoint`, `ColorSequence`,
-  `ColorSequenceKeypoint`, `Rect`, `Font`, `PhysicalProperties`, `TweenInfo`,
-  `DateTime`, `Faces`, `Axes`, `Region3`, `Region3int16`, `Ray`, `Enum`,
+  `ColorSequenceKeypoint`, `Rect`, `Path2DControlPoint`, `Font`,
+  `PhysicalProperties`, `TweenInfo`, `DateTime`, `Faces`, `Axes`, `Region3`,
+  `Region3int16`, `Ray`, `Enum`,
   `task`, signals and JSON encode/decode.
 
 `load` and `loadstring` compile UTF-8 text into a lazy chunk that shares the

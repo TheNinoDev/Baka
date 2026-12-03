@@ -809,6 +809,39 @@ fn roblox_sequences_and_rect() {
 }
 
 #[test]
+fn roblox_path2d_control_point() {
+    let r = returns(
+        r#"local empty = Path2DControlPoint.new()
+           local only = Path2DControlPoint.new(UDim2.new(0, 10, 0, 20))
+           local full = Path2DControlPoint.new(
+               UDim2.new(0, 10, 0, 20),
+               UDim2.new(0, 1, 0, 2),
+               UDim2.new(0, 3, 0, 4),
+           )
+           local twin = Path2DControlPoint.new(
+               UDim2.new(0, 10, 0, 20),
+               UDim2.new(0, 1, 0, 2),
+               UDim2.new(0, 3, 0, 4),
+           )
+           return empty.Position.X.Offset, only.Position.Y.Offset,
+                  only.LeftTangent.X.Scale, only.RightTangent.Y.Scale,
+                  full.Position.Y.Offset, full.LeftTangent.Y.Offset,
+                  full.RightTangent.X.Offset, typeof(full), full == twin,
+                  full == only"#,
+    );
+    assert_eq!(r[0], 0.0);
+    assert_eq!(r[1], 20.0);
+    assert_eq!(r[2], 0.0);
+    assert_eq!(r[3], 0.0);
+    assert_eq!(r[4], 20.0);
+    assert_eq!(r[5], 2.0);
+    assert_eq!(r[6], 3.0);
+    assert_eq!(r[7], "Path2DControlPoint");
+    assert_eq!(r[8], true);
+    assert_eq!(r[9], false);
+}
+
+#[test]
 fn roblox_tween_info_font_and_physical_properties() {
     let r = returns(
         r#"local font = Font.new("SourceSans", Enum.FontWeight.Bold, Enum.FontStyle.Italic)

@@ -1191,6 +1191,12 @@ pub enum UserDataKind {
     ColorSequenceKeypoint { time: f64, color: (f64, f64, f64) },
     ColorSequence(Vec<(f64, (f64, f64, f64))>),
     Rect { min: (f64, f64), max: (f64, f64) },
+    /// A 2D path control point: a position and two tangents, each a UDim2.
+    Path2DControlPoint {
+        position: ([f64; 2], [f64; 2]),
+        left_tangent: ([f64; 2], [f64; 2]),
+        right_tangent: ([f64; 2], [f64; 2]),
+    },
     Font { family: String, weight: i64, style: i64 },
     PhysicalProperties {
         density: f64,
@@ -1248,6 +1254,7 @@ impl UserData {
             UserDataKind::ColorSequenceKeypoint { .. } => "ColorSequenceKeypoint",
             UserDataKind::ColorSequence(..) => "ColorSequence",
             UserDataKind::Rect { .. } => "Rect",
+            UserDataKind::Path2DControlPoint { .. } => "Path2DControlPoint",
             UserDataKind::Font { .. } => "Font",
             UserDataKind::PhysicalProperties { .. } => "PhysicalProperties",
             UserDataKind::TweenInfo { .. } => "TweenInfo",

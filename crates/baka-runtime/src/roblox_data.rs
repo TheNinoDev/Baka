@@ -133,6 +133,38 @@ pub(crate) fn mk_rect(i: &Interp, min: (f64, f64), max: (f64, f64)) -> Value {
     udv(i, UserDataKind::Rect { min, max }, "Rect")
 }
 
+pub(crate) fn mk_path2d_control_point(
+    i: &Interp,
+    position: ([f64; 2], [f64; 2]),
+    left_tangent: ([f64; 2], [f64; 2]),
+    right_tangent: ([f64; 2], [f64; 2]),
+) -> Value {
+    udv(
+        i,
+        UserDataKind::Path2DControlPoint {
+            position,
+            left_tangent,
+            right_tangent,
+        },
+        "Path2DControlPoint",
+    )
+}
+
+/// Reads a UDim2 userdata as its two scale/offset pairs.
+fn as_udim2(v: &Value) -> Option<([f64; 2], [f64; 2])> {
+    match v {
+        Value::UserData(u) => match &u.kind {
+            UserDataKind::UDim2(x, y) => Some((*x, *y)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn udim2_pair(i: &Interp, v: &([f64; 2], [f64; 2])) -> Value {
+    mk_udim2(i, v.0[0], v.0[1], v.1[0], v.1[1])
+}
+
 pub(crate) fn mk_font(i: &Interp, family: String, weight: i64, style: i64) -> Value {
     udv(
         i,
@@ -379,6 +411,13 @@ pub fn install(i: &mut Interp) {
     let rect = table_ctor(i, "Rect", &[("new", rb_rect_new)]);
     i.set_global("Rect", Value::Table(rect));
 
+    let path_point = table_ctor(
+        i,
+        "Path2DControlPoint",
+        &[("new", rb_path2d_control_point_new)],
+    );
+    i.set_global("Path2DControlPoint", Value::Table(path_point));
+
     let region = table_ctor(i, "Region3", &[("new", rb_region3_new)]);
     i.set_global("Region3", Value::Table(region));
 
@@ -531,6 +570,7 @@ fn install_metatables(i: &mut Interp) {
         "ColorSequenceKeypoint",
         "ColorSequence",
         "Rect",
+        "Path2DControlPoint",
         "Font",
         "PhysicalProperties",
         "TweenInfo",
@@ -1231,6 +1271,28 @@ fn rb_rect_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     ))
 }
 
+fn rb_path2d_control_point_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    const ZERO: ([f64; 2], [f64; 2]) = ([0.0, 0.0], [0.0, 0.0]);
+    let position = match args.first() {
+        None => return one(mk_path2d_control_point(i, ZERO, ZERO, ZERO)),
+        Some(value) => as_udim2(value)
+            .ok_or_else(|| lua_err("Path2DControlPoint.new: UDim2 position expected"))?,
+    };
+    if args.len() == 1 {
+        return one(mk_path2d_control_point(i, position, ZERO, ZERO));
+    }
+    if args.len() == 3 {
+        let left = as_udim2(&args[1])
+            .ok_or_else(|| lua_err("Path2DControlPoint.new: UDim2 left tangent expected"))?;
+        let right = as_udim2(&args[2])
+            .ok_or_else(|| lua_err("Path2DControlPoint.new: UDim2 right tangent expected"))?;
+        return one(mk_path2d_control_point(i, position, left, right));
+    }
+    Err(lua_err(
+        "Path2DControlPoint.new: (Position, LeftTangent, RightTangent) expected",
+    ))
+}
+
 fn enum_i64_arg(
     args: &[Value],
     index: usize,
@@ -1715,6 +1777,16 @@ pub fn index_userdata(i: &mut Interp, u: &UserData, key: &str) -> Option<Value> 
             "Width" => Some(Value::Num(max.0 - min.0)),
             "Height" => Some(Value::Num(max.1 - min.1)),
             "Contains" => Some(bind(key)),
+            _ => None,
+        },
+        UserDataKind::Path2DControlPoint {
+            position,
+            left_tangent,
+            right_tangent,
+        } => match key {
+            "Position" => Some(udim2_pair(i, position)),
+            "LeftTangent" => Some(udim2_pair(i, left_tangent)),
+            "RightTangent" => Some(udim2_pair(i, right_tangent)),
             _ => None,
         },
         UserDataKind::Font {
@@ -2611,6 +2683,18 @@ fn ud_eq(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
                 UserDataKind::Rect { min: bmin, max: bmax },
             ) => amin == bmin && amax == bmax,
             (
+                UserDataKind::Path2DControlPoint {
+                    position: ap,
+                    left_tangent: al,
+                    right_tangent: ar,
+                },
+                UserDataKind::Path2DControlPoint {
+                    position: bp,
+                    left_tangent: bl,
+                    right_tangent: br,
+                },
+            ) => ap == bp && al == bl && ar == br,
+            (
                 UserDataKind::Font { family: af, weight: aw, style: ast },
                 UserDataKind::Font { family: bf, weight: bw, style: bst },
             ) => af == bf && aw == bw && ast == bst,
@@ -2709,6 +2793,27 @@ fn ud_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             format_number(max.0),
             format_number(max.1)
         ),
+        UserDataKind::Path2DControlPoint {
+            position,
+            left_tangent,
+            right_tangent,
+        } => {
+            let pair = |v: &([f64; 2], [f64; 2])| {
+                format!(
+                    "{}, {}, {}, {}",
+                    format_number(v.0[0]),
+                    format_number(v.0[1]),
+                    format_number(v.1[0]),
+                    format_number(v.1[1])
+                )
+            };
+            format!(
+                "Path2DControlPoint({}; {}; {})",
+                pair(position),
+                pair(left_tangent),
+                pair(right_tangent)
+            )
+        }
         UserDataKind::Region3 { min, max } => format!(
             "{}, {}, {}; {}, {}, {}",
             format_number(min.0),
