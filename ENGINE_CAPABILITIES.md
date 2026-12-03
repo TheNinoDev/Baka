@@ -147,10 +147,23 @@ a value still escapes the group. `rawget`, `rawlen` and `select` are pure
 globals: they fold on literal arguments, and a tracked table passed to `rawget`
 or `rawlen` is still read, not escaped.
 
+A table created by `setmetatable(<constructor>, { __index = prototype })`
+keeps its constructor cells and follows a table-valued `__index` prototype: a
+read that the raw table lacks is folded from the prototype, a raw store shadows
+it, and storing nil reveals it again. The prototype may be an inline
+constructor or a tracked local whose live contents the walk follows, so a
+prototype mutated before the read folds to the value seen at that point.
+`setmetatable(t, meta)` as a statement installs the prototype on an existing
+tracked table.
+
 Limit: tracking stops at any escape (passing, returning, capturing or storing
 the table), a computed-key write, a write inside a loop, or a branch join where
 the two states differ. `#t` and `table.concat` are only folded for a clean dense
-array `1..n` whose cells are all literal.
+array `1..n` whose cells are all literal. A metatable is modelled only when it
+has exactly one `__index` field whose value is a table or a tracked local; a
+function `__index`, `__newindex`, any other metamethod, a prototype cycle, a
+metatable that escapes, `debug.setmetatable` and `setmetatable(t, nil)` all
+refuse the fold.
 
 ### Pure string/decoder evaluation - partial
 

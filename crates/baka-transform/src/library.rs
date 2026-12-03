@@ -479,7 +479,28 @@ pub fn read_is_pure(e: &Expr, libs: &LibraryKnowledge) -> bool {
                         && args.len() <= 4
                         && matches!(source.as_literal(), Some(Literal::Str(_))) =>
                 {
-                    rest.iter().all(|a| a.as_literal().is_some())
+                    // The chunk name and mode are optional strings or numbers
+                    // (nil means the default); a boolean or table raises. The
+                    // environment may be any pure expression: a non-table only
+                    // makes the returned function fail when it is called,
+                    // which has not happened.
+                    fn optional_string(a: Option<&Expr>) -> bool {
+                        match a {
+                            None => true,
+                            Some(a) => matches!(
+                                a.as_literal(),
+                                Some(
+                                    Literal::Str(_)
+                                        | Literal::Int(_)
+                                        | Literal::Num(_)
+                                        | Literal::Nil
+                                )
+                            ),
+                        }
+                    }
+                    optional_string(rest.first())
+                        && optional_string(rest.get(1))
+                        && rest.get(2).map_or(true, |a| read_is_pure(a, libs))
                 }
                 _ => false,
             }

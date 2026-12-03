@@ -57,6 +57,20 @@ semantic versioning once the engine leaves 0.x.
   reports one `Lua` dialect for 5.1-5.4. Luau keeps its own surface and has no
   `string.gfind` or `math.mod`.
 
+- **`__index` prototype folding**: a table created by
+  `setmetatable(<constructor>, { __index = prototype })` is tracked with its
+  constructor cells plus a table-valued prototype, so `t.x` folds from the
+  prototype when the raw table lacks the key. A prototype local is read at its
+  live contents, a raw store shadows the prototype, storing nil reveals it
+  again, and a statement `setmetatable(t, meta)` installs it on an existing
+  tracked table. A function `__index`, `__newindex`, any other metamethod, a
+  cycle, `debug.setmetatable` or `setmetatable(t, nil)` refuses the fold.
+- **Dead loader removal**: after every call of a literal `load` or
+  `loadstring` function is folded, dead-code elimination now drops the loader
+  itself when the global is pristine and every argument is literal. Compiling a
+  chunk never runs it, so the removed call had no effect; a reconstructed
+  program ends with the folded value instead of a leftover `load(...)`.
+
 ### Fixed
 
 - **Trailing method multi-return**: a method call in the final array field of a
