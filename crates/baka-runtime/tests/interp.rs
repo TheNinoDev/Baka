@@ -3128,9 +3128,11 @@ fn luau_vectors_are_value_keys_and_compare_components() {
     );
     assert_eq!(r[0], true);
     assert_eq!(r[1], true);
-    assert_eq!(r[2], 1);
+    // Luau has a single number type, so the literal `1` in the script is a
+    // double while `table.find` produces an integer index; compare values.
+    assert_eq!(r[2].as_f64().unwrap(), 1.0);
     assert_eq!(r[3], "second");
-    assert_eq!(r[4], 1);
+    assert_eq!(r[4].as_f64().unwrap(), 1.0);
     assert_eq!(r[5], false);
     assert_eq!(r[6], false);
     assert_eq!(r[7], false);

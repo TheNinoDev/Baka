@@ -340,14 +340,18 @@ fn v_angle(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         },
     };
     // `atan2(|a x b|, a . b)` stays defined for a zero vector and for parallel
-    // vectors, where `acos(dot / (|a||b|))` would divide by zero.
+    // vectors, where `acos(dot / (|a||b|))` would divide by zero. The
+    // reference computes the cross product and the dot product in `f32` but
+    // takes the square root and `atan2` in `f64`, so the sum of squares is
+    // rounded to single precision first and only then promoted.
     let cross = (
         ay * bz - az * by,
         az * bx - ax * bz,
         ax * by - ay * bx,
     );
     let dot = ax * bx + ay * by + az * bz;
-    let mut angle = (magnitude(cross) as f64).atan2(dot as f64);
+    let sin = ((cross.0 * cross.0 + cross.1 * cross.1 + cross.2 * cross.2) as f64).sqrt();
+    let mut angle = sin.atan2(dot as f64);
     // An axis turns the unsigned angle into a signed one.
     if let Some(axis) = axis {
         let signed = cross.0 * axis.0 + cross.1 * axis.1 + cross.2 * axis.2;
