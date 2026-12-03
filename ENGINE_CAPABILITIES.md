@@ -245,7 +245,11 @@ refused when the captured output has more lines than the program has
 expressions, so a compact output loop is not expanded into hundreds of prints.
 The evaluation environment is the union of the Lua and Luau libraries, so a
 syntactically ambiguous chunk sees Luau members such as `buffer` and
-`string.split` even when a deployment Lua runtime would not provide them.
+`string.split` even when a deployment Lua runtime would not provide them. A
+chunk detected as plain Lua keeps the 5.1 aliases too (`table.getn`,
+`table.maxn`, `table.foreach`, `table.foreachi`, `string.gfind`, `math.mod`),
+because the parser reports one dialect for 5.1-5.4 and a removed alias would
+break an older script while an extra name never changes a newer one.
 Every folded result is still differentially verified against the input.
 
 ### Closed-prefix evaluation - partial

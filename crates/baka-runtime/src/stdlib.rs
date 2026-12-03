@@ -322,7 +322,36 @@ pub(crate) fn shape_surface(interp: &mut Interp) {
     match interp.root_module.language {
         Language::Luau => install_luau_surface(interp),
         Language::Lua => install_lua_surface(interp),
-        Language::Unknown => {}
+        // An ambiguous chunk used no dialect-specific name, so removing an
+        // alias could only break it. The union keeps every release's names.
+        Language::Unknown => install_lua_legacy_aliases(interp),
+    }
+}
+
+/// Add the members that existed in a Lua release before 5.4.
+///
+/// The parser accepts the 5.1-5.4 union and reports a single `Lua` dialect, so
+/// a script that calls `table.getn`, `table.foreach`, `string.gfind` or
+/// `math.mod` must still run. These are extra names for a 5.4 script, never a
+/// changed definition: `string.gfind` aliases `gmatch`, `math.mod` aliases
+/// `fmod`, and the table helpers are the same functions Luau exposes. A chunk
+/// whose dialect is unknown keeps the widest surface for the same reason.
+fn install_lua_legacy_aliases(interp: &mut Interp) {
+    if let Some(string) = global_table(interp, "string") {
+        interp.register_in(&string, "gfind", s_gmatch);
+    }
+    if let Some(table) = global_table(interp, "table") {
+        for (name, f) in [
+            ("getn", t_getn as fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>),
+            ("maxn", t_maxn),
+            ("foreach", t_foreach),
+            ("foreachi", t_foreachi),
+        ] {
+            interp.register_in(&table, name, f);
+        }
+    }
+    if let Some(math) = global_table(interp, "math") {
+        interp.register_in(&math, "mod", m_fmod);
     }
 }
 
@@ -333,6 +362,7 @@ pub(crate) fn shape_surface(interp: &mut Interp) {
 /// deprecated math helpers. Removing those would break an older Lua script,
 /// which the union parser accepts.
 fn install_lua_surface(interp: &mut Interp) {
+    install_lua_legacy_aliases(interp);
     if let Some(string) = global_table(interp, "string") {
         string.borrow_mut().set_str("split", Value::Nil);
     }

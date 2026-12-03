@@ -21,6 +21,11 @@ semantic versioning once the engine leaves 0.x.
   the equivalent `string.sub(s, 2, 4)` call. Programs that can reach the shared
   string metatable through `getmetatable`, `debug` or `_G` refuse the fold,
   so an overridden method is never assumed to be the library one.
+- **Lua 5.1 aliases**: `table.getn`, `table.maxn`, `table.foreach`,
+  `table.foreachi`, `string.gfind` and `math.mod` are present in the plain-Lua
+  and dialect-neutral surfaces, so a 5.1 script runs even though the parser
+  reports one `Lua` dialect for 5.1-5.4. Luau keeps its own surface and has no
+  `string.gfind` or `math.mod`.
 
 ## [0.5.0] - 2026-12-03
 

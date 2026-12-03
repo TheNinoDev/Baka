@@ -2527,6 +2527,50 @@ fn library_surface_follows_the_dialect() {
 }
 
 #[test]
+fn lua_legacy_aliases_follow_the_surface() {
+    // The parser reports one Lua dialect for 5.1-5.4. A 5.1 script that calls
+    // table.getn, table.foreach, string.gfind or math.mod must still run, and an
+    // ambiguous chunk must keep the widest surface. Luau has no gfind or
+    // math.mod, so those stay absent from its surface.
+    let lua = lua_returns(
+        r#"local seen = {}
+           table.foreach({ "a" }, function(k, v) seen[#seen + 1] = tostring(k) .. v end)
+           return type(table.getn), type(table.maxn), type(table.foreachi),
+                  type(string.gfind), type(math.mod),
+                  table.getn({ 1, 2, 3 }), table.maxn({ [5] = true }),
+                  math.mod(7, 4), string.gfind("ab", ".")(), seen[1]"#,
+    );
+    assert_eq!(lua[0], "function");
+    assert_eq!(lua[1], "function");
+    assert_eq!(lua[2], "function");
+    assert_eq!(lua[3], "function");
+    assert_eq!(lua[4], "function");
+    assert_eq!(lua[5], 3);
+    assert_eq!(lua[6], 5);
+    assert_eq!(lua[7], 3);
+    assert_eq!(lua[8], "a");
+    assert_eq!(lua[9], "1a");
+
+    let unknown = returns(
+        r#"return type(table.getn), type(string.gfind), type(math.mod),
+                 table.getn({ 1, 2 }), math.mod(9, 5)"#,
+    );
+    assert_eq!(unknown[0], "function");
+    assert_eq!(unknown[1], "function");
+    assert_eq!(unknown[2], "function");
+    assert_eq!(unknown[3], 2);
+    assert_eq!(unknown[4], 4);
+
+    let luau = luau_returns(
+        r#"return type(table.getn), type(table.maxn), type(string.gfind), type(math.mod)"#,
+    );
+    assert_eq!(luau[0], "function");
+    assert_eq!(luau[1], "function");
+    assert_eq!(luau[2], "nil");
+    assert_eq!(luau[3], "nil");
+}
+
+#[test]
 fn insert_and_remove_follow_the_dialect() {
     // Luau truncates the position and only shifts inside the array, while an
     // out-of-range remove returns no values instead of raising.
