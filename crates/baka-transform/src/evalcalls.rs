@@ -144,6 +144,13 @@ struct Fold<'a> {
     candidates: &'a BTreeMap<CallKey, Candidate>,
     libs: &'a LibraryKnowledge,
     tables: &'a BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    /// Locals whose only definition is a literal. A string method receiver is
+    /// read through this map so `s:sub(...)` folds exactly like
+    /// `string.sub(s, ...)` without changing the receiver's printed origin.
+    literals: &'a BTreeMap<VarId, Literal>,
+    /// Some expression can reach the shared string metatable. In that case a
+    /// method call on a string is not necessarily a string-library call.
+    metatables_reachable: bool,
 }
 
 pub fn run(module: &mut Module) -> EvalStats {
@@ -287,7 +294,13 @@ pub fn run(module: &mut Module) -> EvalStats {
     stats.candidates = candidates.len() as u64;
     let cfg = baka_codegen::CodegenConfig::default();
     let mut cache: BTreeMap<String, Option<Vec<Literal>>> = BTreeMap::new();
-    let fold = Fold { candidates: &candidates, libs: &libs, tables: &tables };
+    let fold = Fold {
+        candidates: &candidates,
+        libs: &libs,
+        tables: &tables,
+        literals: &bindings,
+        metatables_reachable,
+    };
     for f in 0..module.functions.len() {
         let mut body = module.functions[f].body.clone();
         eval_block(module, &mut body, &fold, &cfg, &mut cache, &mut stats);
@@ -694,18 +707,27 @@ fn fold_library_method(
     fold: &Fold<'_>,
     cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
 ) -> Option<Vec<Literal>> {
-    if !fold.libs.pristine {
+    if !fold.libs.pristine || fold.metatables_reachable {
         return None;
     }
     // A method call on a literal string is the string library; any other
-    // receiver has user-defined semantics.
-    let Expr::Const(Literal::Str(_)) = obj else {
-        return None;
+    // receiver has user-defined semantics. A local with a single literal
+    // definition is the same proven value: constprop deliberately preserves a
+    // receiver variable for error-origin text, so the method folder resolves
+    // that one read itself instead of waiting for a substitution that never
+    // happens.
+    let receiver = match obj {
+        Expr::Const(Literal::Str(text)) => text.clone(),
+        Expr::Var(v) => match fold.literals.get(v) {
+            Some(Literal::Str(text)) => text.clone(),
+            _ => return None,
+        },
+        _ => return None,
     };
     let name = std::str::from_utf8(method).ok()?;
     let path = vec!["string".to_string(), name.to_string()];
     let mut all: Vec<Expr> = Vec::with_capacity(args.len() + 1);
-    all.push(obj.clone());
+    all.push(Expr::Const(Literal::Str(receiver)));
     all.extend(args.iter().cloned());
     fold_library_path(module, &path, &all, fold, cache)
 }

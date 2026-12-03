@@ -16,6 +16,11 @@ semantic versioning once the engine leaves 0.x.
   its three documented constructors, the `Position`, `LeftTangent` and
   `RightTangent` UDim2 fields and value equality, so a payload that builds a
   path point no longer stops on a missing global.
+- **String method folding**: a method call on a local whose only definition is a
+  string literal (`local s = "hello"; s:sub(2, 4)`) now folds exactly like
+  the equivalent `string.sub(s, 2, 4)` call. Programs that can reach the shared
+  string metatable through `getmetatable`, `debug` or `_G` refuse the fold,
+  so an overridden method is never assumed to be the library one.
 
 ## [0.5.0] - 2026-12-03
 

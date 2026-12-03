@@ -4779,6 +4779,29 @@ return table.concat(out)"#,
 }
 
 #[test]
+fn folds_a_string_method_on_a_literal_local() {
+    let (code, sig) = check_passes(
+        r#"local s = "hello"
+return s:sub(2, 4), s:upper(), s:byte(1)"#,
+    );
+    assert!(sig.contains("ell"), "{sig}");
+    assert!(!code.contains(":sub"), "the string method survived:\n{code}");
+    assert!(!code.contains(":upper"), "the string method survived:\n{code}");
+    assert!(!code.contains(":byte"), "the string method survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_string_method_when_the_metatable_is_reachable() {
+    let (code, _sig) = check_passes(
+        r#"local mt = getmetatable("")
+mt.__index = { upper = function() return "X" end }
+local s = "hello"
+return s:upper()"#,
+    );
+    assert!(code.contains(":upper"), "an overridden method was folded:\n{code}");
+}
+
+#[test]
 fn refuses_a_method_call_on_a_local_table() {
     let mut module = lower(
         r#"local t = { insert = table.insert }
