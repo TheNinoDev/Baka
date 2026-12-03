@@ -934,6 +934,9 @@ impl<'a> Interp<'a> {
         let (status, returns, error) = match result {
             Ok(vals) => (RunStatus::Completed, vals, None),
             Err(Flow::Error(e)) => {
+                if self.trace.level == TraceLevel::Full {
+                    self.trace.push(TraceKind::Error, self.line, e.message.clone(), None);
+                }
                 let status = match e.kind {
                     ErrorKind::Budget | ErrorKind::Timeout => RunStatus::BudgetExceeded,
                     ErrorKind::Cancelled => RunStatus::Cancelled,
@@ -945,6 +948,9 @@ impl<'a> Interp<'a> {
             Err(Flow::Return(vals)) => (RunStatus::Completed, vals, None),
             Err(flow) => {
                 let err = LuaError::new(format!("unexpected control flow in main chunk: {flow:?}"));
+                if self.trace.level == TraceLevel::Full {
+                    self.trace.push(TraceKind::Error, self.line, err.message.clone(), None);
+                }
                 (RunStatus::Error, Vec::new(), Some(RuntimeError::from(err)))
             }
         };
@@ -1440,7 +1446,32 @@ impl<'a> Interp<'a> {
                 let o = self.eval(obj)?;
                 let k = self.eval(key)?;
                 let origin = self.index_origin(obj);
-                self.get_index_at(&o, &k, origin)
+                let value = self.get_index_at(&o, &k, origin)?;
+                // A read that produces nil is ordinary Lua, but when the nil is
+                // indexed next, the missing key is the cause. A VM resolves its
+                // classes through a copied environment table, so this event is
+                // the only place that names which entry was absent.
+                if value.is_nil() {
+                    match self.trace.level {
+                        TraceLevel::Full => {
+                            let key = match &k {
+                                Value::Str(s) => format!("'{}'", String::from_utf8_lossy(s)),
+                                Value::Int(n) => n.to_string(),
+                                Value::Num(n) => n.to_string(),
+                                other => other.type_name().to_string(),
+                            };
+                            self.trace.push(
+                                TraceKind::TableRead,
+                                self.line,
+                                format!("{key} -> nil"),
+                                None,
+                            );
+                        }
+                        TraceLevel::Summary => self.trace.counters.table_reads += 1,
+                        TraceLevel::Off => {}
+                    }
+                }
+                Ok(value)
             }
             Expr::Call { .. } | Expr::MethodCall { .. } => {
                 let mut vals = self.eval_multi(e)?;

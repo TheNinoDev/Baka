@@ -3,6 +3,16 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Missing-key evidence**: at full trace level, a source-level table read that
+  produces nil is recorded as a `table_read` event with the key, and a failed
+  run records an `error` event carrying the message. A VM that resolves a class
+  through a copied environment table now shows which entry was absent directly
+  before the index that failed.
+
 ## [0.5.0] - 2026-12-03
 
 Minor release. Recovery gained nested pure-helper evaluation, partial literal and

@@ -320,7 +320,7 @@ response then carries an object with the same counters the workspace shows:
     ],
     "counters": {
       "calls": 4, "returns": 4, "stdlib_calls": 1, "global_reads": 3,
-      "global_writes": 0, "table_writes": 0, "errors": 0
+      "global_writes": 0, "table_writes": 0, "table_reads": 0, "errors": 0
     },
     "truncated": false,
     "chunks": [
@@ -334,7 +334,10 @@ response then carries an object with the same counters the workspace shows:
 }
 ```
 
-`trace_cap` bounds the number of events. Each captured chunk is the text the
+A `table_read` event names a source-level table read that produced nil, and
+a failed run ends with an `error` event carrying the message, so the absent key
+behind a later index error is visible in the log. `trace_cap` bounds the number
+of events. Each captured chunk is the text the
 program passed to `load` or `loadstring`, not a rewrite: reconstruction reports
 such chunks separately as `dynamic` evidence and never inserts them into the
 verified output. This is observation-only and may be refused or empty when the

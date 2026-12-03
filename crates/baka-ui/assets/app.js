@@ -1743,6 +1743,7 @@
         addKv(kv, "Returns", fmtNum(t.counters.returns));
         addKv(kv, "Globals", fmtNum(t.counters.global_reads) + " reads · " + fmtNum(t.counters.global_writes) + " writes");
         addKv(kv, "Table writes", fmtNum(t.counters.table_writes));
+        addKv(kv, "Table nil reads", fmtNum(t.counters.table_reads || 0));
         addKv(kv, "Allocated", fmtNum(t.counters.strings) + " strings · " + fmtNum(t.counters.tables) + " tables · " + fmtNum(t.counters.closures) + " closures");
         addKv(kv, "Errors", fmtNum(t.counters.errors));
         addKv(kv, "Yields", fmtNum(t.counters.yields));

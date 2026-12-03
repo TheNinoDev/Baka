@@ -539,7 +539,10 @@ When tracing is enabled, the sandbox records function calls, global reads and
 writes, table writes, standard-library calls, `print` output, yields and every
 text chunk the program passes to `load`/`loadstring`, with the source line of the
 operation. A global resolved through a table captured from `getfenv` is named
-too, which is how a VM usually reaches the host environment. `BAKA run --trace
+too, which is how a VM usually reaches the host environment. A table read that
+produces nil is recorded with its key, and a failed run ends with an `error`
+event, so a class the VM looked up through a copied environment table is named
+even when that table is plain data at the MIR level. `BAKA run --trace
 [summary|full]` prints the log, `POST /api/v1/run` with `options.trace` returns
 it, and the workspace Runtime tab shows it. During reconstruction a bounded
 probe runs only when the rewritten program still references a loader; the chunks

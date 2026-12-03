@@ -3315,3 +3315,29 @@ fn trace_names_a_global_read_through_a_captured_environment() {
         result.trace.events
     );
 }
+
+#[test]
+fn trace_names_the_nil_read_that_a_failed_index_came_from() {
+    // A copied environment table is ordinary data at the MIR level, so only the
+    // nil-producing read can name the key a VM tried to index next.
+    let config = RuntimeConfig {
+        trace: baka_runtime::TraceLevel::Full,
+        ..Default::default()
+    };
+    let result = execute_as(
+        "local env = { known = {} }\nlocal class = env['AbsentClass']\nreturn class.new",
+        Language::Luau,
+        &config,
+    )
+    .expect("parse");
+    assert!(result.error.is_some(), "expected an index error");
+    let events: Vec<_> = result.trace.events.iter().collect();
+    assert!(
+        events.iter().any(|event| event.kind == baka_runtime::TraceKind::TableRead
+            && event.detail == "'AbsentClass' -> nil"),
+        "no nil read for the absent class: {events:?}"
+    );
+    let last = events.last().expect("trace event");
+    assert_eq!(last.kind, baka_runtime::TraceKind::Error);
+    assert_eq!(last.detail, "attempt to index nil with 'new'");
+}

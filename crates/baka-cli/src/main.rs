@@ -1152,9 +1152,9 @@ fn run_script(args: RunArgs) -> u8 {
                     }
                     let c = &trace.counters;
                     println!(
-                        "counts   calls={} returns={} stdlib={} global_r={} global_w={} table_w={} errors={}",
+                        "counts   calls={} returns={} stdlib={} global_r={} global_w={} table_w={} table_r={} errors={}",
                         c.calls, c.returns, c.stdlib_calls, c.global_reads,
-                        c.global_writes, c.table_writes, c.errors
+                        c.global_writes, c.table_writes, c.table_reads, c.errors
                     );
                     let shown = 40.min(trace.events.len());
                     let skipped = trace.events.len() - shown;

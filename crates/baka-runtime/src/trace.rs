@@ -23,6 +23,10 @@ pub enum TraceKind {
     GlobalRead,
     GlobalWrite,
     TableWrite,
+    /// A source-level table read that produced nil. A nil field that is then
+    /// indexed is how a VM reaches a missing class through a copied
+    /// environment table, so the log names the key instead of only the type.
+    TableRead,
     Stdlib,
     Error,
     Unsupported,
@@ -67,6 +71,7 @@ pub struct TraceCounters {
     pub global_reads: u64,
     pub global_writes: u64,
     pub table_writes: u64,
+    pub table_reads: u64,
     pub stdlib_calls: u64,
     pub errors: u64,
     pub yields: u64,
@@ -147,6 +152,7 @@ impl Trace {
             TraceKind::GlobalRead => self.counters.global_reads += 1,
             TraceKind::GlobalWrite => self.counters.global_writes += 1,
             TraceKind::TableWrite => self.counters.table_writes += 1,
+            TraceKind::TableRead => self.counters.table_reads += 1,
             TraceKind::Stdlib => self.counters.stdlib_calls += 1,
             TraceKind::Error => self.counters.errors += 1,
             TraceKind::Yield => self.counters.yields += 1,
