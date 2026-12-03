@@ -26,10 +26,16 @@
 //! the helper body could reassign it before the substituted read. These rules
 //! are stricter than typical compiler inlining on purpose: the goal is readable
 //! output with provably identical behaviour, not maximum reduction.
+//!
+//! Substitution removes the parameter names a runtime error can report
+//! (`attempt to index a nil value (local 'p')`). When a returned expression
+//! performs an operation that names an operand, the site is inlined only if the
+//! substituted expression folds to a constant, which proves the operation can
+//! no longer fail; otherwise the call is kept and the message stays identical.
 
 use baka_analysis::collect;
 use baka_ir::*;
-use baka_parser::UnOp;
+use baka_parser::{BinOp, UnOp};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -50,6 +56,12 @@ struct Candidate {
     /// Every parameter occurs at most once across all returned expressions, so
     /// splicing the whole list never duplicates an argument expression.
     expandable: bool,
+    /// The returned expressions perform an operation that can name a parameter
+    /// in a runtime error (an index, call, arithmetic, length or concatenation
+    /// that fails). Substituting an argument whose value fails that operation
+    /// would lose the name, so such a site is inlined only when the substituted
+    /// return expression folds to a constant and can no longer raise.
+    origin_sensitive: bool,
 }
 
 impl Candidate {
@@ -136,6 +148,8 @@ pub fn run(module: &mut Module) -> InlineStats {
         // discards them, so they must be pure reads that cannot raise before
         // they can be dropped. An expanding site preserves every expression and
         // only needs each parameter to occur once across the whole list.
+        let origin_sensitive =
+            body.iter().any(|value| names_param_in_error(value, &g.params, false));
         let single_safe =
             body[1..].iter().all(droppable) && params_used_at_most_once(&body[0], &g.params);
         let expandable = params_used_at_most_once_across(&body, &g.params);
@@ -156,6 +170,7 @@ pub fn run(module: &mut Module) -> InlineStats {
                 params: g.params.clone(),
                 single_safe,
                 expandable,
+                origin_sensitive,
             },
         );
     }
@@ -624,13 +639,15 @@ fn expanded_call(e: &Expr, cands: &Candidates) -> Option<Vec<Expr>> {
     for (index, param) in candidate.params.iter().enumerate() {
         map.insert(*param, args.get(index).cloned().unwrap_or_else(Expr::nil));
     }
-    Some(
-        candidate
-            .values
-            .iter()
-            .map(|value| substitute(value, &map))
-            .collect(),
-    )
+    let values: Vec<Expr> = candidate.values.iter().map(|value| substitute(value, &map)).collect();
+    // A substituted parameter name is gone from the printed output, so a site
+    // whose expression can still raise would report a different error. Only a
+    // fully constant result proves the operation cannot raise.
+    if candidate.origin_sensitive && values.iter().any(|value| crate::const_eval::eval(value).is_none())
+    {
+        return None;
+    }
+    Some(values)
 }
 
 /// The substituted body for a direct call to a candidate, when the argument
@@ -655,7 +672,74 @@ fn candidate_call(
     for (index, param) in candidate.params.iter().enumerate() {
         map.insert(*param, args.get(index).cloned().unwrap_or_else(Expr::nil));
     }
-    Some(substitute(value, &map))
+    let substituted = substitute(value, &map);
+    if candidate.origin_sensitive && crate::const_eval::eval(&substituted).is_none() {
+        return None;
+    }
+    Some(substituted)
+}
+
+/// Does evaluating `e` perform an operation that can raise an error naming one
+/// of `params`? `origin` marks a position the reference error message reports
+/// by name (`attempt to index a nil value (local 'p')`): an index receiver, a
+/// call target, an arithmetic, concatenation or length operand and the receiver
+/// of a method call. A comparison raises a value-type message with no origin,
+/// and the boolean operators only select an operand, so neither names one.
+fn names_param_in_error(e: &Expr, params: &[VarId], origin: bool) -> bool {
+    match e {
+        Expr::Var(v) => origin && params.contains(v),
+        Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => false,
+        Expr::Index(obj, key) => {
+            names_param_in_error(obj, params, true) || names_param_in_error(key, params, false)
+        }
+        Expr::Call { func, args } => {
+            names_param_in_error(func, params, true)
+                || args.iter().any(|arg| names_param_in_error(arg, params, false))
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            names_param_in_error(obj, params, true)
+                || args.iter().any(|arg| names_param_in_error(arg, params, false))
+        }
+        Expr::FastPow { base, .. } => names_param_in_error(base, params, true),
+        Expr::Binary { op, lhs, rhs } => {
+            let names = !matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+            );
+            names_param_in_error(lhs, params, names) || names_param_in_error(rhs, params, names)
+        }
+        Expr::Unary { op, operand } => {
+            names_param_in_error(operand, params, !matches!(op, UnOp::Not))
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            names_param_in_error(inner, params, origin)
+        }
+        Expr::Table(entries) => entries.iter().any(|entry| match entry {
+            TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                names_param_in_error(value, params, false)
+            }
+            TableEntry::Indexed { key, value } => {
+                names_param_in_error(key, params, false)
+                    || names_param_in_error(value, params, false)
+            }
+        }),
+        Expr::IfExpr { cond, then_body, else_body } => {
+            names_param_in_error(cond, params, false)
+                || names_param_in_error(then_body, params, origin)
+                || names_param_in_error(else_body, params, origin)
+        }
+        Expr::Interp(parts) => parts.iter().any(|part| match part {
+            InterpPartIr::Expr(inner) => names_param_in_error(inner, params, false),
+            InterpPartIr::Str(_) => false,
+        }),
+    }
 }
 
 fn substitute(e: &Expr, map: &BTreeMap<VarId, Expr>) -> Expr {
