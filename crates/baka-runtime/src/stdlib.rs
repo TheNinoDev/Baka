@@ -2820,7 +2820,7 @@ fn t_getn(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 
 /// Luau's deprecated `table.maxn`: the largest positive numeric key, as a
 /// number, or zero when there is none.
-fn t_maxn(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn t_maxn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = arg_table(&args, 0, "maxn")?;
     let t = t.borrow();
     let mut max = 0f64;
@@ -2829,7 +2829,7 @@ fn t_maxn(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             continue;
         }
         let key = match key {
-            Value::Int(i) => i as f64,
+            Value::Int(n) => n as f64,
             Value::Num(n) => n,
             _ => continue,
         };
@@ -2837,7 +2837,9 @@ fn t_maxn(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             max = key;
         }
     }
-    one(Value::Num(max))
+    // Lua 5.1 has only doubles, but the engine follows the Lua 5.3+ number
+    // model and reports an integral result as an integer on the Lua surface.
+    one(num_value(i, max))
 }
 
 /// Luau's deprecated `table.foreach`: call `f(key, value)` for every entry and
