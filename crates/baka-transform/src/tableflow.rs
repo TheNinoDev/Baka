@@ -31,7 +31,7 @@ const MAX_CONCAT: usize = 4 * 1024 * 1024;
 
 /// A table binding as the forward walk sees it: the literal-key stores plus an
 /// optional table-valued `__index` installed by `setmetatable`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 struct TableState {
     entries: PartialTable,
     prototype: Option<Prototype>,
@@ -39,7 +39,7 @@ struct TableState {
 
 /// The `__index` value of a modelled metatable. Only a table prototype is
 /// accepted; a function prototype would be arbitrary code.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum Prototype {
     /// An anonymous constructor that only the metatable can reach.
     Inline(PartialTable),
@@ -68,7 +68,7 @@ fn metatable_index(meta: &Expr) -> Option<&Expr> {
     match entries.as_slice() {
         [TableEntry::Named { name, value }] if name.as_slice() == b"__index" => Some(value),
         [TableEntry::Indexed { key, value }]
-            if matches!(key.as_ref(), Expr::Const(Literal::Str(name)) if name.as_slice() == b"__index") =>
+            if matches!(key, Expr::Const(Literal::Str(name)) if name.as_slice() == b"__index") =>
         {
             Some(value)
         }
@@ -100,7 +100,7 @@ fn setmetatable_table(value: &Expr) -> Option<(&[TableEntry], &Expr)> {
         return None;
     };
     metatable_index(meta).and_then(prototype_of)?;
-    Some((entries, meta))
+    Some((entries.as_slice(), meta))
 }
 
 #[derive(Default)]
