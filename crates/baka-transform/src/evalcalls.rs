@@ -74,7 +74,13 @@ enum ArgValue {
 enum CandidateKind {
     Closure { fid: FuncId, captures: Vec<Capture> },
     /// A function created by load/loadstring with a literal source, proven pure.
-    Chunk { source: Vec<u8> },
+    Chunk {
+        source: Vec<u8>,
+        /// A literal environment table passed as load's fourth argument. When
+        /// present the chunk sees exactly these keys and nil for every other
+        /// name, so its global reads are deterministic.
+        env: Option<Vec<(Literal, Literal)>>,
+    },
 }
 
 /// A proven upvalue of an evaluable closure.
@@ -225,11 +231,11 @@ pub fn run(module: &mut Module) -> EvalStats {
                 })
         })
         .collect();
-    for (v, source) in load_candidates(module) {
+    for (v, (source, env)) in load_candidates(module) {
         candidates.insert(
             CallKey::Var(v),
             Candidate {
-                kind: CandidateKind::Chunk { source },
+                kind: CandidateKind::Chunk { source, env },
                 string_params: BTreeSet::new(),
                 int_certificate: None,
             },
@@ -568,7 +574,9 @@ fn fold_call_values(
                     cfg,
                     candidate.int_certificate.map(|(accumulator, _)| accumulator),
                 ),
-                CandidateKind::Chunk { source } => evaluate_chunk(source, &literals),
+                CandidateKind::Chunk { source, env } => {
+                    evaluate_chunk(source, env.as_deref(), &literals)
+                }
             };
             evaluated.and_then(|evaluated| {
                 if !certified_returns(candidate, &evaluated) {
@@ -961,10 +969,20 @@ fn returned_callee(e: &mut Expr) -> Option<(&mut Expr, &mut Vec<Expr>)> {
 fn cache_key(kind: &CandidateKind, args: &[ArgValue]) -> String {
     let mut key = match kind {
         CandidateKind::Closure { fid, .. } => format!("f{fid}"),
-        CandidateKind::Chunk { source } => {
+        CandidateKind::Chunk { source, env } => {
             // Length-prefix the source so it cannot collide with argument text.
             let text = String::from_utf8_lossy(source);
-            format!("l{}:{}", text.len(), text)
+            let mut key = format!("l{}:{}", text.len(), text);
+            if let Some(env) = env {
+                key.push_str(&format!("e{}", env.len()));
+                for (k, v) in env {
+                    key.push('<');
+                    key.push_str(&k.key_bits());
+                    key.push('=');
+                    key.push_str(&v.key_bits());
+                }
+            }
+            key
         }
     };
     for a in args {
@@ -1302,10 +1320,23 @@ fn fold_returned_call(
 /// The chunk runs as a main chunk with the arguments as varargs, which is what
 /// calling the function returned by load does. Only a single primitive return
 /// is folded: a multi-value chunk could be observed through the call position.
-fn evaluate_chunk(source: &[u8], args: &[ArgValue]) -> Option<Evaluated> {
+fn evaluate_chunk(
+    source: &[u8],
+    env: Option<&[(Literal, Literal)]>,
+    args: &[ArgValue],
+) -> Option<Evaluated> {
     let text = std::str::from_utf8(source).ok()?;
     let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
-    let result = baka_runtime::call_chunk_with_args(text, values, &runtime_config())?;
+    let result = match env {
+        None => baka_runtime::call_chunk_with_args(text, values, &runtime_config())?,
+        Some(pairs) => {
+            let globals: Vec<(Value, Value)> = pairs
+                .iter()
+                .map(|(key, value)| Some((literal_value(key), literal_value(value))))
+                .collect::<Option<Vec<_>>>()?;
+            baka_runtime::call_chunk_with_globals(text, values, &globals, &runtime_config())?
+        }
+    };
     all_literals(&result).map(|values| Evaluated {
         values,
         monotone: BTreeSet::new(),
@@ -2366,7 +2397,9 @@ fn has_global_argument(block: &Block) -> bool {
 /// Locals bound once to load/loadstring of a literal source that is itself
 /// proven pure. The source is parsed and lowered now, so a malformed chunk or
 /// one that reads unknown globals never becomes a candidate.
-fn load_candidates(module: &Module) -> BTreeMap<VarId, Vec<u8>> {
+fn load_candidates(
+    module: &Module,
+) -> BTreeMap<VarId, (Vec<u8>, Option<Vec<(Literal, Literal)>>)> {
     let defs = crate::library::collect_definitions(module);
     let mut out = BTreeMap::new();
     for (v, writes) in defs {
@@ -2399,18 +2432,47 @@ fn load_candidates(module: &Module) -> BTreeMap<VarId, Vec<u8>> {
             Expr::Global(g) => g == "load" || g == "loadstring",
             _ => false,
         };
-        if !is_load || args.is_empty() || args.len() > 2 {
+        if !is_load || args.is_empty() || args.len() > 4 {
+            continue;
+        }
+        // loadstring has no mode or environment slot: extra arguments are
+        // ignored. Honouring the fourth argument there would fold a chunk with
+        // an environment the real call never installs.
+        if matches!(func, Expr::Global(g) if g == "loadstring") && args.len() > 2 {
             continue;
         }
         let source = match args[0].as_literal() {
             Some(Literal::Str(s)) => s,
             _ => continue,
         };
-        // A second argument is only a chunk name. Modes and environments are
-        // refused because they change how the chunk runs.
-        if args.len() == 2 && !matches!(args[1].as_literal(), Some(Literal::Str(_))) {
+        // A second argument is only a chunk name.
+        if args.len() >= 2 && !matches!(args[1].as_literal(), Some(Literal::Str(_))) {
             continue;
         }
+        // A third argument is the mode. The source here is always text, so a
+        // mode without 't' makes load return nil; only a text-capable mode can
+        // produce the function this candidate models.
+        if args.len() >= 3 {
+            match args[2].as_literal() {
+                Some(Literal::Str(mode)) if mode.iter().any(|byte| *byte == b't') => {}
+                _ => continue,
+            }
+        }
+        // A fourth argument is an explicit environment table. It must be a
+        // fully literal constructor, so the chunk sees exactly those keys and
+        // nil for every other name.
+        let env = if args.len() == 4 {
+            match constant_argument(&args[3]) {
+                Some(ArgValue::Table(pairs))
+                    if pairs.iter().all(|(key, _)| !matches!(key, Literal::Nil)) =>
+                {
+                    Some(pairs)
+                }
+                _ => continue,
+            }
+        } else {
+            None
+        };
         let text = match std::str::from_utf8(&source) {
             Ok(t) => t,
             Err(_) => continue,
@@ -2423,10 +2485,10 @@ fn load_candidates(module: &Module) -> BTreeMap<VarId, Vec<u8>> {
             Ok(m) => m,
             Err(_) => continue,
         };
-        if !pure_loaded_module(&loaded) {
+        if !pure_loaded_module(&loaded, env.as_deref()) {
             continue;
         }
-        out.insert(v, source);
+        out.insert(v, (source, env));
     }
     out
 }
@@ -2446,14 +2508,16 @@ pub(crate) fn pure_load_source(source: &[u8]) -> bool {
         Ok(m) => m,
         Err(_) => return false,
     };
-    pure_loaded_module(&loaded)
+    pure_loaded_module(&loaded, None)
 }
 
 /// A loaded chunk may only use the same deterministic library surface as a
 /// decode closure, may not write any global or library, and may not observe
-/// the program environment. Otherwise its result at compile time would not be
-/// the result at run time.
-fn pure_loaded_module(module: &Module) -> bool {
+/// the program environment. With an explicit literal environment every name
+/// resolves to a proven literal or nil, so the library restriction does not
+/// apply. Otherwise its result at compile time would not be the result at run
+/// time.
+fn pure_loaded_module(module: &Module, env: Option<&[(Literal, Literal)]>) -> bool {
     // `_ENV = t` rebinds the implicit upvalue of the chunk's main closure. That
     // cell is seeded once when `load` creates the closure, so its state
     // persists across calls: `load("_ENV = { n = n + 1 }; return n")` returns
@@ -2467,13 +2531,22 @@ fn pure_loaded_module(module: &Module) -> bool {
     let aliases: BTreeSet<VarId> = libs.aliases.keys().copied().collect();
     for f in &module.functions {
         let mut bad_global = false;
-        baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
-            if let Expr::Global(g) = e {
-                if !ALLOWED_GLOBALS.contains(&g.as_str()) && !ABORT_GLOBALS.contains(&g.as_str()) {
-                    bad_global = true;
+        // Without an explicit environment, an unknown global could have been
+        // written by the host program before this call, so only the proven
+        // deterministic library surface is allowed. With an explicit literal
+        // environment every name is either one of its keys or nil, and a global
+        // write is already refused below.
+        if env.is_none() {
+            baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
+                if let Expr::Global(g) = e {
+                    if !ALLOWED_GLOBALS.contains(&g.as_str())
+                        && !ABORT_GLOBALS.contains(&g.as_str())
+                    {
+                        bad_global = true;
+                    }
                 }
-            }
-        });
+            });
+        }
         if bad_global || has_unsafe_write(&f.body, &aliases) || has_banned_call(&f.body, &libs.aliases) {
             return false;
         }

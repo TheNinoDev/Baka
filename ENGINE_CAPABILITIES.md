@@ -198,6 +198,15 @@ bound only by the call, the loop must be the helper's only iterator, and the
 returned value must be the accumulator itself; a float entry, a transformed
 result, a reassigned parameter or a second loop refuses the fold.
 
+A literal `load` or `loadstring` call is executed as the chunk it creates and
+folded to its primitive returns when the call site supplies only literal
+arguments. A chunk name is ignored, the mode must permit text, and a fourth
+`load` argument may be a fully literal environment table; the chunk then reads
+exactly those keys, so `load("return n + 1", "c", "t", { n = 41 })()` folds to
+`42`, while a chunk reading `string` through an empty environment errors and is
+left intact. Extra `loadstring` arguments are never honoured: that call has no
+mode or environment slot.
+
 Limit: only closures whose captures are literals, immutable literal tables,
 pristine library aliases or other proven-pure closures, with no global writes
 and whitelisted deterministic library calls. A closure

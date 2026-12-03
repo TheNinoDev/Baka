@@ -580,6 +580,19 @@ impl<'a> Interp<'a> {
 
     /// The global table of the currently running function: a table installed
     /// by `setfenv` for this frame, otherwise the active module's globals.
+    /// Install `table` as the global environment of the running chunk, the way
+    /// `load` does when it is given an explicit environment table.
+    ///
+    /// The standard library stays installed but is unreachable unless the
+    /// table names a member, exactly like a Lua chunk loaded with `env`.
+    /// Compile-time evaluation uses this to run a loaded chunk without the
+    /// host program's globals.
+    pub fn set_global_environment(&mut self, table: TableRef) {
+        self.globals = table.clone();
+        self.root_globals = table.clone();
+        self.thread_env = table;
+    }
+
     pub(crate) fn current_globals(&self) -> TableRef {
         self.frame_envs
             .last()

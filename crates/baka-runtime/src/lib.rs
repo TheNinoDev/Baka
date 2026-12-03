@@ -406,6 +406,33 @@ pub fn call_chunk_with_args(
     ))
 }
 
+/// Execute a text chunk with a caller-supplied global table, the way `load`
+/// with an explicit environment does. Keys and values are primitive values;
+/// a standard-library member is reachable only when the table names it.
+///
+/// A chunk that assigns the implicit `_ENV` is refused: that cell is created
+/// once per loaded function and persists across calls, so evaluating the
+/// source afresh would fold a wrong constant.
+pub fn call_chunk_with_globals(
+    source: &str,
+    args: Vec<Value>,
+    globals: &[(Value, Value)],
+    config: &RuntimeConfig,
+) -> Option<ExecResult> {
+    let chunk = parse(source).ok()?;
+    let module = baka_ir::lower_chunk(&chunk).ok()?;
+    if module.env.is_some() {
+        return None;
+    }
+    let mut interp = Interp::new(&module, source, config.clone());
+    let mut table = Table::new();
+    for (key, value) in globals {
+        table.set(LuaKey::from_value(key)?, value.clone());
+    }
+    interp.set_global_environment(Rc::new(RefCell::new(table)));
+    Some(interp.run_with_args(args))
+}
+
 /// Parse and execute, returning the parse error separately from runtime results.
 pub fn execute_report(source: &str, config: &RuntimeConfig) -> (Option<baka_parser::ParseError>, Option<ExecResult>) {
     match parse(source) {

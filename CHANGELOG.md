@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Literal `load` environments**: a `load("...", name, mode, env)` call now
+  folds when the mode permits text and `env` is a fully literal table
+  constructor. The chunk runs with exactly those keys (and nil for every other
+  name), so `load("return n + 1", "c", "t", { n = 41 })()` becomes `42`.
+  A chunk that writes a global, assigns `_ENV`, or uses a mode without text is
+  still refused, and extra `loadstring` arguments are never honoured.
 - **Missing-key evidence**: at full trace level, a source-level table read that
   produces nil is recorded as a `table_read` event with the key, and a failed
   run records an `error` event carrying the message. A VM that resolves a class

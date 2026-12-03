@@ -1747,6 +1747,74 @@ fn refuses_load_with_side_effects() {
 }
 
 #[test]
+fn evaluates_load_with_an_explicit_environment() {
+    let src = r#"local f = load("return n * 2", "chunk", "t", { n = 21 })
+return f()"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("42"), "{sig}");
+    assert!(
+        !code.contains("load"),
+        "load with a literal environment was not evaluated:\n{code}"
+    );
+    assert!(code.contains("42"), "{code}");
+}
+
+#[test]
+fn evaluates_load_with_mode_and_environment_arguments() {
+    let src = r#"local f = load("return n + ...", "chunk", "bt", { n = 40 })
+return f(2)"#;
+    let (code, sig) = check(src);
+    assert!(sig.contains("42"), "{sig}");
+    assert!(!code.contains("load"), "load with mode and env was not evaluated:\n{code}");
+}
+
+#[test]
+fn refuses_load_whose_mode_excludes_text() {
+    let src = r#"local f = load("return 42", "chunk", "b")
+return f()"#;
+    let (code, _sig) = check_passes(src);
+    assert!(
+        code.contains("load"),
+        "load with a binary-only mode was evaluated:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_loadstring_extra_arguments() {
+    // loadstring has no mode or environment slot: extra arguments are ignored.
+    // Honouring them would fold a chunk the real call never installs.
+    let src = r#"local f = loadstring("return x", "chunk", "t", { x = 42 })
+return f()"#;
+    let (code, _sig) = check_passes(src);
+    assert!(
+        code.contains("loadstring"),
+        "loadstring extra arguments were honoured:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_load_environment_with_a_global_write() {
+    let src = r#"local f = load("x = x + 1 return x", "chunk", "t", { x = 0 })
+return f()"#;
+    let (code, _sig) = check_passes(src);
+    assert!(
+        code.contains("load"),
+        "a load environment mutated by the chunk was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_load_environment_without_a_library() {
+    let src = r#"local f = load("return string.rep('a', 3)", "chunk", "t", {})
+return f()"#;
+    let (code, _sig) = check_passes(src);
+    assert!(
+        code.contains("load"),
+        "a chunk reading string through an empty environment was folded:\n{code}"
+    );
+}
+
+#[test]
 fn evaluates_decoder_after_its_table_capture_is_folded() {
     let src = r#"local t = { [1] = "N", [2] = "i", [3] = "q", [4] = "f", [5] = "k", [6] = "n", [7] = "c" }
 local key = 7
