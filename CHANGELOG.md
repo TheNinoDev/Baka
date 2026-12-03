@@ -123,6 +123,10 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- The window-subsystem release binary now keeps an inherited stdout handle (a
+  pipe or a redirected file) instead of replacing it with the parent console, so
+  `BAKA deobfuscate script.lua --stdout > out.lua`, piped commands and CI
+  captures receive the output instead of an empty file.
 - A failed `analyze` job (outcome `ok: false`) shows the failure verdict and
   diagnostics instead of reporting "Analysis complete".
 - Fetching a URL cannot overwrite the editor after Cancel or close, a job poll

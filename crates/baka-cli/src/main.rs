@@ -518,6 +518,8 @@ mod console {
                 flags: u32,
                 template: isize,
             ) -> isize;
+            fn GetStdHandle(which: u32) -> isize;
+            fn GetFileType(handle: isize) -> u32;
             fn SetStdHandle(which: u32, handle: isize) -> i32;
         }
 
@@ -547,6 +549,15 @@ mod console {
         /// every CLI command would be silent. A double click has no parent
         /// console and leaves [`attached`] false.
         pub fn attach_parent() {
+            // A parent that redirected stdout (a pipe to another program, a file
+            // or a test harness) already gave this process a working handle.
+            // Attaching the parent console would replace it with CONOUT$ and the
+            // redirected output would be lost. Only a launch without a valid
+            // inherited stdout needs the console.
+            if inherited_stdout() {
+                ATTACHED.store(true, Ordering::Relaxed);
+                return;
+            }
             if unsafe { GetConsoleWindow() } != 0 {
                 ATTACHED.store(true, Ordering::Relaxed);
                 return;
@@ -565,6 +576,14 @@ mod console {
                 if input != 0 && input != INVALID_HANDLE_VALUE {
                     SetStdHandle(STD_INPUT_HANDLE, input);
                 }
+            }
+        }
+
+        /// True when stdout is an inherited pipe, file or console handle.
+        fn inherited_stdout() -> bool {
+            unsafe {
+                let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+                handle != 0 && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != 0
             }
         }
 
