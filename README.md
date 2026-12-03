@@ -291,6 +291,27 @@ profile to detect nondeterminism. A tabled result is accepted only when its
 contents, geometry and identity are exact; shared, cyclic, holed and
 metatable-bearing tables are refused.
 
+## Proof against known obfuscators
+
+Honest coverage, not a marketing claim. **Reconstructed** means the payload is
+decoded to readable Lua/Luau and verifies against the original. A `verified`
+report alone is not enough: a simplified loader can verify while its payload is
+still an encoded VM blob.
+
+| Obfuscator | Version | Reconstructed | What actually happens |
+| --- | --- | --- | --- |
+| Luraph | 15.2 | **None** | BAKA rewrites the loader to 6,626 lines (419,163 bytes), but the payload stays an encoded VM blob rather than Lua source. The script probes the executor/host surface and stops there; verification reproduces the original failure at 272 steps. No readable Luau is recovered. |
+| MoonSec | V3 | Not tested | No sample in the corpus yet. |
+| IronBrew | 2 | Not tested | No sample in the corpus yet. |
+
+The Luraph 15.2 sample is committed as
+[`samples/luraph/15.2/sample.lua`](samples/luraph/15.2/sample.lua)
+(283,581 bytes, SHA-256
+`f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d`).
+Corpus rules and update policy are in
+[samples/README.md](samples/README.md); the method and evidence are in
+[BENCHMARKS.md](BENCHMARKS.md#known-obfuscator-coverage).
+
 ## Capabilities
 
 The authoritative matrix lives in
@@ -345,9 +366,9 @@ breakdowns and reproduction instructions are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Testing
 
-```powershell
-cargo test --workspace
-```
+CI runs `cargo test --workspace --locked` on every push and pull request. A
+green GitHub Actions run is the only accepted evidence; a local run may diagnose
+a failure but never proves one fixed.
 
 The suite contains 533 test functions across 14 crates, including:
 
@@ -391,6 +412,9 @@ crates/
   baka-cli/         CLI and benchmarks
   baka-ui/          workspace assets
   baka-desktop/     Tauri desktop window
+samples/
+  README.md         known-obfuscator corpus rules, manifest and status
+  luraph/15.2/      versioned sample, immutable test input
 docs:
   ARCHITECTURE.md   engine design and invariants
   ENGINE_CAPABILITIES.md  authoritative capability matrix
