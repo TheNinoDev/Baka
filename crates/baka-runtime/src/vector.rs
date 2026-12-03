@@ -272,7 +272,7 @@ fn v_tostring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         format_number(y as f64),
         format_number(z as f64)
     );
-    one(Value::from_str(text))
+    one(Value::string(text))
 }
 
 /// The reference reports arithmetic name and both operand types:
