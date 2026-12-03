@@ -46,10 +46,16 @@ their extra commands or model.
 cargo test --workspace --locked
 cargo build --release -p baka-cli --locked
 cargo build --release -p baka-cli --features dev --locked
-cargo build --release -p baka-cli --features slm-embedded --locked
-cargo build --release -p baka-cli --features dev,slm-embedded --locked
+# The AI builds include the Vulkan backend; set VULKAN_SDK to a local SDK first.
+cargo build --release -p baka-cli --features slm-embedded,gpu --locked
+cargo build --release -p baka-cli --features dev,slm-embedded,gpu --locked
 .\target\release\BAKA.exe bench --runs 5
 ```
+
+The AI builds compile llama.cpp's Vulkan backend, so `VULKAN_SDK` must point at
+an installed Vulkan SDK (the release workflow installs it with Chocolatey). The
+runtime driver comes from the graphics card. Without `gpu`, the embedded model
+only runs on the CPU.
 
 Record the benchmark result in `BENCHMARKS.md` when it differs meaningfully
 from the previous release. A regression is a release blocker until it is

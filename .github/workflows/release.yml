@@ -41,6 +41,16 @@ jobs:
             }
           }
 
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdk = Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $sdk) { throw "The Vulkan SDK package did not create C:\VulkanSDK." }
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Build normal binary
         shell: pwsh
         run: |
@@ -59,14 +69,14 @@ jobs:
       - name: Build AI binary
         shell: pwsh
         run: |
-          cargo build --release -p baka-cli --features slm-embedded --locked
+          cargo build --release -p baka-cli --features slm-embedded,gpu --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/BAKA.exe dist/BAKA-ai.exe
 
       - name: Build developer AI binary
         shell: pwsh
         run: |
-          cargo build --release -p baka-cli --features dev,slm-embedded --locked
+          cargo build --release -p baka-cli --features dev,slm-embedded,gpu --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/BAKA.exe dist/BAKA-dev-ai.exe
 

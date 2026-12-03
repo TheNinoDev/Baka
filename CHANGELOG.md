@@ -57,7 +57,9 @@ semantic versioning once the engine leaves 0.x.
 - **GPU preference for the local model**: when both an integrated and a
   dedicated accelerator are present, the local backend prefers the dedicated
   device, then the one with the most free memory, and reports the chosen device
-  instead of silently falling back to the CPU.
+  instead of silently falling back to the CPU. The AI release archives now
+  compile the Vulkan backend, so the embedded model uses the graphics card when
+  one is available and names the CPU only when it must.
 - **Workspace progress**: the status bar shows percent complete and a smoothed
   time-remaining estimate driven by real stage boundaries, plus the current
   stage detail.
