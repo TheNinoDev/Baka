@@ -1024,6 +1024,9 @@ pub(crate) fn key_literal(key: &LuaKey) -> Option<Literal> {
             }
         }
         LuaKey::Vector(..) => None,
+        // A `debug.upvalueid` handle identifies a live cell; it cannot be
+        // reproduced from source text, so a table keyed by one is refused.
+        LuaKey::Upvalue(_) => None,
         LuaKey::Ref(_, _) => None,
     }
 }
