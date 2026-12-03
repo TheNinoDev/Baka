@@ -301,13 +301,17 @@ still an encoded VM blob.
 | Obfuscator | Version | Reconstructed | What actually happens |
 | --- | --- | --- | --- |
 | Luraph | 15.2 | **None** | BAKA rewrites the loader to 6,626 lines (419,163 bytes), but the payload stays an encoded VM blob rather than Lua source. The script probes the executor/host surface and stops there; verification reproduces the original failure at 272 steps. No readable Luau is recovered. |
+| Luraph | 14.9 | **None** | BAKA rewrites the loader to 35,346 lines (3,993,659 bytes) with 1,893 rewrites, but a single 2.26 MB quoted string still holds the encoded payload and the VM bootstrap still runs it. Verification is inconclusive, so the report is `unverified`. No readable Luau is recovered. |
 | MoonSec | V3 | Not tested | No sample in the corpus yet. |
 | IronBrew | 2 | Not tested | No sample in the corpus yet. |
 
-The Luraph 15.2 sample is committed as
+Both Luraph samples are committed:
 [`samples/luraph/15.2/sample.lua`](samples/luraph/15.2/sample.lua)
 (283,581 bytes, SHA-256
-`f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d`).
+`f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d`) and
+[`samples/luraph/14.9/sample.lua`](samples/luraph/14.9/sample.lua)
+(2,635,158 bytes, SHA-256
+`65e32dd1afad0785c2f59a277c388ae3ed4dc14346afe44f176ae355c9c95da6`).
 Corpus rules and update policy are in
 [samples/README.md](samples/README.md); the method and evidence are in
 [BENCHMARKS.md](BENCHMARKS.md#known-obfuscator-coverage).

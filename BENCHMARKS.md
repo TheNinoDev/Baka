@@ -60,6 +60,7 @@ known. The rules and manifest are in [samples/README.md](samples/README.md).
 | Obfuscator | Version | Sample | Status | Evidence |
 | --- | --- | --- | --- | --- |
 | Luraph | 15.2 | [sample.lua](samples/luraph/15.2/sample.lua), 283,581 B, SHA-256 `f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d` | **None** | Output is 6,626 lines / 419,163 bytes. The payload remains an encoded VM blob, not Lua source. The script probes the executor/host surface and stops there; verification reproduces the original failure at 272 steps. |
+| Luraph | 14.9 | [sample.lua](samples/luraph/14.9/sample.lua), 2,635,158 B, SHA-256 `65e32dd1afad0785c2f59a277c388ae3ed4dc14346afe44f176ae355c9c95da6` | **None** | Output is 35,346 lines / 3,993,659 bytes after 1,893 rewrites. A single 2.26 MB quoted string still holds the payload and the VM bootstrap still runs it. Verification is inconclusive, so the report is `unverified`. |
 | MoonSec | V3 | - | Not tested | No sample in the corpus. |
 | IronBrew | 2 | - | Not tested | No sample in the corpus. |
 

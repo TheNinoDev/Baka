@@ -44,6 +44,7 @@ technique and a regression test. Never upgrade a row because a report says
 | Obfuscator | Version | File | Bytes | SHA-256 | Dialect | Source | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Luraph | 15.2 | [sample.lua](luraph/15.2/sample.lua) | 283,581 | `f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d` | Luau | Maintainer-provided, 2026-12-03 | **None** |
+| Luraph | 14.9 | [sample.lua](luraph/14.9/sample.lua) | 2,635,158 | `65e32dd1afad0785c2f59a277c388ae3ed4dc14346afe44f176ae355c9c95da6` | Luau | Maintainer-provided, 2026-12-03 | **None** |
 
 ### Status notes
 
@@ -52,6 +53,10 @@ technique and a regression test. Never upgrade a row because a report says
   script probes the executor/host surface and stops there. Verification
   reproduces the original failure at 272 steps; identical failure is not
   reconstruction.
+- **Luraph 14.9 / None** - BAKA rewrites the loader to 35,346 lines (3,993,659
+  bytes) with 1,893 rewrites, but a single 2.26 MB quoted string still holds the
+  encoded payload and the VM bootstrap still runs it. Verification is
+  inconclusive, so the report is `unverified`, not a success.
 - **MoonSec V3**, **IronBrew 2** and other known obfuscators are **not tested**:
   there is no sample in the corpus yet.
 
