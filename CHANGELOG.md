@@ -7,6 +7,11 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Workspace file picker**: the editor header and the empty-state panel have an
+  Open action (Ctrl+O) that reads a `.lua`, `.luau` or text file through the
+  native dialog and fills the input pane. Dropping a file and loading a URL
+  already worked; opening one no longer requires an external editor or a copy
+  through the clipboard.
 - **Nested pure helpers and handler forms**: a proven-pure decoder may call
   another proven-pure helper (recursively, with cycle refusal), so a payload
   split over several closures still folds. Dispatch tables accept handlers

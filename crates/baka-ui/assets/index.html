@@ -51,6 +51,8 @@
         </div>
       </div>
       <div class="bar-r">
+        <input id="file-input" type="file" accept=".lua,.luau,.txt,text/plain" hidden />
+        <button id="btn-open" class="btn ghost" title="Open a Lua or Luau file (Ctrl+O)"><svg class="ico"><use href="#i-file"/></svg><span class="t">Open</span></button>
         <button id="btn-fetch" class="btn ghost" title="Fetch source from a URL"><svg class="ico"><use href="#i-link"/></svg><span class="t">Load URL</span></button>
         <button id="btn-analyze" class="btn" title="Analyze without rewriting (Ctrl+Shift+Enter)"><svg class="ico"><use href="#i-search"/></svg><span class="t">Analyze</span></button>
         <button id="btn-run" class="btn primary" title="Reconstruct (Ctrl+Enter)"><svg class="ico"><use href="#i-bolt"/></svg><span class="btn-label t">Reconstruct</span><kbd>Ctrl ↵</kbd></button>
@@ -73,8 +75,9 @@
           <div class="hint">
             <div class="hint-mark"><svg class="ico"><use href="#i-file"/></svg></div>
             <h2>Drop a script to begin</h2>
-            <p>Paste Lua or Luau anywhere in this pane, drop a file, or pull one from a URL.</p>
+            <p>Paste Lua or Luau anywhere in this pane, open a file, drop one, or pull one from a URL.</p>
             <div class="hint-actions">
+              <button class="btn ghost" id="btn-hint-open"><svg class="ico"><use href="#i-file"/></svg>Open file</button>
               <button class="btn" id="btn-sample">Try a sample</button>
               <button class="btn ghost" id="btn-hint-url"><svg class="ico"><use href="#i-link"/></svg>Load URL</button>
             </div>

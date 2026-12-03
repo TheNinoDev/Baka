@@ -101,7 +101,7 @@ textarea#source{width:100%;height:100%;resize:none;border:0;outline:none;backgro
 textarea#source:placeholder-shown~.hint{display:flex}
 .hint h2{margin:8px 0 0;font-size:16px;font-weight:650;letter-spacing:-.01em}
 .hint p{margin:0;max-width:300px;color:var(--ink2);font-size:12.5px}
-.hint-actions{display:flex;gap:8px;margin-top:14px;pointer-events:auto}
+.hint-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:14px;pointer-events:auto}
 .hint-mark,.empty-mark{display:grid;place-items:center;width:46px;height:46px;border-radius:12px;background:var(--s2);border:1px solid var(--hair2);color:var(--ink2)}
 .hint-mark .ico,.empty-mark .ico{width:20px;height:20px}
 

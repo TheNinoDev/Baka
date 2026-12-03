@@ -51,6 +51,7 @@
     inputMeta: $("input-meta"),
     filename: $("filename"),
     fileGroup: $("file-group"),
+    fileInput: $("file-input"),
     langBadge: $("lang-badge"),
     progress: $("progress"),
     progressBar: $("progress-bar"),
@@ -248,6 +249,12 @@
     };
     reader.onerror = function () { toast("The browser could not read that file.", true); };
     reader.readAsText(file);
+  }
+
+  function openFileDialog() {
+    if (!els.fileInput) return;
+    els.fileInput.value = "";
+    els.fileInput.click();
   }
 
   function setCode(text) {
@@ -2791,8 +2798,18 @@
       refreshSourceMeta();
       saveState();
     });
+    $("btn-open").addEventListener("click", openFileDialog);
+    $("btn-hint-open").addEventListener("click", openFileDialog);
+    els.fileInput.addEventListener("change", function () {
+      var file = els.fileInput.files && els.fileInput.files[0];
+      if (file) loadDroppedFile(file);
+    });
     $("btn-hint-url").addEventListener("click", function () { $("btn-fetch").click(); });
     window.addEventListener("keydown", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && (ev.key === "o" || ev.key === "O")) {
+        ev.preventDefault();
+        openFileDialog();
+      }
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && ev.target !== els.source) {
         ev.preventDefault();
         startJob(ev.shiftKey ? "analyze" : "deobfuscate");
