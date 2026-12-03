@@ -29,6 +29,80 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CONCAT: usize = 4 * 1024 * 1024;
 
+/// A table binding as the forward walk sees it: the literal-key stores plus an
+/// optional table-valued `__index` installed by `setmetatable`.
+#[derive(Clone, PartialEq, Eq)]
+struct TableState {
+    entries: PartialTable,
+    prototype: Option<Prototype>,
+}
+
+/// The `__index` value of a modelled metatable. Only a table prototype is
+/// accepted; a function prototype would be arbitrary code.
+#[derive(Clone, PartialEq, Eq)]
+enum Prototype {
+    /// An anonymous constructor that only the metatable can reach.
+    Inline(PartialTable),
+    /// A tracked local used as the prototype; reads follow its live contents.
+    Variable(VarId),
+}
+
+/// Bound on a prototype chain. A cycle is refused rather than followed.
+const MAX_PROTOTYPE_DEPTH: u8 = 8;
+
+fn plain(entries: PartialTable) -> TableState {
+    TableState { entries, prototype: None }
+}
+
+fn is_setmetatable(func: &Expr) -> bool {
+    matches!(func, Expr::Global(name) if name == "setmetatable")
+}
+
+/// The `__index` value of a metatable constructor, when the constructor has
+/// exactly that one field. Any other metamethod could change raw reads, writes
+/// or length, so a table with such a metatable is not modelled.
+fn metatable_index(meta: &Expr) -> Option<&Expr> {
+    let Expr::Table(entries) = meta else {
+        return None;
+    };
+    match entries.as_slice() {
+        [TableEntry::Named { name, value }] if name.as_slice() == b"__index" => Some(value),
+        [TableEntry::Indexed { key, value }]
+            if matches!(key.as_ref(), Expr::Const(Literal::Str(name)) if name.as_slice() == b"__index") =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+fn prototype_of(value: &Expr) -> Option<Prototype> {
+    match value {
+        Expr::Var(v) => Some(Prototype::Variable(*v)),
+        Expr::Table(entries) => partial_literal_table(entries).map(Prototype::Inline),
+        _ => None,
+    }
+}
+
+/// The receiver constructor and metatable when `value` is
+/// `setmetatable(<constructor>, <modelled metatable>)`.
+fn setmetatable_table(value: &Expr) -> Option<(&[TableEntry], &Expr)> {
+    let Expr::Call { func, args } = value else {
+        return None;
+    };
+    if !is_setmetatable(func) {
+        return None;
+    }
+    let [receiver, meta] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Table(entries) = receiver else {
+        return None;
+    };
+    metatable_index(meta).and_then(prototype_of)?;
+    Some((entries, meta))
+}
+
 #[derive(Default)]
 pub struct TableFlowStats {
     pub folded_reads: u64,
@@ -72,7 +146,7 @@ impl Aliases {
 
 pub fn run(module: &mut Module) -> TableFlowStats {
     let libs = LibraryKnowledge::analyze(module);
-    let candidates = collect_candidates(module);
+    let candidates = collect_fold_candidates(module);
     let aliases = collect_aliases(module, &candidates);
     let escaped = scan_escapes(module, &candidates, &aliases, &libs);
     let candidates: BTreeMap<VarId, PartialTable> = candidates
@@ -86,7 +160,7 @@ pub fn run(module: &mut Module) -> TableFlowStats {
     let mut stats = TableFlowStats::default();
     for index in 0..module.functions.len() {
         let mut body = std::mem::take(&mut module.functions[index].body);
-        let mut env: BTreeMap<VarId, PartialTable> = BTreeMap::new();
+        let mut env: BTreeMap<VarId, TableState> = BTreeMap::new();
         fold_block(&mut body, &candidates, &aliases, &libs, &mut env, &mut stats);
         module.functions[index].body = body;
     }
@@ -162,6 +236,30 @@ fn collect_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
         }
     }
     out
+}
+
+/// Fold candidates: the plain constructor bindings plus a binding defined
+/// once by `setmetatable(<constructor>, <modelled metatable>)`. The unroll
+/// pass keeps the stricter plain list because a cursor needs fully literal
+/// contents that no prototype can fill in.
+fn collect_fold_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
+    let mut candidates = collect_candidates(module);
+    let defs = collect_definitions(module);
+    for (var, writes) in &defs {
+        if candidates.contains_key(var) || writes.len() != 1 || module.env == Some(*var) {
+            continue;
+        }
+        let Some(Some(value)) = writes.first() else {
+            continue;
+        };
+        let Some((entries, _)) = setmetatable_table(value) else {
+            continue;
+        };
+        if let Some(table) = partial_literal_table(entries) {
+            candidates.insert(*var, table);
+        }
+    }
+    candidates
 }
 
 fn collect_aliases(module: &Module, candidates: &BTreeMap<VarId, PartialTable>) -> Aliases {
@@ -271,6 +369,19 @@ fn scan_block(
                     if alias_init && index == 0 {
                         continue;
                     }
+                    // `local t = setmetatable({...}, { __index = ... })`
+                    // defines the table through the call. The receiver and an
+                    // inline prototype are fresh tables; a prototype local is
+                    // only observed through the modelled metatable.
+                    if libs.pristine
+                        && matches!(vars.get(index), Some(var) if candidates.contains_key(var))
+                    {
+                        if let Some((entries, meta)) = setmetatable_table(value) {
+                            scan_constructor(entries, candidates, aliases, libs, escaped);
+                            scan_metatable(meta, candidates, aliases, libs, escaped);
+                            continue;
+                        }
+                    }
                     scan_expr(value, candidates, aliases, libs, escaped);
                 }
             }
@@ -299,7 +410,9 @@ fn scan_block(
                     scan_expr(value, candidates, aliases, libs, escaped);
                 }
             }
-            StmtKind::Expr(expr) => scan_expr(expr, candidates, aliases, libs, escaped),
+            StmtKind::Expr(expr) => {
+                scan_statement_expr(expr, candidates, aliases, libs, escaped)
+            }
             StmtKind::Do(inner) => scan_block(inner, candidates, aliases, libs, escaped),
             StmtKind::If { branches, else_block } => {
                 for (cond, body) in branches {
@@ -340,6 +453,76 @@ fn scan_block(
             _ => {}
         }
     }
+}
+
+/// Scan the contents of a table constructor without treating the constructor
+/// itself as an escaping value.
+fn scan_constructor(
+    entries: &[TableEntry],
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    for entry in entries {
+        match entry {
+            TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                scan_expr(value, candidates, aliases, libs, escaped)
+            }
+            TableEntry::Indexed { key, value } => {
+                scan_expr(key, candidates, aliases, libs, escaped);
+                scan_expr(value, candidates, aliases, libs, escaped);
+            }
+        }
+    }
+}
+
+/// The parts of a modelled metatable that can still escape. An inline
+/// prototype is an ordinary constructor; a prototype variable is only read
+/// through `__index`, which the forward walk follows.
+fn scan_metatable(
+    meta: &Expr,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    if let Some(Expr::Table(entries)) = metatable_index(meta) {
+        scan_constructor(entries, candidates, aliases, libs, escaped);
+    }
+}
+
+/// An expression statement that installs a modelled `__index` on a tracked
+/// table does not hand that table out. Every other expression is scanned
+/// normally, so a nested `setmetatable` call still escapes its receiver.
+fn scan_statement_expr(
+    expr: &Expr,
+    candidates: &BTreeMap<VarId, PartialTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    if libs.pristine {
+        if let Expr::Call { func, args } = expr {
+            if is_setmetatable(func) {
+                if let [receiver, meta] = args.as_slice() {
+                    let receiver_tracked = match receiver {
+                        Expr::Var(var) => {
+                            candidates.contains_key(var) || aliases.root(*var).is_some()
+                        }
+                        _ => false,
+                    };
+                    if receiver_tracked
+                        && metatable_index(meta).and_then(prototype_of).is_some()
+                    {
+                        scan_metatable(meta, candidates, aliases, libs, escaped);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    scan_expr(expr, candidates, aliases, libs, escaped);
 }
 
 fn scan_expr(
@@ -472,7 +655,7 @@ fn fold_block(
     candidates: &BTreeMap<VarId, PartialTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &mut BTreeMap<VarId, PartialTable>,
+    env: &mut BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
 ) {
     for stmt in &mut block.stmts {
@@ -490,9 +673,26 @@ fn fold_block(
                     };
                     if let Some(entries) = table_entries(value) {
                         if let Some(table) = partial_literal_table(entries) {
-                            env.insert(*var, table);
+                            env.insert(*var, plain(table));
                         }
+                        continue;
                     }
+                    // `local t = setmetatable(<constructor>, meta)` defines
+                    // the table through the call; the construction itself is
+                    // the receiver constructor plus a modelled prototype.
+                    if !libs.pristine {
+                        continue;
+                    }
+                    let Some((entries, meta)) = setmetatable_table(value) else {
+                        continue;
+                    };
+                    let Some(entries) = partial_literal_table(entries) else {
+                        continue;
+                    };
+                    let Some(prototype) = metatable_index(meta).and_then(prototype_of) else {
+                        continue;
+                    };
+                    env.insert(*var, TableState { entries, prototype: Some(prototype) });
                 }
             }
             StmtKind::Assign { targets, values } => {
@@ -507,11 +707,17 @@ fn fold_block(
                 }
                 apply_writes(targets, values, aliases, libs, env, stats);
             }
-            StmtKind::Expr(expr) => fold_expr(expr, candidates, aliases, libs, env, stats),
+            StmtKind::Expr(expr) => {
+                fold_expr(expr, candidates, aliases, libs, env, stats);
+                // A statement `setmetatable(t, meta)` installs the prototype
+                // on t itself; the call also returns t, but that result is
+                // discarded here.
+                apply_setmetatable(expr, aliases, libs, env);
+            }
             StmtKind::Do(inner) => fold_block(inner, candidates, aliases, libs, env, stats),
             StmtKind::If { branches, else_block } => {
                 let incoming = env.clone();
-                let mut states: Vec<BTreeMap<VarId, PartialTable>> = Vec::new();
+                let mut states: Vec<BTreeMap<VarId, TableState>> = Vec::new();
                 for (cond, body) in branches.iter_mut() {
                     fold_expr(cond, candidates, aliases, libs, env, stats);
                     let mut branch_env = env.clone();
@@ -573,12 +779,60 @@ fn fold_block(
     }
 }
 
+/// Install the prototype of a statement `setmetatable(t, meta)` on the
+/// tracked table `t`. A metatable the pass cannot model can add
+/// `__newindex` or a function `__index`, so the binding is dropped instead
+/// of keeping its raw contents.
+fn apply_setmetatable(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    if !libs.pristine {
+        return;
+    }
+    let Expr::Call { func, args } = expr else {
+        return;
+    };
+    if !is_setmetatable(func) {
+        return;
+    }
+    let [receiver, meta] = args.as_slice() else {
+        return;
+    };
+    let Expr::Var(receiver) = receiver else {
+        return;
+    };
+    let root = aliases.canonical(*receiver);
+    if !env.contains_key(&root) {
+        return;
+    }
+    let prototype = match meta {
+        // An empty metatable has no metamethods, so it reads as no prototype.
+        Expr::Table(entries) if entries.is_empty() => None,
+        // `setmetatable(t, nil)` removes the metatable from Lua 5.2 on but
+        // raises in 5.1; the dialect-neutral parser cannot tell them apart,
+        // so the binding is dropped rather than assuming either behaviour.
+        _ => match metatable_index(meta).and_then(prototype_of) {
+            Some(prototype) => Some(prototype),
+            None => {
+                env.remove(&root);
+                return;
+            }
+        },
+    };
+    if let Some(state) = env.get_mut(&root) {
+        state.prototype = prototype;
+    }
+}
+
 fn apply_writes(
     targets: &[Place],
     values: &[Expr],
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &mut BTreeMap<VarId, PartialTable>,
+    env: &mut BTreeMap<VarId, TableState>,
     _stats: &mut TableFlowStats,
 ) {
     let mut seen: BTreeSet<(VarId, Key)> = BTreeSet::new();
@@ -612,8 +866,14 @@ fn apply_writes(
                     poisoned.insert(*var);
                     continue;
                 }
-                if let Some(table) = env.get_mut(var) {
-                    table.insert(key, value);
+                if let Some(state) = env.get_mut(var) {
+                    // Storing nil removes the key in Lua; the prototype is
+                    // consulted again for it.
+                    if matches!(value, Some(Literal::Nil)) {
+                        state.entries.remove(&key);
+                    } else {
+                        state.entries.insert(key, value);
+                    }
                 }
             }
         }
@@ -637,7 +897,7 @@ fn loop_body(
     candidates: &BTreeMap<VarId, PartialTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &mut BTreeMap<VarId, PartialTable>,
+    env: &mut BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
 ) {
     let written = written_tables(body, aliases);
@@ -654,6 +914,20 @@ fn loop_body(
 fn written_tables(block: &Block, aliases: &Aliases) -> BTreeSet<VarId> {
     let mut out = BTreeSet::new();
     collect_writes(block, aliases, &mut out);
+    // Installing or replacing a metatable changes the observable read
+    // behaviour of its receiver, so a loop body that does it invalidates the
+    // binding after the loop exactly like a store.
+    baka_analysis::walk::each_block_expr(block, &mut |expr| {
+        let Expr::Call { func, args } = expr else {
+            return;
+        };
+        if !is_setmetatable(func) {
+            return;
+        }
+        if let Some(Expr::Var(var)) = args.first() {
+            out.insert(aliases.canonical(*var));
+        }
+    });
     out
 }
 
@@ -705,7 +979,7 @@ fn terminates(block: &Block) -> bool {
     }
 }
 
-fn join(states: Vec<BTreeMap<VarId, PartialTable>>) -> Option<BTreeMap<VarId, PartialTable>> {
+fn join(states: Vec<BTreeMap<VarId, TableState>>) -> Option<BTreeMap<VarId, TableState>> {
     let mut iter = states.into_iter();
     let mut out = iter.next()?;
     for state in iter {
@@ -719,7 +993,7 @@ fn fold_expr(
     candidates: &BTreeMap<VarId, PartialTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, PartialTable>,
+    env: &BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
 ) {
     fold_expr_at(expr, candidates, aliases, libs, env, stats, true);
@@ -735,7 +1009,7 @@ fn fold_expr_at(
     candidates: &BTreeMap<VarId, PartialTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, PartialTable>,
+    env: &BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
     allow_read: bool,
 ) {
@@ -752,7 +1026,10 @@ fn fold_expr_at(
     }
     if let Expr::Unary { op: baka_parser::UnOp::Len, operand } = expr {
         if let Expr::Var(var) = operand.as_ref() {
-            if let Some(items) = env.get(&aliases.canonical(*var)).and_then(clean_array) {
+            if let Some(items) = env
+                .get(&aliases.canonical(*var))
+                .and_then(|state| clean_array(&state.entries))
+            {
                 *expr = Expr::int(items.len() as i64);
                 stats.folded_reads += 1;
                 return;
@@ -841,7 +1118,7 @@ fn materialize_readonly_arguments(
     path: &[String],
     args: &mut [Expr],
     aliases: &Aliases,
-    env: &BTreeMap<VarId, PartialTable>,
+    env: &BTreeMap<VarId, TableState>,
     libs: &LibraryKnowledge,
 ) {
     // A call whose member was replaced by the program may keep or mutate the
@@ -854,10 +1131,15 @@ fn materialize_readonly_arguments(
         let Expr::Var(v) = arg else {
             continue;
         };
-        let Some(table) = env.get(&aliases.canonical(*v)) else {
+        let Some(state) = env.get(&aliases.canonical(*v)) else {
             continue;
         };
-        let Some(entries) = literal_constructor(table) else {
+        // A prototype is observable through a library argument; materialising
+        // the raw constructor would lose it.
+        if state.prototype.is_some() {
+            continue;
+        }
+        let Some(entries) = literal_constructor(&state.entries) else {
             continue;
         };
         *arg = Expr::Table(entries);
@@ -891,17 +1173,48 @@ fn resolve_index(
     key: &Expr,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, PartialTable>,
+    env: &BTreeMap<VarId, TableState>,
 ) -> Option<Literal> {
     let var = obj.as_var()?;
-    let table = env.get(&aliases.canonical(var))?;
+    let root = aliases.canonical(var);
     let key = normalize_key(&resolve_literal(key, libs)?)?;
-    match table.get(&key) {
-        Some(Some(value)) => Some(value.clone()),
-        // A key that was never written reads as nil; a key whose value is not
-        // a literal stays an index expression.
-        Some(None) => None,
+    resolve_key(root, &key, aliases, env, 0)
+}
+
+/// Read a raw key, following the modelled `__index` chain when the raw table
+/// has no value. A key whose value is not provably literal stays an index
+/// expression. An explicit nil is an absent key: Lua stores nil as a removal,
+/// so the prototype is consulted for it too.
+fn resolve_key(
+    root: VarId,
+    key: &Key,
+    aliases: &Aliases,
+    env: &BTreeMap<VarId, TableState>,
+    depth: u8,
+) -> Option<Literal> {
+    if depth > MAX_PROTOTYPE_DEPTH {
+        return None;
+    }
+    let state = env.get(&root)?;
+    match state.entries.get(key) {
+        Some(Some(value)) if !matches!(value, Literal::Nil) => return Some(value.clone()),
+        Some(None) => return None,
+        Some(Some(_)) | None => {}
+    }
+    match &state.prototype {
         None => Some(Literal::Nil),
+        Some(Prototype::Inline(table)) => match table.get(key) {
+            Some(Some(value)) if !matches!(value, Literal::Nil) => Some(value.clone()),
+            Some(None) => None,
+            Some(Some(_)) | None => Some(Literal::Nil),
+        },
+        Some(Prototype::Variable(source)) => {
+            let next = aliases.canonical(*source);
+            if next == root {
+                return None;
+            }
+            resolve_key(next, key, aliases, env, depth + 1)
+        }
     }
 }
 
@@ -929,7 +1242,7 @@ fn clean_array(table: &PartialTable) -> Option<Vec<Literal>> {
 fn fold_concat(
     expr: &Expr,
     aliases: &Aliases,
-    env: &BTreeMap<VarId, PartialTable>,
+    env: &BTreeMap<VarId, TableState>,
     luau: bool,
 ) -> Option<Vec<u8>> {
     let Expr::Call { func, args } = expr else {
@@ -938,8 +1251,8 @@ fn fold_concat(
     if !is_table_concat(func) {
         return None;
     }
-    let table = env.get(&aliases.canonical(args.first()?.as_var()?))?;
-    let items = clean_array(table)?;
+    let state = env.get(&aliases.canonical(args.first()?.as_var()?))?;
+    let items = clean_array(&state.entries)?;
     let separator: Vec<u8> = match args.get(1) {
         None | Some(Expr::Const(Literal::Nil)) => Vec::new(),
         Some(Expr::Const(Literal::Str(text))) => text.clone(),

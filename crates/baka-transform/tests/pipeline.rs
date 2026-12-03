@@ -5014,8 +5014,108 @@ fn folds_a_string_method_multi_return_in_the_last_table_field() {
     );
     assert!(
         !code.contains("byte"),
-        "the method multi-return field survived:
-{code}"
+        "the method multi-return field survived:\n{code}"
+    );
+}
+
+
+#[test]
+fn folds_a_literal_index_prototype() {
+    let (code, _sig) = check_passes(
+        r#"local t = setmetatable({}, { __index = { x = 41 } })
+           return t.x + 1"#,
+    );
+    assert!(
+        code.contains("42"),
+        "the prototype read was not folded:\n{code}"
+    );
+    assert!(
+        !code.contains("t.x"),
+        "the prototype read survived:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_prototype_variable_with_its_live_value() {
+    let (code, _sig) = check_passes(
+        r#"local proto = { x = 1 }
+           local t = setmetatable({}, { __index = proto })
+           proto.x = 42
+           return t.x"#,
+    );
+    assert!(
+        code.contains("42"),
+        "the live prototype value was not folded:\n{code}"
+    );
+    assert!(
+        !code.contains("t.x"),
+        "the prototype read survived:\n{code}"
+    );
+}
+
+#[test]
+fn a_raw_write_shadows_the_prototype() {
+    let (code, _sig) = check_passes(
+        r#"local proto = { x = 41 }
+           local t = setmetatable({}, { __index = proto })
+           t.x = 7
+           return t.x"#,
+    );
+    assert!(code.contains("7"), "the raw write was lost:\n{code}");
+    assert!(
+        !code.contains("t.x"),
+        "the shadowed read survived:\n{code}"
+    );
+}
+
+#[test]
+fn storing_nil_reveals_the_prototype() {
+    let (code, _sig) = check_passes(
+        r#"local proto = { x = 41 }
+           local t = setmetatable({ x = 5 }, { __index = proto })
+           t.x = nil
+           return t.x"#,
+    );
+    assert!(
+        code.contains("41"),
+        "the prototype was not consulted after nil:\n{code}"
+    );
+}
+
+#[test]
+fn a_statement_setmetatable_installs_the_prototype() {
+    let (code, _sig) = check_passes(
+        r#"local t = {}
+           setmetatable(t, { __index = { x = 41 } })
+           return t.x + 1"#,
+    );
+    assert!(
+        code.contains("42"),
+        "the statement prototype was not folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_function_index_prototype() {
+    let (code, _sig) = check_passes(
+        r#"local t = setmetatable({}, { __index = function() return 41 end })
+           return t.x"#,
+    );
+    assert!(
+        code.contains("t.x"),
+        "a function __index was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_metatable_with_other_metamethods() {
+    let (code, _sig) = check_passes(
+        r#"local t = setmetatable({}, { __index = { x = 41 }, __newindex = function() end })
+           return t.x"#,
+    );
+    assert!(
+        code.contains("t.x"),
+        "a table with __newindex was folded:\n{code}"
     );
 }
 

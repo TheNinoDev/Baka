@@ -34,6 +34,7 @@ const FOLDED_GLOBALS: &[&str] = &[
     "rawget",
     "rawlen",
     "select",
+    "setmetatable",
     "load",
     "loadstring",
 ];
