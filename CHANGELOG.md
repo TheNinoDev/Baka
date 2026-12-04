@@ -20,7 +20,9 @@ semantic versioning once the engine leaves 0.x.
   actually stops, and reconstruction checks a cooperative cancellation token at
   stage boundaries. `POST /api/v1/jobs/{id}/cancel` cancels a queued job
   immediately or asks a running one to stop after the current stage; a finished
-  job returns `409 job/finished` and never loses its recorded result.
+  job returns `409 job/finished` and never loses its recorded result. The
+  workspace's `Stop waiting` action now sends this request instead of only
+  closing the event stream.
 
 - **Closed-region evaluation**: the deterministic evaluation pass no longer
   stops at the first opaque statement. A statement that cannot change the global

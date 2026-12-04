@@ -1093,6 +1093,7 @@
     state.jobStarted = Date.now();
     state.pollFailures = 0;
     state.runSeq += 1;
+    state.jobId = null;
     prepareRun(kind);
     setRunning(true, kind === "analyze" ? "analyzing" : "reconstructing");
     els.progressBar.style.width = "4%";
@@ -1227,6 +1228,7 @@
   }
 
   function fail(message) {
+    state.jobId = null;
     closeStreams();
     setVerdict("error", "Failed", message);
     setRunning(false);
@@ -1237,15 +1239,31 @@
 
   function stopWaiting() {
     if (!state.running) return;
+    var id = state.jobId;
+    state.jobId = null;
     state.runSeq += 1;
     closeStreams();
     setRunning(false);
+    if (id) {
+      // Ask the server to stop, not merely to ignore the stream. A queued job
+      // is cancelled immediately; a running reconstruction stops at its next
+      // stage boundary and never returns a partial result.
+      api("/jobs/" + encodeURIComponent(id) + "/cancel", {}).then(function () {
+        toast("Cancellation requested. The engine stops at its next stage boundary.");
+      }).catch(function () {
+        toast("Stopped waiting. The job may still finish in the background.", true);
+      });
+      setVerdict("unverified", "Cancellation requested", "The engine stops at its next stage boundary; no result will be shown.");
+      finishStatus("Cancellation requested · the job stops at its next stage boundary", "warn");
+      return;
+    }
     setVerdict("unverified", "Stopped waiting", "The engine may still finish this job in the background.");
     finishStatus("Stopped waiting · the job may finish in the background", "warn");
     toast("Stopped waiting. The engine may still finish this job in the background.");
   }
 
   function complete(snapshot, kind) {
+    state.jobId = null;
     setRunning(false);
     if (snapshot.state === "error") { fail(snapshot.error || "job failed"); return; }
     if (kind === "analyze") {
@@ -2319,6 +2337,9 @@
     var source = els.source.value;
     if (!source.trim()) { toast("Paste a script first.", true); return; }
     state.input = source;
+    // A trace is a synchronous request, not a cancellable job. Clear the id so
+    // "Stop waiting" cannot cancel a previous job that is still retained.
+    state.jobId = null;
     var seq = ++state.runSeq;
     setRunning(true, "tracing");
     try {
