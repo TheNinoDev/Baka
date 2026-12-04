@@ -105,6 +105,7 @@ struct Budget {
     statements: usize,
 }
 
+#[derive(Default)]
 struct NamePool {
     used: BTreeSet<String>,
     next: u32,
@@ -387,8 +388,8 @@ fn entry_is_closure(entry: &TableEntry) -> bool {
 }
 
 fn global_written(module: &Module, name: &str) -> bool {
-    fn block(block: &Block, name: &str) -> bool {
-        block.stmts.iter().any(|st| match &st.kind {
+    fn block(b: &Block, name: &str) -> bool {
+        b.stmts.iter().any(|st| match &st.kind {
             StmtKind::Assign { targets, .. } => targets.iter().any(|target| match target {
                 Place::Global(global) => global == name,
                 Place::Index { obj, key } => {
