@@ -3095,12 +3095,12 @@ return s.i"#;
 
 #[test]
 fn refuses_a_table_field_loop_when_the_table_escapes() {
-    // Passing the table to a library call lets the callee mutate it, so no
-    // field value is stable and the loop must stay.
+    // Passing the table to an unmodelled library call lets the callee mutate
+    // it, so no field value is stable and the loop must stay.
     let src = r#"local s = { i = 0 }
 while s.i < 2 do
   s.i = s.i + 1
-  table.insert(s, 1)
+  table.sort(s)
 end
 return s.i"#;
     let (code, _sig) = check_passes(src);
@@ -5165,8 +5165,8 @@ fn refuses_a_table_move_with_a_fifth_destination_argument() {
 fn refuses_a_table_move_with_a_computed_bound() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }
-           local i = 1
-           i = 2
+           local i
+           if host then i = 1 else i = 2 end
            table.move(t, i, 2, 3)
            return t[3]"#,
     );
@@ -5264,8 +5264,8 @@ fn refuses_a_table_insert_at_a_hole() {
 fn refuses_a_table_insert_with_a_computed_position() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }
-           local i = 1
-           i = 2
+           local i
+           if host then i = 1 else i = 2 end
            table.insert(t, i, 9)
            return t[2]"#,
     );
