@@ -383,50 +383,131 @@ pub fn run(module: &mut Module) -> HandlerStats {
 /// Recompute the upvalue list of a function from the variables its rewritten
 /// body still names. A copied handler can remove the last use of an upvalue or
 /// add a reference to an enclosing local; a stale list would keep the table
-/// marked as captured, so a later dead-code pass could not remove it. The
-/// relative order of surviving upvalues is kept for debug introspection.
+/// marked as captured, so a later dead-code pass could not remove it.
+///
+/// The list is rebuilt in first-reference order, which is the order a lowering
+/// of the printed output produces. Keeping that order matters for
+/// `debug.getupvalue` and `debug.setupvalue`, whose positions are observable.
 fn recompute_upvalues(module: &mut Module, fid: FuncId) {
     let mut used = Vec::new();
-    {
-        let body = &module.functions[fid as usize].body;
-        walk::each_block_expr(body, &mut |e| {
-            if let Expr::Var(var) = e {
-                used.push(*var);
-            }
-        });
-        // A write to a plain local is a Place target, which the expression
-        // walker does not visit; it is still a use of that binding.
-        walk::each_block(body, &mut |block| {
-            for st in &block.stmts {
-                if let StmtKind::Assign { targets, .. } = &st.kind {
-                    for target in targets {
-                        if let Place::Var(var) = target {
-                            used.push(*var);
-                        }
-                    }
-                }
-            }
-        });
-    }
+    collect_block_vars(&module.functions[fid as usize].body, &mut used);
     let mut seen = BTreeSet::new();
-    let mut fresh: Vec<VarId> = Vec::new();
+    let mut fresh = Vec::with_capacity(used.len());
     for var in used {
-        if seen.insert(var) && module.var(var).func != fid {
+        let owner = module.var(var).func;
+        // Only an ancestor binding can be an upvalue. Another pass may leave a
+        // reference to a variable owned by a nested function after inlining it
+        // into this one; treating that as a capture would mark a live local as
+        // captured and block legitimate folding.
+        if owner != fid && is_ancestor(module, owner, fid) && seen.insert(var) {
             fresh.push(var);
         }
     }
-    let mut ordered: Vec<VarId> = Vec::with_capacity(fresh.len());
-    for var in &module.functions[fid as usize].upvalues {
-        if fresh.contains(var) && !ordered.contains(var) {
-            ordered.push(*var);
+    module.functions[fid as usize].upvalues = fresh;
+}
+
+fn is_ancestor(module: &Module, owner: FuncId, fid: FuncId) -> bool {
+    let mut current = module.functions[fid as usize].parent;
+    while let Some(parent) = current {
+        if parent == owner {
+            return true;
         }
+        current = module.functions[parent as usize].parent;
     }
-    for var in fresh {
-        if !ordered.contains(&var) {
-            ordered.push(var);
+    false
+}
+
+fn collect_block_vars(block: &Block, out: &mut Vec<VarId>) {
+    for st in &block.stmts {
+        collect_stmt_vars(st, out);
+    }
+}
+
+fn collect_stmt_vars(st: &Statement, out: &mut Vec<VarId>) {
+    match &st.kind {
+        StmtKind::Local { values, .. } => {
+            for e in values {
+                collect_expr_vars(e, out);
+            }
         }
+        StmtKind::Assign { targets, values } => {
+            // Assignment target prefixes are evaluated before the values, and
+            // a plain target is a use of its binding.
+            for target in targets {
+                match target {
+                    Place::Var(var) => out.push(*var),
+                    Place::Index { obj, key } => {
+                        collect_expr_vars(obj, out);
+                        collect_expr_vars(key, out);
+                    }
+                    Place::Global(_) => {}
+                }
+            }
+            for e in values {
+                collect_expr_vars(e, out);
+            }
+        }
+        StmtKind::Expr(e) => collect_expr_vars(e, out),
+        StmtKind::Do(b) => collect_block_vars(b, out),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            for (cond, body) in branches {
+                collect_expr_vars(cond, out);
+                collect_block_vars(body, out);
+            }
+            if let Some(body) = else_block {
+                collect_block_vars(body, out);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            collect_expr_vars(cond, out);
+            collect_block_vars(body, out);
+        }
+        StmtKind::Repeat { body, cond } => {
+            collect_block_vars(body, out);
+            collect_expr_vars(cond, out);
+        }
+        StmtKind::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
+            collect_expr_vars(start, out);
+            collect_expr_vars(limit, out);
+            if let Some(step) = step {
+                collect_expr_vars(step, out);
+            }
+            collect_block_vars(body, out);
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            for e in exprs {
+                collect_expr_vars(e, out);
+            }
+            collect_block_vars(body, out);
+        }
+        StmtKind::Return { values } => {
+            for e in values {
+                collect_expr_vars(e, out);
+            }
+        }
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto(_)
+        | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => {}
     }
-    module.functions[fid as usize].upvalues = ordered;
+}
+
+fn collect_expr_vars(e: &Expr, out: &mut Vec<VarId>) {
+    walk::each_expr(e, &mut |node| {
+        if let Expr::Var(var) = node {
+            out.push(*var);
+        }
+    });
 }
 
 /// Declare the bindings of enclosing functions that any nested function can

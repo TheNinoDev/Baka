@@ -6972,7 +6972,13 @@ return out"#;
 
 #[test]
 fn keeps_a_handler_that_reads_a_shadowed_environment_upvalue() {
+    // `bump` writes through the outer environment table, so the read cannot
+    // be constant folded away: the handler really does depend on its own
+    // `_ENV` binding.
     let src = r#"local _ENV = { x = 40 }
+local function bump()
+  _ENV.x = _ENV.x + 1
+end
 local vm = {
   step = function(self, arg)
     return arg + x
@@ -6985,6 +6991,7 @@ do
   out = vm:step(x)
   keep = _ENV
 end
+bump()
 return out, keep"#;
     let (code, report) = vm_handler(src);
     assert_eq!(
