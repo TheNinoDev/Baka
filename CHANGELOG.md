@@ -19,7 +19,10 @@ semantic versioning once the engine leaves 0.x.
   table are allowed when those handlers are themselves proven not to leak
   `self`, and a copied body is expanded again so a handler-to-handler chain is
   followed; a depth bound and the global site budget stop a mutual pair and
-  leave the call that reaches the bound as written. Loops, upvalues, nested
+  leave the call that reaches the bound as written. A `return vm:step(...)`
+  site is expanded when every path through the handler returns the same number
+  of values, inferred across handler-to-handler calls; a handler whose arity is
+  ambiguous keeps the call. Loops, upvalues, nested
   closures, varargs, `goto`, `debug`/
   `getfenv`/`setfenv`/`load`, dynamic self indexes, handler-field reads,
   unsafe `error` levels and shadowed globals make a handler non-inlinable or

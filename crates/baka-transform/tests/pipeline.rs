@@ -6766,6 +6766,51 @@ return vm:ping(4)"#;
 }
 
 #[test]
+fn expands_a_return_site_with_a_uniform_arity() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return n + 1
+  end,
+}
+return vm:step(1)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the return site was not expanded: {report:?}
+{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:
+{code}"
+    );
+}
+
+#[test]
+fn keeps_a_return_site_when_the_handler_arity_is_ambiguous() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    if n == 0 then
+      return 1
+    end
+    return 2, 3
+  end,
+}
+return vm:step(0)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an ambiguous return arity was expanded: {report:?}
+{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without an arity proof:
+{code}"
+    );
+}
+
+#[test]
 fn expands_a_last_argument_and_missing_parameters() {
     let src = r#"local function pair()
   return 4, 5

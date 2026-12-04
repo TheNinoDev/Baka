@@ -74,6 +74,9 @@ const MAX_INLINED_STATEMENTS: usize = 16_384;
 /// Bound the nested expansion of handler-to-handler calls. A real dispatch
 /// chain is short; the bound also keeps a mutual pair from growing without end.
 const MAX_INLINE_DEPTH: u32 = 16;
+/// Upper bound for the return-arity inference. A handler that can return more
+/// values than this keeps its dispatch call.
+const MAX_RETURN_ARITY: usize = 16;
 
 /// One table identity. A local table is its variable. An anonymous constructor
 /// is identified by its first handler closure: a closure literal is created at
@@ -103,6 +106,10 @@ struct Ctx {
     tables: BTreeMap<TableKey, HandlerTable>,
     summaries: BTreeMap<(TableKey, FuncId), Handler>,
     unique_self: BTreeMap<FuncId, TableKey>,
+    /// A handler's uniform return arity. A `return vm:step(...)` site passes
+    /// every handler return to the caller, so it can only be replaced when
+    /// every path returns the same number of values.
+    return_arity: BTreeMap<FuncId, Option<usize>>,
 }
 
 #[derive(Default)]
@@ -206,11 +213,13 @@ pub fn run(module: &mut Module) -> HandlerStats {
     }
 
     let unique_self = prove_self_tables(module, &reachable, &tables);
+    let return_arity = handler_return_arities(module, &tables);
 
     let ctx = Ctx {
         tables,
         summaries,
         unique_self,
+        return_arity,
     };
     let mut names = NamePool::default();
     for var in &module.vars {
@@ -233,10 +242,14 @@ pub fn run(module: &mut Module) -> HandlerStats {
         for upvalue in &module.functions[fid].upvalues {
             scope.insert(module.var(*upvalue).name.clone());
         }
-        let self_binding = module.functions[fid].params.first().copied().and_then(|p0| {
-            let key = *ctx.unique_self.get(&(fid as FuncId))?;
-            Some((p0, key))
-        });
+        let self_binding = module.functions[fid]
+            .params
+            .first()
+            .copied()
+            .and_then(|p0| {
+                let key = *ctx.unique_self.get(&(fid as FuncId))?;
+                Some((p0, key))
+            });
         let body = std::mem::take(&mut module.functions[fid].body);
         let (body, sites) = rewrite_block(
             module,
@@ -1139,6 +1152,154 @@ fn self_safe_fixed_point(
     }
 }
 
+// -- return arity -----------------------------------------------------------
+
+/// Whether every path through the block leaves the function through a
+/// `return`. A handler that can fall off its end returns no value, which makes
+/// its arity ambiguous with any path that does return one.
+fn block_always_returns(block: &Block) -> bool {
+    block.stmts.iter().any(|st| match &st.kind {
+        StmtKind::Return { .. } => true,
+        StmtKind::Do(b) => block_always_returns(b),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            else_block.as_ref().is_some_and(|b| block_always_returns(b))
+                && branches.iter().all(|(_, b)| block_always_returns(b))
+        }
+        _ => false,
+    })
+}
+
+fn collect_return_sets(
+    block: &Block,
+    p0: Option<VarId>,
+    table: &HandlerTable,
+    possible: &BTreeMap<FuncId, BTreeSet<usize>>,
+    out: &mut Vec<BTreeSet<usize>>,
+) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Return { values } => {
+                let set: BTreeSet<usize> = if values.is_empty() {
+                    [0].into_iter().collect()
+                } else {
+                    let prefix = values.len() - 1;
+                    let last =
+                        return_expr_arities(values.last().expect("non-empty"), p0, table, possible);
+                    last.into_iter().map(|n| prefix + n).collect()
+                };
+                out.push(set);
+            }
+            StmtKind::Do(b) => collect_return_sets(b, p0, table, possible, out),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, body) in branches {
+                    collect_return_sets(body, p0, table, possible, out);
+                }
+                if let Some(body) = else_block {
+                    collect_return_sets(body, p0, table, possible, out);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                collect_return_sets(body, p0, table, possible, out);
+            }
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                collect_return_sets(body, p0, table, possible, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn return_expr_arities(
+    e: &Expr,
+    p0: Option<VarId>,
+    table: &HandlerTable,
+    possible: &BTreeMap<FuncId, BTreeSet<usize>>,
+) -> BTreeSet<usize> {
+    match e {
+        // A trailing handler call expands every return of that handler.
+        Expr::MethodCall { obj, method, .. } if is_self(obj, p0) => table
+            .handlers
+            .get(method)
+            .and_then(|callee| possible.get(callee))
+            .cloned()
+            .unwrap_or_default(),
+        // A call to anything else, or a vararg, has an arity this pass cannot
+        // prove on the MIR.
+        Expr::Call { .. } | Expr::Vararg => BTreeSet::new(),
+        _ => [1].into_iter().collect(),
+    }
+}
+
+/// Infer a uniform return arity for every handler of every table.
+///
+/// The search is the least fixed point of the return equations: a handler
+/// returns the union of its literal return lists, and a trailing call to
+/// another handler contributes that handler's set. Starting from the empty set
+/// and iterating upwards is the induction the pass needs: a mutual pair that
+/// both return one literal value settles on `{1}`, while a handler that calls
+/// something whose arity is unknown never gains an arity and keeps its call.
+/// A site is replaced only when exactly one arity survives.
+fn handler_return_arities(
+    module: &Module,
+    tables: &BTreeMap<TableKey, HandlerTable>,
+) -> BTreeMap<FuncId, Option<usize>> {
+    let mut result: BTreeMap<FuncId, Option<usize>> = BTreeMap::new();
+    for table in tables.values() {
+        let mut possible: BTreeMap<FuncId, BTreeSet<usize>> = table
+            .handlers
+            .values()
+            .map(|fid| (*fid, BTreeSet::new()))
+            .collect();
+        for _ in 0..64 {
+            let mut next = possible.clone();
+            for fid in possible.keys().copied().collect::<Vec<_>>() {
+                let function = &module.functions[fid as usize];
+                let p0 = function.params.first().copied();
+                let mut returns = Vec::new();
+                collect_return_sets(&function.body, p0, table, &possible, &mut returns);
+                let mut computed = BTreeSet::new();
+                for set in returns {
+                    computed.extend(set);
+                }
+                if !block_always_returns(&function.body) {
+                    // Falling off the end returns no value.
+                    computed.insert(0);
+                }
+                computed.retain(|n| *n <= MAX_RETURN_ARITY);
+                next.insert(fid, computed);
+            }
+            if next == possible {
+                break;
+            }
+            possible = next;
+        }
+        for (fid, set) in possible {
+            let arity = if set.len() == 1 {
+                set.iter().next().copied()
+            } else {
+                None
+            };
+            match result.get(&fid) {
+                Some(existing) if *existing != arity => {
+                    // The same closure in two tables with different arities:
+                    // neither proof applies.
+                    result.insert(fid, None);
+                }
+                _ => {
+                    result.insert(fid, arity);
+                }
+            }
+        }
+    }
+    result
+}
+
 // -- self proofs ------------------------------------------------------------
 
 fn receiver_key(
@@ -1222,6 +1383,8 @@ enum Sink {
     Local(Vec<VarId>),
     Assign(Vec<VarId>),
     Discard,
+    /// `return vm:step(...)` passes every return of the handler to the caller.
+    Return,
 }
 
 struct Site {
@@ -1271,6 +1434,10 @@ fn match_site(
         StmtKind::Expr(e) => {
             let (obj, method, args, truncated) = method_call(e)?;
             (obj, method, args, truncated, Sink::Discard)
+        }
+        StmtKind::Return { values } if values.len() == 1 => {
+            let (obj, method, args, truncated) = method_call(&values[0])?;
+            (obj, method, args, truncated, Sink::Return)
         }
         _ => return None,
     };
@@ -1357,8 +1524,17 @@ fn rewrite_block(
         match &mut st.kind {
             StmtKind::Do(b) => {
                 let taken = std::mem::take(b);
-                let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
+                let (rewritten, more) = rewrite_block(
+                    module,
+                    ctx,
+                    names,
+                    fid,
+                    taken,
+                    &scope,
+                    self_binding,
+                    depth,
+                    budget,
+                );
                 *b = rewritten;
                 sites += more;
             }
@@ -1368,23 +1544,50 @@ fn rewrite_block(
             } => {
                 for (_, body) in branches {
                     let taken = std::mem::take(body);
-                    let (rewritten, more) =
-                        rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
+                    let (rewritten, more) = rewrite_block(
+                        module,
+                        ctx,
+                        names,
+                        fid,
+                        taken,
+                        &scope,
+                        self_binding,
+                        depth,
+                        budget,
+                    );
                     *body = rewritten;
                     sites += more;
                 }
                 if let Some(body) = else_block {
                     let taken = std::mem::take(body);
-                    let (rewritten, more) =
-                        rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
+                    let (rewritten, more) = rewrite_block(
+                        module,
+                        ctx,
+                        names,
+                        fid,
+                        taken,
+                        &scope,
+                        self_binding,
+                        depth,
+                        budget,
+                    );
                     *body = rewritten;
                     sites += more;
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
                 let taken = std::mem::take(body);
-                let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
+                let (rewritten, more) = rewrite_block(
+                    module,
+                    ctx,
+                    names,
+                    fid,
+                    taken,
+                    &scope,
+                    self_binding,
+                    depth,
+                    budget,
+                );
                 *body = rewritten;
                 sites += more;
             }
@@ -1394,8 +1597,17 @@ fn rewrite_block(
                     inner.insert(source.name.clone());
                 }
                 let taken = std::mem::take(body);
-                let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &inner, self_binding, depth, budget);
+                let (rewritten, more) = rewrite_block(
+                    module,
+                    ctx,
+                    names,
+                    fid,
+                    taken,
+                    &inner,
+                    self_binding,
+                    depth,
+                    budget,
+                );
                 *body = rewritten;
                 sites += more;
             }
@@ -1407,8 +1619,17 @@ fn rewrite_block(
                     }
                 }
                 let taken = std::mem::take(body);
-                let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &inner, self_binding, depth, budget);
+                let (rewritten, more) = rewrite_block(
+                    module,
+                    ctx,
+                    names,
+                    fid,
+                    taken,
+                    &inner,
+                    self_binding,
+                    depth,
+                    budget,
+                );
                 *body = rewritten;
                 sites += more;
             }
@@ -1448,6 +1669,12 @@ fn inline_site(
             }
         }
         Sink::Discard => 1,
+        // The replacement passes every handler return to the caller, so the
+        // handler must return the same number of values on every path.
+        Sink::Return => match ctx.return_arity.get(&site.handler).copied().flatten() {
+            Some(n) if n >= 1 => n,
+            _ => return None,
+        },
     };
     let nparams = handler.params.len().saturating_sub(1);
     let estimate = handler
@@ -1632,6 +1859,14 @@ fn inline_site(
         inner.push(Statement::new(
             StmtKind::Assign {
                 targets: vars.iter().map(|var| Place::Var(*var)).collect(),
+                values: results.iter().map(|var| Expr::Var(*var)).collect(),
+            },
+            span,
+        ));
+    }
+    if matches!(&site.sink, Sink::Return) {
+        inner.push(Statement::new(
+            StmtKind::Return {
                 values: results.iter().map(|var| Expr::Var(*var)).collect(),
             },
             span,

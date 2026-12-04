@@ -515,9 +515,15 @@ inside the handler. Every handler field must stay the same closure, and a
 handler is copied only when it has no upvalue, nested closure, loop, goto,
 break, continue or vararg, never assigns `self`, never lets `self` escape,
 and calls only handlers of the same table that are themselves proven not to
-leak `self`. Parameter and self locals keep their source names, and a handler
-global whose name is shadowed by a caller local refuses the site, so errors and
-global reads stay identical.
+leak `self`. A copied body is rewritten again with its new self binding, so a
+handler-to-handler chain is followed; a depth bound and the global site budget
+stop a mutual pair and leave the call that reaches the bound as written. A
+`return vm:step(...)` site is replaced only when every path through the
+handler returns the same number of values, inferred across handler-to-handler
+calls; otherwise the call stays. Parameter and self locals keep their source
+names, and a handler global whose
+name is shadowed by a caller local refuses the site, so errors and global reads
+stay identical.
 
 Limit: the whole table is refused when a handler field is read as a value,
 written by name or through a computed key, when the table is captured, assigned,
