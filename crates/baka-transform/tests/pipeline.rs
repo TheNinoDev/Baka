@@ -6836,6 +6836,48 @@ return vm:step(0)"#;
 }
 
 #[test]
+fn expands_a_parenthesized_return_site_as_one_value() {
+    let src = r#"local vm = {
+  step = function(self)
+    return 1, 2
+  end,
+}
+return (vm:step())"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the parenthesized return site was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_return_site_behind_a_handler_chain_longer_than_the_old_bound() {
+    let mut src = String::from(
+        "local vm = {\n  step = function(self, n)\n    if n then return 1 end\n    return self:h2()\n  end,\n",
+    );
+    for i in 2..66 {
+        src.push_str(&format!(
+            "  h{i} = function(self) return self:h{}() end,\n",
+            i + 1
+        ));
+    }
+    src.push_str("  h66 = function(self) return 2, 3 end,\n}\nreturn vm:step(false)");
+    let (code, report) = vm_handler(&src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a non-converged arity was trusted: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without a converged arity proof:\n{code}"
+    );
+}
+
+#[test]
 fn keeps_a_return_site_when_a_trailing_method_call_has_unknown_arity() {
     let src = r#"local vm = {
   step = function(self, n)
@@ -6876,6 +6918,76 @@ return vm:step(0)"#;
     assert!(
         code.contains(":step("),
         "the dispatch call was removed without an arity proof:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_that_reads_a_visible_upvalue() {
+    let src = r#"local offset = 40
+local vm = {
+  step = function(self, n)
+    return n + offset
+  end,
+}
+return vm:step(2)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the upvalue handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_upvalue_next_to_a_shadowing_caller_local() {
+    let src = r#"local offset = 40
+local vm = {
+  step = function(self, n)
+    return n + offset
+  end,
+}
+local out
+do
+  local offset = 1000
+  out = vm:step(2)
+end
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the shadowed upvalue handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_handler_that_reads_a_shadowed_environment_upvalue() {
+    let src = r#"local _ENV = setmetatable({ x = 40 }, {})
+local vm = {
+  step = function(self)
+    return x
+  end,
+}
+local out
+do
+  local _ENV = setmetatable({ x = 1000 }, {})
+  out = vm:step()
+end
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an environment upvalue was copied under a different _ENV: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed under a different _ENV:\n{code}"
     );
 }
 

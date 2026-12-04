@@ -6,9 +6,10 @@ semantic versioning once the engine leaves 0.x.
 ## [0.7.0] - 2026-12-04
 
 This release expands dispatch-table reconstruction: a safe handler body is
-copied to its call site, handler-to-handler chains and uniform return sites are
-followed, a handler with its own loops keeps the original early-return order,
-and a default dispatcher arm that stores the next state is traced.
+copied to its call site together with the upvalues it shares with the
+interpreter, handler-to-handler chains and uniform return sites are followed, a
+handler with its own loops keeps the original early-return order, and a default
+dispatcher arm that stores the next state is traced.
 Release integrity now reads GitHub's per-asset SHA-256 digest, the workspace
 shows the sandbox failure position, and `pairs` matches the reference
 `__pairs` lookup.
@@ -30,15 +31,26 @@ shows the sandbox failure position, and `pairs` matches the reference
   leave the call that reaches the bound as written. A `return vm:step(...)`
   site is expanded when every path through the handler returns the same number
   of values, inferred across handler-to-handler calls; a handler whose arity is
-  ambiguous keeps the call. A handler body may contain loops: every `return`
-  writes an internal result flag, and a check after each copied loop leaves the
-  enclosing loops, so an early return from a nested loop ends the body exactly
-  where the original function ended. Upvalues, nested closures, varargs,
-  `goto`, `debug`/`getfenv`/`setfenv`/`load`, dynamic self indexes,
-  handler-field reads, unsafe `error` levels and shadowed globals make a
-  handler non-inlinable or refuse the table. This exposes a dispatch loop's
+  ambiguous keeps the call. A parenthesized `return (vm:step())` is expanded
+  to exactly one value, and a handler chain that has not reached its arity
+  fixed point within the table's own bound keeps the call. A handler body may
+  contain loops: every `return` writes an internal result flag, and a check
+  after each copied loop leaves the enclosing loops, so an early return from a
+  nested loop ends the body exactly where the original function ended. Nested
+  closures, varargs, `goto`, `debug`/`getfenv`/`setfenv`/`load`, dynamic
+  self indexes, handler-field reads, unsafe `error` levels, shadowed globals
+  and an upvalue that is not visible at the call site make a handler
+  non-inlinable or refuse the table. This exposes a dispatch loop's
   steps without decoding the instruction set and is reported as
   `handler_sites` plus the `handler_summary` pass.
+
+- **Handler upvalues**: a handler body may read or write an upvalue when the
+  same binding is visible at the call site, so handlers that close over an
+  instruction table, a constants array, registers or a step counter are copied
+  into the dispatch loop with those names intact instead of keeping the table
+  call. An `_ENV` upvalue is copied only when the same binding is the
+  innermost visible environment, because the printer preserves that spelling.
+  A nested closure, `goto`, `continue` or vararg still refuses the handler.
 
 - **Default-arm dispatcher handlers**: a flattened dispatcher whose default
   `else` arm stores the next state (`else s = 3 end`) is now traced as the last

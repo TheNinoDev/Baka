@@ -20,8 +20,11 @@
 //!   * a local table receiver is a variable with a single definition and it is
 //!     never captured, assigned, returned, passed to a call or stored in
 //!     another table;
-//!   * a handler has no upvalue, nested closure, goto, continue or vararg. It
-//!     never assigns its self parameter and never lets self escape:
+//!   * a handler may read or write an upvalue only when the same variable is
+//!     visible at the call site; a copied body keeps the original VarId, and
+//!     the printed name must resolve to that binding and not to a same-named
+//!     local. A nested closure, goto, continue or vararg refuses the handler.
+//!     It never assigns its self parameter and never lets self escape:
 //!     a bare read, an unknown method call, a handler field read, a dynamic
 //!     self index and any write to a handler field are refused. Calls to
 //!     another handler of the same table are allowed only when that handler is
@@ -53,10 +56,10 @@
 //!     handler returns the same number of values; the arity is inferred across
 //!     handler-to-handler calls, and an ambiguous arity keeps the call.
 //!
-//! Refusal is always safe. A handler that is merely non-inlinable (an upvalue,
-//! a nested closure) does not invalidate the table unless it can let the table
-//! escape or change a handler field; the transform then keeps the original
-//! call.
+//! Refusal is always safe. A handler that is merely non-inlinable (a nested
+//! closure, an upvalue that is not visible at this site) does not invalidate
+//! the table unless it can let the table escape or change a handler field; the
+//! transform then keeps the original call.
 
 use baka_analysis::walk;
 use baka_ir::*;
@@ -105,6 +108,10 @@ struct HandlerTable {
 struct Handler {
     params: Vec<VarId>,
     body: Block,
+    /// Variables the body resolves as upvalues. A copy may reference one only
+    /// when the same variable is lexically visible at the call site; the
+    /// printer then emits the same binding.
+    upvalues: Vec<VarId>,
     inlinable: bool,
     /// Names the body resolved as globals. A caller local with one of these
     /// names would capture the global read after inlining.
@@ -119,6 +126,37 @@ struct Ctx {
     /// every handler return to the caller, so it can only be replaced when
     /// every path returns the same number of values.
     return_arity: BTreeMap<FuncId, Option<usize>>,
+}
+
+/// The variables whose binding is visible at a point of the program being
+/// rewritten. A copied handler may reference an upvalue only when the same
+/// VarId is visible at the call site, so the printer emits the same binding
+/// instead of a same-named local. The name set answers a different question:
+/// whether a visible local would capture a global the handler reads.
+#[derive(Clone, Default)]
+struct Scope {
+    vars: BTreeSet<VarId>,
+    names: BTreeSet<String>,
+    /// The innermost visible `_ENV` binding. The printer preserves the source
+    /// spelling of `_ENV` even when a second binding is visible, so the copy
+    /// may reference one only when this is the same variable.
+    env: Option<VarId>,
+}
+
+impl Scope {
+    fn declare(&mut self, module: &Module, var: VarId) {
+        self.vars.insert(var);
+        if let Some(source) = module.vars.get(var as usize) {
+            self.names.insert(source.name.clone());
+            if source.name == "_ENV" {
+                self.env = Some(var);
+            }
+        }
+    }
+
+    fn shadows(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
 }
 
 #[derive(Default)]
@@ -196,7 +234,6 @@ pub fn run(module: &mut Module) -> HandlerStats {
             let scan = &scans[fid];
             let function = &module.functions[*fid as usize];
             let inlinable = !scan.forbidden
-                && function.upvalues.is_empty()
                 && !function.vararg
                 && function.params.len() <= MAX_HANDLER_PARAMS
                 && scan.statements <= MAX_HANDLER_STATEMENTS
@@ -207,6 +244,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
                 Handler {
                     params: function.params.clone(),
                     body: function.body.clone(),
+                    upvalues: function.upvalues.clone(),
                     inlinable,
                     globals: scan.globals.clone(),
                 },
@@ -244,12 +282,12 @@ pub fn run(module: &mut Module) -> HandlerStats {
         if !reachable.get(fid).copied().unwrap_or(false) {
             continue;
         }
-        let mut scope: BTreeSet<String> = BTreeSet::new();
-        for param in &module.functions[fid].params {
-            scope.insert(module.var(*param).name.clone());
-        }
+        let mut scope = Scope::default();
         for upvalue in &module.functions[fid].upvalues {
-            scope.insert(module.var(*upvalue).name.clone());
+            scope.declare(module, *upvalue);
+        }
+        for param in &module.functions[fid].params {
+            scope.declare(module, *param);
         }
         let self_binding = module.functions[fid]
             .params
@@ -1292,7 +1330,13 @@ fn handler_return_arities(
             .values()
             .map(|fid| (*fid, BTreeSet::new()))
             .collect();
-        for _ in 0..64 {
+        // One self-call hop propagates per round, so a chain of N handlers
+        // needs N rounds to reach its least fixed point. A partial snapshot is
+        // never trusted: it can report a singleton arity that only exists
+        // because the rest of the chain has not been reached yet.
+        let bound = table.handlers.len().saturating_add(2);
+        let mut converged = false;
+        for _ in 0..bound {
             let mut next = possible.clone();
             for fid in possible.keys().copied().collect::<Vec<_>>() {
                 let function = &module.functions[fid as usize];
@@ -1310,9 +1354,19 @@ fn handler_return_arities(
                 next.insert(fid, computed);
             }
             if next == possible {
+                converged = true;
                 break;
             }
             possible = next;
+        }
+        if !converged {
+            // Refusing every arity in this table is safe. Trusting the
+            // incomplete snapshot would expand a site with the wrong number
+            // of return values.
+            for fid in possible.keys().copied().collect::<Vec<_>>() {
+                result.insert(fid, None);
+            }
+            continue;
         }
         for (fid, set) in possible {
             let arity = if set.len() == 1 {
@@ -1451,7 +1505,7 @@ fn match_site(
     st: &Statement,
     self_binding: Option<(VarId, TableKey)>,
     depth: u32,
-    scope: &BTreeSet<String>,
+    scope: &Scope,
 ) -> Option<Site> {
     let (receiver, method, args, truncated, sink) = match &st.kind {
         StmtKind::Local { vars, values } if values.len() == 1 => {
@@ -1506,11 +1560,7 @@ fn match_site(
     if !summary.inlinable {
         return None;
     }
-    if summary
-        .globals
-        .iter()
-        .any(|name| scope.contains(name.as_str()))
-    {
+    if summary.globals.iter().any(|name| scope.shadows(name)) {
         return None;
     }
     Some(Site {
@@ -1530,7 +1580,7 @@ fn rewrite_block(
     names: &mut NamePool,
     fid: FuncId,
     block: Block,
-    scope: &BTreeSet<String>,
+    scope: &Scope,
     self_binding: Option<(VarId, TableKey)>,
     depth: u32,
     budget: &mut Budget,
@@ -1539,11 +1589,8 @@ fn rewrite_block(
     let mut sites = 0u64;
     let mut out = Vec::with_capacity(block.stmts.len());
     for st in block.stmts {
-        let declared: Vec<String> = match &st.kind {
-            StmtKind::Local { vars, .. } => vars
-                .iter()
-                .filter_map(|var| module.vars.get(*var as usize).map(|v| v.name.clone()))
-                .collect(),
+        let declared: Vec<VarId> = match &st.kind {
+            StmtKind::Local { vars, .. } => vars.clone(),
             _ => Vec::new(),
         };
         if let Some(site) = match_site(ctx, &st, self_binding, depth, &scope) {
@@ -1552,8 +1599,8 @@ fn rewrite_block(
             {
                 sites += expanded;
                 out.extend(replacement);
-                for name in declared {
-                    scope.insert(name);
+                for var in declared {
+                    scope.declare(module, var);
                 }
                 continue;
             }
@@ -1631,9 +1678,7 @@ fn rewrite_block(
             }
             StmtKind::NumericFor { var, body, .. } => {
                 let mut inner = scope.clone();
-                if let Some(source) = module.vars.get(*var as usize) {
-                    inner.insert(source.name.clone());
-                }
+                inner.declare(module, *var);
                 let taken = std::mem::take(body);
                 let (rewritten, more) = rewrite_block(
                     module,
@@ -1652,9 +1697,7 @@ fn rewrite_block(
             StmtKind::GenericFor { vars, body, .. } => {
                 let mut inner = scope.clone();
                 for var in vars {
-                    if let Some(source) = module.vars.get(*var as usize) {
-                        inner.insert(source.name.clone());
-                    }
+                    inner.declare(module, *var);
                 }
                 let taken = std::mem::take(body);
                 let (rewritten, more) = rewrite_block(
@@ -1673,8 +1716,8 @@ fn rewrite_block(
             }
             _ => {}
         }
-        for name in declared {
-            scope.insert(name);
+        for var in declared {
+            scope.declare(module, var);
         }
         out.push(st);
     }
@@ -1687,7 +1730,7 @@ fn inline_site(
     names: &mut NamePool,
     fid: FuncId,
     site: &Site,
-    scope: &BTreeSet<String>,
+    scope: &Scope,
     depth: u32,
     budget: &mut Budget,
 ) -> Option<(Vec<Statement>, u64)> {
@@ -1698,6 +1741,22 @@ fn inline_site(
     if !handler.inlinable {
         return None;
     }
+    // A copied body keeps the original VarId of every upvalue it reads or
+    // writes. That is only sound when the same variable is lexically visible
+    // at the call site, so the printed name resolves to the same binding and
+    // not to a same-named local.
+    for upvalue in &handler.upvalues {
+        if !scope.vars.contains(upvalue) {
+            return None;
+        }
+        // The printer preserves the source spelling of `_ENV` even when a
+        // second binding is visible, so the exact innermost binding must be
+        // this one or the copied read would resolve somewhere else.
+        if module.var(*upvalue).name == "_ENV" && scope.env != Some(*upvalue) {
+            return None;
+        }
+    }
+    let upvalues: BTreeSet<VarId> = handler.upvalues.iter().copied().collect();
     let arity = match &site.sink {
         Sink::Local(vars) | Sink::Assign(vars) => {
             if site.truncated {
@@ -1707,12 +1766,21 @@ fn inline_site(
             }
         }
         Sink::Discard => 1,
-        // The replacement passes every handler return to the caller, so the
-        // handler must return the same number of values on every path.
-        Sink::Return => match ctx.return_arity.get(&site.handler).copied().flatten() {
-            Some(n) if (1..=MAX_RETURN_ARITY).contains(&n) => n,
-            _ => return None,
-        },
+        Sink::Return => {
+            // A parenthesized call truncates to one value, exactly like a
+            // single-target assignment; the handler's own arity is irrelevant.
+            if site.truncated {
+                1
+            } else {
+                // The replacement passes every handler return to the caller,
+                // so the handler must return the same number of values on
+                // every path.
+                match ctx.return_arity.get(&site.handler).copied().flatten() {
+                    Some(n) if (1..=MAX_RETURN_ARITY).contains(&n) => n,
+                    _ => return None,
+                }
+            }
+        }
     };
     let nparams = handler.params.len().saturating_sub(1);
     let estimate = handler
@@ -1786,7 +1854,7 @@ fn inline_site(
     }
 
     let mut map: BTreeMap<VarId, VarId> = BTreeMap::new();
-    let mut bound_names: Vec<String> = Vec::new();
+    let mut bound_vars: Vec<VarId> = Vec::new();
     let mut nested_self: Option<(VarId, TableKey)> = None;
     if let Some(self_param) = handler.params.first() {
         let (name, ty) = {
@@ -1803,7 +1871,7 @@ fn inline_site(
         ));
         map.insert(*self_param, binding);
         nested_self = Some((binding, site.key));
-        bound_names.push(name);
+        bound_vars.push(binding);
     }
     for index in 0..nparams {
         let param = handler.params[index + 1];
@@ -1826,7 +1894,7 @@ fn inline_site(
             span,
         ));
         map.insert(param, binding);
-        bound_names.push(name);
+        bound_vars.push(binding);
     }
 
     let mut locals: BTreeSet<VarId> = BTreeSet::new();
@@ -1840,16 +1908,17 @@ fn inline_site(
     }
 
     let mut body = handler.body.clone();
-    if !fix_decls(&mut body, &map) {
+    if !fix_decls(&mut body, &map, &upvalues) {
         return None;
     }
     let mut missing = false;
     for st in &mut body.stmts {
         walk::each_stmt_expr_mut(st, &mut |e| {
             if let Expr::Var(var) = e {
-                match map.get(var) {
-                    Some(next) => *e = Expr::Var(*next),
-                    None => missing = true,
+                if let Some(next) = map.get(var) {
+                    *e = Expr::Var(*next);
+                } else if !upvalues.contains(var) {
+                    missing = true;
                 }
             }
         });
@@ -1878,7 +1947,9 @@ fn inline_site(
     // copy with the self binding it now has so the chain is expanded too; the
     // depth bound and the global site budget stop a mutual pair.
     let mut body_scope = scope.clone();
-    body_scope.extend(bound_names);
+    for var in bound_vars {
+        body_scope.declare(module, var);
+    }
     let (mut body, nested_sites) = rewrite_block(
         module,
         ctx,
@@ -1981,7 +2052,7 @@ fn collect_locals(block: &Block, out: &mut BTreeSet<VarId>) {
     }
 }
 
-fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>) -> bool {
+fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>, upvalues: &BTreeSet<VarId>) -> bool {
     for st in &mut block.stmts {
         match &mut st.kind {
             StmtKind::Local { vars, .. } => {
@@ -1995,15 +2066,16 @@ fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>) -> bool {
             StmtKind::Assign { targets, .. } => {
                 for target in targets {
                     if let Place::Var(var) = target {
-                        let Some(next) = map.get(var) else {
+                        if let Some(next) = map.get(var) {
+                            *var = *next;
+                        } else if !upvalues.contains(var) {
                             return false;
-                        };
-                        *var = *next;
+                        }
                     }
                 }
             }
             StmtKind::Do(b) => {
-                if !fix_decls(b, map) {
+                if !fix_decls(b, map, upvalues) {
                     return false;
                 }
             }
@@ -2012,18 +2084,18 @@ fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>) -> bool {
                 else_block,
             } => {
                 for (_, body) in branches {
-                    if !fix_decls(body, map) {
+                    if !fix_decls(body, map, upvalues) {
                         return false;
                     }
                 }
                 if let Some(body) = else_block {
-                    if !fix_decls(body, map) {
+                    if !fix_decls(body, map, upvalues) {
                         return false;
                     }
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                if !fix_decls(body, map) {
+                if !fix_decls(body, map, upvalues) {
                     return false;
                 }
             }
@@ -2032,7 +2104,7 @@ fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>) -> bool {
                     return false;
                 };
                 *var = *next;
-                if !fix_decls(body, map) {
+                if !fix_decls(body, map, upvalues) {
                     return false;
                 }
             }
@@ -2043,7 +2115,7 @@ fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>) -> bool {
                     };
                     *var = *next;
                 }
-                if !fix_decls(body, map) {
+                if !fix_decls(body, map, upvalues) {
                     return false;
                 }
             }

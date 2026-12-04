@@ -512,8 +512,10 @@ temporaries, every missing parameter bound to nil and every return adjusted to
 the call site. A local table must have a single definition; an anonymous
 `setmetatable({...}, {}):method()` receiver seeds the table for self calls
 inside the handler. Every handler field must stay the same closure, and a
-handler is copied only when it has no upvalue, nested closure, goto, continue
-or vararg, never assigns `self`, never lets `self` escape, and calls only
+handler is copied only when it has no nested closure, goto, continue or
+vararg, references an upvalue only when the same binding is visible at the call
+site (and, for an `_ENV` upvalue, when it is the innermost visible environment
+binding), never assigns `self`, never lets `self` escape, and calls only
 handlers of the same table that are themselves proven not to leak `self`. A
 handler body may contain loops: every `return` writes an internal result flag,
 and a check after each copied loop leaves the enclosing loops, so an early
@@ -532,10 +534,11 @@ Limit: the whole table is refused when a handler field is read as a value,
 written by name or through a computed key, when the table is captured, assigned,
 returned, passed to a call or used as an unknown method receiver, and when any
 handler can change a handler field or let `self` escape. A handler is not
-copied when it has an upvalue, nested closure, vararg, goto, continue, an
-unknown self method, a handler field read, a dynamic self index, a
-call to `error` with a level other than 0 or 1, or a global use in a module
-that can change an environment. A `setmetatable`-based table additionally
+copied when it has a nested closure, vararg, goto or continue, references an
+upvalue that is not visible at the call site, reads an `_ENV` binding other
+than the innermost visible one, uses an unknown self method, reads a handler
+field, indexes `self` dynamically, calls `error` with a level other than 0 or
+1, or uses a global in a module that can change an environment. A `setmetatable`-based table additionally
 needs a provably standard `setmetatable` and an untouched environment. The
 summary exposes the handler body; it does not decode an instruction set or lift
 the VM, which stays the planned `vm-lifting` capability.
