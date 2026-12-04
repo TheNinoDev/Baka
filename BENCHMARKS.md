@@ -78,31 +78,31 @@ and a regression test. Never upgrade a row because the report says `verified`.
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 7.07 ms | 6.55 ms | 8.99 ms | 2,002 | 1.63 MB/s | verified |
-| functions | 20.50 ms | 20.03 ms | 23.37 ms | 602 | 0.64 MB/s | verified |
-| decoder | 17.56 ms | 16.88 ms | 24.19 ms | 124 | 0.12 MB/s | verified |
-| dispatcher | 2.66 ms | 2.53 ms | 2.76 ms | 149 | 1.10 MB/s | verified |
-| mixed | 5.07 ms | 4.99 ms | 5.24 ms | 1,002 | 1.19 MB/s | verified |
-| closed | 5.98 ms | 5.87 ms | 6.07 ms | 2,403 | 0.01 MB/s | verified |
-| region | 2.34 ms | 2.31 ms | 2.51 ms | 3 | 0.04 MB/s | verified |
+| arith | 9.71 ms | 9.37 ms | 10.04 ms | 2,002 | 1.19 MB/s | verified |
+| functions | 32.83 ms | 32.36 ms | 38.82 ms | 602 | 0.40 MB/s | verified |
+| decoder | 29.22 ms | 28.53 ms | 35.46 ms | 124 | 0.07 MB/s | verified |
+| dispatcher | 4.48 ms | 4.41 ms | 4.56 ms | 149 | 0.65 MB/s | verified |
+| mixed | 8.50 ms | 8.39 ms | 8.65 ms | 1,002 | 0.71 MB/s | verified |
+| closed | 10.88 ms | 10.50 ms | 11.32 ms | 2,403 | 0.01 MB/s | verified |
+| region | 4.07 ms | 4.05 ms | 4.14 ms | 3 | 0.03 MB/s | verified |
 
-Aggregate: 35,836 bytes in 61.18 ms, 0.59 MB/s per full pipeline pass including
+Aggregate: 35,836 bytes in 99.70 ms, 0.36 MB/s per full pipeline pass including
 verification. Every workload verified. The `closed` workload is bound by the
 unroller and constant propagation rather than whole-program execution, while
 `region` remains verification-bound: the sandbox runs the original loop and
 the literal output for every profile.
 
-## Stage breakdown (run 47387504965, 1 run)
+## Stage breakdown (run 47417730918, 5 runs)
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 0.91 | 0.03 | 1.70 | 0.01 | 2.13 | 5.20 |
-| functions | 0.84 | 0.04 | 9.22 | 2.29 | 7.54 | 20.52 |
-| decoder | 0.12 | 0.01 | 4.00 | 0.03 | 12.29 | 16.59 |
-| dispatcher | 0.09 | 0.01 | 0.34 | 0.01 | 1.85 | 2.37 |
-| mixed | 0.28 | 0.02 | 2.31 | 0.04 | 1.95 | 4.76 |
-| closed | 0.02 | 0.00 | 3.58 | 0.02 | 2.03 | 5.69 |
-| region | 0.02 | 0.00 | 0.35 | 0.01 | 2.64 | 3.11 |
+| arith | 1.23 | 0.04 | 3.11 | 0.03 | 4.19 | 9.26 |
+| functions | 1.09 | 0.07 | 15.73 | 3.18 | 11.16 | 31.93 |
+| decoder | 0.13 | 0.01 | 6.96 | 0.04 | 20.88 | 28.30 |
+| dispatcher | 0.18 | 0.01 | 0.59 | 0.02 | 3.28 | 4.22 |
+| mixed | 0.42 | 0.03 | 3.91 | 0.05 | 3.60 | 8.25 |
+| closed | 0.03 | 0.00 | 7.10 | 0.02 | 3.85 | 11.08 |
+| region | 0.02 | 0.00 | 0.62 | 0.02 | 3.17 | 3.91 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -113,6 +113,7 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-04 | v0.7.0 release commit: handler upvalue support, arity fixes, `_ENV` guard, upvalue-write and randomized dispatch tests | run 47417730918 on 0169b73: 5-run medians sum to 99.70 ms with every workload verified (arith 9.71, functions 32.83, decoder 29.22, dispatcher 4.48, mixed 8.50, closed 10.88, region 4.07). Within 0.5% of run 47396447673 (99.16 ms) on the same code line, so the added tests and guards did not change the measured cost. The 59.40 ms run 47387504965 was a faster runner: two later runs of the same line agree with each other, not with it, and no cross-runner speed claim is made |
 | 2026-12-04 | v0.7.0 final code: oversized handler return lists stay unexpanded and handler bodies with loops are copied; no benchmark workload enters the handler pass | run 47396447673 on df76f65: 5-run medians sum to 99.16 ms with every workload verified (arith 9.49, functions 33.21, decoder 28.91, dispatcher 4.54, mixed 8.52, closed 9.82, region 4.65). A second run of nearly identical code (47392733882 on 1bc2eb1) measured 107.22 ms. Every workload is 1.6-1.9x slower than run 47387504965 on 9ab5f8b, including `arith`, which never enters the changed pass, so the spread is runner variance; no speed claim is made from a cross-run difference |
 | 2026-12-04 | v0.7.0 release line: dispatch-table handler summary, default-arm dispatcher recovery, per-asset release digest, workspace failure locator, reference `pairs` lookup | run 47387504965 on 9ab5f8b: 5-run medians sum to 59.40 ms with every workload verified (arith 5.86, functions 20.81, decoder 16.84, dispatcher 2.58, mixed 4.93, closed 6.03, region 2.35). This is a fresh benchmark-runner baseline after the handler pass, not a controlled A/B; the next release line uses it as the reference and a controlled comparison is required before claiming a speed change |
 | 2026-12-04 | v0.6.0 release line: closed-region evaluation, flow-sensitive table folding, API authentication and cooperative cancellation | controlled same-runner A/B against the v0.5.0 tree (run 47320223525, three alternating rounds): sum of per-workload medians 73.05 ms -> 75.38 ms (+3.2%). `functions` 24.51 ms -> 25.92 ms (+1.41 ms, +5.8%) accounts for most of the increase; the other six workloads add 0.92 ms together (`dispatcher` 3.27 -> 3.44 ms, `closed` 7.33 -> 7.48 ms, `arith` unchanged at 7.32 -> 7.28 ms). The release run on a faster runner measured 61.18 ms aggregate, so cross-run numbers use the same-runner comparison, never the absolute spread |

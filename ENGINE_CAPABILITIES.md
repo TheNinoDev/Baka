@@ -536,7 +536,7 @@ returned, passed to a call or used as an unknown method receiver, and when any
 handler can change a handler field or let `self` escape. A handler is not
 copied when it has a nested closure, vararg, goto or continue, references an
 upvalue that is not visible at the call site, reads an `_ENV` binding other
-than the innermost visible one, reads a free global while a lexical `_ENV` is
+than the innermost visible one, uses a free global while a lexical `_ENV` is
 visible at the call site, uses an unknown self method, reads a handler field,
 indexes `self` dynamically, calls `error` with a level other than 0 or 1, or
 uses a global in a module that can change an environment. A `setmetatable`-based table additionally

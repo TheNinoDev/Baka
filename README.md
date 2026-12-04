@@ -351,6 +351,10 @@ Recovery highlights:
 - **VM interpretation** — a closed interpreter that decodes a byte string and
   returns a primitive is executed and replaced by that primitive without an
   opcode table.
+- **Dispatch-table handlers** — a method call through a provably stable
+  literal handler table is replaced by the exact handler body, preserving
+  visible upvalues, handler-to-handler chains, loop early returns and the
+  handler's return arity.
 
 What BAKA does **not** claim:
 
@@ -379,7 +383,7 @@ CI runs `cargo test --workspace --locked` on every push and pull request. A
 green GitHub Actions run is the only accepted evidence; a local run may diagnose
 a failure but never proves one fixed.
 
-The suite contains 533 test functions across 14 crates, including:
+The suite contains over 900 test functions across 16 crates, including:
 
 - pipeline tests for every transform, with positive and refusal cases;
 - a randomized obfuscation suite that generates dispatchers, loops, decoders

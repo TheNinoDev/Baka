@@ -40,9 +40,9 @@ shows the sandbox failure position, and `pairs` matches the reference
   closures, varargs, `goto`, `debug`/`getfenv`/`setfenv`/`load`, dynamic
   self indexes, handler-field reads, unsafe `error` levels, shadowed globals,
   a free global under a lexical `_ENV` and an upvalue that is not visible at
-  the call site make a handler non-inlinable or refuse the table. This exposes a dispatch loop's
-  steps without decoding the instruction set and is reported as
-  `handler_sites` plus the `handler_summary` pass.
+  the call site make a handler non-inlinable or refuse the table. This
+  exposes a dispatch loop's steps without decoding the instruction set and is
+  reported as `handler_sites` plus the `handler_summary` pass.
 
 - **Handler upvalues**: a handler body may read or write an upvalue when the
   same binding is visible at the call site, so handlers that close over an
