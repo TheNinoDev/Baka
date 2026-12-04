@@ -81,10 +81,11 @@ const MAX_INLINE_DEPTH: u32 = 16;
 /// Upper bound for the return-arity inference. A handler that can return more
 /// values than this keeps its dispatch call.
 const MAX_RETURN_ARITY: usize = 16;
-/// Sentinel for a return list that exceeds the inference bound. It never equals
-/// a real arity, so the whole set of paths is discarded instead of keeping only
-/// the short ones and inventing a uniform arity.
-const EXCESSIVE_RETURN_ARITY: usize = usize::MAX;
+/// Sentinel for a return path whose arity cannot be proven: a trailing call
+/// that is not a handler of this table, a vararg, or a return list longer than
+/// the inference bound. It never equals a real count, so the handler keeps its
+/// dispatch call.
+const UNPROVEN_RETURN_ARITY: usize = usize::MAX;
 
 /// One table identity. A local table is its variable. An anonymous constructor
 /// is identified by its first handler closure: a closure literal is created at
@@ -1190,9 +1191,15 @@ fn collect_return_sets(
                     [0].into_iter().collect()
                 } else {
                     let prefix = values.len() - 1;
-                    let last =
-                        return_expr_arities(values.last().expect("non-empty"), p0, table, possible);
-                    last.into_iter().map(|n| prefix + n).collect()
+                    match return_expr_arities(
+                        values.last().expect("non-empty"),
+                        p0,
+                        table,
+                        possible,
+                    ) {
+                        Some(arities) => arities.into_iter().map(|n| prefix + n).collect(),
+                        None => [UNPROVEN_RETURN_ARITY].into_iter().collect(),
+                    }
                 };
                 out.push(cap_return_set(set));
             }
@@ -1220,34 +1227,48 @@ fn collect_return_sets(
 }
 
 /// Fold every count above the inference bound onto a sentinel. Keeping the
-/// small counts next to an oversized one would let the intersection below
-/// report a uniform arity that does not exist.
+/// small counts next to an oversized one would let the set report a uniform
+/// arity that does not exist.
 fn cap_return_set(mut set: BTreeSet<usize>) -> BTreeSet<usize> {
     if set.iter().any(|n| *n > MAX_RETURN_ARITY) {
         set.clear();
-        set.insert(EXCESSIVE_RETURN_ARITY);
+        set.insert(UNPROVEN_RETURN_ARITY);
     }
     set
 }
 
+/// The possible arities of a return expression. `None` means the expression
+/// can return a number of values this pass cannot prove: any call that is not a
+/// handler of the same table, or a vararg. A self handler call yields the
+/// callee's current set, which is empty while the fixed point has not reached
+/// it yet.
 fn return_expr_arities(
     e: &Expr,
     p0: Option<VarId>,
     table: &HandlerTable,
     possible: &BTreeMap<FuncId, BTreeSet<usize>>,
-) -> BTreeSet<usize> {
+) -> Option<BTreeSet<usize>> {
     match e {
-        // A trailing handler call expands every return of that handler.
-        Expr::MethodCall { obj, method, .. } if is_self(obj, p0) => table
-            .handlers
-            .get(method)
-            .and_then(|callee| possible.get(callee))
-            .cloned()
-            .unwrap_or_default(),
-        // A call to anything else, or a vararg, has an arity this pass cannot
-        // prove on the MIR.
-        Expr::Call { .. } | Expr::Vararg => BTreeSet::new(),
-        _ => [1].into_iter().collect(),
+        // A trailing handler call expands every return of that handler. A
+        // callee whose own arity is unproven makes this path unproven too.
+        Expr::MethodCall { obj, method, .. } if is_self(obj, p0) => {
+            let arities = table
+                .handlers
+                .get(method)
+                .and_then(|callee| possible.get(callee))?;
+            if arities.iter().any(|n| *n > MAX_RETURN_ARITY) {
+                None
+            } else {
+                Some(arities.clone())
+            }
+        }
+        // A method on another receiver and any plain call expand an unknown
+        // number of values. A vararg depends on the caller of this handler.
+        Expr::MethodCall { .. } | Expr::Call { .. } | Expr::Vararg => None,
+        // A type assertion does not truncate its expression.
+        Expr::TypeAssert(inner, _) => return_expr_arities(inner, p0, table, possible),
+        // Every other expression produces exactly one value.
+        _ => Some([1].into_iter().collect()),
     }
 }
 

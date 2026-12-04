@@ -6836,6 +6836,50 @@ return vm:step(0)"#;
 }
 
 #[test]
+fn keeps_a_return_site_when_a_trailing_method_call_has_unknown_arity() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    if n == 0 then
+      return 1
+    end
+    return game:GetService("Players")
+  end,
+}
+return vm:step(0)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an unknown method arity was folded into one value: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without an arity proof:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_return_site_when_a_trailing_call_has_unknown_arity() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    if n == 0 then
+      return 1
+    end
+    return unknown_helper()
+  end,
+}
+return vm:step(0)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an unknown call arity was folded into one value: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without an arity proof:\n{code}"
+    );
+}
+
+#[test]
 fn expands_a_handler_that_returns_from_inside_nested_loops() {
     let src = r#"local vm = {
   step = function(self, n)
