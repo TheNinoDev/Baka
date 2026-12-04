@@ -84,6 +84,10 @@ fn is_table_remove(func: &Expr, libs: &LibraryKnowledge) -> bool {
     is_table_member(func, libs, "remove")
 }
 
+fn is_table_sort(func: &Expr, libs: &LibraryKnowledge) -> bool {
+    is_table_member(func, libs, "sort")
+}
+
 /// The integer value of a literal number. `table.move` accepts a float with an
 /// exact integer value, so both literal number forms qualify.
 fn literal_int(expr: &Expr) -> Option<i64> {
@@ -609,6 +613,14 @@ fn scan_statement_expr(
                     return;
                 }
             }
+            // A default-comparator table.sort reorders the array part only. A
+            // custom comparator is left to the ordinary escape rule, because
+            // the comparator could capture the table and observe the order.
+            if is_table_sort(func, libs) {
+                if let [Expr::Var(_)] = args.as_slice() {
+                    return;
+                }
+            }
         }
     }
     scan_expr(expr, candidates, aliases, libs, escaped);
@@ -805,6 +817,7 @@ fn fold_block(
                 apply_table_move(expr, aliases, libs, env);
                 apply_table_insert(expr, aliases, libs, env);
                 apply_table_remove(expr, aliases, libs, env);
+                apply_table_sort(expr, aliases, libs, env);
             }
             StmtKind::Do(inner) => fold_block(inner, candidates, aliases, libs, env, stats),
             StmtKind::If { branches, else_block } => {
@@ -1133,6 +1146,91 @@ fn apply_table_remove(
     state.entries.remove(&Key::Int(n));
 }
 
+/// Apply a modelled statement `table.sort(t)` to the tracked contents of
+/// `t`. The default comparator is Lua's numeric or bytewise string order, so
+/// a homogeneous array of literal numbers or strings has one sorted spelling.
+/// A custom comparator, a mixed or non-orderable array and a NaN drop the
+/// binding: keeping the old order would fold a wrong cell.
+fn sorted_literal_array(mut values: Vec<Literal>) -> Option<Vec<Literal>> {
+    if values.iter().all(|v| matches!(v, Literal::Int(_))) {
+        values.sort_by_key(|v| match v {
+            Literal::Int(value) => *value,
+            _ => 0,
+        });
+        return Some(values);
+    }
+    if values
+        .iter()
+        .all(|v| matches!(v, Literal::Num(n) if !n.is_nan()))
+    {
+        // Lua comparison treats -0.0 and 0.0 as equal, so their relative order
+        // after a sort is unspecified. Two bit-different values could end up in
+        // either cell; refuse rather than pick one.
+        let negative_zero = values
+            .iter()
+            .any(|v| matches!(v, Literal::Num(n) if *n == 0.0 && n.is_sign_negative()));
+        let positive_zero = values
+            .iter()
+            .any(|v| matches!(v, Literal::Num(n) if *n == 0.0 && n.is_sign_positive()));
+        if negative_zero && positive_zero {
+            return None;
+        }
+        values.sort_by(|a, b| match (a, b) {
+            (Literal::Num(a), Literal::Num(b)) => a.total_cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        });
+        return Some(values);
+    }
+    if values.iter().all(|v| matches!(v, Literal::Str(_))) {
+        values.sort_by(|a, b| match (a, b) {
+            (Literal::Str(a), Literal::Str(b)) => a.cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        });
+        return Some(values);
+    }
+    None
+}
+
+fn apply_table_sort(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Expr::Call { func, args } = expr else {
+        return;
+    };
+    if !is_table_sort(func, libs) {
+        return;
+    }
+    let [receiver] = args.as_slice() else {
+        return;
+    };
+    let Expr::Var(receiver) = receiver else {
+        return;
+    };
+    let root = aliases.canonical(*receiver);
+    let Some(state) = env.get(&root) else {
+        return;
+    };
+    let Some(values) = clean_array(&state.entries) else {
+        env.remove(&root);
+        return;
+    };
+    let Some(ordered) = sorted_literal_array(values) else {
+        env.remove(&root);
+        return;
+    };
+    let Some(state) = env.get_mut(&root) else {
+        return;
+    };
+    for (index, value) in ordered.into_iter().enumerate() {
+        state
+            .entries
+            .insert(Key::Int(index as i64 + 1), Some(value));
+    }
+}
+
 fn apply_writes(
     targets: &[Place],
     values: &[Expr],
@@ -1232,6 +1330,7 @@ fn written_tables(block: &Block, aliases: &Aliases, libs: &LibraryKnowledge) -> 
             || is_table_move(func, libs)
             || is_table_insert(func, libs)
             || is_table_remove(func, libs)
+            || is_table_sort(func, libs)
         {
             if let Some(Expr::Var(var)) = args.first() {
                 out.insert(aliases.canonical(*var));

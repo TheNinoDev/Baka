@@ -160,7 +160,9 @@ reading from a snapshot so an overlapping range matches Lua's temporary-copy
 semantics. A statement `table.insert` or `table.remove` on a dense tracked
 array with a literal position shifts the tracked cells in place; an inserted
 value that is not provably literal leaves only its own cell unknown, so the
-cells around it still fold.
+cells around it still fold. A statement `table.sort(t)` with the default
+comparator orders a dense array whose literal cells are all numbers or all
+strings, so later reads fold in sorted order.
 
 Limit: tracking stops at any escape (passing, returning, capturing or storing
 the table), a computed-key write, a write inside a loop, or a branch join where
@@ -170,9 +172,10 @@ has exactly one `__index` field whose value is a table or a tracked local; a
 function `__index`, `__newindex`, any other metamethod, a prototype cycle, a
 metatable that escapes, `debug.setmetatable` and `setmetatable(t, nil)` all
 refuse the fold. `table.insert` and `table.remove` are only followed for a
-dense array `1..n` with an in-range literal position, and `table.move` is only
-followed for the four-argument in-place form with literal integer bounds below
-2^20.
+dense array `1..n` with an in-range literal position, `table.sort` only with
+the default comparator over a homogeneous number or string array, and
+`table.move` only for the four-argument in-place form with literal integer
+bounds below 2^20.
 
 ### Pure string/decoder evaluation - partial
 

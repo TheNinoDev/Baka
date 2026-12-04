@@ -5291,6 +5291,48 @@ fn refuses_a_table_remove_whose_value_is_used() {
 }
 
 #[test]
+fn folds_table_sort_with_the_default_comparator() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 3, 1, 2 }
+           table.sort(t)
+           return t[1] * 100 + t[2] * 10 + t[3]"#,
+    );
+    assert!(
+        code.contains("return 123"),
+        "the sorted cells were not folded:
+{code}"
+    );
+}
+
+#[test]
+fn sorts_strings_bytewise() {
+    let (code, _sig) = check_passes(
+        r#"local t = { "b", "a", "c" }
+           table.sort(t)
+           return t[1] .. t[2] .. t[3]"#,
+    );
+    assert!(
+        code.contains("\"abc\""),
+        "the sorted strings were not folded:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_a_table_sort_with_a_custom_comparator() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 3, 1, 2 }
+           table.sort(t, function(a, b) return a > b end)
+           return t[1] * 100 + t[2] * 10 + t[3]"#,
+    );
+    assert!(
+        code.contains("table.sort"),
+        "a custom comparator was replaced by the default order:
+{code}"
+    );
+}
+
+#[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }

@@ -78,6 +78,10 @@ semantic versioning once the engine leaves 0.x.
   not provably literal leaves only its own cell unknown. A hole, an unknown
   array cell, an out-of-range or computed position and a `table.remove` whose
   result is used all refuse the fold.
+- **`table.sort` folding**: a statement `table.sort(t)` with the default
+  comparator now orders a dense tracked array whose literal cells are all
+  numbers or all strings, so later reads fold in sorted order. A custom
+  comparator, a mixed or non-orderable array and a NaN drop the binding.
 - **Dead loader removal**: after every call of a literal `load` or
   `loadstring` function is folded, dead-code elimination now drops the loader
   itself when the global is pristine and every argument is literal. Compiling a
