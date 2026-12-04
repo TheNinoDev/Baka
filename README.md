@@ -353,8 +353,8 @@ Recovery highlights:
   opcode table.
 - **Dispatch-table handlers** — a method call through a provably stable
   literal handler table is replaced by the exact handler body, preserving
-  visible upvalues, handler-to-handler chains, loop early returns and the
-  handler's return arity.
+  visible upvalues, handler-to-handler chains, loop early returns, the
+  handler's return arity and a fixed vararg argument list.
 
 What BAKA does **not** claim:
 

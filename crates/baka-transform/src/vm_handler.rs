@@ -23,7 +23,7 @@
 //!   * a handler may read or write an upvalue only when the same variable is
 //!     visible at the call site; a copied body keeps the original VarId, and
 //!     the printed name must resolve to that binding and not to a same-named
-//!     local. A nested closure, goto, continue or vararg refuses the handler.
+//!     local. A nested closure, goto or continue refuses the handler.
 //!     It never assigns its self parameter and never lets self escape:
 //!     a bare read, an unknown method call, a handler field read, a dynamic
 //!     self index and any write to a handler field are refused. Calls to
@@ -44,6 +44,15 @@
 //!     temporaries before the body; the last argument keeps its expansion,
 //!     every missing parameter is nil, and parameter locals keep their source
 //!     names so an error message that names a parameter is unchanged;
+//!   * a vararg handler is copied when every argument it observes has a fixed
+//!     position: each value after the fixed parameters is bound to its own
+//!     temporary and replaces `...`, with the Lua adjustment rules (a trailing
+//!     `...` expands, anywhere else it is the first value or nil). A trailing
+//!     call or vararg at the call site expands to a count the copy cannot name,
+//!     so that site keeps the dispatch call; a handler that returns `...` also
+//!     has no proven return arity and is kept at a `return` site. A handler
+//!     without a named first parameter receives the receiver through `...`,
+//!     where the self-safety scan cannot follow it, so it is never copied;
 //!   * `self` is bound to the receiver through a named local, so `self` reads
 //!     keep their source name as well;
 //!   * every `return` becomes an assignment to result locals, a write to a
@@ -115,6 +124,10 @@ struct Handler {
     /// printer then emits the same binding.
     upvalues: Vec<VarId>,
     inlinable: bool,
+    /// The body reads `...`. The copy can only be expanded when the call site
+    /// supplies a fixed number of extra arguments, so every one of them can be
+    /// bound to a temporary and spliced in place of the vararg.
+    uses_vararg: bool,
     /// Names the body resolved as globals. A caller local with one of these
     /// names would capture the global read after inlining.
     globals: BTreeSet<String>,
@@ -240,8 +253,10 @@ pub fn run(module: &mut Module) -> HandlerStats {
             let scan = &scans[fid];
             let function = &module.functions[*fid as usize];
             let inlinable = !scan.forbidden
-                && !function.vararg
                 && function.params.len() <= MAX_HANDLER_PARAMS
+                // Without a named first parameter the receiver itself arrives
+                // through `...`, where the self-safety scan cannot follow it.
+                && !(scan.uses_vararg && function.params.is_empty())
                 && scan.statements <= MAX_HANDLER_STATEMENTS
                 && !scan.error_position
                 && (!env_tampered || scan.globals.is_empty());
@@ -252,6 +267,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
                     body: function.body.clone(),
                     upvalues: function.upvalues.clone(),
                     inlinable,
+                    uses_vararg: scan.uses_vararg,
                     globals: scan.globals.clone(),
                 },
             );
@@ -907,6 +923,7 @@ fn scan_expr_uses(
 struct Scan {
     statements: usize,
     forbidden: bool,
+    uses_vararg: bool,
     direct_self_unsafe: bool,
     error_position: bool,
     calls: BTreeSet<FuncId>,
@@ -1057,7 +1074,7 @@ fn scan_handler_expr(
                 scan.forbidden = true;
             }
         }
-        Expr::Vararg => scan.forbidden = true,
+        Expr::Vararg => scan.uses_vararg = true,
         Expr::Closure(fid) => {
             scan.forbidden = true;
             if let Some(p0) = p0 {
@@ -1739,6 +1756,199 @@ fn rewrite_block(
     (Block::new(out), sites)
 }
 
+/// Replace every `...` in a copied handler body with the extra argument
+/// temporaries bound for this call site.
+///
+/// Lua expands `...` only in a trailing list position; everywhere else it is
+/// one value, the first extra argument or nil. The walker keeps both rules, so
+/// the copied body observes exactly the arguments the original handler did.
+fn substitute_varargs(block: Block, extras: &[VarId]) -> Block {
+    let mut block = block;
+    for st in &mut block.stmts {
+        substitute_stmt_varargs(st, extras);
+    }
+    block
+}
+
+fn first_extra(extras: &[VarId]) -> Expr {
+    match extras.first() {
+        Some(var) => Expr::Var(*var),
+        None => Expr::nil(),
+    }
+}
+
+fn substitute_stmt_varargs(st: &mut Statement, extras: &[VarId]) {
+    match &mut st.kind {
+        StmtKind::Local { values, .. } => substitute_list(values, extras),
+        StmtKind::Assign { targets, values } => {
+            for target in targets {
+                if let Place::Index { obj, key } = target {
+                    substitute_expr_varargs(obj, extras);
+                    substitute_expr_varargs(key, extras);
+                }
+            }
+            substitute_list(values, extras);
+            if values.is_empty() {
+                values.push(Expr::nil());
+            }
+        }
+        StmtKind::Expr(e) => substitute_expr_varargs(e, extras),
+        StmtKind::Do(b) => {
+            for st in &mut b.stmts {
+                substitute_stmt_varargs(st, extras);
+            }
+        }
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            for (cond, body) in branches {
+                substitute_expr_varargs(cond, extras);
+                for st in &mut body.stmts {
+                    substitute_stmt_varargs(st, extras);
+                }
+            }
+            if let Some(body) = else_block {
+                for st in &mut body.stmts {
+                    substitute_stmt_varargs(st, extras);
+                }
+            }
+        }
+        StmtKind::While { cond, body } => {
+            substitute_expr_varargs(cond, extras);
+            for st in &mut body.stmts {
+                substitute_stmt_varargs(st, extras);
+            }
+        }
+        StmtKind::Repeat { body, cond } => {
+            for st in &mut body.stmts {
+                substitute_stmt_varargs(st, extras);
+            }
+            substitute_expr_varargs(cond, extras);
+        }
+        StmtKind::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
+            substitute_expr_varargs(start, extras);
+            substitute_expr_varargs(limit, extras);
+            if let Some(step) = step {
+                substitute_expr_varargs(step, extras);
+            }
+            for st in &mut body.stmts {
+                substitute_stmt_varargs(st, extras);
+            }
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            substitute_list(exprs, extras);
+            if exprs.is_empty() {
+                exprs.push(Expr::nil());
+            }
+            for st in &mut body.stmts {
+                substitute_stmt_varargs(st, extras);
+            }
+        }
+        StmtKind::Return { values } => substitute_list(values, extras),
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto(_)
+        | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => {}
+    }
+}
+
+fn substitute_list(values: &mut Vec<Expr>, extras: &[VarId]) {
+    if values.is_empty() {
+        return;
+    }
+    let last = values.len() - 1;
+    let mut out = Vec::with_capacity(values.len() + extras.len());
+    for (index, mut value) in std::mem::take(values).into_iter().enumerate() {
+        if index == last && matches!(value, Expr::Vararg) {
+            out.extend(extras.iter().map(|var| Expr::Var(*var)));
+            continue;
+        }
+        substitute_expr_varargs(&mut value, extras);
+        out.push(value);
+    }
+    *values = out;
+}
+
+fn substitute_expr_varargs(e: &mut Expr, extras: &[VarId]) {
+    match e {
+        Expr::Vararg => *e = first_extra(extras),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            if matches!(inner.as_ref(), Expr::Vararg) {
+                *e = first_extra(extras);
+            } else {
+                substitute_expr_varargs(inner, extras);
+            }
+        }
+        Expr::Index(obj, key) => {
+            substitute_expr_varargs(obj, extras);
+            substitute_expr_varargs(key, extras);
+        }
+        Expr::Call { func, args } => {
+            substitute_expr_varargs(func, extras);
+            substitute_list(args, extras);
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            substitute_expr_varargs(obj, extras);
+            substitute_list(args, extras);
+        }
+        Expr::Table(entries) => {
+            let last = entries.len().checked_sub(1);
+            let mut out = Vec::with_capacity(entries.len() + extras.len());
+            for (index, mut entry) in std::mem::take(entries).into_iter().enumerate() {
+                if index == last {
+                    if matches!(entry, TableEntry::Value(Expr::Vararg)) {
+                        out.extend(extras.iter().map(|var| TableEntry::Value(Expr::Var(*var))));
+                        continue;
+                    }
+                }
+                match &mut entry {
+                    TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                        substitute_expr_varargs(value, extras);
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        substitute_expr_varargs(key, extras);
+                        substitute_expr_varargs(value, extras);
+                    }
+                }
+                out.push(entry);
+            }
+            *entries = out;
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            substitute_expr_varargs(lhs, extras);
+            substitute_expr_varargs(rhs, extras);
+        }
+        Expr::Unary { operand, .. } | Expr::FastPow { base: operand, .. } => {
+            substitute_expr_varargs(operand, extras);
+        }
+        Expr::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            substitute_expr_varargs(cond, extras);
+            substitute_expr_varargs(then_body, extras);
+            substitute_expr_varargs(else_body, extras);
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPartIr::Expr(inner) = part {
+                    substitute_expr_varargs(inner, extras);
+                }
+            }
+        }
+        Expr::Const(_) | Expr::Var(_) | Expr::Global(_) | Expr::Closure(_) => {}
+    }
+}
+
 fn inline_site(
     module: &mut Module,
     ctx: &Ctx,
@@ -1798,6 +2008,21 @@ fn inline_site(
         }
     };
     let nparams = handler.params.len().saturating_sub(1);
+    // A vararg handler observes every value the call passes after its fixed
+    // parameters. Every argument is bound to its own temporary, which is only
+    // possible when the argument list has a fixed size: a trailing call or
+    // vararg expands to a number of values the copy cannot name, and its extra
+    // values reach `...` even when the call fills the last fixed parameter. A
+    // handler that never reads `...` ignores those values, so the existing
+    // single-value bindings stay exact there.
+    if handler.uses_vararg
+        && matches!(
+            site.args.last(),
+            Some(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)
+        )
+    {
+        return None;
+    }
     let estimate = handler
         .body
         .stmts
@@ -1830,6 +2055,7 @@ fn inline_site(
         Expr::Var(temp)
     };
     let mut temp_for: Vec<Option<VarId>> = vec![None; nparams];
+    let mut extra_temps: Vec<VarId> = Vec::new();
     let last = site.args.len().checked_sub(1);
     for (index, arg) in site.args.iter().enumerate() {
         if index < nparams && Some(index) == last {
@@ -1864,6 +2090,8 @@ fn inline_site(
             ));
             if index < nparams {
                 temp_for[index] = Some(var);
+            } else {
+                extra_temps.push(var);
             }
         }
     }
@@ -1940,6 +2168,13 @@ fn inline_site(
     }
     if missing {
         return None;
+    }
+    // The handler body still refers to its parameters through the mapped
+    // VarIds, but `...` was not part of the map. Substitute the arguments this
+    // site passes after the fixed parameters; doing it after the map pass
+    // keeps the new temporaries from being mistaken for unknown locals.
+    if handler.uses_vararg {
+        body = substitute_varargs(body, &extra_temps);
     }
 
     let mut results = Vec::with_capacity(arity);

@@ -512,8 +512,8 @@ temporaries, every missing parameter bound to nil and every return adjusted to
 the call site. A local table must have a single definition; an anonymous
 `setmetatable({...}, {}):method()` receiver seeds the table for self calls
 inside the handler. Every handler field must stay the same closure, and a
-handler is copied only when it has no nested closure, goto, continue or
-vararg, references an upvalue only when the same binding is visible at the call
+handler is copied only when it has no nested closure, goto or continue,
+references an upvalue only when the same binding is visible at the call
 site (and, for an `_ENV` upvalue, when it is the innermost visible environment
 binding), never assigns `self`, never lets `self` escape, and calls only
 handlers of the same table that are themselves proven not to leak `self`. A
@@ -525,7 +525,10 @@ handler-to-handler chain is followed; a depth bound and the global site budget
 stop a mutual pair and leave the call that reaches the bound as written. A
 `return vm:step(...)` site is replaced only when every path through the
 handler returns the same number of values, inferred across handler-to-handler
-calls; otherwise the call stays. Parameter and self locals keep their source
+calls; otherwise the call stays. A vararg handler is copied when the call site
+supplies a fixed number of extra arguments: each is bound to a temporary and
+replaces `...`, with Lua's expansion rule, so a trailing `...` expands and any
+other position keeps the first value. Parameter and self locals keep their source
 names, and a handler global whose
 name is shadowed by a caller local refuses the site, so errors and global reads
 stay identical.
@@ -534,7 +537,7 @@ Limit: the whole table is refused when a handler field is read as a value,
 written by name or through a computed key, when the table is captured, assigned,
 returned, passed to a call or used as an unknown method receiver, and when any
 handler can change a handler field or let `self` escape. A handler is not
-copied when it has a nested closure, vararg, goto or continue, references an
+copied when it has a nested closure, goto or continue, references an
 upvalue that is not visible at the call site, reads an `_ENV` binding other
 than the innermost visible one, uses a free global while a lexical `_ENV` is
 visible at the call site, uses an unknown self method, reads a handler field,
@@ -542,7 +545,11 @@ indexes `self` dynamically, calls `error` with a level other than 0 or 1, or
 uses a global in a module that can change an environment. A `setmetatable`-based table additionally
 needs a provably standard `setmetatable` and an untouched environment. The
 summary exposes the handler body; it does not decode an instruction set or lift
-the VM, which stays the planned `vm-lifting` capability.
+the VM, which stays the planned `vm-lifting` capability. A vararg handler is
+also kept at a call site whose trailing argument expands to a variable number
+of values and at a return site whose arity depends on `...`, and a vararg
+handler without a named first parameter is never copied because the receiver
+arrives through `...` and the self-safety scan cannot follow it.
 
 ### VM instruction lifting - planned
 

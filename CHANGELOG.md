@@ -3,6 +3,24 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Vararg handler summary expansion**: a dispatch handler declared with
+  `...` is now copied to its call site when the call supplies a fixed number of
+  arguments after the handler's named parameters. Every extra argument is
+  evaluated once in order into its own temporary, and `...` is replaced with
+  those temporaries under Lua's expansion rule: a trailing `...` expands to all
+  of them and any other occurrence keeps the first value or nil. This covers
+  `local a, b = ...`, `select("#", ...)`, table constructors and forwarding a
+  vararg to another handler of the same table. A call site whose trailing
+  argument expands to a variable number of values keeps the dispatch call,
+  because the copied body cannot name that count; a handler that returns `...`
+  also keeps a `return vm:step(...)` site, because its arity is not uniform. A
+  vararg handler without a named first parameter is never copied: the receiver
+  arrives through `...`, where the self-safety scan cannot follow it.
+
 ## [0.7.0] - 2026-12-04
 
 This release expands dispatch-table reconstruction: a safe handler body is
@@ -1498,6 +1516,7 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.7.0...HEAD
 [0.7.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.7.0
 [0.6.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.6.0
 [0.5.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.5.0

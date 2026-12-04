@@ -7166,6 +7166,142 @@ return out, acc"#;
 }
 
 #[test]
+fn expands_a_vararg_handler_with_fixed_arguments() {
+    let src = r#"local vm = {
+  step = function(self, base, ...)
+    local a, b = ...
+    return base + a + b + select("#", ...)
+  end,
+}
+local out = vm:step(1, 2, 3)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the vararg handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_vararg_handler_without_extra_arguments() {
+    let src = r#"local vm = {
+  step = function(self)
+    local first = ...
+    return (first == nil and 1 or 0) + select("#", ...)
+  end,
+}
+local out = vm:step()
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the empty-vararg handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_vararg_handler_that_forwards_to_another_handler() {
+    let src = r#"local vm = {
+  step = function(self, ...)
+    return self:twice(...)
+  end,
+  twice = function(self, x)
+    return x * 2
+  end,
+}
+local out = vm:step(4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 1,
+        "the vararg chain was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step(") && !code.contains(":twice("),
+        "a dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_vararg_handler_return_list_into_multiple_locals() {
+    let src = r#"local vm = {
+  step = function(self, ...)
+    return ...
+  end,
+}
+local a, b = vm:step(7, 8)
+return a + b"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the vararg return list was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_vararg_handler_without_a_named_self() {
+    let src = r#"local vm = {
+  step = function(...)
+    return select("#", ...)
+  end,
+}
+local out = vm:step(1)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a handler whose receiver arrives through ... was copied: {report:?}\n{code}"
+    );
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_vararg_handler_at_a_trailing_call_site() {
+    let src = r#"local function more() return 1, 2 end
+local vm = {
+  step = function(self, ...)
+    return select("#", ...)
+  end,
+}
+local out = vm:step(more())
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a vararg handler was copied over a dynamically sized argument list: {report:?}\n{code}"
+    );
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_vararg_handler_at_a_return_site() {
+    let src = r#"local vm = {
+  step = function(self, ...)
+    return ...
+  end,
+}
+return vm:step(7)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a vararg handler with an unproven return arity was expanded: {report:?}\n{code}"
+    );
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_that_reads_a_global() {
     let src = r#"local vm = {
   step = function(self)
