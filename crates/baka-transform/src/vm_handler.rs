@@ -1904,7 +1904,7 @@ fn substitute_expr_varargs(e: &mut Expr, extras: &[VarId]) {
             let mut out = Vec::with_capacity(entries.len() + extras.len());
             for (index, mut entry) in std::mem::take(entries).into_iter().enumerate() {
                 if index == last {
-                    if matches!(entry, TableEntry::Value(Expr::Vararg)) {
+                    if matches!(&entry, TableEntry::Value(Expr::Vararg)) {
                         out.extend(extras.iter().map(|var| TableEntry::Value(Expr::Var(*var))));
                         continue;
                     }
