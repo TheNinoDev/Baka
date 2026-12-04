@@ -1678,6 +1678,93 @@ fn randomized_handler_upvalue_round_trip() {
 }
 
 #[test]
+fn randomized_vararg_handler_round_trip() {
+    // Vararg handler expansion is what is under test here, so the
+    // whole-program fold stays off and the dispatch call has to be copied by
+    // the handler pass.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    for case in 0..cases(16) {
+        let seed = 0x71C3_9A5E_D482_06BFu64
+            .wrapping_mul(case + 1)
+            .rotate_left(17)
+            ^ 0x2B4D_91E7;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let first = rng.range(1, 40);
+        let second = rng.range(1, 40);
+        let factor = rng.range(2, 9);
+        let variant = case as usize % 3;
+        let (source, expected) = match variant {
+            0 => (
+                format!(
+                    "local acc = 0\nlocal state = 1\nlocal vm = {{\n  step = function(self, n, ...)\n    local a, b = ...\n    acc = acc + n + a + b + select(\"#\", ...)\n    state = 0\n    return state\n  end,\n}}\nwhile state ~= 0 do\n  state = vm:step(state, {}, {})\nend\nreturn tostring(acc)\n",
+                    obf_int(&mut rng, first),
+                    obf_int(&mut rng, second)
+                ),
+                (1 + first + second + 2).to_string(),
+            ),
+            1 => (
+                format!(
+                    "local acc = 0\nlocal state = 1\nlocal vm = {{\n  step = function(self, n, ...)\n    state = self:finish(...)\n    return state\n  end,\n  finish = function(self, a, b)\n    acc = acc + a * {} + b\n    state = 0\n    return state\n  end,\n}}\nwhile state ~= 0 do\n  state = vm:step(state, {}, {})\nend\nreturn tostring(acc)\n",
+                    factor,
+                    obf_int(&mut rng, first),
+                    obf_int(&mut rng, second)
+                ),
+                (first * factor + second).to_string(),
+            ),
+            _ => (
+                format!(
+                    "local vm = {{\n  step = function(self, ...)\n    return ...\n  end,\n}}\nlocal a, b = vm:step({}, {})\nreturn tostring(a * 10 + b)\n",
+                    obf_int(&mut rng, first),
+                    obf_int(&mut rng, second)
+                ),
+                (first * 10 + second).to_string(),
+            ),
+        };
+
+        let before = run(&source);
+        assert_eq!(
+            before, expected,
+            "seed {seed}: the generator itself produced the wrong value\n{source}"
+        );
+
+        let report = baka_core::deobfuscate(&source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{source}",
+            report.status,
+            report.diagnostics.summary()
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{source}\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains(":step("),
+            "seed {seed} variant {variant}: dispatch call survived\n{}",
+            report.code
+        );
+        if variant == 1 {
+            assert!(
+                !report.code.contains("self:finish("),
+                "seed {seed}: nested handler call survived\n{}",
+                report.code
+            );
+        }
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
 fn randomized_prefix_families_round_trip() {
     // Prefix folding is what is under test here, so the whole-program fold
     // stays off and the host read after the payload keeps the chunk open.

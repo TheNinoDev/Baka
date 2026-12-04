@@ -7189,7 +7189,7 @@ return out"##;
 #[test]
 fn expands_a_vararg_handler_without_extra_arguments() {
     let src = r##"local vm = {
-  step = function(self)
+  step = function(self, ...)
     local first = ...
     return (first == nil and 1 or 0) + select("#", ...)
   end,
