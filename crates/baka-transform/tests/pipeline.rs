@@ -3309,6 +3309,32 @@ return #t"##;
 }
 
 #[test]
+fn refuses_a_table_length_across_a_goto_back_edge() {
+    let src = r##"local t = {}
+local i = 1
+::top::
+if i > 3 then goto done end
+t[#t + 1] = i
+i = i + 1
+goto top
+::done::
+return table.concat(t, ",")"##;
+    let (_code, sig) = check_passes(src);
+    assert!(sig.contains(r#""1,2,3""#), "{sig}");
+}
+
+#[test]
+fn refuses_a_table_length_after_a_goto_skips_a_store() {
+    let src = r##"local t = {}
+goto skip
+t[1] = 1
+::skip::
+return #t"##;
+    let (_code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[0]|[]");
+}
+
+#[test]
 fn refuses_to_fold_a_table_whose_branches_disagree() {
     let src = r##"local t = {}
 if select("#", ...) > 0 then

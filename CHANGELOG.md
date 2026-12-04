@@ -125,6 +125,13 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Goto-aware table flow**: a label is now a barrier for flow-sensitive table
+  folding. A backward `goto` re-enters with a different table length, and a
+  forward `goto` can skip a store entirely, so the straight-line state is not
+  the state that code after the label observes. A goto decoder that appends
+  with `t[#t + 1]` was folded to `t[1]` on every iteration and printed only
+  its last character; it now stays a loop and verifies.
+
 - **Factory capture binding**: a factory whose returned closure reads a constant
   that the factory body itself never reads (`local key = 7; local function
   make() return function() return key end end`) now receives that constant in

@@ -902,6 +902,15 @@ fn fold_block(
                     fold_expr(value, candidates, aliases, libs, env, stats);
                 }
             }
+            StmtKind::Label(_) => {
+                // Control can arrive from any goto, so a binding proven by the
+                // forward walk may not hold on this path: a backward goto
+                // re-enters before a loop's first store and the old length is
+                // no longer the table's length. A forward goto can skip the
+                // store entirely. Drop every flow-sensitive binding at the
+                // label, exactly as constant propagation does.
+                env.clear();
+            }
             _ => {}
         }
     }
