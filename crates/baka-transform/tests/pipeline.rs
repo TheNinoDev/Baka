@@ -7480,6 +7480,58 @@ return out"#;
 }
 
 #[test]
+fn expands_a_captured_handler_table() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return n + 1
+  end,
+}
+local function run(n)
+  return vm:step(n)
+end
+return run(4)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::vm_handler::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(
+        stats.sites > 0,
+        "the captured handler table was not expanded: {} sites\n{code}",
+        stats.sites
+    );
+    assert!(!code.contains(".step("), "the dispatch call survived:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "captured-table expansion changed behaviour:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_captured_handler_table_after_debug_introspection() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return n + 1
+  end,
+}
+local function run(n)
+  return vm:step(n)
+end
+if unknown_host then debug.traceback() end
+return run(4)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::vm_handler::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(
+        stats.sites, 0,
+        "a captured table was expanded even though debug can rebind the upvalue: {} sites\n{code}",
+        stats.sites
+    );
+    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_that_reads_a_global() {
     let src = r#"local vm = {
   step = function(self)

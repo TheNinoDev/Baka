@@ -355,8 +355,9 @@ Recovery highlights:
   literal handler table is replaced by the exact handler body, preserving
   visible upvalues, handler-to-handler chains, loop early returns, the
   handler's return arity, a fixed vararg argument list, the explicit
-  `vm.step(vm, ...)` spelling and tables filled by consecutive
-  `function vm:step()` stores.
+  `vm.step(vm, ...)` spelling, tables filled by consecutive
+  `function vm:step()` stores and captured tables in modules without
+  environment or debug introspection.
 
 What BAKA does **not** claim:
 

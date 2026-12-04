@@ -37,6 +37,15 @@ semantic versioning once the engine leaves 0.x.
   itself is unchanged: the handler body is copied with self, arguments and
   returns preserved.
 
+- **Captured handler tables**: a dispatch table referenced from a closure is
+  now expanded when the module uses no environment or debug introspection. A
+  closure that only dispatches handlers keeps the table immutable, and its
+  body is scanned like every other reachable function. Only
+  `debug.setupvalue` or `debug.upvaluejoin` can rebind the upvalue cell
+  without a visible write, and any `debug`, `getfenv`, `setfenv` or `_G`
+  reference already marks the module environment-tampered, so that case keeps
+  the conservative refusal.
+
 Randomized families now build both spellings: a vararg step with fixed extra
 arguments, forwarding through a nested handler and returning a vararg list, and
 an explicit-self chain called from the dispatch loop.

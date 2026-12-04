@@ -23,8 +23,11 @@
 //!     dynamic key on the table or any other way for the table to escape
 //!     refuses it;
 //!   * a local table receiver is a variable with a single definition and it is
-//!     never captured, assigned, returned, passed to a call or stored in
-//!     another table;
+//!     never assigned, returned, passed to a call or stored in another table;
+//!     a captured table is tracked only when the module uses no environment
+//!     or debug introspection, because `debug.setupvalue` or
+//!     `debug.upvaluejoin` could otherwise rebind the upvalue cell without a
+//!     visible write;
 //!   * a handler may read or write an upvalue only when the same variable is
 //!     visible at the call site; a copied body keeps the original VarId, and
 //!     the printed name must resolve to that binding and not to a same-named
@@ -234,8 +237,21 @@ pub fn run(module: &mut Module) -> HandlerStats {
 
     let mut tables: BTreeMap<TableKey, HandlerTable> = BTreeMap::new();
     let allow_setmetatable = !env_tampered && !setmetatable_written;
-    collect_local_tables(module, &defs, &captured, allow_setmetatable, &mut tables);
-    collect_assigned_tables(module, &defs, &captured, &mut tables);
+    // A captured table is safe to track unless the module can rebind the
+    // upvalue cell without a visible write. Only debug.upvaluejoin and
+    // debug.setupvalue can do that, and any debug reference already makes
+    // the module environment-tampered, so a captured table stays refused
+    // there.
+    let allow_captured = !env_tampered;
+    collect_local_tables(
+        module,
+        &defs,
+        &captured,
+        allow_captured,
+        allow_setmetatable,
+        &mut tables,
+    );
+    collect_assigned_tables(module, &defs, &captured, allow_captured, &mut tables);
     if allow_setmetatable {
         collect_anonymous_tables(module, &reachable, &mut tables);
     }
@@ -652,6 +668,7 @@ fn collect_local_tables(
     module: &Module,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     captured: &BTreeSet<VarId>,
+    allow_captured: bool,
     allow_setmetatable: bool,
     tables: &mut BTreeMap<TableKey, HandlerTable>,
 ) {
@@ -662,7 +679,7 @@ fn collect_local_tables(
         let Some(source) = module.vars.get(*var as usize) else {
             continue;
         };
-        if source.is_param || captured.contains(var) {
+        if source.is_param || (!allow_captured && captured.contains(var)) {
             continue;
         }
         let [Some(value)] = writes.as_slice() else {
@@ -697,6 +714,7 @@ fn collect_assigned_tables(
     module: &Module,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     captured: &BTreeSet<VarId>,
+    allow_captured: bool,
     tables: &mut BTreeMap<TableKey, HandlerTable>,
 ) {
     for function in &module.functions {
@@ -715,7 +733,9 @@ fn collect_assigned_tables(
                     if tables.len() >= MAX_TABLES {
                         return;
                     }
-                    if captured.contains(var) || defs.get(var).is_none_or(|w| w.len() != 1) {
+                    if (!allow_captured && captured.contains(var))
+                        || defs.get(var).is_none_or(|w| w.len() != 1)
+                    {
                         continue;
                     }
                     let Some(Expr::Table(entries)) = values.get(slot) else {

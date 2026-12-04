@@ -512,7 +512,11 @@ temporaries, every missing parameter bound to nil and every return adjusted to
 the call site. A plain call that reads such a handler field and passes the same
 stable table as its explicit first argument, `vm.step(vm, state)`, is the same
 dispatch and is expanded the same way; a first argument that is not that table
-is refused. A local table must have a single definition; an anonymous
+is refused. A local table must have a single definition and is never assigned,
+returned, passed to a call or stored in another table; it may be captured by a
+closure only when the module uses no environment or debug introspection,
+because `debug.upvaluejoin` or `debug.setupvalue` could otherwise rebind the
+upvalue cell without a visible write. An anonymous
 `setmetatable({...}, {}):method()` receiver seeds the table for self calls
 inside the handler. A table declared empty may take its handlers from
 consecutive `t.name = function(...) ... end` stores immediately after the
@@ -541,8 +545,9 @@ name is shadowed by a caller local refuses the site, so errors and global reads
 stay identical.
 
 Limit: the whole table is refused when a handler field is read as a value,
-written by name or through a computed key, when the table is captured, assigned,
-returned, passed to a call or used as an unknown method receiver, and when any
+written by name or through a computed key, when the table is assigned,
+returned, passed to a call or used as an unknown method receiver, when it is
+captured in a module that uses environment or debug introspection, and when any
 handler can change a handler field or let `self` escape. A handler is not
 copied when it has a nested closure, goto or continue, references an
 upvalue that is not visible at the call site, reads an `_ENV` binding other
