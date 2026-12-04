@@ -1,15 +1,19 @@
-//! Closed-prefix evaluation.
+//! Closed-region evaluation.
 //!
-//! An obfuscated script usually starts with a deterministic computation - decode
-//! a string, build a table, run a small bytecode interpreter - and only then
-//! touches the host: it loads the payload, reads `game` or prints. Whole-program
-//! evaluation cannot replace such a chunk because its tail is runtime-dependent,
-//! and a call-folding pass cannot see a loop written directly in the main chunk.
+//! An obfuscated script usually has a deterministic computation - decode a
+//! string, build a table, run a small bytecode interpreter - and only touches
+//! the host before or after it: it reads `io.read()`, loads the payload, reads
+//! `game` or prints. Whole-program evaluation cannot replace such a chunk
+//! because the host-dependent part is opaque, and a call-folding pass cannot see
+//! a loop written directly in the main chunk.
 //!
-//! This pass executes the longest *prefix* of the main chunk that is provably
-//! closed and deterministic in the sandbox, then replaces it with the literal
-//! values its live locals held at the boundary. The rewrite keeps what the
-//! removed statements could observe:
+//! This pass executes the longest *closed region* of the main chunk that is
+//! provably deterministic in the sandbox. Statements before the region must be
+//! environment-neutral (checked statements, or a host read whose result a local
+//! holds and the region never reads); this lets a `local host = io.read()`
+//! header stay in place while the payload after it is reconstructed. The region
+//! is replaced with the literal values its live locals held at the boundary.
+//! The rewrite keeps what the removed statements could observe:
 //!
 //! * printed lines are replayed as literal `print` calls, in order, before the
 //!   reconstructed locals;
@@ -19,16 +23,17 @@
 //! * a live variable that aliases a pristine library path (`local S = string`)
 //!   is rebuilt from that path rather than from its runtime value.
 //!
-//! Anything a prefix could do outside its own locals (a global or library
-//! write, an unknown global, a `setmetatable`, a non-`ipairs` iteration, a
-//! nondeterministic member) ends the prefix before the statement that does it.
+//! Anything a statement before a region could do outside its own locals (a
+//! global or library write, an unknown global, a `setmetatable`, a non-`ipairs`
+//! iteration, a nondeterministic member) ends the search before that
+//! statement.
 //! The statement is never executed speculatively, and a run that errors, times
 //! out, reports an unsupported feature or depends on simulation refuses the
 //! rewrite. This is a witness for one region, not a proof of the whole program:
 //! the normal differential verification still checks the result.
 
 use crate::evalcalls::{ABORT_GLOBALS, ALLOWED_GLOBALS};
-use crate::library::{collect_definitions, path_with, LibraryKnowledge};
+use crate::library::{collect_definitions, LibraryKnowledge};
 use baka_ir::*;
 use baka_parser::BinOp;
 use baka_runtime::{LuaKey, RunStatus, RuntimeConfig, Table, TraceLevel, Value};
@@ -39,6 +44,13 @@ const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_LINES: usize = 512;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_CLOSURE_DEPTH: u32 = 12;
+/// Region starts tried per host boundary. A later start is useful when an early
+/// statement holds a value that cannot be rebuilt from a literal, but each try
+/// walks the remaining suffix.
+const MAX_REGION_ATTEMPTS: usize = 32;
+/// Sandbox executions per pass run. A probe is bounded by `MAX_STEPS`, so this
+/// caps the total work a single fixpoint round can spend on speculation.
+const MAX_REGION_PROBES: u32 = 8;
 
 #[derive(Default)]
 pub struct PrefixStats {
@@ -50,6 +62,14 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
     if !allow {
         return stats;
     }
+    // A chunk with an explicit `_ENV` reassignment can route free names
+    // through a table a region does not see when it runs in isolation.
+    // Whole-program evaluation refuses the same shape; folding a region
+    // inside it would need an environment dataflow proof this pass does not
+    // have.
+    if module.env.is_some() {
+        return stats;
+    }
     let main = module.main as usize;
     let stmts = module.functions[main].body.stmts.clone();
     if stmts.is_empty() {
@@ -57,16 +77,21 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
     }
     let libs = LibraryKnowledge::analyze(module);
     let defs = collect_definitions(module);
-    // A `pairs` loop may run inside a prefix only when its fold is proven
+    // A `pairs` loop may run inside a region only when its fold is proven
     // order-independent. The proof is the same one whole-program evaluation
     // uses: a recognised accumulator shape over a subject that never escapes.
     // The runtime Int certificate is checked after the probe executes.
     let captured = crate::reduction::captured(module);
     let sanctioned = sanctioned_reductions(module, &defs, &captured);
 
-    // Longest syntactically closed prefix. Nested scopes are cloned, so the
-    // scope left over is exactly the set of top-level locals the suffix can see.
-    let mut check = Check {
+    // Everything before a region must be unable to change the global
+    // environment, a shared library table or another module's state. A
+    // `Check`-accepted statement is neutral by construction; the one extra
+    // shape is a host probe whose result is discarded or stored in a local the
+    // region never reads (`local host = io.read()`). A statement that is
+    // neither ends the search: no later region can be proven independent of it.
+    let mut declared = BTreeSet::new();
+    let mut neutral = Check {
         module,
         libs: &libs,
         defs: &defs,
@@ -75,50 +100,186 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
         executed: BTreeSet::new(),
         visited: BTreeSet::new(),
         dispatch_tables: BTreeSet::new(),
+        gmatch_vars: BTreeSet::new(),
     };
-    let mut declared = BTreeSet::new();
-    let mut len = 0usize;
-    for st in &stmts {
-        if !check.stmt_ok(st, &mut declared, 0) {
-            break;
+    // Trying every suffix of a long neutral prefix would execute the same
+    // region from many starts. A candidate is useful when the statement before
+    // it is a value that cannot be replayed (a closure, a shared table), so a
+    // bounded number of starts is kept per host boundary; the sandbox itself is
+    // budgeted separately because a probe can be expensive.
+    let mut start = 0usize;
+    let mut attempts = 0usize;
+    let mut probes = MAX_REGION_PROBES;
+    while start < stmts.len() {
+        if attempts < MAX_REGION_ATTEMPTS && probes > 0 {
+            attempts += 1;
+            if let Some((end, replacement)) = fold_region(
+                module,
+                &stmts,
+                start,
+                &declared,
+                &libs,
+                &defs,
+                &captured,
+                &sanctioned,
+                &mut probes,
+            ) {
+                let mut body = Vec::with_capacity(start + replacement.len() + stmts.len() - end);
+                body.extend(stmts[..start].iter().cloned());
+                body.extend(replacement);
+                body.extend(stmts[end..].iter().cloned());
+                module.functions[main].body.stmts = body;
+                stats.prefixes += 1;
+                return stats;
+            }
         }
-        len += 1;
+        if neutral.stmt_ok(&stmts[start], &mut declared, 0) {
+            start += 1;
+            continue;
+        }
+        if host_probe_ok(&libs, &stmts[start], &mut declared) {
+            // The host statement is an opaque boundary: the next statement
+            // starts a new region that is worth trying from its own first
+            // statement again.
+            start += 1;
+            attempts = 0;
+            continue;
+        }
+        break;
+    }
+    stats
+}
+
+/// A statement that reads the host without touching any shared state: an
+/// `io.read` call whose result is discarded or stored in locals, with literal
+/// (or already-bound) format arguments only. No global, index or metatable is
+/// written, so the environment a following region observes is unchanged.
+fn host_probe_ok(
+    libs: &LibraryKnowledge,
+    st: &Statement,
+    scope: &mut BTreeSet<VarId>,
+) -> bool {
+    match &st.kind {
+        StmtKind::Local { vars, values } => {
+            if !values.iter().all(|e| host_read_expr(libs, e, scope)) {
+                return false;
+            }
+            scope.extend(vars.iter().copied());
+            true
+        }
+        StmtKind::Assign { targets, values } => {
+            if !targets.iter().all(|t| matches!(t, Place::Var(v) if scope.contains(v))) {
+                return false;
+            }
+            values.iter().all(|e| host_read_expr(libs, e, scope))
+        }
+        StmtKind::Expr(e) => host_read_expr(libs, e, scope),
+        StmtKind::Do(block) => {
+            let mut inner = scope.clone();
+            block.stmts.iter().all(|s| host_probe_ok(libs, s, &mut inner))
+        }
+        _ => false,
+    }
+}
+
+fn host_read_expr(libs: &LibraryKnowledge, e: &Expr, scope: &BTreeSet<VarId>) -> bool {
+    match e {
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => host_read_expr(libs, inner, scope),
+        Expr::Call { func, args } => {
+            let Some(path) = libs.path_of(func) else {
+                return false;
+            };
+            path.len() == 2
+                && path[0] == "io"
+                && path[1] == "read"
+                && args.iter().all(|a| match a {
+                    Expr::Const(_) => true,
+                    Expr::Var(v) => scope.contains(v),
+                    Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+                        matches!(inner.as_ref(), Expr::Const(_))
+                    }
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Evaluate one closed region starting at `start`, returning the exclusive end
+/// and the statements that replace it. The caller has already proven that
+/// everything before `start` is environment-neutral.
+fn fold_region(
+    module: &Module,
+    stmts: &[Statement],
+    start: usize,
+    declared_before: &BTreeSet<VarId>,
+    libs: &LibraryKnowledge,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    captured: &BTreeSet<VarId>,
+    sanctioned: &BTreeMap<VarId, BinOp>,
+    probes: &mut u32,
+) -> Option<(usize, Vec<Statement>)> {
+    let mut check = Check {
+        module,
+        libs,
+        defs,
+        captured,
+        sanctioned,
+        executed: BTreeSet::new(),
+        visited: BTreeSet::new(),
+        dispatch_tables: BTreeSet::new(),
+        gmatch_vars: BTreeSet::new(),
+    };
+    let mut scope = BTreeSet::new();
+    let mut end = start;
+    while end < stmts.len() && check.stmt_ok(&stmts[end], &mut scope, 0) {
+        end += 1;
+    }
+    if end == start {
+        return None;
     }
     let executed = std::mem::take(&mut check.executed);
     drop(check);
-    if len == 0 {
-        return stats;
+    let region = &stmts[start..end];
+    // A region that is already the canonical replay of itself cannot change
+    // again. Skipping it before the sandbox run keeps the fixpoint from probing
+    // every prefix of a replayed region on every round.
+    if region.iter().all(is_canonical_replay) {
+        return None;
     }
-    let prefix = &stmts[..len];
-    if !prefix.iter().any(statement_computes) {
-        return stats;
+    if !region.iter().any(statement_computes) {
+        return None;
+    }
+    // The region must neither read nor write a local declared before it: the
+    // probe runs it in a fresh chunk, where such a local is absent, and the
+    // rewrite removes its writes.
+    if region_reads_outer(module, region, declared_before)
+        || region_writes_outer(region, declared_before)
+    {
+        return None;
+    }
+    if jumps_cross_region(&stmts[..start], region, &stmts[end..]) {
+        return None;
     }
 
-    // A label in the removed prefix would dangle for a suffix jump, and a
-    // prefix jump into the suffix cannot be executed by the probe. Both cross
-    // the replacement boundary, so keep the whole chunk.
-    if jumps_cross_boundary(prefix, &stmts[len..]) {
-        return stats;
-    }
-
-    let live = live_after(&stmts[len..], module, &declared);
+    let live = live_after(&stmts[end..], module, &scope);
     // A live value that is directly a closure can never be rebuilt from
     // literals. Refusing before the sandbox run keeps a repeated fixpoint round
-    // from re-executing the same prefix.
+    // from re-executing the same region.
     for v in &live {
         if let Some(writes) = defs.get(v) {
             if writes.len() == 1 {
                 if let Some(Some(value)) = writes.first() {
                     if contains_closure(value) {
-                        return stats;
+                        return None;
                     }
                 }
             }
         }
     }
 
-    let span = module.functions[main].span;
-    let mut body: Vec<Statement> = prefix.to_vec();
+    let span = module.functions[module.main as usize].span;
+    let mut body: Vec<Statement> = region.to_vec();
     if !live.is_empty() {
         body.push(Statement::new(
             StmtKind::Return {
@@ -128,7 +289,7 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
         ));
     }
     let mut probe = module.clone();
-    probe.functions[main].body = Block::new(body);
+    probe.functions[probe.main as usize].body = Block::new(body);
     let config = RuntimeConfig {
         max_steps: MAX_STEPS,
         trace: TraceLevel::Off,
@@ -142,14 +303,18 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
         stable_strings: true,
         ..Default::default()
     };
+    if *probes == 0 {
+        return None;
+    }
+    *probes -= 1;
     let result = baka_runtime::execute_module(&probe, "", &config);
     if result.status != RunStatus::Completed
         || !result.unsupported.is_empty()
         || !result.simulated.is_empty()
     {
-        return stats;
+        return None;
     }
-    // Every sanctioned reduction the prefix ran must still carry a runtime
+    // Every sanctioned reduction the region ran must still carry a runtime
     // certificate: an integer accumulator, or a Luau sum whose every observed
     // value was an exact non-negative integer and never decreased.
     if !executed.iter().all(|accumulator| {
@@ -162,23 +327,23 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
             )
         })
     }) {
-        return stats;
+        return None;
     }
     if result.returns.len() != live.len() {
-        return stats;
+        return None;
     }
     let output = match crate::program::replayable_output(&result.output) {
         Some(lines) => lines,
-        None => return stats,
+        None => return None,
     };
     let output_bytes: usize = output.iter().map(|line| line.len()).sum();
     if output.len() > MAX_OUTPUT_LINES || output_bytes > MAX_OUTPUT_BYTES {
-        return stats;
+        return None;
     }
     // Do not replace a compact loop with one print statement per line. Replay
     // is for programs whose structure is larger than their observable output.
     if output.len() > crate::program::expression_count(module) {
-        return stats;
+        return None;
     }
 
     // Two live variables that share one table would be split into two distinct
@@ -193,10 +358,10 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
             continue;
         }
         let Some(value) = result.returns.get(index) else {
-            return stats;
+            return None;
         };
         let Some(expr) = value_expr(value, &mut seen_tables, &mut bytes) else {
-            return stats;
+            return None;
         };
         values.push(expr);
     }
@@ -206,7 +371,7 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
     let mut names = BTreeSet::new();
     for v in &live {
         if !names.insert(module.vars[*v as usize].name.clone()) {
-            return stats;
+            return None;
         }
     }
 
@@ -229,35 +394,144 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
             span,
         ));
     }
-    let suffix_len = stmts.len() - len;
-    replacement.extend(stmts[len..].iter().cloned());
     // The pass must be a fixed point on its own result: a second run over the
     // replacement has to produce the same statements. Compare the structure
     // (spans differ) before committing.
-    let before: Vec<String> = prefix.iter().map(|s| format!("{:?}", s.kind)).collect();
-    let after: Vec<String> = replacement[..replacement.len() - suffix_len]
-        .iter()
-        .map(|s| format!("{:?}", s.kind))
-        .collect();
+    let before: Vec<String> = region.iter().map(|s| format!("{:?}", s.kind)).collect();
+    let after: Vec<String> = replacement.iter().map(|s| format!("{:?}", s.kind)).collect();
     if before == after {
-        return stats;
+        return None;
     }
-    module.functions[main].body.stmts = replacement;
-    stats.prefixes += 1;
-    stats
+    Some((end, replacement))
 }
 
-/// Whether a goto in one region targets a label in the other. Labels are
-/// function-scoped, so the scan has to walk nested blocks.
-fn jumps_cross_boundary(prefix: &[Statement], suffix: &[Statement]) -> bool {
-    let mut prefix_labels = BTreeSet::new();
-    let mut prefix_gotos = BTreeSet::new();
-    let mut suffix_labels = BTreeSet::new();
-    let mut suffix_gotos = BTreeSet::new();
-    collect_jumps(prefix, &mut prefix_labels, &mut prefix_gotos);
-    collect_jumps(suffix, &mut suffix_labels, &mut suffix_gotos);
-    prefix_gotos.iter().any(|goto| suffix_labels.contains(goto))
-        || suffix_gotos.iter().any(|goto| prefix_labels.contains(goto))
+/// A statement the pass itself emits: a literal print or a local rebuilt from
+/// literal/path values. Such a region is already at its fixed point.
+fn is_canonical_replay(st: &Statement) -> bool {
+    match &st.kind {
+        StmtKind::Expr(Expr::Call { func, args }) => {
+            matches!(func.as_ref(), Expr::Global(name) if name == "print")
+                && matches!(args.as_slice(), [Expr::Const(Literal::Str(_))])
+        }
+        StmtKind::Local { values, .. } => values.iter().all(is_replay_value),
+        _ => false,
+    }
+}
+
+fn is_replay_value(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) => true,
+        Expr::Global(_) => true,
+        Expr::Index(obj, key) => is_replay_value(obj) && is_replay_value(key),
+        Expr::Table(entries) => entries.iter().all(|entry| match entry {
+            TableEntry::Value(value) | TableEntry::Named { value, .. } => is_replay_value(value),
+            TableEntry::Indexed { key, value } => {
+                matches!(key.as_ref(), Expr::Const(_)) && is_replay_value(value)
+            }
+        }),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => is_replay_value(inner),
+        _ => false,
+    }
+}
+
+/// Whether the region reads a local that exists only in the neutral prefix,
+/// either directly or through a closure it creates. Closures are followed
+/// through their upvalue lists; unrelated module functions are not scanned.
+fn region_reads_outer(
+    module: &Module,
+    region: &[Statement],
+    outer: &BTreeSet<VarId>,
+) -> bool {
+    if outer.is_empty() {
+        return false;
+    }
+    let block = Block::new(region.to_vec());
+    let mut direct = false;
+    baka_analysis::walk::each_block_expr(&block, &mut |e| {
+        if let Expr::Var(v) = e {
+            if outer.contains(v) {
+                direct = true;
+            }
+        }
+    });
+    if direct {
+        return true;
+    }
+    let mut closures = BTreeSet::new();
+    baka_analysis::walk::each_block_expr(&block, &mut |e| {
+        if let Expr::Closure(fid) = e {
+            closures.insert(*fid);
+        }
+    });
+    let mut visited = BTreeSet::new();
+    closures
+        .into_iter()
+        .any(|fid| function_reads_outer(module, fid, outer, &mut visited))
+}
+
+fn function_reads_outer(
+    module: &Module,
+    fid: FuncId,
+    outer: &BTreeSet<VarId>,
+    visited: &mut BTreeSet<FuncId>,
+) -> bool {
+    if !visited.insert(fid) {
+        return false;
+    }
+    let Some(function) = module.functions.get(fid as usize) else {
+        return false;
+    };
+    if function.upvalues.iter().any(|v| outer.contains(v)) {
+        return true;
+    }
+    let mut nested = BTreeSet::new();
+    baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
+        if let Expr::Closure(inner) = e {
+            nested.insert(*inner);
+        }
+    });
+    nested
+        .into_iter()
+        .any(|inner| function_reads_outer(module, inner, outer, visited))
+}
+
+/// Whether the region assigns a local declared before it. Such a write would
+/// disappear with the region and the suffix would observe the old value.
+fn region_writes_outer(region: &[Statement], outer: &BTreeSet<VarId>) -> bool {
+    if outer.is_empty() {
+        return false;
+    }
+    let block = Block::new(region.to_vec());
+    let mut writes = false;
+    baka_analysis::walk::each_block(&block, &mut |b| {
+        for st in &b.stmts {
+            if let StmtKind::Assign { targets, .. } = &st.kind {
+                for target in targets {
+                    if let Place::Var(v) = target {
+                        if outer.contains(v) {
+                            writes = true;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    writes
+}
+
+/// A goto in one region that targets a label in another. The two regions are
+/// replaced or kept independently, so a jump across their boundary would
+/// dangle or skip statements the rewrite relies on.
+fn jumps_cross_region(prefix: &[Statement], region: &[Statement], suffix: &[Statement]) -> bool {
+    let mut region_labels = BTreeSet::new();
+    let mut region_gotos = BTreeSet::new();
+    collect_jumps(region, &mut region_labels, &mut region_gotos);
+    let mut outside_labels = BTreeSet::new();
+    let mut outside_gotos = BTreeSet::new();
+    collect_jumps(prefix, &mut outside_labels, &mut outside_gotos);
+    collect_jumps(suffix, &mut outside_labels, &mut outside_gotos);
+    region_gotos.iter().any(|goto| outside_labels.contains(goto))
+        || outside_gotos.iter().any(|goto| region_labels.contains(goto))
 }
 
 fn collect_jumps(
@@ -293,8 +567,10 @@ fn collect_jumps(
     }
 }
 
-/// Variables read after the boundary (or captured by any closure) that the
-/// prefix actually declares at its own level.
+/// Variables read or written after the boundary (or captured by any closure)
+/// that the folded region actually declares at its own level. A write matters
+/// even when no read follows: dropping the declaration would turn the surviving
+/// assignment into a global write.
 fn live_after(
     suffix: &[Statement],
     module: &Module,
@@ -305,6 +581,17 @@ fn live_after(
     baka_analysis::walk::each_block_expr(&block, &mut |e| {
         if let Expr::Var(v) = e {
             live.insert(*v);
+        }
+    });
+    baka_analysis::walk::each_block(&block, &mut |b| {
+        for st in &b.stmts {
+            if let StmtKind::Assign { targets, .. } = &st.kind {
+                for target in targets {
+                    if let Place::Var(v) = target {
+                        live.insert(*v);
+                    }
+                }
+            }
         }
     });
     for function in &module.functions {
@@ -423,6 +710,11 @@ struct Check<'a> {
     /// dispatch table: calling one of its entries cannot reach a function the
     /// pure-closure check has not approved.
     dispatch_tables: BTreeSet<VarId>,
+    /// Loop variables of a validated `string.gmatch` iterator. Such a value is
+    /// a capture: a string or a position integer, never a table, so a method
+    /// call on it can only reach the string library or raise. The probe decides
+    /// which, and a raise refuses the fold.
+    gmatch_vars: BTreeSet<VarId>,
 }
 
 impl<'a> Check<'a> {
@@ -560,7 +852,12 @@ impl<'a> Check<'a> {
                 }
                 let mut inner = scope.clone();
                 inner.extend(vars.iter().copied());
-                self.block_ok(body, &inner, fn_depth)
+                let bound = self.bind_gmatch_vars(exprs, vars);
+                let ok = self.block_ok(body, &inner, fn_depth);
+                for var in bound {
+                    self.gmatch_vars.remove(&var);
+                }
+                ok
             }
             StmtKind::Return { values } => {
                 fn_depth > 0 && values.iter().all(|e| self.expr_ok(e, scope, fn_depth))
@@ -573,13 +870,33 @@ impl<'a> Check<'a> {
         }
     }
 
+    /// A write through an index is deterministic only when it writes a table
+    /// this scope owns. A nested base (`t.x[1] = v`) could name a library table
+    /// stored in `t`, so only a direct local whose definition is a table
+    /// constructor (possibly through an alias) is accepted. A parameter could
+    /// receive a library table at the call site and is refused.
     fn index_write_ok(&self, obj: &Expr, scope: &BTreeSet<VarId>) -> bool {
-        if path_with(&self.libs.aliases, obj).is_some() {
+        let Expr::Var(root) = obj else {
+            return false;
+        };
+        if !scope.contains(root) || self.libs.path_of_var(*root).is_some() {
             return false;
         }
-        match index_root_var(obj) {
-            Some(v) => scope.contains(&v),
-            None => false,
+        self.fresh_table_var(*root, 0)
+    }
+
+    /// Whether `v` is a table this module constructs and never replaces. A
+    /// one-definition alias of such a local is the same table.
+    fn fresh_table_var(&self, v: VarId, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match self.defs.get(&v).map(|writes| writes.as_slice()) {
+            Some([Some(Expr::Table(_))]) => true,
+            Some([Some(Expr::Var(other))]) if *other != v => {
+                self.fresh_table_var(*other, depth + 1)
+            }
+            _ => false,
         }
     }
 
@@ -616,7 +933,7 @@ impl<'a> Check<'a> {
                 let method = String::from_utf8_lossy(method);
                 self.expr_ok(obj, scope, fn_depth)
                     && args.iter().all(|a| self.expr_ok(a, scope, fn_depth))
-                    && self.method_call_ok(obj, &method)
+                    && self.method_call_ok(obj, &method, args, scope, fn_depth)
             }
             Expr::Table(entries) => entries.iter().all(|entry| match entry {
                 TableEntry::Value(value) => self.expr_ok(value, scope, fn_depth),
@@ -665,7 +982,7 @@ impl<'a> Check<'a> {
                     }
                 }
                 match self.libs.path_of(func) {
-                    Some(path) => self.call_ok(&path, args, scope),
+                    Some(path) => self.path_call_ok(&path, args, scope, fn_depth),
                     None => false,
                 }
             }
@@ -691,15 +1008,80 @@ impl<'a> Check<'a> {
                     _ => match self.libs.path_of_var(*v) {
                         // A library function reached through an alias is still
                         // subject to the same whitelist as a direct call.
-                        Some(path) => self.call_ok(&path, args, scope),
+                        Some(path) => self.path_call_ok(&path, args, scope, fn_depth),
                         None => false,
                     },
                 }
             }
             _ => match self.libs.path_of(func) {
-                Some(path) => self.call_ok(&path, args, scope),
+                Some(path) => self.path_call_ok(&path, args, scope, fn_depth),
                 None => false,
             },
+        }
+    }
+
+    /// A whitelisted call plus the callback proof for the members that invoke a
+    /// function value supplied as data. `pcall` and `string.gsub` execute such
+    /// a value inside the probe; a `load` result is a chunk whose body never
+    /// passed the closure proof, so it must not be treated as inert.
+    fn path_call_ok(
+        &mut self,
+        path: &[String],
+        args: &[Expr],
+        scope: &BTreeSet<VarId>,
+        fn_depth: u32,
+    ) -> bool {
+        if !self.call_ok(path, args, scope) {
+            return false;
+        }
+        if path.len() == 1 && path[0] == "pcall" {
+            return match args.first() {
+                Some(callback) => self.callback_ok(callback, scope, fn_depth),
+                None => true,
+            };
+        }
+        if path.len() == 2 && path[0] == "string" && path[1] == "gsub" {
+            return match args.get(2) {
+                Some(callback) => self.callback_ok(callback, scope, fn_depth),
+                None => true,
+            };
+        }
+        true
+    }
+
+    /// A value that a whitelisted higher-order member may call. Only a closure
+    /// literal (or a single-assignment local of one) has its body proven; plain
+    /// data is safe because the member either replaces text with it or fails.
+    /// A call expression is refused: `load("...")` produces an unproven chunk.
+    fn callback_ok(
+        &mut self,
+        e: &Expr,
+        scope: &BTreeSet<VarId>,
+        fn_depth: u32,
+    ) -> bool {
+        let _ = scope;
+        match e {
+            Expr::Closure(fid) => self.function_ok(*fid, fn_depth),
+            Expr::Const(_) | Expr::Table(_) => true,
+            Expr::Global(name) => callback_global_ok(name),
+            Expr::Var(v) => {
+                let definition = self.defs.get(v).and_then(|writes| {
+                    if writes.len() == 1 {
+                        writes.first().cloned().flatten()
+                    } else {
+                        None
+                    }
+                });
+                match definition {
+                    Some(Expr::Closure(fid)) => self.function_ok(fid, fn_depth),
+                    Some(Expr::Const(_)) | Some(Expr::Table(_)) => true,
+                    Some(Expr::Global(name)) => callback_global_ok(&name),
+                    _ => false,
+                }
+            }
+            // A library path or a table field could be a function, but its body
+            // is not proven by the expression check.
+            _ => false,
         }
     }
 
@@ -709,34 +1091,48 @@ impl<'a> Check<'a> {
     /// only the destination root has to be proven local: a library alias (or a
     /// global) would change a shared table.
     fn call_ok(&self, path: &[String], args: &[Expr], scope: &BTreeSet<VarId>) -> bool {
-        let receiver = match path.join(".").as_str() {
-            "table.insert" | "table.remove" | "table.move" => true,
-            // rawset writes one raw cell and never consults a metatable, so a
-            // fresh local table stays deterministic. Lua rejects any other
-            // arity before it touches the table.
-            "rawset" => args.len() == 3,
-            // Sorting equal keys is not ordered, but a table of distinct
-            // scalars (or equal scalars, which are indistinguishable) always
-            // serialises to the same sequence.
-            "table.sort" => args.len() == 1,
+        // Every member that writes a table names the argument it writes here.
+        // `table.move` writes its optional destination (the fifth argument),
+        // which defaults to the source. `rawset` writes one raw cell and never
+        // consults a metatable, so a fresh local table stays deterministic;
+        // Lua rejects any other arity before it touches the table.
+        // `table.sort` has no comparator here: equal keys are unordered, but
+        // distinct scalars (or equal scalars, which are indistinguishable)
+        // serialise to the same sequence.
+        let mutated: Vec<usize> = match path.join(".").as_str() {
+            "table.insert" | "table.remove" | "table.clear" => vec![0],
+            "table.move" => vec![if args.len() >= 5 { 4 } else { 0 }],
+            "table.sort" => {
+                if args.len() != 1 {
+                    return false;
+                }
+                vec![0]
+            }
+            "rawset" => {
+                if args.len() != 3 {
+                    return false;
+                }
+                vec![0]
+            }
             _ => return call_path_ok(path, args),
         };
-        if !receiver {
-            return false;
-        }
-        let Some(root) = args.first().and_then(index_root_var) else {
+        mutated
+            .iter()
+            .all(|index| args.get(*index).is_some_and(|arg| self.fresh_table_arg(arg, scope)))
+    }
+
+    /// A direct local this scope declared as a fresh table constructor and that
+    /// can never be a library alias. A nested base or a parameter could hold a
+    /// shared table at the call site; mutating it would not survive the
+    /// replacement.
+    fn fresh_table_arg(&self, arg: &Expr, scope: &BTreeSet<VarId>) -> bool {
+        let Expr::Var(root) = arg else {
             return false;
         };
-        if !scope.contains(&root) || self.libs.path_of_var(root).is_some() {
+        if !scope.contains(root) || self.libs.path_of_var(*root).is_some() {
             return false;
         }
-        // Only an accumulator this prefix declared as a fresh table. A
-        // parameter could hold a library table at the call site, and its
-        // mutation would not survive the replacement.
-        match self.defs.get(&root).map(|w| w.as_slice()) {
-            Some([Some(Expr::Table(_))]) => true,
-            _ => false,
-        }
+        self.fresh_table_var(*root, 0)
     }
 
     /// Iterators whose order is specified. ipairs walks 1..n; `string.gmatch`
@@ -781,6 +1177,33 @@ impl<'a> Check<'a> {
         }
     }
 
+    /// Register the loop variables of a validated `string.gmatch` iterator for
+    /// the duration of its body. Returns the vars that were newly bound.
+    fn bind_gmatch_vars(&mut self, exprs: &[Expr], vars: &[VarId]) -> Vec<VarId> {
+        let [head] = exprs else {
+            return Vec::new();
+        };
+        let gmatch = match head {
+            Expr::MethodCall { method, .. } => method.as_slice() == b"gmatch",
+            Expr::Call { func, .. } => {
+                self.libs.path_of(func).is_some_and(|path| {
+                    path.len() == 2 && path[0] == "string" && path[1] == "gmatch"
+                })
+            }
+            _ => false,
+        };
+        if !gmatch {
+            return Vec::new();
+        }
+        let mut bound = Vec::new();
+        for var in vars {
+            if self.gmatch_vars.insert(*var) {
+                bound.push(*var);
+            }
+        }
+        bound
+    }
+
     fn ipairs_alias(&self, func: &Expr) -> bool {
         let single = |v: &VarId| {
             let writes = self.defs.get(v)?;
@@ -799,19 +1222,38 @@ impl<'a> Check<'a> {
     /// A method call is only executed when its receiver is a pristine library
     /// path or a provably string value. Any other receiver could dispatch to a
     /// table field holding an unvalidated function.
-    fn method_call_ok(&self, obj: &Expr, name: &str) -> bool {
+    fn method_call_ok(
+        &mut self,
+        obj: &Expr,
+        name: &str,
+        args: &[Expr],
+        scope: &BTreeSet<VarId>,
+        fn_depth: u32,
+    ) -> bool {
         // String formatting and dumping observe the host representation of
         // values, which a folded literal cannot reproduce.
         if matches!(name, "format" | "dump") {
             return false;
         }
-        if let Some(path) = self.libs.path_of(obj) {
+        let receiver_ok = if let Some(path) = self.libs.path_of(obj) {
             let mut member = path;
             member.push(name.to_string());
-            return LibraryKnowledge::call_is_foldable(&member);
+            LibraryKnowledge::call_is_foldable(&member)
+        } else {
+            self.provably_string(obj, 0)
+                && LibraryKnowledge::call_is_foldable(&["string".to_string(), name.to_string()])
+        };
+        if !receiver_ok {
+            return false;
         }
-        self.provably_string(obj, 0)
-            && LibraryKnowledge::call_is_foldable(&["string".to_string(), name.to_string()])
+        // `s:gsub(pattern, replacement)`: the replacement is positional index 1
+        // in the method form (the subject is the receiver).
+        if name == "gsub" {
+            if let Some(callback) = args.get(1) {
+                return self.callback_ok(callback, scope, fn_depth);
+            }
+        }
+        true
     }
 
     /// Literal strings, single-definition literal string locals, and
@@ -823,6 +1265,9 @@ impl<'a> Check<'a> {
         match e {
             Expr::Const(Literal::Str(_)) => true,
             Expr::Var(v) => {
+                if self.gmatch_vars.contains(v) {
+                    return true;
+                }
                 let Some(writes) = self.defs.get(v) else {
                     return false;
                 };
@@ -938,6 +1383,28 @@ impl<'a> Check<'a> {
         scope.extend(function.params.iter().copied());
         self.block_ok(&function.body, &scope, fn_depth + 1)
     }
+}
+
+/// A global that may be called by `pcall` or `string.gsub` without touching
+/// shared state. Mutators (`setmetatable`, `rawset`, table.*) and `load` are
+/// excluded; the latter compiles a chunk the closure proof never saw. The
+/// iterators `next`, `pairs` and `ipairs` are excluded too: a returned key or
+/// function value would encode an unspecified table order.
+fn callback_global_ok(name: &str) -> bool {
+    matches!(
+        name,
+        "print"
+            | "error"
+            | "type"
+            | "tostring"
+            | "tonumber"
+            | "rawget"
+            | "rawlen"
+            | "rawequal"
+            | "select"
+            | "unpack"
+            | "assert"
+    )
 }
 
 fn global_read_ok(name: &str) -> bool {

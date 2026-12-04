@@ -4845,6 +4845,189 @@ return x"#,
     assert!(!code.contains("upper"), "the computed prefix survived:\n{code}");
 }
 
+fn run_host_io(src: &str) -> ExecResult {
+    let mut cfg = RuntimeConfig::default();
+    cfg.simulate_host_io = true;
+    baka_runtime::execute(src, &cfg).expect("parse")
+}
+
+fn run_module_host_io(module: &Module, src: &str) -> ExecResult {
+    let mut cfg = RuntimeConfig::default();
+    cfg.simulate_host_io = true;
+    execute_module(module, src, &cfg)
+}
+
+#[test]
+fn folds_a_closed_region_after_a_host_read() {
+    let src = r#"local host = io.read()
+local out = {}
+for w in string.gmatch("one two", "%a+") do
+  out[#out + 1] = w:upper()
+end
+print(table.concat(out, ","))"#;
+    let original = run_host_io(src);
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig { whole_program: false, ..TransformConfig::default() },
+    );
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    let transformed = run_module_host_io(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    assert!(report.evaluated_prefixes > 0, "the region was not evaluated: {report:?}");
+    assert!(code.contains("io.read()"), "the host probe was removed:\n{code}");
+    assert!(code.contains("print(\"ONE,TWO\")"), "the payload was not replayed:\n{code}");
+    assert!(!code.contains("gmatch"), "the decoding loop survived:\n{code}");
+}
+
+#[test]
+fn folds_a_region_after_a_live_closure() {
+    // The closure is live out of the first region, so the literal replay cannot
+    // rebuild it. It stays in the neutral prefix and the computation after it is
+    // still evaluated.
+    let (code, _sig) = check_prefix(
+        r#"local f = function() return 1 end
+local x = 2 + 2
+local z = game
+return f(), x"#,
+    );
+    assert!(
+        !code.contains("2 + 2"),
+        "the region after the live closure was not folded:\n{code}"
+    );
+    assert!(code.contains("return"), "{code}");
+}
+
+#[test]
+fn refuses_a_region_that_reads_the_host_value() {
+    let src = r#"local host = io.read()
+print(host or "nil")"#;
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig { whole_program: false, ..TransformConfig::default() },
+    );
+    assert_eq!(report.evaluated_prefixes, 0, "a host-dependent region was folded: {report:?}");
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert!(code.contains("io.read"), "the host probe was removed:\n{code}");
+    assert!(code.contains("host"), "the host value was folded:\n{code}");
+}
+
+#[test]
+fn reconstructs_region_locals_used_by_a_final_return() {
+    let src = r#"local host = io.read()
+local a = ("ab"):upper()
+print(a)
+return a"#;
+    let original = run_host_io(src);
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig { whole_program: false, ..TransformConfig::default() },
+    );
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    let transformed = run_module_host_io(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    assert!(report.evaluated_prefixes > 0, "the region was not evaluated: {report:?}");
+    assert!(code.contains("print(\"AB\")"), "the output was not replayed:\n{code}");
+}
+
+#[test]
+fn keeps_a_prefix_local_that_the_suffix_only_writes() {
+    let src = r#"local x = 1 + 1
+local z = game
+x = 5
+return z"#;
+    let mut module = lower(src);
+    let config = TransformConfig {
+        whole_program: false,
+        // Keep the write visible: DCE may legally remove an unread store.
+        dead_code: false,
+        ..TransformConfig::default()
+    };
+    let report = transform(&mut module, &config);
+    assert!(report.evaluated_prefixes > 0, "the prefix was not evaluated: {report:?}");
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert!(
+        code.contains("local x"),
+        "the prefix local was dropped and the suffix write became global:\n{code}"
+    );
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&run(src)), signature(&transformed), "{code}");
+}
+
+#[test]
+fn refuses_pcall_of_a_loaded_chunk() {
+    let mut module = lower(
+        r#"pcall(load("x = 1"))
+local z = game
+return x"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_prefixes, 0,
+        "a chunk loaded inside pcall was treated as inert: {report:?}"
+    );
+}
+
+#[test]
+fn refuses_gsub_with_a_loaded_callback() {
+    let mut module = lower(
+        r#"string.gsub("a", "a", load("x = 1"))
+local z = game
+return x"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_prefixes, 0,
+        "a chunk loaded inside gsub was treated as a pure callback: {report:?}"
+    );
+}
+
+#[test]
+fn a_method_call_on_a_library_table_breaks_pristine() {
+    // `t:insert(x)` passes the library table as its receiver, mutating it the
+    // same way `table.insert(table, x)` does. Library folding elsewhere must
+    // not assume the table is still stock.
+    let module = lower(
+        r#"local t = table
+t:insert("a")
+return 1"#,
+    );
+    let libs = baka_transform::library::LibraryKnowledge::analyze(&module);
+    assert!(!libs.pristine, "a mutated library table was still pristine");
+}
+
+#[test]
+fn a_method_call_on_a_value_keeps_a_clean_library_pristine() {
+    let module = lower(
+        r#"local s = "ab"
+return s:rep(2)"#,
+    );
+    let libs = baka_transform::library::LibraryKnowledge::analyze(&module);
+    assert!(libs.pristine, "a string method call was mistaken for a library mutation");
+}
+
 #[test]
 fn refuses_a_prefix_with_a_live_closure() {
     let mut module = lower(

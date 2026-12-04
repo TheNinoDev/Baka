@@ -52,6 +52,10 @@ const MUTATORS: &[&[&str]] = &[
     &["table", "remove"],
     &["table", "sort"],
     &["table", "move"],
+    &["table", "clear"],
+    &["table", "freeze"],
+    &["table", "foreach"],
+    &["table", "foreachi"],
     &["debug", "setmetatable"],
 ];
 
@@ -111,7 +115,11 @@ impl LibraryKnowledge {
         !matches!(
             (path[0].as_str(), path[1].as_str()),
             ("string", "dump" | "gmatch")
-                | ("table", "insert" | "remove" | "sort" | "move" | "freeze")
+                // These either mutate a table or call a function argument. The
+                // prefix proves the fresh table and the callback itself, but
+                // the general fold path does not, and `table.foreach` also
+                // walks a hash part in unspecified order.
+                | ("table", "insert" | "remove" | "sort" | "move" | "freeze" | "foreach" | "foreachi")
                 | ("math", "random" | "randomseed")
                 | ("buffer", _)
         )
@@ -132,7 +140,8 @@ impl LibraryKnowledge {
         }
         !matches!(
             (path[0].as_str(), path[1].as_str()),
-            ("table", "insert" | "remove" | "sort" | "move" | "freeze")
+            ("table", "insert" | "remove" | "sort" | "move" | "freeze" | "clear" | "foreach"
+                | "foreachi")
                 | ("string", "dump")
         )
     }
@@ -341,17 +350,33 @@ fn check_block_pristine(
     // Calls can mutate through a library value even without an assignment
     // target in the statement itself.
     baka_analysis::walk::each_block_expr(block, &mut |e| {
+        // A method call passes its receiver as the first argument. Calling a
+        // library *method* on the library table itself (`table:insert(x)`)
+        // mutates that shared table exactly as `table.insert(table, x)` does.
+        if let Expr::MethodCall { obj, method, .. } = e {
+            if let Some(mut path) = path_with(aliases, obj) {
+                path.push(String::from_utf8_lossy(method).into_owned());
+                if is_mutator(&path) {
+                    *pristine = false;
+                }
+            }
+        }
         if let Expr::Call { func, args } = e {
             if let Some(path) = path_with(aliases, func) {
                 if path.len() == 1 && (path[0] == "setfenv" || path[0] == "getfenv") {
                     *pristine = false;
                 }
                 if is_mutator(&path) {
-                    if let Some(first) = args.first() {
-                        if let Some(arg) = path_with(aliases, first) {
-                            if is_library_path(&arg) || arg == ["_G"] {
-                                *pristine = false;
-                            }
+                    // `table.move` writes its destination (the fifth argument,
+                    // defaulting to the source), not the source it names first.
+                    let destination = if path.join(".") == "table.move" && args.len() >= 5 {
+                        args.get(4)
+                    } else {
+                        args.first()
+                    };
+                    if let Some(arg) = destination.and_then(|arg| path_with(aliases, arg)) {
+                        if is_library_path(&arg) || arg == ["_G"] {
+                            *pristine = false;
                         }
                     }
                 }

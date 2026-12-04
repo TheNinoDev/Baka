@@ -7,6 +7,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Closed-region evaluation**: the deterministic evaluation pass no longer
+  stops at the first opaque statement. A statement that cannot change the global
+  environment (a checked pure statement, or a host read stored in a local the
+  computation never reads, such as `local host = io.read()`) stays in place and
+  the next closed region is executed and replayed. Statements before the region,
+  live values out of it and jumps across its boundary are all proven first; a
+  region that reads or writes a local from the neutral prefix is refused. A
+  script shaped as `local host = io.read()` followed by a decoder now folds the
+  decoder, its output and the values a final `return` needs.
+
 - **String receiver propagation**: constant propagation now substitutes a
   literal string used as a method or index receiver when no reachable code can
   obtain the shared string metatable. A `for w in string.gmatch(...)` loop that
@@ -130,6 +140,18 @@ semantic versioning once the engine leaves 0.x.
   hosted input.
 
 ### Fixed
+
+- **Callback and library-state proofs**: `pcall` and `string.gsub` no longer
+  accept `next`, `pairs` or `ipairs` as a proven callback, because a returned
+  key or function value would encode an unspecified table order. A library
+  mutation now names the table it actually writes: `table.move` checks its
+  destination argument, and a method call on a library table
+  (`table:insert(x)`) marks the library non-pristine just like
+  `table.insert(table, x)`. `table.clear`, `table.foreach` and
+  `table.foreachi` are excluded from unconditional call folding as well.
+  In a closed region, every mutator must write a fresh table constructor
+  declared in that scope, so a parameter or nested base can never mutate a
+  shared table.
 
 - **Goto-aware table flow**: a label is now a barrier for flow-sensitive table
   folding. A backward `goto` re-enters with a different table length, and a
