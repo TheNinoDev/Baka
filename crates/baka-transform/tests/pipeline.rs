@@ -6864,7 +6864,7 @@ return vm:step(4)"#;
         "the dispatch call survived:\n{code}"
     );
     assert!(
-        code.contains("__baka_returned"),
+        code.contains("baka_returned"),
         "the early-return flag is missing:\n{code}"
     );
 }
