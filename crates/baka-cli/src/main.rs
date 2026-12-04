@@ -203,8 +203,8 @@ struct ServeArgs {
     #[arg(long, value_name = "TOKEN")]
     token: Option<String>,
     /// Wall-clock limit for one engine request in seconds (0 waits forever).
-    #[arg(long, default_value_t = 600, value_name = "SECONDS")]
-    timeout: u64,
+    #[arg(long = "timeout-seconds", default_value_t = 600, value_name = "SECONDS")]
+    timeout_seconds: u64,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1239,10 +1239,10 @@ fn run_server(args: ServeArgs) -> u8 {
         .clone()
         .or_else(|| std::env::var("BAKA_API_TOKEN").ok())
         .filter(|token| !token.trim().is_empty());
-    let timeout = if args.timeout == 0 {
+    let timeout = if args.timeout_seconds == 0 {
         None
     } else {
-        Some(std::time::Duration::from_secs(args.timeout))
+        Some(std::time::Duration::from_secs(args.timeout_seconds))
     };
     let auth_required = token.is_some();
     let state = baka_api::AppState::new().with_request_timeout(timeout);
