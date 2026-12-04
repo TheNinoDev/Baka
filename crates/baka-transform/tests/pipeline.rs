@@ -6975,11 +6975,13 @@ local vm = {
   end,
 }
 local out
+local keep
 do
   local _ENV = { x = 1000 }
   out = vm:step(x)
+  keep = _ENV
 end
-return out"#;
+return out, keep"#;
     let (code, report) = vm_handler(src);
     assert_eq!(
         report.handler_sites, 0,
