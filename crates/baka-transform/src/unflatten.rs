@@ -52,6 +52,9 @@ enum FallbackEnd {
     /// The shared update after the `if` computes the next state, so the trace
     /// continues with the default block as one more arm.
     Shared,
+    /// The default arm itself stores the next state, so the trace continues
+    /// from that literal after the arm's effects.
+    Jump(State),
 }
 
 /// A dispatcher state value. Integer states are the common shape; string and
@@ -1295,19 +1298,49 @@ fn trace(
             return None;
         }
         let mut seq = block.stmts.clone();
-        let end = match seq.last().map(|s| &s.kind) {
-            Some(StmtKind::Break) => {
-                seq.pop();
-                FallbackEnd::Stop
+        // A default arm can be a handler itself: `else state = 3 end`. It is
+        // reached from a state with no matching branch, so the update is only
+        // usable when it does not read the incoming state; the literal it
+        // stores then becomes the next state after the arm's effects.
+        let mut jumped = None;
+        if let Some(last) = seq.last() {
+            if let Some((residual, targets, values)) = split_state_update(last) {
+                if targets.len() == 1
+                    && matches!(&targets[0], Place::Var(v) if *v == pc)
+                    && values.len() == 1
+                    && !expr_reads_var(&values[0], pc)
+                {
+                    let next = next_state(
+                        &values[0],
+                        pc,
+                        &State::Nil,
+                        trans.as_ref().map(|(table, cells)| (*table, *cells)),
+                        transition_fns,
+                    )?;
+                    seq.pop();
+                    if let Some(residual) = residual {
+                        seq.push(residual);
+                    }
+                    jumped = Some(FallbackEnd::Jump(next));
+                }
             }
-            Some(StmtKind::Return { .. }) => FallbackEnd::Return,
-            _ => {
-                // A default arm that falls through is only a dispatcher arm
-                // when the shared update after the `if` is present and
-                // consumes no state the arm could have changed.
-                shared_update?;
-                FallbackEnd::Shared
-            }
+        }
+        let end = match jumped {
+            Some(end) => end,
+            None => match seq.last().map(|s| &s.kind) {
+                Some(StmtKind::Break) => {
+                    seq.pop();
+                    FallbackEnd::Stop
+                }
+                Some(StmtKind::Return { .. }) => FallbackEnd::Return,
+                _ => {
+                    // A default arm that falls through is only a dispatcher arm
+                    // when the shared update after the `if` is present and
+                    // consumes no state the arm could have changed.
+                    shared_update?;
+                    FallbackEnd::Shared
+                }
+            },
         };
         if seq.iter().any(|s| stmt_unsafe_for_unflatten(s, pc)) {
             return None;
@@ -1504,6 +1537,16 @@ fn trace(
                             trans.as_ref().map(|(table, cells)| (*table, *cells)),
                             transition_fns,
                         )?;
+                        if guard && shape.exited(&state) {
+                            break;
+                        }
+                        if count > 1024 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    FallbackEnd::Jump(next) => {
+                        state = next.clone();
                         if guard && shape.exited(&state) {
                             break;
                         }
@@ -2312,6 +2355,19 @@ fn stmt_reads_var(st: &Statement, var: VarId) -> bool {
     reads.get(&var).copied().unwrap_or(0) > 0
 }
 
+/// Whether a single expression reads a variable. Used for a default-arm update,
+/// whose target place is removed but whose value must be foldable without
+/// knowing the incoming state.
+fn expr_reads_var(e: &Expr, var: VarId) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_expr(e, &mut |e| {
+        if matches!(e, Expr::Var(v) if *v == var) {
+            found = true;
+        }
+    });
+    found
+}
+
 /// A statement that must not appear next to a consumed state update: local
 /// control flow, a jump, a return, or another write to the state.
 fn stmt_unsafe_for_unflatten(st: &Statement, pc: VarId) -> bool {
@@ -2432,6 +2488,19 @@ fn stmt_reads_cell(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool
     found
 }
 
+/// Whether a value expression reads the dispatcher cell, its table or its
+/// snapshot. The target place of an update is not part of the expression, so a
+/// pure `t[1] = 3` is not a read and can be folded without the current state.
+fn expr_reads_cell(e: &Expr, cell: &Cell, snapshot: Option<VarId>) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_expr(e, &mut |e| match e {
+        Expr::Index(..) if cell_expr(e) == Some((cell.table, cell.key.clone())) => found = true,
+        Expr::Var(v) if Some(*v) == snapshot || *v == cell.table => found = true,
+        _ => {}
+    });
+    found
+}
+
 fn cell_stmt_unsafe(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool {
     let unsafe_control = contains_kind(&Block::new(vec![st.clone()]), |kind| {
         matches!(
@@ -2506,13 +2575,36 @@ fn trace_cell(
             return None;
         }
         let mut seq = block.stmts.clone();
-        let next = match seq.last().map(|st| &st.kind) {
-            Some(StmtKind::Break) => {
-                seq.pop();
-                Next::Stop
+        // The default arm may store the next state itself, exactly like the
+        // scalar dispatcher case. The arm is reached from an unknown state, so
+        // the update is only usable when its value does not read that state.
+        let mut jumped = None;
+        if let Some(last) = seq.last() {
+            if let Some((residual, targets, values)) = split_state_update(last) {
+                if targets.len() == 1
+                    && values.len() == 1
+                    && place_writes_cell(&targets[0], cell)
+                    && !expr_reads_cell(&values[0], cell, snapshot)
+                {
+                    let next = next_cell_state(&values[0], cell, snapshot, &State::Nil)?;
+                    seq.pop();
+                    if let Some(residual) = residual {
+                        seq.push(residual);
+                    }
+                    jumped = Some(Next::Jump(next));
+                }
             }
-            Some(StmtKind::Return { .. }) => Next::Return,
-            _ => return None,
+        }
+        let next = match jumped {
+            Some(next) => next,
+            None => match seq.last().map(|st| &st.kind) {
+                Some(StmtKind::Break) => {
+                    seq.pop();
+                    Next::Stop
+                }
+                Some(StmtKind::Return { .. }) => Next::Return,
+                _ => return None,
+            },
         };
         if seq.iter().any(|st| cell_stmt_unsafe(st, cell, snapshot)) {
             return None;
@@ -2582,10 +2674,19 @@ fn trace_cell(
             if shape.is_repeat() && shape.exited(&state) {
                 break;
             }
-            let (block, _) = fallback.as_ref()?;
+            let (block, end) = fallback.as_ref()?;
             out.extend(block.stmts.iter().cloned());
             count += 1;
-            break;
+            match end {
+                Next::Jump(next) => {
+                    state = next.clone();
+                    if count > 1024 {
+                        return None;
+                    }
+                    continue;
+                }
+                Next::Stop | Next::Return => break,
+            }
         };
         out.extend(block.stmts.iter().cloned());
         count += 1;

@@ -56,6 +56,17 @@ fn signature(r: &ExecResult) -> String {
     format!("{:?}|[{}]|{:?}", r.status, returns.join(", "), r.output)
 }
 
+/// Run only the structural passes on a module, with whole-program and prefix
+/// evaluation disabled so a fold cannot hide what the pass under test did.
+fn isolated(module: &mut Module) -> baka_transform::TransformReport {
+    let config = TransformConfig {
+        whole_program: false,
+        closed_region: false,
+        ..TransformConfig::default()
+    };
+    transform(module, &config)
+}
+
 fn check_passes(src: &str) -> (String, String) {
     let config = TransformConfig {
         whole_program: false,
@@ -642,6 +653,85 @@ return out, pc"#;
     assert_eq!(code.matches("repeat").count(), 0, "dispatcher remains:\n{code}");
     assert!(!sig.contains("\"abX\""), "exit state ran a branch: {sig}");
     assert!(sig.contains("\"ab\", 3"), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_repeat_dispatcher_with_a_state_update_in_the_else_arm() {
+    // The default arm is the last handler: it stores the exit state itself
+    // instead of breaking or using a shared update after the branch chain.
+    let src = r#"local s = 0
+local acc = 0
+repeat
+  if s == 0 then acc = acc + 1 s = 1
+  elseif s == 1 then acc = acc * 2 s = 2
+  else acc = acc - 3 s = 3 end
+until s == 3
+return acc, s"#;
+    let mut module = lower(src);
+    let report = isolated(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert!(!code.contains("repeat"), "dispatcher survived:\n{code}");
+    assert!(!code.contains("else"), "default arm survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_default_arm_behind_an_impure_prefix() {
+    // io.read keeps the chunk out of whole-program evaluation, so only the
+    // dispatcher pass can remove this loop.
+    let src = r#"local host = io.read()
+local s = 0
+repeat
+  if s == 0 then s = 1
+  elseif s == 1 then s = 2
+  else s = 3 end
+until s == 3
+return s, host"#;
+    let mut module = lower(src);
+    let report = isolated(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 1, "{report:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&run(src)));
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert!(!code.contains("repeat"), "dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_table_cell_dispatcher_with_a_state_update_in_the_else_arm() {
+    let src = r#"local t = { 0 }
+local acc = 0
+repeat
+  if t[1] == 0 then acc = acc + 1 t[1] = 1
+  elseif t[1] == 1 then acc = acc * 2 t[1] = 2
+  else acc = acc - 3 t[1] = 3 end
+until t[1] == 3
+return acc, t[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("repeat"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("-1, 3"), "wrong results: {sig}");
+}
+
+#[test]
+fn refuses_a_default_arm_update_that_reads_the_incoming_state() {
+    // The arm is reached from an unknown state, so a self-referential update
+    // cannot be turned into a fixed next state. The loop must survive.
+    let src = r#"local s = 0
+repeat
+  if s == 0 then s = 1
+  elseif s == 1 then s = 2
+  else s = s + 1 end
+until s >= 3
+return s"#;
+    let mut module = lower(src);
+    let report = isolated(&mut module);
+    assert_eq!(report.unflattened_dispatchers, 0, "{report:?}");
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert!(code.contains("repeat"), "refused loop was rewritten:\n{code}");
 }
 
 #[test]

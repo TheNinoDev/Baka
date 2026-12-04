@@ -5,6 +5,16 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Added
+
+- **Default-arm dispatcher handlers**: a flattened dispatcher whose default
+  `else` arm stores the next state (`else s = 3 end`) is now traced as the last
+  handler, for scalar and table-cell state. Previous builds only accepted a
+  terminating default or a shared update after the branch chain, so such a loop
+  survived whenever a host read kept whole-program evaluation from folding the
+  chunk. An update that reads the incoming state is refused because the arm can
+  be reached from an unknown state.
+
 ### Changed
 
 - **Release integrity without sidecar files**: release archives no longer ship
