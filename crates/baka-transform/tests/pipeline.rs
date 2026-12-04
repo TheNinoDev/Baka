@@ -7167,14 +7167,14 @@ return out, acc"#;
 
 #[test]
 fn expands_a_vararg_handler_with_fixed_arguments() {
-    let src = r#"local vm = {
+    let src = r##"local vm = {
   step = function(self, base, ...)
     local a, b = ...
     return base + a + b + select("#", ...)
   end,
 }
 local out = vm:step(1, 2, 3)
-return out"#;
+return out"##;
     let (code, report) = vm_handler(src);
     assert!(
         report.handler_sites > 0,
@@ -7188,14 +7188,14 @@ return out"#;
 
 #[test]
 fn expands_a_vararg_handler_without_extra_arguments() {
-    let src = r#"local vm = {
+    let src = r##"local vm = {
   step = function(self)
     local first = ...
     return (first == nil and 1 or 0) + select("#", ...)
   end,
 }
 local out = vm:step()
-return out"#;
+return out"##;
     let (code, report) = vm_handler(src);
     assert!(
         report.handler_sites > 0,
@@ -7252,13 +7252,13 @@ return a + b"#;
 
 #[test]
 fn refuses_a_vararg_handler_without_a_named_self() {
-    let src = r#"local vm = {
+    let src = r##"local vm = {
   step = function(...)
     return select("#", ...)
   end,
 }
 local out = vm:step(1)
-return out"#;
+return out"##;
     let (code, report) = vm_handler(src);
     assert_eq!(
         report.handler_sites, 0,
@@ -7269,14 +7269,14 @@ return out"#;
 
 #[test]
 fn refuses_a_vararg_handler_at_a_trailing_call_site() {
-    let src = r#"local function more() return 1, 2 end
+    let src = r##"local function more() return 1, 2 end
 local vm = {
   step = function(self, ...)
     return select("#", ...)
   end,
 }
 local out = vm:step(more())
-return out"#;
+return out"##;
     let (code, report) = vm_handler(src);
     assert_eq!(
         report.handler_sites, 0,
