@@ -215,7 +215,14 @@ const CASES: &[(&str, &str)] = &[
          local stable = 0\n\
          for _ in pairs({1, 2}) do stable = stable + 1 end\n\
          next = saved\n\
-         print(stable)",
+         print(stable)\n\
+         debug.setmetatable('', {__index = string, __pairs = function(x)\n\
+           local i = 0\n\
+           return function(_, k) i = i + 1; if i <= 2 then return i, string.upper(x) .. i end end, x, nil\n\
+         end})\n\
+         local string_pairs = {}\n\
+         for k, v in pairs('ab') do string_pairs[#string_pairs + 1] = k .. ':' .. v end\n\
+         print(table.concat(string_pairs, ','))",
     ),
     (
         "metatable index",

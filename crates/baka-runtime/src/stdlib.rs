@@ -711,17 +711,16 @@ fn l_pairs(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     }
     let t = arg(&args, 0);
     // Lua 5.4 honours __pairs; Luau's pairs ignores the metamethod.
+    // luaL_getmetafield consults the metatable of any value, so a string,
+    // number or userdata with __pairs takes the hook too.
     if !i.luau {
-        if let Value::Table(tab) = &t {
-            let mm = tab.borrow().get_metamethod("__pairs");
-            if let Some(mm) = mm {
-                let mut r = i.call_value(&mm, vec![t.clone()])?;
-                while r.len() < 3 {
-                    r.push(Value::Nil);
-                }
-                r.truncate(3);
-                return Ok(r);
+        if let Some(mm) = i.metafield(&t, "__pairs")? {
+            let mut r = i.call_value(&mm, vec![t.clone()])?;
+            while r.len() < 3 {
+                r.push(Value::Nil);
             }
+            r.truncate(3);
+            return Ok(r);
         }
     }
     // Lua pushes its own next function, not the global, so reassigning the

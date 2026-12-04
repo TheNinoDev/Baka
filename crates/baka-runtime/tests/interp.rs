@@ -440,7 +440,25 @@ fn lua_54_ipairs_and_pairs_accept_any_value() {
            local stable = 0
            for _ in pairs({ 1, 2 }) do stable = stable + 1 end
            next = saved
-           return ok_i, ok_p, later, seen, hits, stable"#,
+           -- luaL_getmetafield reads the metatable of any value, so the
+           -- shared string metatable can supply __pairs.
+           debug.setmetatable("", { __index = string, __pairs = function(x)
+             local n = 0
+             return function(_, k)
+               n = n + 1
+               if n <= 2 then return n, string.upper(x) .. n end
+             end, x, nil
+           end })
+           local got = {}
+           for k, v in pairs("ab") do got[#got + 1] = k .. ":" .. v end
+           -- luaL_getmetafield reads through lua_getfield, so the metatable's
+           -- own __index can supply __pairs.
+           local indirect = setmetatable({}, setmetatable({}, {
+             __index = { __pairs = function() return next, { z = 7 }, nil end },
+           }))
+           local indirect_value = nil
+           for _, v in pairs(indirect) do indirect_value = v end
+           return ok_i, ok_p, later, seen, hits, stable, table.concat(got, ","), indirect_value"#,
     );
     assert_eq!(r[0], true);
     assert_eq!(r[1], true);
@@ -448,6 +466,8 @@ fn lua_54_ipairs_and_pairs_accept_any_value() {
     assert_eq!(r[3], 1);
     assert_eq!(r[4], 1);
     assert_eq!(r[5], 2);
+    assert_eq!(r[6], "1:AB1,2:AB2");
+    assert_eq!(r[7], 7);
 }
 
 #[test]

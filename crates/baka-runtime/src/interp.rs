@@ -865,6 +865,23 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// `luaL_getmetafield`: a field of the value's metatable read through
+    /// ordinary indexing. Metamethod dispatch reads its field raw, but the
+    /// library helpers use `lua_getfield`, so a metatable whose own `__index`
+    /// supplies `__pairs` or `__metatable` is honoured.
+    pub fn metafield(&mut self, v: &Value, name: &str) -> LuaResult<Option<Value>> {
+        let Some(mt) = self.raw_metatable(v) else {
+            return Ok(None);
+        };
+        let key = Value::Str(Rc::from(name.as_bytes().to_vec().into_boxed_slice()));
+        let value = self.get_index(&Value::Table(mt), &key)?;
+        if value.is_nil() {
+            Ok(None)
+        } else {
+            Ok(Some(value))
+        }
+    }
+
     /// Install a metatable for a whole primitive type, or drop it when `mt` is
     /// `None`. Tables and userdata carry their own metatable and are handled by
     /// the caller.

@@ -96,8 +96,9 @@ pass.
 
 The table library and the iterators follow the dialect they run in. Lua mode
 uses the operator semantics of Lua 5.4: `ipairs` and `pairs` accept any value,
-`__index`, `__len`, `__newindex` and `__pairs` participate, and a non-table
-raises only when the iterator indexes it. Luau mode keeps Luau's raw
+`__index`, `__len`, `__newindex` and `__pairs` participate on every value type,
+`__pairs` is read through the metatable's own indexing like
+`luaL_getmetafield`, and a non-table raises only when the iterator indexes it. Luau mode keeps Luau's raw
 `lua_objlen`/slot access and ignores `__pairs`. Both modes sort with the
 language's own `<`, including `__lt`, and query a `gsub` replacement table
 through ordinary indexing.

@@ -118,8 +118,9 @@ timezone, addresses, the location prefix of a caught error message and the
 identity text of an object).
 
 The table library and `ipairs` in Lua mode now follow `__len`/`__index`/
-`__newindex`; Lua's `pairs` honours `__pairs` and pushes the builtin `next`
-instead of the global, while Luau keeps its raw slots. `table.sort` uses the
+`__newindex`; Lua's `pairs` honours `__pairs` on every value type, reads it
+through `luaL_getmetafield` and pushes the builtin `next` instead of the
+global, while Luau keeps its raw slots. `table.sort` uses the
 language's own `<` so `__lt` applies, `gsub` replacement tables follow
 `__index` in both dialects, and a missing `math.fmod` operand raises a
 catchable argument error instead of panicking the worker.
