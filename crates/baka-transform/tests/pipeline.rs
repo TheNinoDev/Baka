@@ -6939,6 +6939,10 @@ return vm:step(2)"#;
         !code.contains(":step("),
         "the dispatch call survived:\n{code}"
     );
+    assert!(
+        !code.contains("until true"),
+        "a straight-line handler kept the once-only wrapper:\n{code}"
+    );
 }
 
 #[test]

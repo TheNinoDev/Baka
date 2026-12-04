@@ -370,9 +370,11 @@ pub fn run(module: &mut Module) -> HandlerStats {
             &mut budget,
         );
         module.functions[fid].body = body;
-        if sites > 0 {
-            recompute_upvalues(module, fid as FuncId);
-        }
+        // Refresh even when this function had no site: a previous round's
+        // dead-code pass may have removed the last use of an upvalue (the
+        // temporary self binding of an expanded handler), and a stale entry
+        // would keep the dispatch table marked as captured forever.
+        recompute_upvalues(module, fid as FuncId);
         stats.sites += sites;
     }
     stats
@@ -2567,14 +2569,36 @@ fn inline_site(
     // Returns are lowered first: `return self:step(...)` becomes an assignment
     // with the handler's result arity, which is exactly the shape the site
     // matcher inspects. The assignment keeps the multi-value distribution of
-    // the original return. Only a body with a loop needs a return flag: without
-    // one the rewritten `break` already leaves the once-only wrapper.
-    let returned = if block_has_loop(&body) {
+    // the original return. A body whose only return is its last statement
+    // needs neither the once-only wrapper nor a return flag: the result
+    // assignment is reached once and falls through, which keeps a
+    // straight-line handler readable. Otherwise only a body with a loop needs
+    // a return flag: without one the rewritten `break` already leaves the
+    // once-only wrapper.
+    let flat = flat_tail_return(&body);
+    let flat_body = flat.is_some();
+    let returned = if !flat_body && block_has_loop(&body) {
         Some(fresh_var(module, names, fid, "returned", span)?)
     } else {
         None
     };
-    let body = rewrite_returns(body, &results, returned);
+    let mut body = match flat {
+        Some(values) => {
+            let mut body = body;
+            body.stmts.pop();
+            if !values.is_empty() {
+                body.stmts.push(Statement::new(
+                    StmtKind::Assign {
+                        targets: results.iter().map(|var| Place::Var(*var)).collect(),
+                        values,
+                    },
+                    span,
+                ));
+            }
+            body
+        }
+        None => rewrite_returns(body, &results, returned),
+    };
 
     // A copied handler may call another handler of the same table. Rewrite the
     // copy with the self binding it now has so the chain is expanded too; the
@@ -2594,7 +2618,6 @@ fn inline_site(
         depth.saturating_add(1),
         budget,
     );
-    body.stmts.push(Statement::new(StmtKind::Break, span));
     let mut inner = Vec::with_capacity(prelude.len() + 2);
     if let Some(returned) = returned {
         inner.push(Statement::new(
@@ -2606,13 +2629,18 @@ fn inline_site(
         ));
     }
     inner.extend(prelude);
-    inner.push(Statement::new(
-        StmtKind::Repeat {
-            body,
-            cond: Expr::Const(Literal::Bool(true)),
-        },
-        span,
-    ));
+    if flat_body {
+        inner.extend(body.stmts);
+    } else {
+        body.stmts.push(Statement::new(StmtKind::Break, span));
+        inner.push(Statement::new(
+            StmtKind::Repeat {
+                body,
+                cond: Expr::Const(Literal::Bool(true)),
+            },
+            span,
+        ));
+    }
     if let Sink::Assign(vars) = &site.sink {
         inner.push(Statement::new(
             StmtKind::Assign {
@@ -2651,6 +2679,29 @@ fn inline_site(
     budget.sites += 1;
     budget.statements = budget.statements.saturating_add(estimate);
     Some((out, nested_sites.saturating_add(1)))
+}
+
+/// The values of a single return that is the last statement of the block,
+/// when no other return exists anywhere in it. Such a body needs no once-only
+/// wrapper: the result assignment is reached exactly once and falls through.
+fn flat_tail_return(block: &Block) -> Option<Vec<Expr>> {
+    let StmtKind::Return { values } = &block.stmts.last()?.kind else {
+        return None;
+    };
+    let values = values.clone();
+    let mut returns = 0usize;
+    walk::each_block(block, &mut |b| {
+        returns += b
+            .stmts
+            .iter()
+            .filter(|st| matches!(st.kind, StmtKind::Return { .. }))
+            .count();
+    });
+    if returns == 1 {
+        Some(values)
+    } else {
+        None
+    }
 }
 
 fn collect_locals(block: &Block, out: &mut BTreeSet<VarId>) {
