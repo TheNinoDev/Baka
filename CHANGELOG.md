@@ -82,6 +82,13 @@ semantic versioning once the engine leaves 0.x.
   comparator now orders a dense tracked array whose literal cells are all
   numbers or all strings, so later reads fold in sorted order. A custom
   comparator, a mixed or non-orderable array and a NaN drop the binding.
+- **`rawget`, `rawlen` and `rawset` on tracked tables**: a call
+  `rawget(t, key)` or `rawlen(t)` now folds from the raw cells of a tracked
+  table, and a statement `rawset(t, key, value)` updates one literal-keyed
+  cell exactly like `t[key] = value`, so a register file built with `rawset`
+  and read with `rawget` keeps folding. `rawget` never follows the modelled
+  `__index` prototype, a computed key refuses the read or drops the binding,
+  and an unknown stored value leaves only its own cell unknown.
 - **Dead loader removal**: after every call of a literal `load` or
   `loadstring` function is folded, dead-code elimination now drops the loader
   itself when the global is pristine and every argument is literal. Compiling a

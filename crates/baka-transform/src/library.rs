@@ -33,6 +33,7 @@ const FOLDED_GLOBALS: &[&str] = &[
     "tonumber",
     "rawget",
     "rawlen",
+    "rawset",
     "select",
     "setmetatable",
     "load",
@@ -217,7 +218,12 @@ fn resolve_aliases(defs: &BTreeMap<VarId, Vec<Option<Expr>>>) -> BTreeMap<VarId,
                     .first()
                     .map(|r| LibraryKnowledge::is_library_root(r))
                     .unwrap_or(false);
-                if is_library && path.len() <= 3 {
+                // A one-part alias of a folded global (`local r = rawset`) is
+                // the same binding. Aliasing never writes the global, so the
+                // pristine proof still covers it.
+                let is_folded_global =
+                    path.len() == 1 && FOLDED_GLOBALS.contains(&path[0].as_str());
+                if (is_library && path.len() <= 3) || is_folded_global {
                     aliases.insert(*v, path);
                     changed = true;
                 }

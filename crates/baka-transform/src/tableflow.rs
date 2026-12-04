@@ -88,6 +88,19 @@ fn is_table_sort(func: &Expr, libs: &LibraryKnowledge) -> bool {
     is_table_member(func, libs, "sort")
 }
 
+/// A direct, un-replaced global such as `rawget`, `rawlen` or `rawset`.
+/// `LibraryKnowledge::path_of` also resolves a single-definition local alias
+/// (`local r = rawset`), so the alias folds exactly like the global.
+fn is_raw_global(func: &Expr, libs: &LibraryKnowledge, name: &str) -> bool {
+    if !libs.pristine {
+        return false;
+    }
+    match libs.path_of(func) {
+        Some(path) => path.len() == 1 && path[0].as_str() == name,
+        None => false,
+    }
+}
+
 /// The integer value of a literal number. `table.move` accepts a float with an
 /// exact integer value, so both literal number forms qualify.
 fn literal_int(expr: &Expr) -> Option<i64> {
@@ -621,6 +634,15 @@ fn scan_statement_expr(
                     return;
                 }
             }
+            // rawset writes a literal key on its receiver in place. The key and
+            // value are still ordinary values and must be scanned.
+            if is_raw_global(func, libs, "rawset") {
+                if let [Expr::Var(_), key, value] = args.as_slice() {
+                    scan_expr(key, candidates, aliases, libs, escaped);
+                    scan_expr(value, candidates, aliases, libs, escaped);
+                    return;
+                }
+            }
         }
     }
     scan_expr(expr, candidates, aliases, libs, escaped);
@@ -818,6 +840,7 @@ fn fold_block(
                 apply_table_insert(expr, aliases, libs, env);
                 apply_table_remove(expr, aliases, libs, env);
                 apply_table_sort(expr, aliases, libs, env);
+                apply_rawset(expr, aliases, libs, env);
             }
             StmtKind::Do(inner) => fold_block(inner, candidates, aliases, libs, env, stats),
             StmtKind::If { branches, else_block } => {
@@ -1231,6 +1254,47 @@ fn apply_table_sort(
     }
 }
 
+/// Apply a statement `rawset(t, key, value)` to the tracked contents of
+/// `t`. The key must be provably literal; a computed key drops the binding,
+/// exactly like a computed-key store. A nil value removes the key, and an
+/// unknown value leaves only its own cell unknown.
+fn apply_rawset(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Expr::Call { func, args } = expr else {
+        return;
+    };
+    if !is_raw_global(func, libs, "rawset") {
+        return;
+    }
+    let [receiver, key, value] = args.as_slice() else {
+        return;
+    };
+    let Expr::Var(var) = receiver else {
+        return;
+    };
+    let root = aliases.canonical(*var);
+    if !env.contains_key(&root) {
+        return;
+    }
+    let Some(key) = resolve_literal(key, libs).and_then(|literal| normalize_key(&literal)) else {
+        env.remove(&root);
+        return;
+    };
+    let value = resolve_literal(value, libs);
+    let Some(state) = env.get_mut(&root) else {
+        return;
+    };
+    if matches!(value, Some(Literal::Nil)) {
+        state.entries.remove(&key);
+    } else {
+        state.entries.insert(key, value);
+    }
+}
+
 fn apply_writes(
     targets: &[Place],
     values: &[Expr],
@@ -1319,9 +1383,9 @@ fn written_tables(block: &Block, aliases: &Aliases, libs: &LibraryKnowledge) -> 
     let mut out = BTreeSet::new();
     collect_writes(block, aliases, &mut out);
     // Installing or replacing a metatable changes the observable read
-    // behaviour of its receiver, and table.move writes cells; a loop body
-    // that does either invalidates the binding after the loop exactly like a
-    // store.
+    // behaviour of its receiver. table.move, table.insert, table.remove,
+    // table.sort and rawset write cells. A loop body that does any of them
+    // invalidates the binding after the loop exactly like a store.
     baka_analysis::walk::each_block_expr(block, &mut |expr| {
         let Expr::Call { func, args } = expr else {
             return;
@@ -1331,6 +1395,7 @@ fn written_tables(block: &Block, aliases: &Aliases, libs: &LibraryKnowledge) -> 
             || is_table_insert(func, libs)
             || is_table_remove(func, libs)
             || is_table_sort(func, libs)
+            || is_raw_global(func, libs, "rawset")
         {
             if let Some(Expr::Var(var)) = args.first() {
                 out.insert(aliases.canonical(*var));
@@ -1450,6 +1515,16 @@ fn fold_expr_at(
             *expr = Expr::str(text);
             stats.folded_calls += 1;
             return;
+        }
+        // rawget and rawlen read a raw, tracked array without consulting the
+        // __index prototype. Only a value position is folded: replacing a nil
+        // call result in a receiver chain would change the runtime error text.
+        if allow_read {
+            if let Some(value) = fold_raw_read(expr, aliases, libs, env) {
+                *expr = Expr::Const(value);
+                stats.folded_calls += 1;
+                return;
+            }
         }
     }
     match expr {
@@ -1624,6 +1699,48 @@ fn resolve_key(
             }
             resolve_key(next, key, aliases, env, depth + 1)
         }
+    }
+}
+
+/// Fold `rawget(t, key)` and `rawlen(t)` on a tracked table.
+///
+/// Both read the raw table only: a modelled prototype supplies `__index`, which
+/// these calls deliberately bypass. `rawlen` uses the same dense-array proof as
+/// `#t` because the border of a table with holes is not portably defined. A
+/// bytecode interpreter that stores its registers with `rawset` and reads them
+/// with `rawget` therefore keeps folding its cells.
+fn fold_raw_read(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &BTreeMap<VarId, TableState>,
+) -> Option<Literal> {
+    let Expr::Call { func, args } = expr else {
+        return None;
+    };
+    if is_raw_global(func, libs, "rawlen") {
+        let [receiver] = args.as_slice() else {
+            return None;
+        };
+        let state = env.get(&aliases.canonical(receiver.as_var()?))?;
+        let items = clean_array(&state.entries)?;
+        return Some(Literal::Int(items.len() as i64));
+    }
+    if !is_raw_global(func, libs, "rawget") {
+        return None;
+    }
+    let [receiver, key] = args.as_slice() else {
+        return None;
+    };
+    let state = env.get(&aliases.canonical(receiver.as_var()?))?;
+    let key = normalize_key(&resolve_literal(key, libs)?)?;
+    match state.entries.get(&key) {
+        Some(Some(value)) if !matches!(value, Literal::Nil) => Some(value.clone()),
+        // An unknown cell, or a later dynamic write, could hold any value.
+        Some(None) => None,
+        // An absent key is nil. rawget never consults __index, so the
+        // prototype is not involved here.
+        Some(Some(_)) | None => Some(Literal::Nil),
     }
 }
 

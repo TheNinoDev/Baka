@@ -145,7 +145,10 @@ secondary local name (`local u = t`, including chains) is resolved to the same
 table, so reads and writes through either name see one state; using any name as
 a value still escapes the group. `rawget`, `rawlen` and `select` are pure
 globals: they fold on literal arguments, and a tracked table passed to `rawget`
-or `rawlen` is still read, not escaped.
+or `rawlen` is still read, not escaped. On a tracked table, `rawget(t, key)`
+and `rawlen(t)` fold from the raw cells without consulting `__index`, and a
+statement `rawset(t, key, value)` updates one literal-keyed cell exactly like
+`t[key] = value` (a nil value removes the key).
 
 A table created by `setmetatable(<constructor>, { __index = prototype })`
 keeps its constructor cells and follows a table-valued `__index` prototype: a
@@ -173,9 +176,10 @@ function `__index`, `__newindex`, any other metamethod, a prototype cycle, a
 metatable that escapes, `debug.setmetatable` and `setmetatable(t, nil)` all
 refuse the fold. `table.insert` and `table.remove` are only followed for a
 dense array `1..n` with an in-range literal position, `table.sort` only with
-the default comparator over a homogeneous number or string array, and
+the default comparator over a homogeneous number or string array,
 `table.move` only for the four-argument in-place form with literal integer
-bounds below 2^20.
+bounds below 2^20, and `rawget`/`rawset` only with a key that resolves to a
+literal; `rawlen` requires the same clean dense array as `#t`.
 
 ### Pure string/decoder evaluation - partial
 

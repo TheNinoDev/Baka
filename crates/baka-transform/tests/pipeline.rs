@@ -5333,6 +5333,118 @@ fn refuses_a_table_sort_with_a_custom_comparator() {
 }
 
 #[test]
+fn folds_rawget_and_rawlen_on_tracked_arrays() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 10, 20, 30 }
+           return rawget(t, 2) + rawlen(t)"#,
+    );
+    assert!(
+        code.contains("return 23"),
+        "rawget and rawlen were not folded:
+{code}"
+    );
+}
+
+#[test]
+fn rawget_ignores_the_index_prototype() {
+    let (code, _sig) = check_passes(
+        r#"local proto = { x = 9 }
+           local t = setmetatable({}, { __index = proto })
+           return rawget(t, "x")"#,
+    );
+    assert!(
+        code.contains("return nil") && !code.contains("rawget"),
+        "rawget consulted __index instead of the raw table:
+{code}"
+    );
+}
+
+#[test]
+fn folds_rawset_stores_and_alias_globals() {
+    let (code, _sig) = check_passes(
+        r#"local set, get = rawset, rawget
+           local t = {}
+           set(t, 1, 41)
+           set(t, 2, 42)
+           return get(t, 1) + get(t, 2) + rawlen(t)"#,
+    );
+    assert!(
+        code.contains("return 85"),
+        "rawset stores were not folded:
+{code}"
+    );
+}
+
+#[test]
+fn rawset_with_nil_removes_the_key() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 7 }
+           rawset(t, 1, nil)
+           return rawlen(t)"#,
+    );
+    assert!(
+        code.contains("return 0"),
+        "a nil rawset did not remove the key:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_rawget_of_a_computed_key() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 10, 20 }
+           local i
+           if host then i = 1 else i = 2 end
+           return rawget(t, i)"#,
+    );
+    assert!(code.contains("rawget"), "a computed rawget key was folded:
+{code}");
+}
+
+#[test]
+fn refuses_rawset_with_a_computed_key() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 10, 20 }
+           local i
+           if host then i = 1 else i = 2 end
+           rawset(t, i, 30)
+           return t[2]"#,
+    );
+    assert!(
+        code.contains("t[2]"),
+        "a computed rawset key kept the old cells:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_rawget_of_an_unknown_rawset_value() {
+    let (code, _sig) = check_passes(
+        r#"local t = {}
+           rawset(t, 1, io.write)
+           return rawget(t, 1)"#,
+    );
+    assert!(
+        code.contains("rawget"),
+        "an unknown rawset value was folded:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_rawlen_of_an_unknown_array_cell() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 10, io.write, 30 }
+           return rawlen(t)"#,
+    );
+    assert!(
+        code.contains("rawlen"),
+        "a length with an unknown cell was folded:
+{code}"
+    );
+}
+
+#[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }
