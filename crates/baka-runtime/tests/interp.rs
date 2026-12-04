@@ -471,8 +471,8 @@ fn luau_table_library_stays_raw() {
            for _ in pairs(proxy) do pairs_n = pairs_n + 1 end
            return n, pairs_n, table.concat(proxy, ","), table.unpack(proxy, 1, 2)"#,
     );
-    assert_eq!(r[0], 0);
-    assert_eq!(r[1], 0);
+    assert_eq!(r[0], 0.0);
+    assert_eq!(r[1], 0.0);
     assert_eq!(r[2], "");
     assert_eq!(r[3], serde_json::Value::Null);
     assert_eq!(r[4], serde_json::Value::Null);
