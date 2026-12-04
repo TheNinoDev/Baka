@@ -184,7 +184,7 @@ const CASES: &[(&str, &str)] = &[
     ),
     (
         "table library and iterators honour metamethods",
-        "local p = setmetatable({}, {__len = function() return 3 end, __index = function(_, k) return 'v' .. k end})\n\
+        "local p = setmetatable({}, {__len = function() return 3 end, __index = function(_, k) if k <= 3 then return 'v' .. k end end})\n\
          print(table.concat(p, ','))\n\
          print(table.unpack(p, 1, 3))\n\
          local moved = table.move(p, 1, 3, 1, {})\n\
@@ -199,8 +199,9 @@ const CASES: &[(&str, &str)] = &[
          local objects = {setmetatable({v = 3}, {__lt = function(a, b) return a.v < b.v end}), setmetatable({v = 1}, {__lt = function(a, b) return a.v < b.v end}), setmetatable({v = 2}, {__lt = function(a, b) return a.v < b.v end})}\n\
          table.sort(objects)\n\
          print(objects[1].v, objects[2].v, objects[3].v)\n\
-         print(pcall(ipairs, 5), pcall(pairs, 5))\n\
+         print(select('#', pcall(ipairs, 5)), select('#', pcall(pairs, 5)))\n\
          local f, state, n = ipairs(5)\n\
+         print(state, n)\n\
          print(pcall(f, state, n))\n\
          print(select(2, pcall(math.fmod, 1)))\n\
          print(select(2, pcall(math.fmod)))\n\

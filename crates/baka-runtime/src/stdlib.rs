@@ -3190,13 +3190,16 @@ fn m_fmod(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
         return one(Value::Int(a % b));
     }
-    let a = match args.first() {
-        Some(v) => expect_number(v, "math.fmod", 1)?,
-        None => return Err(number_argument_error(i.luau, "math.fmod", 1)),
-    };
+    // The reference implementation evaluates its two luaL_checknumber calls
+    // as C arguments, which is right-to-left on the Windows builds BAKA
+    // targets: a missing second operand is reported even when both are absent.
     let b = match args.get(1) {
         Some(v) => expect_number(v, "math.fmod", 2)?,
         None => return Err(number_argument_error(i.luau, "math.fmod", 2)),
+    };
+    let a = match args.first() {
+        Some(v) => expect_number(v, "math.fmod", 1)?,
+        None => return Err(number_argument_error(i.luau, "math.fmod", 1)),
     };
     one(Value::Num(a % b))
 }

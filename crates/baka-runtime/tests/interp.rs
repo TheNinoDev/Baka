@@ -375,7 +375,7 @@ fn lua_54_table_library_honours_metamethods() {
     let r = lua_returns(
         r#"local proxy = setmetatable({}, {
              __len = function() return 3 end,
-             __index = function(_, k) return "v" .. k end,
+             __index = function(_, k) if k <= 3 then return "v" .. k end end,
            })
            local concatenated = table.concat(proxy, ",")
            local unpacked = table.concat({ table.unpack(proxy, 1, 3) }, ",")
