@@ -7269,7 +7269,9 @@ return out"##;
 
 #[test]
 fn refuses_a_vararg_handler_at_a_trailing_call_site() {
-    let src = r##"local function more() return 1, 2 end
+    // The argument must stay a call: a pure local helper would be evaluated
+    // into literal values before the handler pass, which is a fixed list.
+    let src = r##"local more = unknown_host
 local vm = {
   step = function(self, ...)
     return select("#", ...)
