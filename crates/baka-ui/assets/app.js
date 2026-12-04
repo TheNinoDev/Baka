@@ -2269,8 +2269,28 @@
         var err = section("Error");
         var p = document.createElement("p");
         p.className = "finding-detail";
-        p.textContent = trace.error;
+        // The sandbox reports a 1-based line and byte column plus the call
+        // stack. A minified program keeps every statement on one line, so the
+        // column is often the only locator; the GUI used to drop all three.
+        var locator = "";
+        if (trace.error_line != null && trace.error_line > 0) {
+          locator = "line " + trace.error_line;
+          if (trace.error_column != null && trace.error_column > 0) {
+            locator += ", column " + trace.error_column;
+          }
+        }
+        p.textContent = trace.error + (locator ? " (" + locator + ")" : "");
         err.appendChild(p);
+        if (trace.traceback && trace.traceback.length) {
+          var tb = document.createElement("ul");
+          tb.className = "note-list";
+          trace.traceback.forEach(function (frame) {
+            var li = document.createElement("li");
+            li.textContent = "at " + frame;
+            tb.appendChild(li);
+          });
+          err.appendChild(tb);
+        }
         body.appendChild(err);
       }
       if (trace.simulated && trace.simulated.length) {

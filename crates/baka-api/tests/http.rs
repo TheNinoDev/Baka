@@ -209,6 +209,31 @@ async fn sandbox_endpoint_runs_without_touching_the_host() {
 }
 
 #[tokio::test]
+async fn sandbox_endpoint_reports_failure_location_and_traceback() {
+    // The GUI renders these three fields; dropping them would make a failure
+    // in a minified one-line script impossible to locate. The API has to keep
+    // serializing them for that render to exist at all.
+    let base = spawn().await;
+    let (status, body) = post(
+        &base,
+        "/run",
+        json!({
+            "source": "local t\nreturn t.x\n",
+            "options": { "trace": "summary" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "error", "{body}");
+    assert_eq!(body["error_line"], 2, "{body}");
+    assert!(body["error_column"].as_u64().unwrap() > 0, "{body}");
+    assert!(
+        !body["traceback"].as_array().unwrap().is_empty(),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn fetch_endpoint_blocks_local_files() {
     let base = spawn().await;
     let (status, body) = post(&base, "/fetch", json!({ "url": "file:///etc/passwd" })).await;

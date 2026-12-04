@@ -30,6 +30,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Runtime tab failure locator**: a sandbox error now shows the 1-based line,
+  the byte column and the call stack. The API already serialized
+  `error_line`, `error_column` and `traceback` and the CLI printed them, but
+  the workspace rendered only the message, so a failure inside a minified
+  one-line script had no usable position.
+
 - **`pairs` metafield lookup**: `pairs` now consults `__pairs` on every value
   type, not only tables, and reads the hook the way `luaL_getmetafield` does:
   through ordinary indexing of the metatable itself. A string metatable or a
