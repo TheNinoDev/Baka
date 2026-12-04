@@ -430,15 +430,24 @@ fn lua_54_ipairs_and_pairs_accept_any_value() {
            end })
            local seen = 0
            for _ in pairs(p) do seen = seen + 1 end
-           local empty = 0
-           for _ in ipairs(setmetatable({}, { __index = function() return 1 end })) do empty = empty + 1 end
-           return ok_i, ok_p, later, seen, empty"#,
+           local hits = 0
+           local virtual = setmetatable({}, { __index = function(_, k)
+             if k == 1 then return "one" end
+           end })
+           for _ in ipairs(virtual) do hits = hits + 1 end
+           local saved = next
+           next = function() return nil end
+           local stable = 0
+           for _ in pairs({ 1, 2 }) do stable = stable + 1 end
+           next = saved
+           return ok_i, ok_p, later, seen, hits, stable"#,
     );
     assert_eq!(r[0], true);
     assert_eq!(r[1], true);
     assert_eq!(r[2], false);
     assert_eq!(r[3], 1);
-    assert_eq!(r[4], 0);
+    assert_eq!(r[4], 1);
+    assert_eq!(r[5], 2);
 }
 
 #[test]

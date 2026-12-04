@@ -691,7 +691,8 @@ fn ipairs_iter(i: &mut Interp, _state: &mut Vec<Value>, args: Vec<Value>) -> Lua
     // table check.
     let v = if i.luau {
         let tab = expect_table(&t, "ipairs iterator", 1)?;
-        tab.borrow().get(&LuaKey::Int(n))
+        let value = tab.borrow().get(&LuaKey::Int(n));
+        value
     } else {
         i.get_index(&t, &Value::Int(n))?
     };
@@ -725,7 +726,7 @@ fn l_pairs(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     }
     // Lua pushes its own next function, not the global, so reassigning the
     // global 'next' never changes pairs.
-    let next = builtin("next", vec![], l_next);
+    let next = native("next", l_next);
     Ok(vec![next, t, Value::Nil])
 }
 
