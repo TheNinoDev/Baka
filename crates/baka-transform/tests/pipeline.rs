@@ -7120,6 +7120,54 @@ return out, keep ~= nil"#;
 }
 
 #[test]
+fn expands_a_handler_that_reads_a_global() {
+    let src = r#"local vm = {
+  step = function(self)
+    return host_value
+  end,
+}
+return vm:step()"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the global handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_global_handler_under_a_lexical_environment() {
+    // The handler reads the implicit environment, while the call site sits in
+    // a scope whose `local _ENV` redirects every free name. Copying the body
+    // would read `host_value` from the wrong table, so the call must stay.
+    let src = r#"local vm = {
+  step = function(self)
+    return host_value
+  end,
+}
+local out
+local keep
+do
+  local _ENV = { host_value = 99 }
+  out = vm:step()
+  keep = _ENV
+end
+return out, keep"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a global handler was copied under a lexical _ENV: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed under a lexical _ENV:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_site_whose_scope_shadows_a_handler_global() {
     let src = r#"local vm = {
   step = function(self, s)

@@ -34,7 +34,9 @@
 //!     body reads no global, because the copied body would otherwise resolve
 //!     the global in the caller's environment. A plain literal table is still
 //!     eligible in that case, since its method lookup does not depend on
-//!     `setmetatable`;
+//!     `setmetatable`; independently, a body with a free name is not copied
+//!     into a scope with a lexical `_ENV`, because the printed name would
+//!     resolve through that binding instead of the implicit environment;
 //!   * a handler that calls `error` with a non-literal level other than 0 or 1
 //!     is not copied, because the copied call would report a different stack
 //!     position;
@@ -63,7 +65,7 @@
 
 use baka_analysis::walk;
 use baka_ir::*;
-use baka_parser::Span;
+use baka_parser::{Language, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -126,6 +128,10 @@ struct Ctx {
     /// every handler return to the caller, so it can only be replaced when
     /// every path returns the same number of values.
     return_arity: BTreeMap<FuncId, Option<usize>>,
+    /// True for the Lua dialect, where a free name resolves through the
+    /// innermost lexical `_ENV`. A copied body keeps `Expr::Global` for a free
+    /// name, so it may only land where the implicit environment is active.
+    lua_env: bool,
 }
 
 /// The variables whose binding is visible at a point of the program being
@@ -267,6 +273,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
         summaries,
         unique_self,
         return_arity,
+        lua_env: !matches!(module.language, Language::Luau),
     };
     let mut names = NamePool::default();
     for var in &module.vars {
@@ -1561,6 +1568,14 @@ fn match_site(
         return None;
     }
     if summary.globals.iter().any(|name| scope.shadows(name)) {
+        return None;
+    }
+    // A free name in the handler lowers to `Expr::Global`, which resolves
+    // through the implicit environment. A lexical `_ENV` at the call site
+    // would redirect every such name, so the copy is only sound while the
+    // implicit environment is active. In Luau `_ENV` is an ordinary name
+    // and globals never resolve through it.
+    if ctx.lua_env && scope.env.is_some() && !summary.globals.is_empty() {
         return None;
     }
     Some(Site {

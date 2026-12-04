@@ -38,9 +38,9 @@ shows the sandbox failure position, and `pairs` matches the reference
   after each copied loop leaves the enclosing loops, so an early return from a
   nested loop ends the body exactly where the original function ended. Nested
   closures, varargs, `goto`, `debug`/`getfenv`/`setfenv`/`load`, dynamic
-  self indexes, handler-field reads, unsafe `error` levels, shadowed globals
-  and an upvalue that is not visible at the call site make a handler
-  non-inlinable or refuse the table. This exposes a dispatch loop's
+  self indexes, handler-field reads, unsafe `error` levels, shadowed globals,
+  a free global under a lexical `_ENV` and an upvalue that is not visible at
+  the call site make a handler non-inlinable or refuse the table. This exposes a dispatch loop's
   steps without decoding the instruction set and is reported as
   `handler_sites` plus the `handler_summary` pass.
 
