@@ -1625,7 +1625,7 @@ fn dispatch_call(e: &Expr) -> Option<(&Expr, &[u8], &[Expr], bool)> {
             if receiver != first {
                 return None;
             }
-            Some((obj, method, &args[1..], false))
+            Some((obj.as_ref(), method.as_slice(), &args[1..], false))
         }
         Expr::Truncate(inner) => {
             let (receiver, method, args, _) = dispatch_call(inner)?;
