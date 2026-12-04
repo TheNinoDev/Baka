@@ -1069,6 +1069,7 @@
       evaluate_calls: $("opt-evaluate").checked,
       closed_region: $("opt-region").checked,
       inline: $("opt-inline").checked,
+      handler_summary: $("opt-handlers").checked,
       unroll: $("opt-unroll").checked,
       whole_program: $("opt-whole").checked,
       blank_lines: $("opt-blank").checked,
@@ -1506,6 +1507,7 @@
       addKv(kv, "Dispatchers", fmtNum(report.transform.unflattened_dispatchers));
       addKv(kv, "Decoded calls", fmtNum(report.transform.evaluated_calls));
       addKv(kv, "Inlined sites", fmtNum(report.transform.inlined_sites));
+      addKv(kv, "Handler sites", fmtNum(report.transform.handler_sites));
       addKv(kv, "Removed statements", fmtNum(report.transform.removed_statements));
       addKv(kv, "Folded branches", fmtNum(report.transform.folded_branches));
       addKv(kv, "Substituted values", fmtNum(report.transform.substituted_values));
@@ -2584,6 +2586,7 @@
       if (typeof o.evaluate_calls === "boolean") $("opt-evaluate").checked = o.evaluate_calls;
       if (typeof o.closed_region === "boolean") $("opt-region").checked = o.closed_region;
       if (typeof o.inline === "boolean") $("opt-inline").checked = o.inline;
+      if (typeof o.handler_summary === "boolean") $("opt-handlers").checked = o.handler_summary;
       if (typeof o.unroll === "boolean") $("opt-unroll").checked = o.unroll;
       if (typeof o.whole_program === "boolean") $("opt-whole").checked = o.whole_program;
       if (typeof o.blank_lines === "boolean") $("opt-blank").checked = o.blank_lines;

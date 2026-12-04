@@ -145,6 +145,13 @@ pub fn matrix() -> Vec<Capability> {
         Some("Requires a closed, deterministic chunk with a primitive result. A VM whose opcodes stay encoded behind runtime input, that writes globals, or whose decoded payload is loaded and then reaches the host environment is not reconstructed; the decoded payload itself is recovered as a literal when the decoder call can be folded."),
     );
     add(
+        "vm-handler-summary",
+        "VM handler summary expansion",
+        Support::Partial,
+        "A call such as vm:step(state) whose method is a closure field of a literal dispatch table is replaced by a copy of the handler body, with self bound through a named local, every argument evaluated once in order into fresh temporaries, every missing parameter bound to nil and every return adjusted to the call site. A local table must have a single definition, and an anonymous setmetatable({...}, {}):method() receiver seeds the table for self calls inside the handler. Every handler field must stay the same closure, and a handler is copied only when it has no upvalue, nested closure, loop, goto, break, continue or vararg, never assigns self, never lets self escape, and calls only handlers of the same table that are themselves proven not to leak self. Parameter and self locals keep their source names, and a handler global whose name is shadowed by a caller local refuses the site, so errors and global reads stay identical.",
+        Some("The whole table is refused when a handler field is read as a value, written by name or through a computed key, when the table is captured, assigned, returned, passed to a call or used as an unknown method receiver, and when any handler can change a handler field or let self escape. A handler is not copied when it has a loop, upvalue, nested closure, vararg, goto, break, continue, an unknown self method, a handler field read, a dynamic self index, a call to error with a level other than 0 or 1, or a global use in a module that can change an environment. A setmetatable-based table additionally needs a provably standard setmetatable and an untouched environment. The summary exposes the handler body; it does not decode an instruction set or lift the VM, which stays the planned vm-lifting capability."),
+    );
+    add(
         "vm-lifting",
         "VM instruction lifting",
         Support::Planned,

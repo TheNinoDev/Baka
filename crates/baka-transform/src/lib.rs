@@ -23,6 +23,7 @@ pub mod tables;
 pub mod tableflow;
 pub mod unflatten;
 pub mod unroll;
+pub mod vm_handler;
 
 use baka_ir::Module;
 use serde::Serialize;
@@ -102,6 +103,7 @@ pub struct TransformReport {
     pub evaluated_regions: u64,
     pub unrolled_loops: u64,
     pub unrolled_iterations: u64,
+    pub handler_sites: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +118,8 @@ pub struct TransformConfig {
     pub unflatten: bool,
     /// Fold reads of single-assignment literal tables.
     pub table_constants: bool,
+    /// Expand calls to closures stored in a provably stable literal table.
+    pub handler_summary: bool,
     /// Unroll short numeric loops whose bounds are literal integers.
     pub unroll: bool,
     /// Evaluate a fully closed, pure main chunk to its returned literals.
@@ -138,6 +142,7 @@ impl Default for TransformConfig {
             dead_code: true,
             unflatten: true,
             table_constants: true,
+            handler_summary: true,
             unroll: true,
             whole_program: true,
             closed_region: true,
@@ -176,6 +181,11 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
                 report.recovered_blocks += s.blocks_recovered;
             }
             record(&mut report, &mut phase, "unflatten", s.dispatchers);
+        }
+        if config.handler_summary {
+            let s = vm_handler::run(module);
+            report.handler_sites += s.sites;
+            record(&mut report, &mut phase, "handler_summary", s.sites);
         }
         // Region evaluation runs before the structural passes: it is the only
         // pass that can execute a loop written directly in the main chunk, and

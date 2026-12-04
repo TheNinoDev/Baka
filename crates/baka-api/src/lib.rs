@@ -433,6 +433,7 @@ pub struct OptionsRequest {
     pub evaluate_calls: Option<bool>,
     pub inline: Option<bool>,
     pub unroll: Option<bool>,
+    pub handler_summary: Option<bool>,
     pub whole_program: Option<bool>,
     pub closed_region: Option<bool>,
     pub fallback_on_mismatch: Option<bool>,
@@ -508,6 +509,9 @@ impl OptionsRequest {
         }
         if let Some(v) = self.unroll {
             options.transform.unroll = v;
+        }
+        if let Some(v) = self.handler_summary {
+            options.transform.handler_summary = v;
         }
         if let Some(v) = self.whole_program {
             options.transform.whole_program = v;

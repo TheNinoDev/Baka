@@ -250,6 +250,9 @@ struct EngineArgs {
     /// Keep short numeric loops instead of unrolling them.
     #[arg(long, help_heading = "Rewrite")]
     no_unroll: bool,
+    /// Keep dispatch-table handler calls instead of copying their bodies.
+    #[arg(long, help_heading = "Rewrite")]
+    no_handler_summary: bool,
 }
 
 impl EngineArgs {
@@ -266,6 +269,7 @@ impl EngineArgs {
         options.transform.whole_program = !self.no_whole_program;
         options.transform.closed_region = !self.no_region;
         options.transform.unroll = !self.no_unroll;
+        options.transform.handler_summary = !self.no_handler_summary;
         options
     }
 }

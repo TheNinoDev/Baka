@@ -77,7 +77,9 @@ lands.
 
 Implemented today: a closed interpreter that decodes a byte string and returns a
 primitive is executed once by whole-program evaluation and replaced by that
-primitive. The randomized suite builds a random opcode map and embeds it in
+primitive. Separately, a method call through a provably stable literal handler
+table is expanded to the exact handler body (the `vm-handler-summary`
+capability), which exposes a dispatch loop's steps without decoding them. The randomized suite builds a random opcode map and embeds it in
 while, repeat, table-cell, handler-table and nested-function shapes, so the
 recovery does not depend on a known instruction set. A decoder call inside a
 larger program is folded to the literal payload it produces even when the loaded
@@ -354,7 +356,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-038 | A Luau script whose only dialect marker was `\|=`, `&=`, `<<=` or `>>=` was executed with Lua iterator-call semantics | fixed: the bitwise and shift compound assignments are Luau-only markers, so the runtime selects generalized iteration and Luau number handling |
 | F-039 | A lazy capture in front of a failing pattern element stayed closed while the matcher backtracked, so `(.-)` inside `^%s*(.-)%s*$` raised `invalid pattern capture` | fixed: the capture is reopened when the continuation fails, mirroring Lua's `end_capture`; runtime tests and the Lua 5.4 oracle cover lazy, nested and backtracked captures |
 | F-040 | `<=` and `>=` negated the `__lt` result and ignored `__le` unless `__lt` was absent, which is the opposite of Lua's rule | fixed: `__le` is preferred, the `__lt` fallback negates the swapped comparison, and the reversed operators swap operands first |
-| F-041 | A dispatcher whose default `else` arm stored the next state (`else s = 3 end` before an exit test) was never recovered, so the loop survived whenever a host read kept whole-program evaluation out | fixed: a default arm that ends in a state update is traced as the last handler; an update that reads the incoming state stays refused |
+| F-057 | A dispatcher whose default `else` arm stored the next state (`else s = 3 end` before an exit test) was never recovered, so the loop survived whenever a host read kept whole-program evaluation out | fixed: a default arm that ends in a state update is traced as the last handler; an update that reads the incoming state stays refused |
 | F-041 | Strings had no metatable value: `getmetatable("abc")` was nil, a missing field indexed the library directly, and `getmetatable("").__index` edits were invisible | fixed: one shared live string metatable with `__index = string`, exposed by `getmetatable`, used by every string index and honouring `__metatable` |
 | F-029 | A folded infinity printed as `1/0`, which re-parses as an expression, so the printer fixed point failed and `math.huge` stayed unverified | fixed: infinity prints as `1e9999`, and NaN is never folded because it has no literal spelling |
 | F-045 | `%a` printed a denormalised subnormal and accepted modifiers; `%#.0e`/`%#.0g` dropped the radix point | fixed: Lua's own hex normalisation, modifier refusal and alternate-point rule, covered by the Lua 5.4 oracle |
@@ -373,6 +375,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-054 | A nested `load` inherited the caller's custom environment, and a reader function was refused, so Lua 5.4 loader programs fell back to an unverified reprint | fixed: `load` without a fourth argument uses the global environment, `loadstring` uses the thread environment, reader functions concatenate until nil or an empty string, numbers convert to source text, reader failures become nil plus the message, and the mode checks both chunk kinds; an explicit nil environment installs a nil `_ENV` and raises on the first global access |
 | F-055 | A capability stored in a literal dispatch table was not counted, so a VM with `[70] = setfenv` scored as if it could not change its environment | fixed: literal table values are resolved and classified; a path that is only tested and a reassigned alias still do not count |
 | F-056 | A single-line VM produced one identical `opaque-predicate` finding per provable branch | fixed: equal verdicts on one line are grouped with an occurrence count |
+| F-058 | A dispatch-table interpreter kept `vm:step(...)` calls behind table lookups, so its handler bodies stayed hidden even when whole-program evaluation could not run | fixed: a provably stable literal handler table and a `setmetatable({...}, {}):method()` seed resolve method calls; a safe handler body is copied with self bound through a named local, arguments evaluated once, parameter names preserved and returns adjusted; handler-to-handler calls feed a self-leak fixed point; table escape, writes or reads of handler names, loops, upvalues, varargs, dynamic self indexes, unsafe `error` levels and shadowing globals refuse the site |
 
 ## How to use this file
 

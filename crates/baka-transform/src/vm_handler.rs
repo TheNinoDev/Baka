@@ -1,0 +1,1745 @@
+//! Summary expansion of VM handler closures.
+//!
+//! A VM protected by a dispatch table stores its handlers as closures in a
+//! literal table and calls them as methods (`vm:step(...)`). This pass copies
+//! the exact body of a handler to a dispatch site, so the interpreter loop
+//! reads as ordinary code instead of a table lookup. It never executes the
+//! handler or decodes an instruction set; it proves the call identity and
+//! preserves evaluation order, multiple returns, errors and locals.
+//!
+//! Preconditions, all proven on the MIR:
+//!
+//!   * the dispatch table is one literal constructor, an optional
+//!     `setmetatable({...}, {})` wrapper around one, or an anonymous
+//!     `setmetatable({...}, {}):method()` receiver; a reassigned `setmetatable`
+//!     or a changed environment refuses the `setmetatable` forms;
+//!   * every named handler field is a closure literal that is never replaced;
+//!     a read of a handler field as a value, a write to a handler name, a
+//!     dynamic key on the table or any other way for the table to escape
+//!     refuses it;
+//!   * a local table receiver is a variable with a single definition and it is
+//!     never captured, assigned, returned, passed to a call or stored in
+//!     another table;
+//!   * a handler has no upvalue, nested closure, loop, goto, break, continue or
+//!     vararg. It never assigns its self parameter and never lets self escape:
+//!     a bare read, an unknown method call, a handler field read, a dynamic
+//!     self index and any write to a handler field are refused. Calls to
+//!     another handler of the same table are allowed only when that handler is
+//!     itself proven not to leak self (greatest fixed point);
+//!   * when the module can change an environment (`_ENV`, `setfenv`, `debug`,
+//!     `getfenv`, an environment alias), a handler may only be copied when its
+//!     body reads no global, because the copied body would otherwise resolve
+//!     the global in the caller's environment. A plain literal table is still
+//!     eligible in that case, since its method lookup does not depend on
+//!     `setmetatable`;
+//!   * a handler that calls `error` with a non-literal level other than 0 or 1
+//!     is not copied, because the copied call would report a different stack
+//!     position;
+//!   * every explicit argument is evaluated once, left to right, into fresh
+//!     temporaries before the body; the last argument keeps its expansion,
+//!     every missing parameter is nil, and parameter locals keep their source
+//!     names so an error message that names a parameter is unchanged;
+//!   * `self` is bound to the receiver through a named local, so `self` reads
+//!     keep their source name as well;
+//!   * every `return` becomes an assignment to result locals plus a `break` out
+//!     of a once-only `repeat`, so a nested return leaves the copied body
+//!     exactly as the original function left.
+//!
+//! Refusal is always safe. A handler that is merely non-inlinable (a loop, an
+//! upvalue, a nested closure) does not invalidate the table unless it can let
+//! the table escape or change a handler field; the transform then keeps the
+//! original call.
+
+use baka_analysis::walk;
+use baka_ir::*;
+use baka_parser::Span;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub struct HandlerStats {
+    pub sites: u64,
+}
+
+/// A copied handler body is deliberately small; the point is to expose the
+/// dispatch logic, not to reproduce an arbitrarily large function.
+const MAX_HANDLER_STATEMENTS: usize = 512;
+const MAX_HANDLER_PARAMS: usize = 32;
+const MAX_TABLES: usize = 64;
+const MAX_SITES: u64 = 256;
+const MAX_INLINED_STATEMENTS: usize = 16_384;
+
+/// One table identity. A local table is its variable. An anonymous constructor
+/// is identified by its first handler closure: a closure literal is created at
+/// exactly one construction site, so the identity survives the moves the
+/// rewrite performs, unlike an expression address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TableKey {
+    Local(VarId),
+    Anon(FuncId),
+}
+
+struct HandlerTable {
+    handlers: BTreeMap<Vec<u8>, FuncId>,
+    names: BTreeSet<Vec<u8>>,
+}
+
+struct Handler {
+    params: Vec<VarId>,
+    body: Block,
+    inlinable: bool,
+    /// Names the body resolved as globals. A caller local with one of these
+    /// names would capture the global read after inlining.
+    globals: BTreeSet<String>,
+}
+
+struct Ctx {
+    tables: BTreeMap<TableKey, HandlerTable>,
+    summaries: BTreeMap<(TableKey, FuncId), Handler>,
+    unique_self: BTreeMap<FuncId, TableKey>,
+    stable_self: BTreeSet<FuncId>,
+}
+
+#[derive(Default)]
+struct Budget {
+    sites: u64,
+    statements: usize,
+}
+
+struct NamePool {
+    used: BTreeSet<String>,
+    next: u32,
+}
+
+impl NamePool {
+    fn fresh(&mut self, kind: &str) -> String {
+        loop {
+            self.next = self.next.saturating_add(1);
+            let name = format!("__baka_{kind}{}", self.next);
+            if !self.used.contains(&name) {
+                self.used.insert(name.clone());
+                return name;
+            }
+        }
+    }
+}
+
+pub fn run(module: &mut Module) -> HandlerStats {
+    if !has_closure_table(module) {
+        return HandlerStats::default();
+    }
+    let env_tampered = env_introspection(module);
+    let setmetatable_written = global_written(module, "setmetatable");
+    let reachable = crate::reachable_functions(module);
+    let defs = crate::library::collect_definitions(module);
+    let captured: BTreeSet<VarId> = module
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(fid, _)| reachable.get(*fid).copied().unwrap_or(false))
+        .flat_map(|(_, f)| f.upvalues.iter().copied())
+        .collect();
+
+    let mut tables: BTreeMap<TableKey, HandlerTable> = BTreeMap::new();
+    let allow_setmetatable = !env_tampered && !setmetatable_written;
+    collect_local_tables(module, &defs, &captured, allow_setmetatable, &mut tables);
+    if allow_setmetatable {
+        collect_anonymous_tables(module, &reachable, &mut tables);
+    }
+    if tables.is_empty() {
+        return HandlerStats::default();
+    }
+    drop_escaped_tables(module, &reachable, &mut tables);
+    if tables.is_empty() {
+        return HandlerStats::default();
+    }
+
+    // A handler that can change a handler field or let the table escape makes
+    // every identity claim about that table unsound, so one unsafe handler
+    // drops the whole table. Handler-to-handler calls feed a greatest fixed
+    // point: a call is safe when its callee is safe.
+    let mut summaries: BTreeMap<(TableKey, FuncId), Handler> = BTreeMap::new();
+    let mut dropped: BTreeSet<TableKey> = BTreeSet::new();
+    for (key, table) in &tables {
+        let mut scans: BTreeMap<FuncId, Scan> = BTreeMap::new();
+        for fid in table.handlers.values() {
+            scans.insert(*fid, scan_handler(module, *fid, table));
+        }
+        let safe = self_safe_fixed_point(table, &scans);
+        if !safe.values().all(|safe| *safe) {
+            dropped.insert(*key);
+            continue;
+        }
+        for fid in table.handlers.values() {
+            let scan = &scans[fid];
+            let function = &module.functions[*fid as usize];
+            let inlinable = !scan.forbidden
+                && function.upvalues.is_empty()
+                && !function.vararg
+                && function.params.len() <= MAX_HANDLER_PARAMS
+                && scan.statements <= MAX_HANDLER_STATEMENTS
+                && !scan.error_position
+                && (!env_tampered || scan.globals.is_empty());
+            summaries.insert(
+                (*key, *fid),
+                Handler {
+                    params: function.params.clone(),
+                    body: function.body.clone(),
+                    inlinable,
+                    globals: scan.globals.clone(),
+                },
+            );
+        }
+    }
+    for key in &dropped {
+        tables.remove(key);
+    }
+    summaries.retain(|(key, _), _| tables.contains_key(key));
+    if tables.is_empty() {
+        return HandlerStats::default();
+    }
+
+    let unique_self = prove_self_tables(module, &reachable, &tables);
+    let stable_self: BTreeSet<FuncId> = unique_self.keys().copied().collect();
+
+    let ctx = Ctx {
+        tables,
+        summaries,
+        unique_self,
+        stable_self,
+    };
+    let mut names = NamePool::default();
+    for var in &module.vars {
+        names.used.insert(var.name.clone());
+    }
+    for name in module.globals.keys() {
+        names.used.insert(name.clone());
+    }
+    collect_global_names(module, &mut names.used);
+    let mut budget = Budget::default();
+    let mut stats = HandlerStats::default();
+    for fid in 0..module.functions.len() {
+        if !reachable.get(fid).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut scope: BTreeSet<String> = BTreeSet::new();
+        for param in &module.functions[fid].params {
+            scope.insert(module.var(*param).name.clone());
+        }
+        for upvalue in &module.functions[fid].upvalues {
+            scope.insert(module.var(*upvalue).name.clone());
+        }
+        let body = std::mem::take(&mut module.functions[fid].body);
+        let (body, sites) = rewrite_block(
+            module,
+            &ctx,
+            &mut names,
+            fid as FuncId,
+            body,
+            &scope,
+            &mut budget,
+        );
+        module.functions[fid].body = body;
+        stats.sites += sites;
+    }
+    stats
+}
+
+fn push_var(
+    module: &mut Module,
+    fid: FuncId,
+    name: String,
+    is_param: bool,
+    synthetic: bool,
+    ty: Option<String>,
+    span: Span,
+) -> Option<VarId> {
+    let id = u32::try_from(module.vars.len()).ok()?;
+    module.vars.push(Var {
+        id,
+        name,
+        func: fid,
+        is_param,
+        synthetic,
+        ty,
+        hint: None,
+        decl_span: span,
+    });
+    Some(id)
+}
+
+fn fresh_var(
+    module: &mut Module,
+    names: &mut NamePool,
+    fid: FuncId,
+    kind: &str,
+    span: Span,
+) -> Option<VarId> {
+    let name = names.fresh(kind);
+    push_var(module, fid, name, false, true, None, span)
+}
+
+fn clone_local(module: &mut Module, fid: FuncId, var: VarId) -> Option<VarId> {
+    let (name, synthetic, ty, span) = {
+        let source = module.vars.get(var as usize)?;
+        (
+            source.name.clone(),
+            source.synthetic,
+            source.ty.clone(),
+            source.decl_span,
+        )
+    };
+    push_var(module, fid, name, false, synthetic, ty, span)
+}
+
+// -- table collection -------------------------------------------------------
+
+fn is_empty_table(e: &Expr) -> bool {
+    matches!(e, Expr::Table(entries) if entries.is_empty())
+}
+
+fn setmetatable_constructor(e: &Expr) -> Option<&[TableEntry]> {
+    let Expr::Call { func, args } = e else {
+        return None;
+    };
+    if !matches!(func.as_ref(), Expr::Global(name) if name == "setmetatable") {
+        return None;
+    }
+    if args.len() != 2 || !is_empty_table(&args[1]) {
+        return None;
+    }
+    match &args[0] {
+        Expr::Table(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+/// Extract the named closure fields from a literal constructor. The final value
+/// for a key wins, exactly as the constructor executes. A computed key refuses
+/// the table because it could shadow or replace a handler field.
+fn handler_entries(entries: &[TableEntry]) -> Option<HandlerTable> {
+    let mut fields: BTreeMap<Vec<u8>, Option<FuncId>> = BTreeMap::new();
+    for entry in entries {
+        let (key, value) = match entry {
+            TableEntry::Named { name, value } => (name.clone(), value),
+            TableEntry::Indexed {
+                key: Expr::Const(Literal::Str(name)),
+                value,
+            } => (name.clone(), value),
+            TableEntry::Indexed { key, .. } => {
+                if matches!(key, Expr::Const(_)) {
+                    continue;
+                }
+                return None;
+            }
+            TableEntry::Value(_) => continue,
+        };
+        let handler = match value {
+            Expr::Closure(fid) => Some(*fid),
+            _ => None,
+        };
+        fields.insert(key, handler);
+    }
+    let mut handlers = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for (name, handler) in fields {
+        if let Some(fid) = handler {
+            names.insert(name.clone());
+            handlers.insert(name, fid);
+        }
+    }
+    Some(HandlerTable { handlers, names })
+}
+
+fn anon_table_key(e: &Expr) -> Option<TableKey> {
+    let entries = setmetatable_constructor(e)?;
+    let table = handler_entries(entries)?;
+    let first = table.handlers.values().next().copied()?;
+    Some(TableKey::Anon(first))
+}
+
+fn has_closure_table(module: &Module) -> bool {
+    for function in &module.functions {
+        let mut found = false;
+        walk::each_block_expr(&function.body, &mut |e| {
+            if found {
+                return;
+            }
+            if let Expr::Table(entries) = e {
+                if entries.iter().any(entry_is_closure) {
+                    found = true;
+                }
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn entry_is_closure(entry: &TableEntry) -> bool {
+    match entry {
+        TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+            matches!(value, Expr::Closure(_))
+        }
+        TableEntry::Indexed { value, .. } => matches!(value, Expr::Closure(_)),
+    }
+}
+
+fn global_written(module: &Module, name: &str) -> bool {
+    fn block(block: &Block, name: &str) -> bool {
+        block.stmts.iter().any(|st| match &st.kind {
+            StmtKind::Assign { targets, .. } => targets.iter().any(|target| match target {
+                Place::Global(global) => global == name,
+                Place::Index { obj, key } => {
+                    matches!(obj, Expr::Global(g) if g == "_G")
+                        && matches!(key, Expr::Const(Literal::Str(k)) if k == name.as_bytes())
+                }
+                Place::Var(_) => false,
+            }),
+            StmtKind::Do(b) => block(b, name),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                branches.iter().any(|(_, b)| block(b, name))
+                    || else_block.as_ref().is_some_and(|b| block(b, name))
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => block(body, name),
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                block(body, name)
+            }
+            _ => false,
+        })
+    }
+    module.functions.iter().any(|f| block(&f.body, name))
+}
+
+/// True when the module can change a function environment or alias the global
+/// table: `setfenv`, `debug`, `getfenv`, `_G` as a value and a dynamic `_G`
+/// write are all refused. `_G.field` reads and writes stay allowed because the
+/// only write that would matter, `setmetatable`, is checked separately.
+fn env_introspection(module: &Module) -> bool {
+    if module.env.is_some() {
+        return true;
+    }
+    fn stmt(st: &Statement) -> bool {
+        match &st.kind {
+            StmtKind::Local { values, .. } => values.iter().any(expr),
+            StmtKind::Assign { targets, values } => {
+                targets.iter().any(|target| match target {
+                    Place::Global(name) => name == "_G",
+                    Place::Index { obj, key } => {
+                        if matches!(obj, Expr::Global(name) if name == "_G") {
+                            !matches!(key, Expr::Const(Literal::Str(_)))
+                        } else {
+                            expr(obj) || expr(key)
+                        }
+                    }
+                    Place::Var(_) => false,
+                }) || values.iter().any(expr)
+            }
+            StmtKind::Expr(e) => expr(e),
+            StmtKind::Do(b) => block(b),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                branches.iter().any(|(cond, b)| expr(cond) || block(b))
+                    || else_block.as_ref().is_some_and(block)
+            }
+            StmtKind::While { cond, body } => expr(cond) || block(body),
+            StmtKind::Repeat { body, cond } => block(body) || expr(cond),
+            StmtKind::NumericFor {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => expr(start) || expr(limit) || step.as_ref().is_some_and(expr) || block(body),
+            StmtKind::GenericFor { exprs, body, .. } => exprs.iter().any(expr) || block(body),
+            StmtKind::Return { values } => values.iter().any(expr),
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Goto(_)
+            | StmtKind::Label(_)
+            | StmtKind::TypeAlias { .. } => false,
+        }
+    }
+    fn block(b: &Block) -> bool {
+        b.stmts.iter().any(stmt)
+    }
+    fn expr(e: &Expr) -> bool {
+        match e {
+            Expr::Global(name) => matches!(name.as_str(), "setfenv" | "getfenv" | "debug" | "_G"),
+            Expr::Index(obj, key) => {
+                if matches!(obj.as_ref(), Expr::Global(name) if name == "_G") {
+                    expr(key)
+                } else {
+                    expr(obj) || expr(key)
+                }
+            }
+            Expr::Call { func, args } => expr(func) || args.iter().any(expr),
+            Expr::MethodCall { obj, args, .. } => expr(obj) || args.iter().any(expr),
+            Expr::Table(entries) => entries.iter().any(|entry| match entry {
+                TableEntry::Value(value) | TableEntry::Named { value, .. } => expr(value),
+                TableEntry::Indexed { key, value } => expr(key) || expr(value),
+            }),
+            Expr::Binary { lhs, rhs, .. } => expr(lhs) || expr(rhs),
+            Expr::Unary { operand, .. } | Expr::FastPow { base: operand, .. } => expr(operand),
+            Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => expr(inner),
+            Expr::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => expr(cond) || expr(then_body) || expr(else_body),
+            Expr::Interp(parts) => parts.iter().any(|part| match part {
+                InterpPartIr::Expr(inner) => expr(inner),
+                InterpPartIr::Str(_) => false,
+            }),
+            Expr::Closure(_) | Expr::Const(_) | Expr::Var(_) | Expr::Vararg => false,
+        }
+    }
+    module
+        .functions
+        .iter()
+        .any(|function| block(&function.body))
+}
+
+fn collect_global_names(module: &Module, out: &mut BTreeSet<String>) {
+    for function in &module.functions {
+        walk::each_block_expr(&function.body, &mut |e| {
+            if let Expr::Global(name) = e {
+                out.insert(name.clone());
+            }
+        });
+    }
+}
+
+fn collect_local_tables(
+    module: &Module,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    captured: &BTreeSet<VarId>,
+    allow_setmetatable: bool,
+    tables: &mut BTreeMap<TableKey, HandlerTable>,
+) {
+    for (var, writes) in defs {
+        if tables.len() >= MAX_TABLES {
+            break;
+        }
+        let Some(source) = module.vars.get(*var as usize) else {
+            continue;
+        };
+        if source.is_param || captured.contains(var) {
+            continue;
+        }
+        let [Some(value)] = writes.as_slice() else {
+            continue;
+        };
+        let entries = match value {
+            Expr::Table(entries) => entries.as_slice(),
+            Expr::Call { .. } if allow_setmetatable => match setmetatable_constructor(value) {
+                Some(entries) => entries,
+                None => continue,
+            },
+            _ => continue,
+        };
+        let Some(table) = handler_entries(entries) else {
+            continue;
+        };
+        if table.handlers.is_empty() {
+            continue;
+        }
+        tables.insert(TableKey::Local(*var), table);
+    }
+}
+
+fn collect_anonymous_tables(
+    module: &Module,
+    reachable: &[bool],
+    tables: &mut BTreeMap<TableKey, HandlerTable>,
+) {
+    for (fid, function) in module.functions.iter().enumerate() {
+        if !reachable.get(fid).copied().unwrap_or(false) {
+            continue;
+        }
+        walk::each_block_expr(&function.body, &mut |e| {
+            let Expr::MethodCall { obj, .. } = e else {
+                return;
+            };
+            let Some(key) = anon_table_key(obj) else {
+                return;
+            };
+            if tables.contains_key(&key) || tables.len() >= MAX_TABLES {
+                return;
+            }
+            let Some(entries) = setmetatable_constructor(obj) else {
+                return;
+            };
+            let Some(table) = handler_entries(entries) else {
+                return;
+            };
+            if table.handlers.is_empty() {
+                return;
+            }
+            tables.insert(key, table);
+        });
+    }
+}
+
+// -- table escapes ----------------------------------------------------------
+
+fn drop_escaped_tables(
+    module: &Module,
+    reachable: &[bool],
+    tables: &mut BTreeMap<TableKey, HandlerTable>,
+) {
+    let by_var: BTreeMap<VarId, &HandlerTable> = tables
+        .iter()
+        .filter_map(|(key, table)| match key {
+            TableKey::Local(var) => Some((*var, table)),
+            TableKey::Anon(_) => None,
+        })
+        .collect();
+    if by_var.is_empty() {
+        return;
+    }
+    let mut escaped: BTreeSet<VarId> = BTreeSet::new();
+    for (fid, function) in module.functions.iter().enumerate() {
+        if reachable.get(fid).copied().unwrap_or(false) {
+            scan_block_uses(&function.body, &by_var, &mut escaped);
+        }
+    }
+    for var in escaped {
+        tables.remove(&TableKey::Local(var));
+    }
+}
+
+fn scan_block_uses(
+    block: &Block,
+    tables: &BTreeMap<VarId, &HandlerTable>,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    for st in &block.stmts {
+        scan_stmt_uses(st, tables, escaped);
+    }
+}
+
+fn scan_stmt_uses(
+    st: &Statement,
+    tables: &BTreeMap<VarId, &HandlerTable>,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    match &st.kind {
+        StmtKind::Local { values, .. } => {
+            for value in values {
+                scan_expr_uses(value, tables, escaped);
+            }
+        }
+        StmtKind::Assign { targets, values } => {
+            for target in targets {
+                match target {
+                    Place::Var(var) => {
+                        if tables.contains_key(var) {
+                            escaped.insert(*var);
+                        }
+                    }
+                    Place::Index { obj, key } => {
+                        if let Some((var, table)) = table_index(obj, tables) {
+                            match key {
+                                Expr::Const(Literal::Str(name)) if table.names.contains(name) => {
+                                    escaped.insert(var);
+                                }
+                                Expr::Const(_) => {}
+                                _ => {
+                                    escaped.insert(var);
+                                }
+                            }
+                            scan_expr_uses(key, tables, escaped);
+                        } else {
+                            scan_expr_uses(obj, tables, escaped);
+                            scan_expr_uses(key, tables, escaped);
+                        }
+                    }
+                    Place::Global(_) => {}
+                }
+            }
+            for value in values {
+                scan_expr_uses(value, tables, escaped);
+            }
+        }
+        StmtKind::Expr(e) => scan_expr_uses(e, tables, escaped),
+        StmtKind::Do(b) => scan_block_uses(b, tables, escaped),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            for (cond, body) in branches {
+                scan_expr_uses(cond, tables, escaped);
+                scan_block_uses(body, tables, escaped);
+            }
+            if let Some(body) = else_block {
+                scan_block_uses(body, tables, escaped);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            scan_expr_uses(cond, tables, escaped);
+            scan_block_uses(body, tables, escaped);
+        }
+        StmtKind::Repeat { body, cond } => {
+            scan_block_uses(body, tables, escaped);
+            scan_expr_uses(cond, tables, escaped);
+        }
+        StmtKind::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
+            scan_expr_uses(start, tables, escaped);
+            scan_expr_uses(limit, tables, escaped);
+            if let Some(step) = step {
+                scan_expr_uses(step, tables, escaped);
+            }
+            scan_block_uses(body, tables, escaped);
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            for e in exprs {
+                scan_expr_uses(e, tables, escaped);
+            }
+            scan_block_uses(body, tables, escaped);
+        }
+        StmtKind::Return { values } => {
+            for value in values {
+                scan_expr_uses(value, tables, escaped);
+            }
+        }
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto(_)
+        | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => {}
+    }
+}
+
+fn table_index<'a>(
+    obj: &Expr,
+    tables: &'a BTreeMap<VarId, &'a HandlerTable>,
+) -> Option<(VarId, &'a HandlerTable)> {
+    let var = obj.as_var()?;
+    tables.get(&var).map(|table| (var, *table))
+}
+
+fn scan_expr_uses(
+    e: &Expr,
+    tables: &BTreeMap<VarId, &HandlerTable>,
+    escaped: &mut BTreeSet<VarId>,
+) {
+    match e {
+        Expr::Var(var) => {
+            if tables.contains_key(var) {
+                escaped.insert(*var);
+            }
+        }
+        Expr::Index(obj, key) => {
+            if let Some((var, table)) = table_index(obj, tables) {
+                match key.as_ref() {
+                    Expr::Const(Literal::Str(name)) if table.names.contains(name) => {
+                        escaped.insert(var);
+                    }
+                    Expr::Const(_) => {}
+                    _ => {
+                        escaped.insert(var);
+                    }
+                }
+                scan_expr_uses(key, tables, escaped);
+            } else {
+                scan_expr_uses(obj, tables, escaped);
+                scan_expr_uses(key, tables, escaped);
+            }
+        }
+        Expr::MethodCall { obj, method, args } => {
+            if let Some((var, table)) = table_index(obj, tables) {
+                // A known handler is ours and a safe handler cannot leak the
+                // table. An unknown method receives the table as self and may
+                // store it, which would allow a later handler field write.
+                if !table.names.contains(method) {
+                    escaped.insert(var);
+                }
+            } else {
+                scan_expr_uses(obj, tables, escaped);
+            }
+            for arg in args {
+                scan_expr_uses(arg, tables, escaped);
+            }
+        }
+        Expr::Call { func, args } => {
+            scan_expr_uses(func, tables, escaped);
+            for arg in args {
+                scan_expr_uses(arg, tables, escaped);
+            }
+        }
+        Expr::Table(entries) => {
+            for entry in entries {
+                match entry {
+                    TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                        scan_expr_uses(value, tables, escaped)
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        scan_expr_uses(key, tables, escaped);
+                        scan_expr_uses(value, tables, escaped);
+                    }
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            scan_expr_uses(lhs, tables, escaped);
+            scan_expr_uses(rhs, tables, escaped);
+        }
+        Expr::Unary { operand, .. } | Expr::FastPow { base: operand, .. } => {
+            scan_expr_uses(operand, tables, escaped)
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            scan_expr_uses(inner, tables, escaped)
+        }
+        Expr::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            scan_expr_uses(cond, tables, escaped);
+            scan_expr_uses(then_body, tables, escaped);
+            scan_expr_uses(else_body, tables, escaped);
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPartIr::Expr(inner) = part {
+                    scan_expr_uses(inner, tables, escaped);
+                }
+            }
+        }
+        Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => {}
+    }
+}
+
+// -- handler summaries ------------------------------------------------------
+
+#[derive(Default)]
+struct Scan {
+    statements: usize,
+    forbidden: bool,
+    direct_self_unsafe: bool,
+    error_position: bool,
+    calls: BTreeSet<FuncId>,
+    globals: BTreeSet<String>,
+}
+
+fn scan_handler(module: &Module, fid: FuncId, table: &HandlerTable) -> Scan {
+    let function = &module.functions[fid as usize];
+    let p0 = function.params.first().copied();
+    let mut scan = Scan::default();
+    scan_handler_block(module, &function.body, p0, table, &mut scan);
+    scan
+}
+
+fn is_self(obj: &Expr, p0: Option<VarId>) -> bool {
+    p0.is_some() && obj.as_var() == p0
+}
+
+fn scan_handler_block(
+    module: &Module,
+    block: &Block,
+    p0: Option<VarId>,
+    table: &HandlerTable,
+    scan: &mut Scan,
+) {
+    for st in &block.stmts {
+        scan.statements = scan.statements.saturating_add(1);
+        match &st.kind {
+            StmtKind::Local { values, .. } => {
+                for value in values {
+                    scan_handler_expr(module, value, p0, table, scan);
+                }
+            }
+            StmtKind::Assign { targets, values } => {
+                for target in targets {
+                    match target {
+                        Place::Var(var) if Some(*var) == p0 => scan.direct_self_unsafe = true,
+                        Place::Var(_) => {}
+                        Place::Global(name) => {
+                            scan.globals.insert(name.clone());
+                        }
+                        Place::Index { obj, key } => {
+                            if is_self(obj, p0) {
+                                match key {
+                                    Expr::Const(Literal::Str(name))
+                                        if table.names.contains(name) =>
+                                    {
+                                        scan.direct_self_unsafe = true;
+                                    }
+                                    Expr::Const(_) => {}
+                                    _ => scan.direct_self_unsafe = true,
+                                }
+                                scan_handler_expr(module, key, p0, table, scan);
+                            } else {
+                                scan_handler_expr(module, obj, p0, table, scan);
+                                scan_handler_expr(module, key, p0, table, scan);
+                            }
+                        }
+                    }
+                }
+                for value in values {
+                    scan_handler_expr(module, value, p0, table, scan);
+                }
+            }
+            StmtKind::Expr(e) => scan_handler_expr(module, e, p0, table, scan),
+            StmtKind::Do(b) => scan_handler_block(module, b, p0, table, scan),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (cond, body) in branches {
+                    scan_handler_expr(module, cond, p0, table, scan);
+                    scan_handler_block(module, body, p0, table, scan);
+                }
+                if let Some(body) = else_block {
+                    scan_handler_block(module, body, p0, table, scan);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                scan.forbidden = true;
+                scan_handler_expr(module, cond, p0, table, scan);
+                scan_handler_block(module, body, p0, table, scan);
+            }
+            StmtKind::Repeat { body, cond } => {
+                scan.forbidden = true;
+                scan_handler_block(module, body, p0, table, scan);
+                scan_handler_expr(module, cond, p0, table, scan);
+            }
+            StmtKind::NumericFor {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                scan.forbidden = true;
+                scan_handler_expr(module, start, p0, table, scan);
+                scan_handler_expr(module, limit, p0, table, scan);
+                if let Some(step) = step {
+                    scan_handler_expr(module, step, p0, table, scan);
+                }
+                scan_handler_block(module, body, p0, table, scan);
+            }
+            StmtKind::GenericFor { exprs, body, .. } => {
+                scan.forbidden = true;
+                for e in exprs {
+                    scan_handler_expr(module, e, p0, table, scan);
+                }
+                scan_handler_block(module, body, p0, table, scan);
+            }
+            StmtKind::Return { values } => {
+                for value in values {
+                    scan_handler_expr(module, value, p0, table, scan);
+                }
+            }
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Goto(_)
+            | StmtKind::Label(_)
+            | StmtKind::TypeAlias { .. } => scan.forbidden = true,
+        }
+    }
+}
+
+fn scan_handler_expr(
+    module: &Module,
+    e: &Expr,
+    p0: Option<VarId>,
+    table: &HandlerTable,
+    scan: &mut Scan,
+) {
+    match e {
+        Expr::Var(var) => {
+            if Some(*var) == p0 {
+                scan.direct_self_unsafe = true;
+            }
+        }
+        Expr::Const(_) => {}
+        Expr::Global(name) => {
+            scan.globals.insert(name.clone());
+            if matches!(
+                name.as_str(),
+                "debug"
+                    | "getfenv"
+                    | "setfenv"
+                    | "coroutine"
+                    | "load"
+                    | "loadstring"
+                    | "loadfile"
+                    | "dofile"
+            ) {
+                scan.forbidden = true;
+            }
+        }
+        Expr::Vararg => scan.forbidden = true,
+        Expr::Closure(fid) => {
+            scan.forbidden = true;
+            if let Some(p0) = p0 {
+                if module
+                    .functions
+                    .get(*fid as usize)
+                    .is_some_and(|f| f.upvalues.contains(&p0))
+                {
+                    scan.direct_self_unsafe = true;
+                }
+            }
+        }
+        Expr::Index(obj, key) => {
+            if is_self(obj, p0) {
+                match key.as_ref() {
+                    Expr::Const(Literal::Str(name)) if table.names.contains(name) => {
+                        // Reading a handler closure as a value lets it be
+                        // called with another self; its body then no longer
+                        // provably runs against this table.
+                        scan.direct_self_unsafe = true;
+                    }
+                    Expr::Const(_) => {}
+                    _ => scan.direct_self_unsafe = true,
+                }
+                scan_handler_expr(module, key, p0, table, scan);
+            } else {
+                scan_handler_expr(module, obj, p0, table, scan);
+                scan_handler_expr(module, key, p0, table, scan);
+            }
+        }
+        Expr::Call { func, args } => {
+            if let Expr::Index(obj, key) = func.as_ref() {
+                if is_self(obj, p0) {
+                    if matches!(key.as_ref(), Expr::Const(Literal::Str(name)) if table.names.contains(name))
+                    {
+                        // The handler is called with an arbitrary first
+                        // argument instead of this table.
+                        scan.direct_self_unsafe = true;
+                    }
+                }
+            }
+            if matches!(func.as_ref(), Expr::Global(name) if name == "error") {
+                let bad = match args.get(1) {
+                    None => false,
+                    Some(Expr::Const(Literal::Int(level))) if (0..=1).contains(level) => false,
+                    Some(Expr::Const(Literal::Num(level))) if *level == 0.0 || *level == 1.0 => {
+                        false
+                    }
+                    _ => true,
+                };
+                if bad {
+                    scan.error_position = true;
+                }
+            }
+            scan_handler_expr(module, func, p0, table, scan);
+            for arg in args {
+                scan_handler_expr(module, arg, p0, table, scan);
+            }
+        }
+        Expr::MethodCall { obj, method, args } => {
+            if is_self(obj, p0) {
+                match table.handlers.get(method) {
+                    Some(callee) => {
+                        scan.calls.insert(*callee);
+                    }
+                    None => scan.direct_self_unsafe = true,
+                }
+            } else {
+                scan_handler_expr(module, obj, p0, table, scan);
+            }
+            for arg in args {
+                scan_handler_expr(module, arg, p0, table, scan);
+            }
+        }
+        Expr::Table(entries) => {
+            for entry in entries {
+                match entry {
+                    TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                        scan_handler_expr(module, value, p0, table, scan)
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        scan_handler_expr(module, key, p0, table, scan);
+                        scan_handler_expr(module, value, p0, table, scan);
+                    }
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            scan_handler_expr(module, lhs, p0, table, scan);
+            scan_handler_expr(module, rhs, p0, table, scan);
+        }
+        Expr::Unary { operand, .. } | Expr::FastPow { base: operand, .. } => {
+            scan_handler_expr(module, operand, p0, table, scan)
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            scan_handler_expr(module, inner, p0, table, scan)
+        }
+        Expr::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            scan_handler_expr(module, cond, p0, table, scan);
+            scan_handler_expr(module, then_body, p0, table, scan);
+            scan_handler_expr(module, else_body, p0, table, scan);
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPartIr::Expr(inner) = part {
+                    scan_handler_expr(module, inner, p0, table, scan);
+                }
+            }
+        }
+    }
+}
+
+fn self_safe_fixed_point(
+    table: &HandlerTable,
+    scans: &BTreeMap<FuncId, Scan>,
+) -> BTreeMap<FuncId, bool> {
+    let mut safe: BTreeMap<FuncId, bool> =
+        table.handlers.values().map(|fid| (*fid, true)).collect();
+    loop {
+        let mut changed = false;
+        for (fid, scan) in scans {
+            if !safe.get(fid).copied().unwrap_or(false) {
+                continue;
+            }
+            let unsafe_ = scan.direct_self_unsafe
+                || scan
+                    .calls
+                    .iter()
+                    .any(|callee| !safe.get(callee).copied().unwrap_or(false));
+            if unsafe_ {
+                safe.insert(*fid, false);
+                changed = true;
+            }
+        }
+        if !changed {
+            return safe;
+        }
+    }
+}
+
+// -- self proofs ------------------------------------------------------------
+
+fn receiver_key(
+    obj: &Expr,
+    p0: Option<VarId>,
+    self_key: Option<TableKey>,
+    tables: &BTreeMap<TableKey, HandlerTable>,
+) -> Option<TableKey> {
+    match obj {
+        Expr::Var(var) => {
+            let key = TableKey::Local(*var);
+            if tables.contains_key(&key) {
+                Some(key)
+            } else if Some(*var) == p0 {
+                self_key
+            } else {
+                None
+            }
+        }
+        Expr::Call { .. } => anon_table_key(obj),
+        _ => None,
+    }
+    .filter(|key| tables.contains_key(key))
+}
+
+fn prove_self_tables(
+    module: &Module,
+    reachable: &[bool],
+    tables: &BTreeMap<TableKey, HandlerTable>,
+) -> BTreeMap<FuncId, TableKey> {
+    let mut sets: BTreeMap<FuncId, BTreeSet<TableKey>> = BTreeMap::new();
+    let mut unique: BTreeMap<FuncId, TableKey> = BTreeMap::new();
+    for _ in 0..64 {
+        let mut changed = false;
+        for (fid, function) in module.functions.iter().enumerate() {
+            if !reachable.get(fid).copied().unwrap_or(false) {
+                continue;
+            }
+            let p0 = function.params.first().copied();
+            let self_key = unique.get(&(fid as FuncId)).copied();
+            walk::each_block_expr(&function.body, &mut |e| {
+                let Expr::MethodCall { obj, method, .. } = e else {
+                    return;
+                };
+                let Some(key) = receiver_key(obj, p0, self_key, tables) else {
+                    return;
+                };
+                let Some(handler) = tables.get(&key).and_then(|t| t.handlers.get(method)) else {
+                    return;
+                };
+                if sets.entry(*handler).or_default().insert(key) {
+                    changed = true;
+                }
+            });
+        }
+        let mut next: BTreeMap<FuncId, TableKey> = BTreeMap::new();
+        for (fid, set) in &sets {
+            if set.len() == 1 {
+                if let Some(key) = set.iter().next() {
+                    next.insert(*fid, *key);
+                }
+            }
+        }
+        if next != unique {
+            changed = true;
+            unique = next;
+        }
+        if !changed {
+            return unique;
+        }
+    }
+    // Without a settled fixed point a set could still grow later, so no self
+    // proof may be used at all.
+    BTreeMap::new()
+}
+
+// -- site matching and inlining ---------------------------------------------
+
+#[derive(Clone)]
+enum Sink {
+    Local(Vec<VarId>),
+    Assign(Vec<VarId>),
+    Discard,
+}
+
+struct Site {
+    receiver: VarId,
+    key: TableKey,
+    handler: FuncId,
+    args: Vec<Expr>,
+    sink: Sink,
+    span: Span,
+    truncated: bool,
+}
+
+fn method_call(e: &Expr) -> Option<(&Expr, &[u8], &[Expr], bool)> {
+    match e {
+        Expr::MethodCall { obj, method, args } => Some((obj, method, args, false)),
+        Expr::Truncate(inner) => match inner.as_ref() {
+            Expr::MethodCall { obj, method, args } => Some((obj, method, args, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn match_site(
+    module: &Module,
+    ctx: &Ctx,
+    fid: FuncId,
+    st: &Statement,
+    p0: Option<VarId>,
+    scope: &BTreeSet<String>,
+) -> Option<Site> {
+    let (receiver, method, args, truncated, sink) = match &st.kind {
+        StmtKind::Local { vars, values } if values.len() == 1 => {
+            let (obj, method, args, truncated) = method_call(&values[0])?;
+            (obj, method, args, truncated, Sink::Local(vars.clone()))
+        }
+        StmtKind::Assign { targets, values } if values.len() == 1 => {
+            let mut vars = Vec::with_capacity(targets.len());
+            for target in targets {
+                let Place::Var(var) = target else {
+                    return None;
+                };
+                vars.push(*var);
+            }
+            let (obj, method, args, truncated) = method_call(&values[0])?;
+            (obj, method, args, truncated, Sink::Assign(vars))
+        }
+        StmtKind::Expr(e) => {
+            let (obj, method, args, truncated) = method_call(e)?;
+            (obj, method, args, truncated, Sink::Discard)
+        }
+        _ => return None,
+    };
+    let receiver = receiver.as_var()?;
+    let key = if ctx.tables.contains_key(&TableKey::Local(receiver)) {
+        TableKey::Local(receiver)
+    } else if Some(receiver) == p0 && ctx.stable_self.contains(&fid) {
+        *ctx.unique_self.get(&fid)?
+    } else {
+        return None;
+    };
+    let handler = *ctx.tables.get(&key)?.handlers.get(method)?;
+    let summary = ctx.summaries.get(&(key, handler))?;
+    if !summary.inlinable {
+        return None;
+    }
+    if summary
+        .globals
+        .iter()
+        .any(|name| scope.contains(name.as_str()))
+    {
+        return None;
+    }
+    Some(Site {
+        receiver,
+        key,
+        handler,
+        args: args.to_vec(),
+        sink,
+        span: st.span,
+        truncated,
+    })
+}
+
+fn rewrite_block(
+    module: &mut Module,
+    ctx: &Ctx,
+    names: &mut NamePool,
+    fid: FuncId,
+    block: Block,
+    scope: &BTreeSet<String>,
+    budget: &mut Budget,
+) -> (Block, u64) {
+    let p0 = module.functions[fid as usize].params.first().copied();
+    let mut scope = scope.clone();
+    let mut sites = 0u64;
+    let mut out = Vec::with_capacity(block.stmts.len());
+    for st in block.stmts {
+        let declared: Vec<String> = match &st.kind {
+            StmtKind::Local { vars, .. } => vars
+                .iter()
+                .filter_map(|var| module.vars.get(*var as usize).map(|v| v.name.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(site) = match_site(module, ctx, fid, &st, p0, &scope) {
+            if let Some(replacement) = inline_site(module, ctx, names, fid, &site, budget) {
+                sites += 1;
+                out.extend(replacement);
+                for name in declared {
+                    scope.insert(name);
+                }
+                continue;
+            }
+        }
+        let mut st = st;
+        match &mut st.kind {
+            StmtKind::Do(b) => {
+                let taken = std::mem::take(b);
+                let (rewritten, more) =
+                    rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                *b = rewritten;
+                sites += more;
+            }
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, body) in branches {
+                    let taken = std::mem::take(body);
+                    let (rewritten, more) =
+                        rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                    *body = rewritten;
+                    sites += more;
+                }
+                if let Some(body) = else_block {
+                    let taken = std::mem::take(body);
+                    let (rewritten, more) =
+                        rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                    *body = rewritten;
+                    sites += more;
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                let taken = std::mem::take(body);
+                let (rewritten, more) =
+                    rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                *body = rewritten;
+                sites += more;
+            }
+            StmtKind::NumericFor { var, body, .. } => {
+                let mut inner = scope.clone();
+                if let Some(source) = module.vars.get(*var as usize) {
+                    inner.insert(source.name.clone());
+                }
+                let taken = std::mem::take(body);
+                let (rewritten, more) =
+                    rewrite_block(module, ctx, names, fid, taken, &inner, budget);
+                *body = rewritten;
+                sites += more;
+            }
+            StmtKind::GenericFor { vars, body, .. } => {
+                let mut inner = scope.clone();
+                for var in vars {
+                    if let Some(source) = module.vars.get(*var as usize) {
+                        inner.insert(source.name.clone());
+                    }
+                }
+                let taken = std::mem::take(body);
+                let (rewritten, more) =
+                    rewrite_block(module, ctx, names, fid, taken, &inner, budget);
+                *body = rewritten;
+                sites += more;
+            }
+            _ => {}
+        }
+        for name in declared {
+            scope.insert(name);
+        }
+        out.push(st);
+    }
+    (Block::new(out), sites)
+}
+
+fn inline_site(
+    module: &mut Module,
+    ctx: &Ctx,
+    names: &mut NamePool,
+    fid: FuncId,
+    site: &Site,
+    budget: &mut Budget,
+) -> Option<Vec<Statement>> {
+    if budget.sites >= MAX_SITES {
+        return None;
+    }
+    let handler = ctx.summaries.get(&(site.key, site.handler))?;
+    if !handler.inlinable {
+        return None;
+    }
+    let arity = match &site.sink {
+        Sink::Local(vars) | Sink::Assign(vars) => {
+            if site.truncated {
+                1
+            } else {
+                vars.len().max(1)
+            }
+        }
+        Sink::Discard => 1,
+    };
+    let nparams = handler.params.len().saturating_sub(1);
+    let estimate = handler
+        .body
+        .stmts
+        .len()
+        .saturating_add(site.args.len())
+        .saturating_add(nparams)
+        .saturating_add(arity)
+        .saturating_add(6);
+    if budget.statements.saturating_add(estimate) > MAX_INLINED_STATEMENTS {
+        return None;
+    }
+
+    let span = site.span;
+    let mut prelude: Vec<Statement> = Vec::new();
+    let mut temp_for: Vec<Option<VarId>> = vec![None; nparams];
+    let last = site.args.len().checked_sub(1);
+    for (index, arg) in site.args.iter().enumerate() {
+        if index < nparams && Some(index) == last {
+            let mut need = nparams - index;
+            if matches!(arg, Expr::Truncate(_)) {
+                need = 1;
+            }
+            let mut vars = Vec::with_capacity(need);
+            for _ in 0..need {
+                vars.push(fresh_var(module, names, fid, "arg", span)?);
+            }
+            prelude.push(Statement::new(
+                StmtKind::Local {
+                    vars: vars.clone(),
+                    values: vec![arg.clone()],
+                },
+                span,
+            ));
+            for (offset, var) in vars.into_iter().enumerate() {
+                if index + offset < nparams {
+                    temp_for[index + offset] = Some(var);
+                }
+            }
+        } else {
+            let var = fresh_var(module, names, fid, "arg", span)?;
+            prelude.push(Statement::new(
+                StmtKind::Local {
+                    vars: vec![var],
+                    values: vec![arg.clone()],
+                },
+                span,
+            ));
+            if index < nparams {
+                temp_for[index] = Some(var);
+            }
+        }
+    }
+
+    let mut map: BTreeMap<VarId, VarId> = BTreeMap::new();
+    if let Some(self_param) = handler.params.first() {
+        let (name, ty) = {
+            let source = module.vars.get(*self_param as usize)?;
+            (source.name.clone(), source.ty.clone())
+        };
+        let binding = push_var(module, fid, name, false, false, ty, span)?;
+        prelude.push(Statement::new(
+            StmtKind::Local {
+                vars: vec![binding],
+                values: vec![Expr::Var(site.receiver)],
+            },
+            span,
+        ));
+        map.insert(*self_param, binding);
+    }
+    for index in 0..nparams {
+        let param = handler.params[index + 1];
+        let (name, ty) = {
+            let source = module.vars.get(param as usize)?;
+            (source.name.clone(), source.ty.clone())
+        };
+        // The binding keeps the parameter's source name so error messages that
+        // name a parameter are identical after the copy.
+        let binding = push_var(module, fid, name, false, false, ty, span)?;
+        let values = match temp_for[index] {
+            Some(temp) => vec![Expr::Var(temp)],
+            None => Vec::new(),
+        };
+        prelude.push(Statement::new(
+            StmtKind::Local {
+                vars: vec![binding],
+                values,
+            },
+            span,
+        ));
+        map.insert(param, binding);
+    }
+
+    let mut locals: BTreeSet<VarId> = BTreeSet::new();
+    collect_locals(&handler.body, &mut locals);
+    for var in locals {
+        if map.contains_key(&var) {
+            continue;
+        }
+        let cloned = clone_local(module, fid, var)?;
+        map.insert(var, cloned);
+    }
+
+    let mut body = handler.body.clone();
+    if !fix_decls(&mut body, &map) {
+        return None;
+    }
+    let mut missing = false;
+    for st in &mut body.stmts {
+        walk::each_stmt_expr_mut(st, &mut |e| {
+            if let Expr::Var(var) = e {
+                match map.get(var) {
+                    Some(next) => *e = Expr::Var(*next),
+                    None => missing = true,
+                }
+            }
+        });
+    }
+    if missing {
+        return None;
+    }
+
+    let mut results = Vec::with_capacity(arity);
+    for _ in 0..arity {
+        results.push(fresh_var(module, names, fid, "ret", span)?);
+    }
+    let mut body = rewrite_returns(body, &results);
+    body.stmts.push(Statement::new(StmtKind::Break, span));
+    let mut inner = prelude;
+    inner.push(Statement::new(
+        StmtKind::Repeat {
+            body,
+            cond: Expr::Const(Literal::Bool(true)),
+        },
+        span,
+    ));
+    if let Sink::Assign(vars) = &site.sink {
+        inner.push(Statement::new(
+            StmtKind::Assign {
+                targets: vars.iter().map(|var| Place::Var(*var)).collect(),
+                values: results.iter().map(|var| Expr::Var(*var)).collect(),
+            },
+            span,
+        ));
+    }
+    let mut out = Vec::with_capacity(3);
+    out.push(Statement::new(
+        StmtKind::Local {
+            vars: results.clone(),
+            values: Vec::new(),
+        },
+        span,
+    ));
+    out.push(Statement::new(StmtKind::Do(Block::new(inner)), span));
+    if let Sink::Local(vars) = &site.sink {
+        out.push(Statement::new(
+            StmtKind::Local {
+                vars: vars.clone(),
+                values: results.iter().map(|var| Expr::Var(*var)).collect(),
+            },
+            span,
+        ));
+    }
+    budget.sites += 1;
+    budget.statements = budget.statements.saturating_add(estimate);
+    Some(out)
+}
+
+fn collect_locals(block: &Block, out: &mut BTreeSet<VarId>) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Local { vars, .. } => out.extend(vars.iter().copied()),
+            StmtKind::Do(b) => collect_locals(b, out),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, body) in branches {
+                    collect_locals(body, out);
+                }
+                if let Some(body) = else_block {
+                    collect_locals(body, out);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                collect_locals(body, out)
+            }
+            StmtKind::NumericFor { var, body, .. } => {
+                out.insert(*var);
+                collect_locals(body, out);
+            }
+            StmtKind::GenericFor { vars, body, .. } => {
+                out.extend(vars.iter().copied());
+                collect_locals(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>) -> bool {
+    for st in &mut block.stmts {
+        match &mut st.kind {
+            StmtKind::Local { vars, .. } => {
+                for var in vars {
+                    let Some(next) = map.get(var) else {
+                        return false;
+                    };
+                    *var = *next;
+                }
+            }
+            StmtKind::Assign { targets, .. } => {
+                for target in targets {
+                    if let Place::Var(var) = target {
+                        let Some(next) = map.get(var) else {
+                            return false;
+                        };
+                        *var = *next;
+                    }
+                }
+            }
+            StmtKind::Do(b) => {
+                if !fix_decls(b, map) {
+                    return false;
+                }
+            }
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, body) in branches {
+                    if !fix_decls(body, map) {
+                        return false;
+                    }
+                }
+                if let Some(body) = else_block {
+                    if !fix_decls(body, map) {
+                        return false;
+                    }
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                if !fix_decls(body, map) {
+                    return false;
+                }
+            }
+            StmtKind::NumericFor { var, body, .. } => {
+                let Some(next) = map.get(var) else {
+                    return false;
+                };
+                *var = *next;
+                if !fix_decls(body, map) {
+                    return false;
+                }
+            }
+            StmtKind::GenericFor { vars, body, .. } => {
+                for var in vars {
+                    let Some(next) = map.get(var) else {
+                        return false;
+                    };
+                    *var = *next;
+                }
+                if !fix_decls(body, map) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn rewrite_returns(block: Block, results: &[VarId]) -> Block {
+    let mut out = Vec::with_capacity(block.stmts.len());
+    for st in block.stmts {
+        match st.kind {
+            StmtKind::Return { values } => {
+                if !values.is_empty() {
+                    out.push(Statement::new(
+                        StmtKind::Assign {
+                            targets: results.iter().map(|var| Place::Var(*var)).collect(),
+                            values,
+                        },
+                        st.span,
+                    ));
+                }
+                out.push(Statement::new(StmtKind::Break, st.span));
+            }
+            mut kind => {
+                match &mut kind {
+                    StmtKind::Do(b) => {
+                        let taken = std::mem::take(b);
+                        *b = rewrite_returns(taken, results);
+                    }
+                    StmtKind::If {
+                        branches,
+                        else_block,
+                    } => {
+                        for (_, body) in branches {
+                            let taken = std::mem::take(body);
+                            *body = rewrite_returns(taken, results);
+                        }
+                        if let Some(body) = else_block {
+                            let taken = std::mem::take(body);
+                            *body = rewrite_returns(taken, results);
+                        }
+                    }
+                    StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                        let taken = std::mem::take(body);
+                        *body = rewrite_returns(taken, results);
+                    }
+                    StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                        let taken = std::mem::take(body);
+                        *body = rewrite_returns(taken, results);
+                    }
+                    _ => {}
+                }
+                out.push(Statement::new(kind, st.span));
+            }
+        }
+    }
+    Block::new(out)
+}

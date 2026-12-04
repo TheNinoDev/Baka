@@ -6628,3 +6628,213 @@ return chunk(), z"#,
     assert!(code.contains("load"), "{code}");
 }
 
+// -- VM handler summary -----------------------------------------------------
+
+fn vm_handler(src: &str) -> (String, baka_transform::TransformReport) {
+    let mut module = lower(src);
+    let report = isolated(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    let reprinted = lower(&code);
+    let printed = run_module(&reprinted, &code);
+    assert_eq!(
+        signature(&original),
+        signature(&printed),
+        "printed output differs after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    (code, report)
+}
+
+#[test]
+fn expands_a_stable_dispatch_handler() {
+    let src = r#"local vm = {
+  step = function(self, state)
+    local next_state = state + 1
+    return next_state, next_state * 2
+  end,
+}
+local a, b = vm:step(1)
+return a, b"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_through_an_anonymous_seed() {
+    let src = r#"local out = setmetatable({
+  init = function(self)
+    local value = self:step(4)
+    return value
+  end,
+  step = function(self, n)
+    return n + 1
+  end,
+}, {}):init()
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the seeded handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the seeded call survived:\n{code}"
+    );
+    assert!(
+        code.contains(":init("),
+        "the seed call was removed without proof:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_last_argument_and_missing_parameters() {
+    let src = r#"local function pair()
+  return 4, 5
+end
+local vm = {
+  step = function(self, a, b, c)
+    return a, b, c
+  end,
+}
+local x, y, z = vm:step(pair())
+return x, y, z"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_handler_read_as_a_value() {
+    let src = r#"local vm = {
+  step = function(self, s)
+    return s + 1
+  end,
+}
+local f = vm.step
+local out = vm:step(1)
+return out, type(f)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a table with an escaping field was inlined: {report:?}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_handler_that_lets_self_escape() {
+    let src = r#"local keep = nil
+local vm = {
+  step = function(self, s)
+    keep = self
+    return s + 1
+  end,
+}
+local out = vm:step(1)
+return out, keep ~= nil"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a table that escapes through self was inlined: {report:?}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_site_whose_scope_shadows_a_handler_global() {
+    let src = r#"local print = function() end
+local vm = {
+  step = function(self, s)
+    print(s)
+    return s + 1
+  end,
+}
+local out = vm:step(1)
+print(out)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a shadowed global was inlined: {report:?}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_receiver_name_that_collides_with_a_handler_local() {
+    let src = r#"local vm = {
+  base = 10,
+  step = function(self, s)
+    local vm = 1
+    return s + self.base + vm
+  end,
+}
+local out = vm:step(1)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_returns_from_nested_branches() {
+    let src = r#"local vm = {
+  step = function(self, s)
+    if s > 0 then
+      return s, "positive"
+    end
+    return s, "other"
+  end,
+}
+local a, b = vm:step(-2)
+return a, b"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}

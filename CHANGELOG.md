@@ -7,6 +7,23 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **VM handler summary expansion**: a method call such as `vm:step(state)`
+  whose method is a closure field of a provably stable literal dispatch table is
+  now replaced by the handler's body, with `self` bound through a named local,
+  every argument evaluated once in order into fresh temporaries, missing
+  parameters bound to nil and every return adjusted to the call site. The table
+  must be a single-definition local or an anonymous
+  `setmetatable({...}, {}):method()` receiver, no handler field may be read,
+  replaced or written through a computed key, and no handler may change a
+  handler field or let `self` escape. Calls to other handlers of the same
+  table are allowed when those handlers are themselves proven not to leak
+  `self`; loops, upvalues, nested closures, varargs, `goto`, `debug`/
+  `getfenv`/`setfenv`/`load`, dynamic self indexes, handler-field reads,
+  unsafe `error` levels and shadowed globals make a handler non-inlinable or
+  refuse the table. This exposes a dispatch loop's steps without decoding the
+  instruction set and is reported as `handler_sites` plus the
+  `handler_summary` pass.
+
 - **Default-arm dispatcher handlers**: a flattened dispatcher whose default
   `else` arm stores the next state (`else s = 3 end`) is now traced as the last
   handler, for scalar and table-cell state. Previous builds only accepted a
