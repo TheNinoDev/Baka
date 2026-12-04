@@ -526,8 +526,9 @@ must precede every use, the enclosing function may contain no goto or label,
 and any other write to a handler name refuses the table. Every handler field must stay the same closure, and a
 handler is copied only when it has no nested closure, goto or continue,
 references an upvalue only when the same binding is visible at the call
-site (and, for an `_ENV` upvalue, when it is the innermost visible environment
-binding), never assigns `self`, never lets `self` escape, and calls only
+site, including a parameter or root-block local of an enclosing function that
+the call-site function does not itself use (and, for an `_ENV` upvalue, when it
+is the innermost visible environment binding), never assigns `self`, never lets `self` escape, and calls only
 handlers of the same table that are themselves proven not to leak `self`. A
 handler body may contain loops: every `return` writes an internal result flag,
 and a check after each copied loop leaves the enclosing loops, so an early

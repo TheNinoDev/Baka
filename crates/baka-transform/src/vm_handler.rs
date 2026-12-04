@@ -30,9 +30,11 @@
 //!     `debug.setupvalue` and `debug.upvaluejoin` could otherwise rebind the
 //!     upvalue cell without a visible write;
 //!   * a handler may read or write an upvalue only when the same variable is
-//!     visible at the call site; a copied body keeps the original VarId, and
-//!     the printed name must resolve to that binding and not to a same-named
-//!     local. A nested closure, goto or continue refuses the handler.
+//!     visible at the call site, including a parameter or root-block local of
+//!     an enclosing function that the call-site function does not itself use;
+//!     a copied body keeps the original VarId, and the printed name must
+//!     resolve to that binding and not to a same-named local. A nested
+//!     closure, goto or continue refuses the handler.
 //!     It never assigns its self parameter and never lets self escape:
 //!     a bare read, an unknown method call, a handler field read, a dynamic
 //!     self index and any write to a handler field are refused. Calls to
@@ -346,6 +348,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
         for param in &module.functions[fid].params {
             scope.declare(module, *param);
         }
+        declare_enclosing_bindings(module, fid as FuncId, &mut scope);
         let self_binding = module.functions[fid]
             .params
             .first()
@@ -370,6 +373,35 @@ pub fn run(module: &mut Module) -> HandlerStats {
         stats.sites += sites;
     }
     stats
+}
+
+/// Declare the bindings of enclosing functions that any nested function can
+/// name. A copied handler may reference an ancestor local that the call-site
+/// function does not itself use, so that local is not in the function's
+/// upvalue list; the printer still emits the one name, and Lua captures it.
+/// Only parameters and root-block locals of an ancestor are visible from a
+/// nested function. A local declared inside a `do`, `if` or loop is not
+/// added, so a copy that needs one keeps the conservative refusal.
+fn declare_enclosing_bindings(module: &Module, fid: FuncId, scope: &mut Scope) {
+    let mut defined_at = module.functions[fid as usize].span.start;
+    let mut parent = module.functions[fid as usize].parent;
+    while let Some(p) = parent {
+        let function = &module.functions[p as usize];
+        for param in &function.params {
+            scope.declare(module, *param);
+        }
+        for st in &function.body.stmts {
+            if let StmtKind::Local { vars, .. } = &st.kind {
+                for var in vars {
+                    if module.var(*var).decl_span.end <= defined_at {
+                        scope.declare(module, *var);
+                    }
+                }
+            }
+        }
+        defined_at = function.span.start;
+        parent = function.parent;
+    }
 }
 
 fn push_var(

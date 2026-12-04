@@ -42,7 +42,11 @@ semantic versioning once the engine leaves 0.x.
   never indexes `_G` or `_ENV` (a `_G.debug`, `_ENV.debug`, `_G.getfenv` or
   `_G.setfenv` alias can rebind an upvalue without a visible write). A
   closure that only dispatches handlers keeps the table immutable, and its
-  body is scanned like every other reachable function. Only
+  body is scanned like every other reachable function. A handler upvalue may
+  also be a parameter or root-block local of an enclosing function that the
+  call-site closure does not capture itself, which is the usual shape when the
+  interpreter closure only drives the loop while its handlers touch the rest
+  of the chunk's locals. Only
   `debug.setupvalue` or `debug.upvaluejoin` can rebind the upvalue cell
   without a visible write, and any `debug`, `getfenv`, `setfenv` or `_G`
   reference already marks the module environment-tampered, so that case keeps

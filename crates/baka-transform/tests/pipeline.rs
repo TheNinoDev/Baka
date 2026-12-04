@@ -7628,6 +7628,35 @@ return out"#;
 }
 
 #[test]
+fn expands_a_captured_handler_that_writes_an_enclosing_local() {
+    // The call site lives in a closure that captures the table and the state
+    // but not the accumulator. The accumulator is still a visible ancestor
+    // local, so the copied body may name it; the printer keeps the binding.
+    let src = r#"local acc = 0
+local state = 1
+local vm = {
+  step = function(self, n)
+    acc = acc + 1
+    state = 0
+    return state
+  end,
+}
+local function drive()
+  while state ~= 0 do
+    state = vm:step(state)
+  end
+end
+drive()
+return acc"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the captured handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(!code.contains(":step("), "the dispatch call survived:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_that_reads_a_global() {
     let src = r#"local vm = {
   step = function(self)
