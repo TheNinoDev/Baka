@@ -173,6 +173,20 @@ semantic versioning once the engine leaves 0.x.
   one; the field now expands (`97, 98, 99`) before the surrounding constructor
   is folded.
 
+### Fixed
+
+- **Risk inventory through dispatch tables**: a capability stored as a literal
+  table value (`{ [1] = os.execute, open = io.open }`) is now counted. A
+  Luraph-style VM keeps its host surface in the table it dispatches through, so
+  an entry such as `[70] = setfenv` was invisible even though the VM could call
+  it later. A path that is only tested (`if os.execute then`) is still not a
+  use, and a reassigned alias still does not resolve.
+
+- **Opaque branch aggregation**: equal provable branch verdicts on one physical
+  line are grouped into one finding with an occurrence count. A single-line VM
+  no longer floods the analysis with dozens of identical findings for the same
+  line.
+
 ## [0.5.0] - 2026-12-03
 
 Minor release. Recovery gained nested pure-helper evaluation, partial literal and

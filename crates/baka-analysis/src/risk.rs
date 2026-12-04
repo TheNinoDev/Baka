@@ -418,7 +418,32 @@ impl<'a> Scan<'a> {
                 }
                 self.referenced_args(args, line, aliases);
             }
+            Expr::Table(entries) => self.table_values(entries, line, aliases),
             _ => {}
+        }
+    }
+
+    /// A capability stored as a table value is reachable through the table
+    /// later, so a literal dispatch table must not hide it. The Luraph-style
+    /// VM keeps 'setfenv', 'getfenv' and the rest of its host surface in the
+    /// table it dispatches through; classifying only calls and arguments
+    /// reported none of those capabilities. A path that is merely tested
+    /// ('if os.execute then') is still not a use.
+    fn table_values(
+        &mut self,
+        entries: &[TableEntry],
+        line: Option<u32>,
+        aliases: &BTreeMap<VarId, String>,
+    ) {
+        for entry in entries {
+            let value = match entry {
+                TableEntry::Value(value)
+                | TableEntry::Named { value, .. }
+                | TableEntry::Indexed { value, .. } => value,
+            };
+            if let Some(path) = resolve_path(value, aliases) {
+                self.call(&path, &[], line, aliases);
+            }
         }
     }
 }

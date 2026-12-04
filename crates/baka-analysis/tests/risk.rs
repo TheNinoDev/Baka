@@ -70,6 +70,21 @@ fn a_capability_referenced_only_in_a_test_is_not_a_use() {
 }
 
 #[test]
+fn capabilities_stored_in_a_dispatch_table_are_reported() {
+    // A VM keeps its host surface in the table it dispatches through. The
+    // functions are never named at the call site, so a store must count.
+    let r = report("local t = { [1] = os.execute, open = io.open }\nreturn t\n");
+    let exec = capability(&r, "os.execute").expect("os.execute stored in a table");
+    assert_eq!(exec.category, Category::Process);
+    assert_eq!(exec.line, 1);
+    let open = capability(&r, "io.open").expect("io.open stored in a table");
+    assert_eq!(open.category, Category::Filesystem);
+    assert_eq!(open.line, 1);
+    assert_eq!(r.score, 45);
+    assert_eq!(r.level, RiskLevel::Medium);
+}
+
+#[test]
 fn reassigned_alias_is_not_resolved() {
     let src = "local e = io.open\ne = print\ne(\"x\")\n";
     let r = report(src);

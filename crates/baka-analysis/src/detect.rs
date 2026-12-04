@@ -144,14 +144,31 @@ pub fn detect(module: &Module, source: &str) -> Vec<Finding> {
         f.evidence = names.iter().cloned().collect();
         findings.push(f);
     }
+    // One physical line can hold dozens of flattened branches. Reporting the
+    // same provable condition once per branch floods the analysis of a
+    // single-line payload; group equal verdicts on the same line and keep the
+    // occurrence count as evidence.
+    let mut opaque_groups: BTreeMap<(u32, String), usize> = BTreeMap::new();
     for (line, desc) in &opaque {
-        findings.push(Finding::new(
+        *opaque_groups.entry((*line, desc.clone())).or_default() += 1;
+    }
+    for ((line, desc), count) in opaque_groups {
+        let detail = if count == 1 {
+            format!("A branch condition is provably {desc}, so one path is dead code that the pipeline can remove.")
+        } else {
+            format!("{count} branch conditions are provably {desc}; each removes one dead path.")
+        };
+        let mut finding = Finding::new(
             "opaque-predicate",
             Severity::Medium,
             "Constant or tautological branch",
-            format!("A branch condition is provably {desc}, so one path is dead code that the pipeline can remove."),
-            *line,
-        ));
+            detail,
+            line,
+        );
+        if count > 1 {
+            finding.evidence.push(format!("{count} occurrences on line {line}"));
+        }
+        findings.push(finding);
     }
     for (line, branches, assignments) in &flatten {
         findings.push(Finding::new(
@@ -817,5 +834,23 @@ while true do
 end
 return out"#;
         assert_eq!(dispatches(src), 1);
+    }
+
+    #[test]
+    fn equal_opaque_verdicts_on_one_line_are_aggregated() {
+        // A single-line payload can hold dozens of provable branches. One
+        // finding per branch buries every other finding; the count is kept.
+        let src = "local x = 1; if x == x then x = 2 end; if x == x then x = 3 end\nreturn x\n";
+        let opaque: Vec<Finding> = findings(src)
+            .into_iter()
+            .filter(|f| f.kind == "opaque-predicate")
+            .collect();
+        assert_eq!(opaque.len(), 1, "{opaque:#?}");
+        assert!(opaque[0].detail.contains("2 branch conditions"), "{}", opaque[0].detail);
+        assert!(
+            opaque[0].evidence.iter().any(|e| e == "2 occurrences on line 1"),
+            "{:?}",
+            opaque[0].evidence
+        );
     }
 }

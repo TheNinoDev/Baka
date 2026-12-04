@@ -72,7 +72,7 @@ pub fn matrix() -> Vec<Capability> {
         "Behavioral risk assessment",
         Support::Supported,
         "Analysis resolves API reference paths on the MIR and classifies the capabilities a program can reach: process execution, network access, filesystem, dynamic code, environment mutation, Roblox services and anti-analysis probes, plus literal URLs and webhook endpoints.",
-        Some("The score measures capability breadth, not intent. Runtime-computed API targets, API paths behind reassigned or captured aliases and APIs outside the modelled set are not counted, so a score of zero does not prove a script is safe."),
+        Some("The score measures capability breadth, not intent. A resolved path counts when it is called, passed to another function or stored as a table value (the dispatch-table shape); a path that is only tested is not counted. Runtime-computed API targets, API paths behind reassigned or captured aliases and APIs outside the modelled set are not counted, so a score of zero does not prove a script is safe."),
     );
     add(
         "constant-folding",

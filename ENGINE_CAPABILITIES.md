@@ -102,9 +102,10 @@ can reach: process execution (`os.execute`, `io.popen`), network access
 (`load`, `loadstring`, `require`), environment mutation, Roblox services and
 debug probes. Literal URLs and webhook endpoints are reported with their line.
 
-A resolved path counts when it is called and when it is passed to another
-function, so `pcall(os.execute, ...)` is a process capability; a path that is
-only tested (`if os.execute then`) is not counted. Endpoints are read from
+A resolved path counts when it is called, passed to another function or stored
+as a table value, so `pcall(os.execute, ...)` and a VM's dispatch table of
+`setfenv`/`io.open` entries are capabilities; a path that is only tested
+(`if os.execute then`) is not counted. Endpoints are read from
 individual string literals, so a URL assembled by concatenation is reported as
 its literal fragments. A chunk passed literally to `load` or `loadstring` is
 parsed, lowered and assessed separately, including nested chunks, bounded to 8
