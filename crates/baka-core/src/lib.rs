@@ -656,9 +656,9 @@ fn deobfuscate_impl(
     cancel: &CancelToken,
 ) -> DeobfuscateReport {
     macro_rules! cancel_check {
-        ($stage:expr) => {
+        ($started:expr, $stage:expr) => {
             if cancel.is_cancelled() {
-                return cancelled_report(source, options, started, $stage);
+                return cancelled_report(source, options, $started, $stage);
             }
         };
     }
@@ -702,7 +702,7 @@ fn deobfuscate_impl(
             return report;
         }
     };
-    cancel_check!("prepare");
+    cancel_check!(started, "prepare");
     notes.extend(prepared);
 
     // -- 2. parse ------------------------------------------------------------
@@ -721,7 +721,7 @@ fn deobfuscate_impl(
             return report;
         }
     };
-    cancel_check!("parse");
+    cancel_check!(started, "parse");
     timings.parse_ms = t.elapsed().as_secs_f64() * 1000.0;
     // The union parser accepts every dialect; when no dialect marker exists the
     // syntax is reported as plain Lua rather than as an unknown language.
@@ -760,7 +760,7 @@ fn deobfuscate_impl(
         );
     }
     let original = module.clone();
-    cancel_check!("lower");
+    cancel_check!(started, "lower");
 
     // -- 4. analysis ---------------------------------------------------------
     if options.analysis {
@@ -775,7 +775,7 @@ fn deobfuscate_impl(
             detail: format!("{} findings", report.findings.len()),
         });
     }
-    cancel_check!("analysis");
+    cancel_check!(started, "analysis");
 
     // -- 5. transforms -------------------------------------------------------
     let t = Instant::now();
@@ -787,7 +787,7 @@ fn deobfuscate_impl(
         fraction: 0.55,
         detail: format!("{} changes", report.transform.total_changes),
     });
-    cancel_check!("transform");
+    cancel_check!(started, "transform");
 
     // -- 5b. naming ----------------------------------------------------------
     // Naming is deliberately not part of reconstruction. It is a separate,
@@ -819,7 +819,7 @@ fn deobfuscate_impl(
         fraction: 0.7,
         detail: format!("{} lines", generated.lines),
     });
-    cancel_check!("codegen");
+    cancel_check!(started, "codegen");
 
     // -- 7. verification -----------------------------------------------------
     let mut status = Status::Unverified;
@@ -866,7 +866,7 @@ fn deobfuscate_impl(
     } else {
         notes.push("Verification was disabled for this request; the output is not behaviorally confirmed.".into());
     }
-    cancel_check!("verify");
+    cancel_check!(started, "verify");
 
     // -- 7b. dynamic evidence ------------------------------------------------
     // Static rewriting can reach a fixpoint while the script still builds a
@@ -900,7 +900,7 @@ fn deobfuscate_impl(
         }
     }
 
-    cancel_check!("dynamic");
+    cancel_check!(started, "dynamic");
     if options.analysis {
         // After a fallback the returned `code` is the input again, so the
         // metrics of the attempted rewrite would describe a program the caller
@@ -915,7 +915,7 @@ fn deobfuscate_impl(
         }
     }
 
-    cancel_check!("finish");
+    cancel_check!(started, "finish");
     report.status = status;
     report.ok = status.ok();
     report.code = code;
