@@ -25,10 +25,10 @@
 //!   * a local table receiver is a variable with a single definition and it is
 //!     never assigned, returned, passed to a call or stored in another table;
 //!     a captured table is tracked only when the module uses no environment
-//!     or debug introspection and never indexes `_G`, because
-//!     `_G.debug`, `_G.getfenv`, `_G.setfenv`, `debug.setupvalue` and
-//!     `debug.upvaluejoin` could otherwise rebind the upvalue cell without a
-//!     visible write;
+//!     or debug introspection and never indexes `_G` or `_ENV`, because
+//!     `_G.debug`, `_ENV.debug`, `_G.getfenv`, `_G.setfenv`,
+//!     `debug.setupvalue` and `debug.upvaluejoin` could otherwise rebind the
+//!     upvalue cell without a visible write;
 //!   * a handler may read or write an upvalue only when the same variable is
 //!     visible at the call site; a copied body keeps the original VarId, and
 //!     the printed name must resolve to that binding and not to a same-named
@@ -539,14 +539,14 @@ fn entry_is_closure(entry: &TableEntry) -> bool {
 }
 
 /// True when any expression indexes the global table. `_G.debug`,
-/// `_G.getfenv` and `_G.setfenv` reach the same introspection the direct
-/// names do, and a computed key may select one at run time.
+/// `_ENV.debug`, `_G.getfenv` and `_G.setfenv` reach the same introspection
+/// the direct names do, and a computed key may select one at run time.
 fn global_table_indexed(module: &Module) -> bool {
     module.functions.iter().any(|function| {
         let mut found = false;
         walk::each_block_expr(&function.body, &mut |e| {
             if let Expr::Index(obj, _) = e {
-                if matches!(obj.as_ref(), Expr::Global(name) if name == "_G") {
+                if matches!(obj.as_ref(), Expr::Global(name) if name == "_G" || name == "_ENV") {
                     found = true;
                 }
             }
@@ -561,7 +561,7 @@ fn global_written(module: &Module, name: &str) -> bool {
             StmtKind::Assign { targets, .. } => targets.iter().any(|target| match target {
                 Place::Global(global) => global == name,
                 Place::Index { obj, key } => {
-                    matches!(obj, Expr::Global(g) if g == "_G")
+                    matches!(obj, Expr::Global(g) if g == "_G" || g == "_ENV")
                         && matches!(key, Expr::Const(Literal::Str(k)) if k == name.as_bytes())
                 }
                 Place::Var(_) => false,
@@ -599,7 +599,7 @@ fn env_introspection(module: &Module) -> bool {
                 targets.iter().any(|target| match target {
                     Place::Global(name) => name == "_G",
                     Place::Index { obj, key } => {
-                        if matches!(obj, Expr::Global(name) if name == "_G") {
+                        if matches!(obj, Expr::Global(name) if name == "_G" || name == "_ENV") {
                             !matches!(key, Expr::Const(Literal::Str(_)))
                         } else {
                             expr(obj) || expr(key)
@@ -640,9 +640,12 @@ fn env_introspection(module: &Module) -> bool {
     }
     fn expr(e: &Expr) -> bool {
         match e {
-            Expr::Global(name) => matches!(name.as_str(), "setfenv" | "getfenv" | "debug" | "_G"),
+            Expr::Global(name) => matches!(
+                name.as_str(),
+                "setfenv" | "getfenv" | "debug" | "_G" | "_ENV"
+            ),
             Expr::Index(obj, key) => {
-                if matches!(obj.as_ref(), Expr::Global(name) if name == "_G") {
+                if matches!(obj.as_ref(), Expr::Global(name) if name == "_G" || name == "_ENV") {
                     expr(key)
                 } else {
                     expr(obj) || expr(key)
