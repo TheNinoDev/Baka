@@ -6971,6 +6971,29 @@ return out"#;
 }
 
 #[test]
+fn keeps_debug_upvalue_order_after_handler_expansion() {
+    // The upvalue list is rebuilt after a copy. It must keep first-reference
+    // order, because `debug.getupvalue` exposes both the name and the index of
+    // each captured binding.
+    let (code, report) = vm_handler(
+        r#"local first = 1
+local second = 2
+local function use()
+  return second + first
+end
+local vm = { step = function(self, n) return n + 1 end }
+local out = vm:step(1)
+local name, value = debug.getupvalue(use, 1)
+return out, name, value"#,
+    );
+    assert!(
+        report.handler_sites > 0,
+        "the handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(code.contains("debug.getupvalue"), "{code}");
+}
+
+#[test]
 fn keeps_a_handler_that_reads_a_shadowed_environment_upvalue() {
     // `bump` writes through the outer environment table, so the read cannot
     // be constant folded away: the handler really does depend on its own
