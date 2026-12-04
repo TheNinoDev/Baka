@@ -6968,16 +6968,16 @@ return out"#;
 
 #[test]
 fn keeps_a_handler_that_reads_a_shadowed_environment_upvalue() {
-    let src = r#"local _ENV = setmetatable({ x = 40 }, {})
+    let src = r#"local _ENV = { x = 40 }
 local vm = {
-  step = function(self)
-    return x
+  step = function(self, arg)
+    return arg + x
   end,
 }
 local out
 do
-  local _ENV = setmetatable({ x = 1000 }, {})
-  out = vm:step()
+  local _ENV = { x = 1000 }
+  out = vm:step(x)
 end
 return out"#;
     let (code, report) = vm_handler(src);
@@ -7119,13 +7119,13 @@ return out, keep ~= nil"#;
 
 #[test]
 fn refuses_a_site_whose_scope_shadows_a_handler_global() {
-    let src = r#"local print = function() end
-local vm = {
+    let src = r#"local vm = {
   step = function(self, s)
     print(s)
     return s + 1
   end,
 }
+local print = function() end
 local out = vm:step(1)
 print(out)
 return out"#;
