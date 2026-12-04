@@ -16,6 +16,12 @@ pub struct Propagator<'a> {
     module: &'a mut Module,
     pinned: Vec<bool>,
     libs: LibraryKnowledge,
+    /// No reachable code can obtain the shared string metatable. A string
+    /// receiver can then be replaced by its literal, because indexing or
+    /// calling a method on a string is the stock builtin lookup. When the
+    /// program can reach `getmetatable`, `debug` or `_G`, the metatable may
+    /// be replaced and a failure message may also name the receiver local.
+    string_metatable_stock: bool,
     pub substitutions: u64,
 }
 
@@ -44,7 +50,21 @@ impl<'a> Propagator<'a> {
             }
         }
         let libs = LibraryKnowledge::analyze(module);
-        Self { module, pinned, libs, substitutions: 0 }
+        let string_metatable_stock = !module.functions.iter().enumerate().any(|(index, f)| {
+            if !reachable.get(index).copied().unwrap_or(true) {
+                return false;
+            }
+            let mut reached = false;
+            baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
+                if let Expr::Global(name) = e {
+                    if matches!(name.as_str(), "getmetatable" | "debug" | "_G") {
+                        reached = true;
+                    }
+                }
+            });
+            reached
+        });
+        Self { module, pinned, libs, string_metatable_stock, substitutions: 0 }
     }
 
     pub fn run(&mut self) -> u64 {
@@ -296,6 +316,26 @@ impl<'a> Propagator<'a> {
         self.expr_at(e, env, false);
     }
 
+    /// The receiver of a read index or method call. A string literal is the
+    /// only value that can be substituted safely: indexing a string and
+    /// calling a method on it are the stock string lookup and cannot raise.
+    /// A table, number, boolean or nil receiver can raise, and that failure
+    /// message may name the local, so those keep the variable.
+    fn read_receiver(&mut self, e: &mut Expr, env: &Env) {
+        if !self.string_metatable_stock {
+            self.expr_at(e, env, true);
+            return;
+        }
+        if let Expr::Var(v) = e {
+            if let Some(lit @ Literal::Str(_)) = env.get(v) {
+                *e = Expr::Const(lit.clone());
+                self.substitutions += 1;
+                return;
+            }
+        }
+        self.expr_at(e, env, true);
+    }
+
     /// `origin` marks a position whose sandbox failure message names the
     /// expression: an index receiver, a method receiver or an assignment target
     /// receiver. Replacing a variable there with its literal value would drop
@@ -314,7 +354,7 @@ impl<'a> Propagator<'a> {
             }
             Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => return,
             Expr::Index(obj, key) => {
-                self.expr_at(obj, env, true);
+                self.read_receiver(obj, env);
                 self.expr_at(key, env, false);
             }
             Expr::Call { func, args } => {
@@ -324,7 +364,7 @@ impl<'a> Propagator<'a> {
                 }
             }
             Expr::MethodCall { obj, args, .. } => {
-                self.expr_at(obj, env, true);
+                self.read_receiver(obj, env);
                 for a in args.iter_mut() {
                     self.expr_at(a, env, false);
                 }

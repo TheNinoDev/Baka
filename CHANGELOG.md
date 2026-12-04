@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **String receiver propagation**: constant propagation now substitutes a
+  literal string used as a method or index receiver when no reachable code can
+  obtain the shared string metatable. A `for w in string.gmatch(...)` loop that
+  is unrolled into per-iteration locals now folds `w:upper()` in every copy, so
+  the loop, the append writes and `table.concat` collapse to the decoded text.
+
 - **Literal `load` environments**: a `load("...", name, mode, env)` call now
   folds when the mode permits text and `env` is a fully literal table
   constructor. The chunk runs with exactly those keys (and nil for every other

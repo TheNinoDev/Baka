@@ -5961,6 +5961,19 @@ return table.concat(out)"#,
 }
 
 #[test]
+fn folds_a_string_method_inside_an_unrolled_gmatch_loop() {
+    let src = r##"local out = {}
+for w in string.gmatch("one two", "%a+") do
+  out[#out + 1] = w:upper()
+end
+print(table.concat(out, ","))"##;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("ONE,TWO"), "{sig}");
+    assert!(!code.contains("gmatch"), "the loop survived:\n{code}");
+    assert!(!code.contains(":upper"), "the method call survived:\n{code}");
+}
+
+#[test]
 fn folds_a_prefix_with_an_ipairs_alias() {
     let (code, sig) = check_prefix(
         r#"local ip = ipairs
