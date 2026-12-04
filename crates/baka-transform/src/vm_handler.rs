@@ -80,6 +80,10 @@ const MAX_INLINE_DEPTH: u32 = 16;
 /// Upper bound for the return-arity inference. A handler that can return more
 /// values than this keeps its dispatch call.
 const MAX_RETURN_ARITY: usize = 16;
+/// Sentinel for a return list that exceeds the inference bound. It never equals
+/// a real arity, so the whole set of paths is discarded instead of keeping only
+/// the short ones and inventing a uniform arity.
+const EXCESSIVE_RETURN_ARITY: usize = usize::MAX;
 
 /// One table identity. A local table is its variable. An anonymous constructor
 /// is identified by its first handler closure: a closure literal is created at
@@ -1193,7 +1197,7 @@ fn collect_return_sets(
                         return_expr_arities(values.last().expect("non-empty"), p0, table, possible);
                     last.into_iter().map(|n| prefix + n).collect()
                 };
-                out.push(set);
+                out.push(cap_return_set(set));
             }
             StmtKind::Do(b) => collect_return_sets(b, p0, table, possible, out),
             StmtKind::If {
@@ -1216,6 +1220,17 @@ fn collect_return_sets(
             _ => {}
         }
     }
+}
+
+/// Fold every count above the inference bound onto a sentinel. Keeping the
+/// small counts next to an oversized one would let the intersection below
+/// report a uniform arity that does not exist.
+fn cap_return_set(mut set: BTreeSet<usize>) -> BTreeSet<usize> {
+    if set.iter().any(|n| *n > MAX_RETURN_ARITY) {
+        set.clear();
+        set.insert(EXCESSIVE_RETURN_ARITY);
+    }
+    set
 }
 
 fn return_expr_arities(
@@ -1274,7 +1289,6 @@ fn handler_return_arities(
                     // Falling off the end returns no value.
                     computed.insert(0);
                 }
-                computed.retain(|n| *n <= MAX_RETURN_ARITY);
                 next.insert(fid, computed);
             }
             if next == possible {
@@ -1284,7 +1298,10 @@ fn handler_return_arities(
         }
         for (fid, set) in possible {
             let arity = if set.len() == 1 {
-                set.iter().next().copied()
+                set.iter()
+                    .next()
+                    .copied()
+                    .filter(|n| *n <= MAX_RETURN_ARITY)
             } else {
                 None
             };
@@ -1675,7 +1692,7 @@ fn inline_site(
         // The replacement passes every handler return to the caller, so the
         // handler must return the same number of values on every path.
         Sink::Return => match ctx.return_arity.get(&site.handler).copied().flatten() {
-            Some(n) if n >= 1 => n,
+            Some(n) if (1..=MAX_RETURN_ARITY).contains(&n) => n,
             _ => return None,
         },
     };

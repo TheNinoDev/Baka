@@ -6787,6 +6787,31 @@ return vm:step(1)"#;
 }
 
 #[test]
+fn keeps_a_return_site_with_a_return_list_beyond_the_arity_bound() {
+    let args = (1..=17).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let src = format!(
+        r#"local vm = {{
+  step = function(self, n)
+    if n == 0 then
+      return 1
+    end
+    return {args}
+  end,
+}}
+return vm:step(0)"#
+    );
+    let (code, report) = vm_handler(&src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an oversized return path was folded into a short arity: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without an arity proof:\n{code}"
+    );
+}
+
+#[test]
 fn keeps_a_return_site_when_the_handler_arity_is_ambiguous() {
     let src = r#"local vm = {
   step = function(self, n)
