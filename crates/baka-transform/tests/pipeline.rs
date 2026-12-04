@@ -7120,6 +7120,52 @@ return out, keep ~= nil"#;
 }
 
 #[test]
+fn expands_a_handler_that_writes_a_visible_upvalue() {
+    let src = r#"local acc = 0
+local vm = {
+  step = function(self, n)
+    acc = acc + n
+    return acc
+  end,
+}
+local out = vm:step(1)
+return out, acc"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the upvalue-writing handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_looping_handler_that_writes_a_visible_upvalue() {
+    let src = r#"local acc = 0
+local vm = {
+  step = function(self, n)
+    for i = 1, n do
+      acc = acc + i
+    end
+    return acc
+  end,
+}
+local out = vm:step(3)
+return out, acc"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the looping upvalue-writing handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
 fn expands_a_handler_that_reads_a_global() {
     let src = r#"local vm = {
   step = function(self)
