@@ -27,6 +27,20 @@ semantic versioning once the engine leaves 0.x.
   as a value, so the removed read cannot raise or change. A different first
   argument keeps the call, because the handler would run against another self.
 
+- **Assignment-built handler tables**: a dispatch table declared as
+  `local vm = {}` and filled by consecutive `vm.step = function(self, ...)`
+  stores (including `function vm:step()` sugar) is now a handler table. The
+  stores must directly follow the declaration, so no call site can observe a
+  partially built table, and a goto or label in the same function can jump over
+  them, so such a function is refused. A later overwrite, a computed-key write
+  or any other write to a handler name drops the whole table. The expansion
+  itself is unchanged: the handler body is copied with self, arguments and
+  returns preserved.
+
+Randomized families now build both spellings: a vararg step with fixed extra
+arguments, forwarding through a nested handler and returning a vararg list, and
+an explicit-self chain called from the dispatch loop.
+
 ## [0.7.0] - 2026-12-04
 
 This release expands dispatch-table reconstruction: a safe handler body is

@@ -514,7 +514,11 @@ stable table as its explicit first argument, `vm.step(vm, state)`, is the same
 dispatch and is expanded the same way; a first argument that is not that table
 is refused. A local table must have a single definition; an anonymous
 `setmetatable({...}, {}):method()` receiver seeds the table for self calls
-inside the handler. Every handler field must stay the same closure, and a
+inside the handler. A table declared empty may take its handlers from
+consecutive `t.name = function(...) ... end` stores immediately after the
+declaration, which is what `function t:name() end` lowers to; those stores
+must precede every use, the enclosing function may contain no goto or label,
+and any other write to a handler name refuses the table. Every handler field must stay the same closure, and a
 handler is copied only when it has no nested closure, goto or continue,
 references an upvalue only when the same binding is visible at the call
 site (and, for an `_ENV` upvalue, when it is the innermost visible environment

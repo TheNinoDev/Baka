@@ -7365,6 +7365,121 @@ return out"#;
 }
 
 #[test]
+fn expands_a_handler_table_built_by_assignment() {
+    let src = r#"local vm = {}
+function vm:step(n)
+  return n + 1
+end
+local out = vm:step(4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the assignment-built handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(!code.contains(".step("), "the dispatch call survived:\n{code}");
+}
+
+#[test]
+fn expands_a_contiguous_handler_chain_built_by_assignment() {
+    let src = r#"local vm = {}
+function vm:step(n)
+  return self:finish(n + 1)
+end
+function vm:finish(n)
+  return n + 1
+end
+local out = vm:step(4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 1,
+        "the assignment-built chain was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(".step(") && !code.contains(".finish("),
+        "a dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_handler_store_after_a_dispatch_site() {
+    let src = r#"local vm = {}
+vm.step = function(self, n)
+  return n + 1
+end
+local first = vm:step(4)
+vm.step = function(self, n)
+  return n + 2
+end
+local second = vm:step(4)
+return first + second"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a handler overwritten after a call site was expanded: {report:?}\n{code}"
+    );
+    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_non_contiguous_handler_store() {
+    let src = r#"local vm = {}
+vm.a = function(self, n)
+  return n + 1
+end
+if unknown_host then return 0 end
+vm.b = function(self, n)
+  return n + 2
+end
+return vm:b(4)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a handler stored across another statement was expanded: {report:?}\n{code}"
+    );
+    assert!(code.contains(":b("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_computed_key_store_between_handlers() {
+    let src = r#"local vm = {}
+vm.step = function(self, n)
+  return n + 1
+end
+local key = unknown_host or "other"
+vm[key] = function(self, n)
+  return 0
+end
+local out = vm:step(4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a computed-key write did not drop the table: {report:?}\n{code}"
+    );
+    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_goto_that_can_skip_handler_stores() {
+    let src = r#"local vm = {}
+if unknown_host then goto skip end
+vm.step = function(self, n)
+  return n + 1
+end
+::skip::
+local out = vm:step(4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a table whose stores a goto can skip was expanded: {report:?}\n{code}"
+    );
+    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_that_reads_a_global() {
     let src = r#"local vm = {
   step = function(self)

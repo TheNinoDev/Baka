@@ -1765,6 +1765,72 @@ fn randomized_vararg_handler_round_trip() {
 }
 
 #[test]
+fn randomized_function_sugar_handler_round_trip() {
+    // The table is declared empty and filled by function declarations, so the
+    // handler pass has to take it from the contiguous stores rather than from
+    // one constructor.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    for case in 0..cases(12) {
+        let seed = 0x71C3_5A0E_D92B_46F1u64
+            .wrapping_mul(case + 1)
+            .rotate_left(13)
+            ^ 0x2B8D_64E5;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let add = rng.range(1, 80);
+        let variant = case as usize % 2;
+        let source = if variant == 0 {
+            format!(
+                "local acc = 0\nlocal state = 1\nlocal vm = {{}}\nfunction vm:step(n)\n  acc = acc + {}\n  state = 0\n  return state\nend\nwhile state ~= 0 do\n  state = vm:step(state)\nend\nreturn tostring(acc)\n",
+                obf_int(&mut rng, add)
+            )
+        } else {
+            format!(
+                "local regs = {{ 0 }}\nlocal state = 1\nlocal vm = {{}}\nfunction vm:step(n)\n  regs[1] = regs[1] + {}\n  return self:finish(n)\nend\nfunction vm:finish(n)\n  state = 0\n  return state\nend\nwhile state ~= 0 do\n  state = vm.step(vm, state)\nend\nreturn tostring(regs[1])\n",
+                obf_int(&mut rng, add)
+            )
+        };
+        let expected = add.to_string();
+
+        let before = run(&source);
+        assert_eq!(
+            before, expected,
+            "seed {seed}: the generator itself produced the wrong value\n{source}"
+        );
+
+        let report = baka_core::deobfuscate(&source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{source}",
+            report.status,
+            report.diagnostics.summary()
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{source}\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains(":step(")
+                && !report.code.contains(".step(")
+                && !report.code.contains(":finish(")
+                && !report.code.contains(".finish("),
+            "seed {seed} variant {variant}: a dispatch call survived\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
 fn randomized_explicit_self_handler_round_trip() {
     // Explicit-self dispatch is what is under test here, so the whole-program
     // fold stays off and the call has to be copied by the handler pass.

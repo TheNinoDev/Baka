@@ -12,7 +12,12 @@
 //!   * the dispatch table is one literal constructor, an optional
 //!     `setmetatable({...}, {})` wrapper around one, or an anonymous
 //!     `setmetatable({...}, {}):method()` receiver; a reassigned `setmetatable`
-//!     or a changed environment refuses the `setmetatable` forms;
+//!     or a changed environment refuses the `setmetatable` forms. A table
+//!     declared empty may instead take its handlers from the consecutive
+//!     `t.name = function(...) ... end` stores right after the declaration
+//!     (what `function t:name() end` lowers to), so no use can observe a
+//!     partially built table; a goto or label in the same function can jump
+//!     over those stores, so such a function is refused;
 //!   * every named handler field is a closure literal that is never replaced;
 //!     a read of a handler field as a value, a write to a handler name, a
 //!     dynamic key on the table or any other way for the table to escape
@@ -118,6 +123,10 @@ enum TableKey {
 struct HandlerTable {
     handlers: BTreeMap<Vec<u8>, FuncId>,
     names: BTreeSet<Vec<u8>>,
+    /// The exact stores that installed a handler into a table declared empty.
+    /// Their statement start, field name and closure identify the write that
+    /// initialises the table rather than a later read-as-value escape.
+    initializers: BTreeSet<(u32, Vec<u8>, FuncId)>,
 }
 
 struct Handler {
@@ -226,6 +235,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
     let mut tables: BTreeMap<TableKey, HandlerTable> = BTreeMap::new();
     let allow_setmetatable = !env_tampered && !setmetatable_written;
     collect_local_tables(module, &defs, &captured, allow_setmetatable, &mut tables);
+    collect_assigned_tables(module, &defs, &captured, &mut tables);
     if allow_setmetatable {
         collect_anonymous_tables(module, &reachable, &mut tables);
     }
@@ -445,7 +455,11 @@ fn handler_entries(entries: &[TableEntry]) -> Option<HandlerTable> {
             handlers.insert(name, fid);
         }
     }
-    Some(HandlerTable { handlers, names })
+    Some(HandlerTable {
+        handlers,
+        names,
+        initializers: BTreeSet::new(),
+    })
 }
 
 fn anon_table_key(e: &Expr) -> Option<TableKey> {
@@ -465,6 +479,26 @@ fn has_closure_table(module: &Module) -> bool {
             if let Expr::Table(entries) = e {
                 if entries.iter().any(entry_is_closure) {
                     found = true;
+                }
+            }
+        });
+        if found {
+            return true;
+        }
+        // A table built by contiguous field stores has no closure entry in a
+        // constructor, so the constructor scan above cannot see it.
+        walk::each_block(&function.body, &mut |block| {
+            if found {
+                return;
+            }
+            for st in &block.stmts {
+                if let StmtKind::Assign { targets, values } = &st.kind {
+                    if targets.iter().zip(values).any(|(target, value)| {
+                        matches!(target, Place::Index { .. })
+                            && matches!(value, Expr::Closure(_))
+                    }) {
+                        found = true;
+                    }
                 }
             }
         });
@@ -652,6 +686,98 @@ fn collect_local_tables(
     }
 }
 
+/// A handler table built as `local t = {}` followed by consecutive
+/// `t.name = function(...) ... end` stores (the lowering of
+/// `function t:name() end`). The stores must be the first statements after
+/// the declaration, so no use can run against a partially built table. Any
+/// other write to a handler name, a computed-key write or a reassignment of
+/// the table drops the whole table in the escape scan; a goto or label in the
+/// same function can jump over the stores and is refused here.
+fn collect_assigned_tables(
+    module: &Module,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    captured: &BTreeSet<VarId>,
+    tables: &mut BTreeMap<TableKey, HandlerTable>,
+) {
+    for function in &module.functions {
+        if has_goto(&function.body) {
+            continue;
+        }
+        walk::each_block(&function.body, &mut |block| {
+            for (index, st) in block.stmts.iter().enumerate() {
+                if tables.len() >= MAX_TABLES {
+                    return;
+                }
+                let StmtKind::Local { vars, values } = &st.kind else {
+                    continue;
+                };
+                for (slot, var) in vars.iter().enumerate() {
+                    if tables.len() >= MAX_TABLES {
+                        return;
+                    }
+                    if captured.contains(var) || defs.get(var).is_none_or(|w| w.len() != 1) {
+                        continue;
+                    }
+                    let Some(Expr::Table(entries)) = values.get(slot) else {
+                        continue;
+                    };
+                    let Some(mut table) = handler_entries(entries) else {
+                        continue;
+                    };
+                    let mut seen: BTreeSet<Vec<u8>> = table.handlers.keys().cloned().collect();
+                    let mut added = 0usize;
+                    for later in &block.stmts[index + 1..] {
+                        let StmtKind::Assign { targets, values } = &later.kind else {
+                            break;
+                        };
+                        let ([Place::Index { obj, key }], [value]) =
+                            (targets.as_slice(), values.as_slice())
+                        else {
+                            break;
+                        };
+                        let Expr::Var(target) = obj else {
+                            break;
+                        };
+                        if target != var {
+                            break;
+                        }
+                        let (Expr::Const(Literal::Str(name)), Expr::Closure(fid)) =
+                            (key.as_ref(), value)
+                        else {
+                            break;
+                        };
+                        if !seen.insert(name.clone()) {
+                            break;
+                        }
+                        table.handlers.insert(name.clone(), *fid);
+                        table.names.insert(name.clone());
+                        table
+                            .initializers
+                            .insert((later.span.start, name.clone(), *fid));
+                        added = added.saturating_add(1);
+                    }
+                    if added == 0 || table.handlers.is_empty() {
+                        continue;
+                    }
+                    tables.insert(TableKey::Local(*var), table);
+                }
+            }
+        });
+    }
+}
+
+fn has_goto(block: &Block) -> bool {
+    let mut found = false;
+    walk::each_block(block, &mut |b| {
+        for st in &b.stmts {
+            if matches!(st.kind, StmtKind::Goto(_) | StmtKind::Label(_)) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
 fn collect_anonymous_tables(
     module: &Module,
     reachable: &[bool],
@@ -735,7 +861,7 @@ fn scan_stmt_uses(
             }
         }
         StmtKind::Assign { targets, values } => {
-            for target in targets {
+            for (slot, target) in targets.iter().enumerate() {
                 match target {
                     Place::Var(var) => {
                         if tables.contains_key(var) {
@@ -746,7 +872,25 @@ fn scan_stmt_uses(
                         if let Some((var, table)) = table_index(obj, tables) {
                             match key {
                                 Expr::Const(Literal::Str(name)) if table.names.contains(name) => {
-                                    escaped.insert(var);
+                                    // The store that installs the handler itself
+                                    // writes the same closure the table was
+                                    // collected with, so it is not a read and
+                                    // does not let the table escape. Any other
+                                    // write to a handler name does.
+                                    let construction = match values.get(slot) {
+                                        Some(Expr::Closure(fid)) => {
+                                            table.handlers.get(name) == Some(fid)
+                                                && table.initializers.contains(&(
+                                                    st.span.start,
+                                                    name.clone(),
+                                                    *fid,
+                                                ))
+                                        }
+                                        _ => false,
+                                    };
+                                    if !construction {
+                                        escaped.insert(var);
+                                    }
                                 }
                                 Expr::Const(_) => {}
                                 _ => {

@@ -351,11 +351,12 @@ Recovery highlights:
 - **VM interpretation** — a closed interpreter that decodes a byte string and
   returns a primitive is executed and replaced by that primitive without an
   opcode table.
-- **Dispatch-table handlers** — a method call through a provably stable
+- **Dispatch-table handlers** - a method call through a provably stable
   literal handler table is replaced by the exact handler body, preserving
   visible upvalues, handler-to-handler chains, loop early returns, the
-  handler's return arity, a fixed vararg argument list and the explicit
-  `vm.step(vm, ...)` spelling.
+  handler's return arity, a fixed vararg argument list, the explicit
+  `vm.step(vm, ...)` spelling and tables filled by consecutive
+  `function vm:step()` stores.
 
 What BAKA does **not** claim:
 
