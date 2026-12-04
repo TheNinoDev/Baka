@@ -152,32 +152,39 @@ impl AppState {
                 .await
                 .map_err(|error| ApiError::internal(format!("{label} worker failed: {error}")));
         };
+        let timeout_error = |cancel: Option<&CancelToken>| {
+            if let Some(cancel) = cancel {
+                cancel.cancel();
+                return ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server/timeout",
+                    format!(
+                        "the request exceeded the server limit of {} s and was cancelled at the next stage boundary",
+                        limit.as_secs_f64()
+                    ),
+                );
+            }
+            ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "server/timeout",
+                format!(
+                    "the request exceeded the server limit of {} s; the engine stage that already started may still finish",
+                    limit.as_secs_f64()
+                ),
+            )
+        };
+        // Tokio polls the worker before the deadline, so a zero limit could
+        // still return the result of a worker that happened to finish first.
+        // A zero limit means no time at all, so report the timeout directly.
+        if limit.is_zero() {
+            return Err(timeout_error(cancel));
+        }
         match tokio::time::timeout(limit, handle).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {
                 Err(ApiError::internal(format!("{label} worker failed: {error}")))
             }
-            Err(_) => {
-                if let Some(cancel) = cancel {
-                    cancel.cancel();
-                    return Err(ApiError::new(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "server/timeout",
-                        format!(
-                            "the request exceeded the server limit of {} s and was cancelled at the next stage boundary",
-                            limit.as_secs_f64()
-                        ),
-                    ));
-                }
-                Err(ApiError::new(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "server/timeout",
-                    format!(
-                        "the request exceeded the server limit of {} s; the engine stage that already started may still finish",
-                        limit.as_secs_f64()
-                    ),
-                ))
-            }
+            Err(_) => Err(timeout_error(cancel)),
         }
     }
 }
