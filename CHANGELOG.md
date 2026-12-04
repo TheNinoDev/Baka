@@ -38,7 +38,9 @@ semantic versioning once the engine leaves 0.x.
   returns preserved.
 
 - **Captured handler tables**: a dispatch table referenced from a closure is
-  now expanded when the module uses no environment or debug introspection. A
+  now expanded when the module uses no environment or debug introspection and
+  never indexes `_G` (a `_G.debug`, `_G.getfenv` or `_G.setfenv` alias can
+  rebind an upvalue without a visible write). A
   closure that only dispatches handlers keeps the table immutable, and its
   body is scanned like every other reachable function. Only
   `debug.setupvalue` or `debug.upvaluejoin` can rebind the upvalue cell

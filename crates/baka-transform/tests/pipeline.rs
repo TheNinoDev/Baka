@@ -7528,7 +7528,31 @@ return run(4)"#;
         "a captured table was expanded even though debug can rebind the upvalue: {} sites\n{code}",
         stats.sites
     );
-    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_captured_handler_table_when_the_global_table_is_indexed() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return n + 1
+  end,
+}
+local function run(n)
+  return vm:step(n)
+end
+local hook = _G.debug
+hook.setupvalue(run, 1, nil)
+return run(4)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::vm_handler::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(
+        stats.sites, 0,
+        "a captured table was expanded even though _G can reach debug: {} sites\n{code}",
+        stats.sites
+    );
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
 }
 
 #[test]

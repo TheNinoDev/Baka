@@ -357,7 +357,7 @@ Recovery highlights:
   handler's return arity, a fixed vararg argument list, the explicit
   `vm.step(vm, ...)` spelling, tables filled by consecutive
   `function vm:step()` stores and captured tables in modules without
-  environment or debug introspection.
+  environment or debug introspection, and without `_G` indexing.
 
 What BAKA does **not** claim:
 

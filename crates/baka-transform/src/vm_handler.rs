@@ -25,7 +25,8 @@
 //!   * a local table receiver is a variable with a single definition and it is
 //!     never assigned, returned, passed to a call or stored in another table;
 //!     a captured table is tracked only when the module uses no environment
-//!     or debug introspection, because `debug.setupvalue` or
+//!     or debug introspection and never indexes `_G`, because
+//!     `_G.debug`, `_G.getfenv`, `_G.setfenv`, `debug.setupvalue` and
 //!     `debug.upvaluejoin` could otherwise rebind the upvalue cell without a
 //!     visible write;
 //!   * a handler may read or write an upvalue only when the same variable is
@@ -242,7 +243,10 @@ pub fn run(module: &mut Module) -> HandlerStats {
     // debug.setupvalue can do that, and any debug reference already makes
     // the module environment-tampered, so a captured table stays refused
     // there.
-    let allow_captured = !env_tampered;
+    // A field read through the global table can reach the same introspection
+    // as a direct name: `_G.debug`, `_G.getfenv` and `_G.setfenv` are real
+    // aliases, and `_G[key]` may select one at run time.
+    let allow_captured = !env_tampered && !global_table_indexed(module);
     collect_local_tables(
         module,
         &defs,
@@ -532,6 +536,23 @@ fn entry_is_closure(entry: &TableEntry) -> bool {
         }
         TableEntry::Indexed { value, .. } => matches!(value, Expr::Closure(_)),
     }
+}
+
+/// True when any expression indexes the global table. `_G.debug`,
+/// `_G.getfenv` and `_G.setfenv` reach the same introspection the direct
+/// names do, and a computed key may select one at run time.
+fn global_table_indexed(module: &Module) -> bool {
+    module.functions.iter().any(|function| {
+        let mut found = false;
+        walk::each_block_expr(&function.body, &mut |e| {
+            if let Expr::Index(obj, _) = e {
+                if matches!(obj.as_ref(), Expr::Global(name) if name == "_G") {
+                    found = true;
+                }
+            }
+        });
+        found
+    })
 }
 
 fn global_written(module: &Module, name: &str) -> bool {
