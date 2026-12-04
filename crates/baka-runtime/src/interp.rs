@@ -27,6 +27,11 @@ pub struct RuntimeConfig {
     pub trace_cap: usize,
     pub roblox: bool,
     pub capture_output: bool,
+    /// Verification runs may approximate a standard input that is empty. This
+    /// makes io.read return nil instead of reporting the API as unsupported;
+    /// every such read records a simulation note. Rewriting passes keep this
+    /// false, so no compiled constant can ever depend on hosted input.
+    pub simulate_host_io: bool,
     pub print_limit: usize,
     /// Main-chunk locals whose final value is captured in
     /// [`ExecResult::watched`]. Transform passes use this as a runtime type
@@ -54,6 +59,7 @@ impl Default for RuntimeConfig {
             trace_cap: 200_000,
             roblox: true,
             capture_output: true,
+            simulate_host_io: false,
             print_limit: 20_000,
             watch: Vec::new(),
             stable_strings: false,
@@ -461,6 +467,10 @@ pub struct Interp<'a> {
     pub(crate) output: Vec<String>,
     pub(crate) unsupported: BTreeSet<String>,
     pub(crate) simulated: BTreeSet<String>,
+    /// Simulated `io.read` calls in this run. The result reports the total in
+    /// its simulation set, so a rewrite that adds or removes a read cannot
+    /// look identical to the verifier.
+    pub(crate) io_reads: u64,
     pub(crate) func_seq: u64,
     pub(crate) thread_seq: u64,
     pub(crate) luau: bool,
@@ -543,6 +553,7 @@ impl<'a> Interp<'a> {
             output: Vec::new(),
             unsupported: BTreeSet::new(),
             simulated: BTreeSet::new(),
+            io_reads: 0,
             func_seq: 1,
             thread_seq: 1,
             luau: module.language == Language::Luau,
@@ -1028,6 +1039,13 @@ impl<'a> Interp<'a> {
                 (RunStatus::Error, Vec::new(), Some(RuntimeError::from(err)))
             }
         };
+        let mut simulated = self.simulated.clone();
+        if self.io_reads > 0 {
+            simulated.insert(format!(
+                "io.read called {} time(s) with empty hosted input",
+                self.io_reads
+            ));
+        }
         ExecResult {
             status,
             returns,
@@ -1037,7 +1055,7 @@ impl<'a> Interp<'a> {
             steps: self.steps,
             elapsed_ms,
             unsupported: self.unsupported.clone(),
-            simulated: self.simulated.clone(),
+            simulated,
             watched: std::mem::take(&mut self.observed),
             watched_monotone: self
                 .watch_last

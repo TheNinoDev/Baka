@@ -190,8 +190,8 @@ pub fn matrix() -> Vec<Capability> {
         "verification",
         "Independent output verification",
         Support::Supported,
-        "Emitted source is reparsed, re-lowered, printed to a fixed point and executed side by side with the input under deterministic profiles.",
-        Some("Path-based evidence, not a formal proof. Non-terminating or environment-dependent programs are reported as unverified."),
+        "Emitted source is reparsed, re-lowered, printed to a fixed point and executed side by side with the input under deterministic profiles. A verification run models an empty standard input for io.read and records how many reads it served, so both sides must consume the same number of reads before the case counts as evidence.",
+        Some("Path-based evidence, not a formal proof. Non-terminating or environment-dependent programs are reported as unverified. Standard input is the only host channel modelled, and only as an empty stream; reading a file or the network stays unsupported."),
     );
     add(
         "environment-log",

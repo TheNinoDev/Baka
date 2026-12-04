@@ -299,9 +299,10 @@ pub fn install(interp: &mut Interp) {
     interp.set_global("debug", Value::Table(debug_lib));
 
     let io_lib = interp.table_ref(vec![]);
-    for name in ["open", "close", "read", "write", "lines", "input", "output", "flush", "popen", "tmpfile", "type"] {
+    for name in ["open", "close", "write", "lines", "input", "output", "flush", "popen", "tmpfile", "type"] {
         interp.register_in(&io_lib, name, io_unsupported);
     }
+    interp.register_in(&io_lib, "read", io_read);
     io_lib.borrow_mut().set_str("stdin", Value::Nil);
     io_lib.borrow_mut().set_str("stdout", Value::Nil);
     io_lib.borrow_mut().set_str("stderr", Value::Nil);
@@ -1302,6 +1303,73 @@ fn l_newproxy(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
 fn io_unsupported(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let _ = args;
     Err(i.unsupported_api("io"))
+}
+
+/// Reading standard input.
+///
+/// Verification may approximate an empty standard input so a program that
+/// probes the host can still be compared; end-of-file returns nil, exactly as a
+/// reader with no data does. Rewriting keeps the approximation off, so a
+/// compile-time fold never observes a value that only the verifier invented.
+fn io_read(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if !i.config().simulate_host_io {
+        return Err(i.unsupported_api("io"));
+    }
+    // Count the reads; the result carries the total in its simulation set. The
+    // verifier compares that set between the original and the output, so a
+    // rewrite that adds or drops a read cannot pass as the same approximation.
+    i.io_reads += 1;
+    // The modelled stream holds no bytes, so it is at end of file from the
+    // start. Every format fails with nil except "a"/"*a", which returns an
+    // empty string, and processing stops at the first failure exactly like
+    // Lua's g_read loop.
+    if args.is_empty() {
+        return Ok(vec![Value::Nil]);
+    }
+    let mut out = Vec::with_capacity(args.len());
+    for (index, value) in args.iter().enumerate() {
+        match value {
+            Value::Str(s) => {
+                let text = String::from_utf8_lossy(s);
+                let format = text.strip_prefix('*').unwrap_or(text.as_ref());
+                match format {
+                    "a" => out.push(Value::str("")),
+                    "l" | "L" | "n" => {
+                        out.push(Value::Nil);
+                        return Ok(out);
+                    }
+                    _ => {
+                        return Err(lua_err(format!(
+                            "bad argument #{} to 'read' (invalid format)",
+                            index + 1
+                        )))
+                    }
+                }
+            }
+            Value::Int(_) => {
+                out.push(Value::Nil);
+                return Ok(out);
+            }
+            Value::Num(n) => {
+                if n.is_finite() && n.fract() == 0.0 {
+                    out.push(Value::Nil);
+                    return Ok(out);
+                }
+                return Err(lua_err(format!(
+                    "bad argument #{} to 'read' (number has no integer representation)",
+                    index + 1
+                )));
+            }
+            other => {
+                return Err(lua_err(format!(
+                    "bad argument #{} to 'read' (string expected, got {})",
+                    index + 1,
+                    other.type_name()
+                )))
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

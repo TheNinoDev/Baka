@@ -115,6 +115,14 @@ semantic versioning once the engine leaves 0.x.
   chunk never runs it, so the removed call had no effect; a reconstructed
   program ends with the folded value instead of a leftover `load(...)`.
 
+- **Hosted stdin verification**: a verification run now models an empty
+  standard input for `io.read` and records how many reads it served. A program
+  that probes the host can therefore be executed and compared instead of
+  stopping as unsupported, while a rewrite that adds or drops a read makes the
+  case inconclusive because the two sides relied on different approximations.
+  Rewriting still refuses every host read, so no folded constant can depend on
+  hosted input.
+
 ### Fixed
 
 - **Factory capture binding**: a factory whose returned closure reads a constant

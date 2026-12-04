@@ -613,6 +613,12 @@ computed conservatively from every closure value in a reachable body.
 Emitted source is reparsed, re-lowered, printed to a fixed point and executed
 side by side with the input under deterministic profiles.
 
+A verification run models an empty standard input for `io.read` and records
+how many reads it served. Both sides must observe the same simulation labels
+before the case counts as evidence, so a rewrite that adds or drops a read stays
+inconclusive. Standard input is modelled because a program that probes the host
+is otherwise untestable; reading a file or the network remains unsupported.
+
 Limit: path-based evidence, not a formal proof. Non-terminating or
 environment-dependent programs are reported as unverified.
 
@@ -895,7 +901,8 @@ Documented limitations inside the runtime:
 2. It is re-lowered and printed again; the printer must reach a fixed point.
 3. Original and output run in fresh sandboxes under deterministic vararg
    profiles (5 by default).
-4. Status, returns, captured output and normalized error text are compared.
+4. Status, returns, captured output, normalized error text and the simulation
+   labels are compared; a different set of labels makes the case inconclusive.
 5. The original is executed twice to detect nondeterminism.
 
 Verdicts are `Verified`, `Unverified`, `Mismatch` and `Failed`. On a mismatch the

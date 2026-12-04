@@ -2419,6 +2419,54 @@ fn table_concat_preserves_non_utf8_bytes() {
 }
 
 #[test]
+fn hosted_stdin_is_simulated_only_when_requested() {
+    let source = "local a = io.read() local b = io.read() return a, b";
+    let strict = execute(source, &RuntimeConfig::default()).expect("parse");
+    assert!(
+        strict.unsupported.iter().any(|name| name == "io"),
+        "strict run did not report io: {:?}",
+        strict.unsupported
+    );
+    let mut config = RuntimeConfig::default();
+    config.simulate_host_io = true;
+    let simulated = execute(source, &config).expect("parse");
+    assert!(simulated.error.is_none(), "{:?}", simulated.error);
+    assert_eq!(
+        simulated.returned_json(),
+        vec![serde_json::Value::Null, serde_json::Value::Null]
+    );
+    assert!(
+        simulated.simulated.iter().any(|s| s.contains("io.read called 2")),
+        "{:?}",
+        simulated.simulated
+    );
+}
+#[test]
+fn simulated_hosted_stdin_follows_the_read_formats() {
+    // An empty stream is at end of file immediately: "a"/"*a" yields an empty
+    // string, every other format yields nil, and reading stops at the first
+    // failed format.
+    let mut config = RuntimeConfig::default();
+    config.simulate_host_io = true;
+    let result = execute(
+        r#"return io.read("*a"), io.read("*l"), io.read(0), io.read("*a", "*a")"#,
+        &config,
+    )
+    .expect("parse");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let values = result.returned_json();
+    assert_eq!(
+        values,
+        vec![
+            serde_json::Value::String(String::new()),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::String(String::new()),
+            serde_json::Value::String(String::new()),
+        ]
+    );
+}
+#[test]
 fn host_dependent_observations_are_marked_simulated() {
     // A fold that bakes any of these strings or numbers into source would not
     // be portable: the spellings and the border chosen by '#' are host

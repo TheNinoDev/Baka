@@ -213,3 +213,49 @@ fn equal_tables_are_still_verified() {
     );
     assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
 }
+#[test]
+fn an_empty_hosted_stdin_is_compared_on_both_sides() {
+    // Verification may model an empty standard input so a program that probes
+    // the host still reaches a comparable result. Both runs label the same
+    // read, so the case is evidence instead of an unsupported stop.
+    let src = "local host = io.read()\nif host == nil then print(\"empty\") else print(host) end\n";
+    let report = run(src);
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    let case = report.cases.first().expect("one case");
+    assert!(
+        case.original.simulated.iter().any(|s| s.contains("io.read called 1")),
+        "{case:#?}"
+    );
+    assert_eq!(case.original.simulated, case.transformed.simulated, "{case:#?}");
+}
+
+#[test]
+fn dropping_a_hosted_read_is_not_verified() {
+    let src = "local host = io.read()\nprint(host == nil)\n";
+    let module = lower(src);
+    let report = verify(&module, src, "print(true)\n", &quick(VerifyConfig::default()));
+    assert_eq!(report.status, VerifyStatus::Unverified, "{report:#?}");
+    assert!(
+        report.cases.iter().all(|case| case.verdict == CaseVerdict::Inconclusive),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn an_extra_hosted_read_is_not_a_match() {
+    // The simulation set carries the read count, so an output that consumes
+    // fewer stdin reads cannot pass as the same approximation.
+    let src = "local a = io.read()\nlocal b = io.read()\nprint(\"ok\")\n";
+    let module = lower(src);
+    let report = verify(
+        &module,
+        src,
+        "local a = io.read()\nprint(\"ok\")\n",
+        &quick(VerifyConfig::default()),
+    );
+    assert_eq!(report.status, VerifyStatus::Unverified, "{report:#?}");
+    assert!(
+        report.cases.iter().all(|case| case.verdict == CaseVerdict::Inconclusive),
+        "{report:#?}"
+    );
+}

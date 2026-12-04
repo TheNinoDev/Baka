@@ -346,6 +346,10 @@ fn run_sandbox(module: &Module, source: &str, inputs: &RunInputs, config: &Verif
     let runtime = baka_runtime::RuntimeConfig {
         max_steps: config.max_steps,
         deadline: Some(deadline),
+        // A verification run may model an empty standard input so a program
+        // that probes the host still reaches a comparable result. The
+        // simulation note keeps both sides labelled.
+        simulate_host_io: true,
         ..Default::default()
     };
     execute_module_with_inputs(module, source, &runtime, inputs)
