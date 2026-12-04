@@ -47,7 +47,10 @@
 //!   * a copied body is rewritten again with the self binding it now has, so a
 //!     handler that calls another handler of the same table is expanded too; a
 //!     depth bound and the global site budget stop a mutual pair, and the call
-//!     that reaches the bound stays as written.
+//!     that reaches the bound stays as written;
+//!   * a `return vm:step(...)` site is replaced only when every path through the
+//!     handler returns the same number of values; the arity is inferred across
+//!     handler-to-handler calls, and an ambiguous arity keeps the call.
 //!
 //! Refusal is always safe. A handler that is merely non-inlinable (a loop, an
 //! upvalue, a nested closure) does not invalidate the table unless it can let

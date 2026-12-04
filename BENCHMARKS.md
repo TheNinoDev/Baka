@@ -96,13 +96,13 @@ the literal output for every profile.
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.09 | 0.03 | 1.87 | 0.02 | 2.49 | 6.06 |
-| functions | 1.06 | 0.04 | 9.18 | 2.93 | 8.63 | 22.66 |
-| decoder | 0.11 | 0.01 | 4.10 | 0.04 | 12.14 | 16.55 |
-| dispatcher | 0.11 | 0.01 | 0.39 | 0.01 | 1.79 | 2.40 |
-| mixed | 0.31 | 0.02 | 2.31 | 0.04 | 2.03 | 4.87 |
-| closed | 0.02 | 0.00 | 3.62 | 0.02 | 2.09 | 5.81 |
-| region | 0.02 | 0.00 | 0.34 | 0.01 | 1.78 | 2.20 |
+| arith | 0.91 | 0.03 | 1.70 | 0.01 | 2.13 | 5.20 |
+| functions | 0.84 | 0.04 | 9.22 | 2.29 | 7.54 | 20.52 |
+| decoder | 0.12 | 0.01 | 4.00 | 0.03 | 12.29 | 16.59 |
+| dispatcher | 0.09 | 0.01 | 0.34 | 0.01 | 1.85 | 2.37 |
+| mixed | 0.28 | 0.02 | 2.31 | 0.04 | 1.95 | 4.76 |
+| closed | 0.02 | 0.00 | 3.58 | 0.02 | 2.03 | 5.69 |
+| region | 0.02 | 0.00 | 0.35 | 0.01 | 2.64 | 3.11 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -113,6 +113,7 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-04 | v0.7.0 release line: dispatch-table handler summary, default-arm dispatcher recovery, per-asset release digest, workspace failure locator, reference `pairs` lookup | run 47387504965 on 9ab5f8b: 5-run medians sum to 59.40 ms with every workload verified (arith 5.86, functions 20.81, decoder 16.84, dispatcher 2.58, mixed 4.93, closed 6.03, region 2.35). This is a fresh benchmark-runner baseline after the handler pass, not a controlled A/B; the next release line uses it as the reference and a controlled comparison is required before claiming a speed change |
 | 2026-12-04 | v0.6.0 release line: closed-region evaluation, flow-sensitive table folding, API authentication and cooperative cancellation | controlled same-runner A/B against the v0.5.0 tree (run 47320223525, three alternating rounds): sum of per-workload medians 73.05 ms -> 75.38 ms (+3.2%). `functions` 24.51 ms -> 25.92 ms (+1.41 ms, +5.8%) accounts for most of the increase; the other six workloads add 0.92 ms together (`dispatcher` 3.27 -> 3.44 ms, `closed` 7.33 -> 7.48 ms, `arith` unchanged at 7.32 -> 7.28 ms). The release run on a faster runner measured 61.18 ms aggregate, so cross-run numbers use the same-runner comparison, never the absolute spread |
 | 2026-12-03 | v0.5.0 release line: nested helper inlining, table folding, reference-accurate diagnostics, planned-capability matrix | 5-run medians 7.15 ms (arith), 23.29 ms (functions), aggregate 69.33 ms with every workload verified; the closed loop now unrolls structurally (2,403 rewrites) instead of folding only through whole-program execution |
 | 2026-12-02 | Executable `getfenv`/`setfenv` function environments | within run-to-run noise: 5-run medians 7.92 ms (arith), 27.09 ms (functions), aggregate 72.34 ms with every workload verified; native-call frame bookkeeping adds one reference clone per call |
