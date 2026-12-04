@@ -426,7 +426,7 @@ fn is_replay_value(e: &Expr) -> bool {
         Expr::Table(entries) => entries.iter().all(|entry| match entry {
             TableEntry::Value(value) | TableEntry::Named { value, .. } => is_replay_value(value),
             TableEntry::Indexed { key, value } => {
-                matches!(key.as_ref(), Expr::Const(_)) && is_replay_value(value)
+                matches!(key, Expr::Const(_)) && is_replay_value(value)
             }
         }),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => is_replay_value(inner),
