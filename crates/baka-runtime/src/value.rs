@@ -225,6 +225,10 @@ impl Value {
 #[derive(Clone)]
 pub(crate) enum LoadedEnv {
     Root,
+    /// An explicit nil fourth argument to load installs nil as the chunk's
+    /// environment. A global access then raises, exactly as indexing nil does;
+    /// a chunk that never touches a global runs normally.
+    Nil,
     Table(TableRef),
 }
 

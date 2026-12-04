@@ -11,8 +11,20 @@ semantic versioning once the engine leaves 0.x.
   folds when the mode permits text and `env` is a fully literal table
   constructor. The chunk runs with exactly those keys (and nil for every other
   name), so `load("return n + 1", "c", "t", { n = 41 })()` becomes `42`.
+  An explicit nil environment is also folded when the chunk reads no global;
+  the runtime models nil as the chunk's `_ENV`, so a global read raises.
   A chunk that writes a global, assigns `_ENV`, or uses a mode without text is
   still refused, and extra `loadstring` arguments are never honoured.
+- **Dead table setup removal**: after flow-sensitive folding replaces the last
+  read of a table, dead-code elimination now removes the constructor, its pure
+  stores and a modelled `table.move`, `rawset` or `setmetatable` on that
+  table, as well as a discarded `setmetatable` on a fresh constructor. A
+  metatable with `__gc` or a possible `__newindex`, a nil or NaN store key and
+  any unmodelled mutation keep the setup. Purity now also proves that dropping
+  an expression cannot hide a runtime error (a nil table key, a division by zero
+  or an index into a non-table library member), and a local that is written
+  again is never removed because the surviving store would become a global
+  write.
 - **Missing-key evidence**: at full trace level, a source-level table read that
   produces nil is recorded as a `table_read` event with the key, and a failed
   run records an `error` event carrying the message. A VM that resolves a class

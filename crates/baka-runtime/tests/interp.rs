@@ -1480,6 +1480,46 @@ fn load_refuses_a_non_table_environment() {
 }
 
 #[test]
+fn load_accepts_an_explicit_nil_environment_for_a_chunk_without_globals() {
+    let r = returns(r#"local f = load("return 1 + 2", "chunk", "t", nil) return f()"#);
+    assert_eq!(r[0], 3);
+}
+
+#[test]
+fn a_nil_environment_makes_a_global_read_raise() {
+    let r = returns(
+        r#"local f = load("return x + 1", "chunk", "t", nil)
+           local ok, err = pcall(f)
+           return ok, tostring(err)"#,
+    );
+    assert_eq!(r[0], false);
+    assert!(
+        r[1].as_str().unwrap_or_default().contains("_ENV"),
+        "unexpected message: {:?}",
+        r[1]
+    );
+}
+
+#[test]
+fn a_nil_environment_makes_a_global_write_raise() {
+    let r = returns(
+        r#"local f = load("x = 1", "chunk", "t", nil)
+           local ok = pcall(f)
+           return ok"#,
+    );
+    assert_eq!(r[0], false);
+}
+
+#[test]
+fn a_nil_environment_chunk_can_rebind_its_env() {
+    let r = returns(
+        r#"local f = load("_ENV = { x = 41 } return x + 1", "chunk", "t", nil)
+           return f()"#,
+    );
+    assert_eq!(r[0], 42);
+}
+
+#[test]
 fn a_custom_environment_controls_access_to_the_standard_library() {
     let r = returns(
         r#"local env = {}

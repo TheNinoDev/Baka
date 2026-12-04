@@ -1769,6 +1769,34 @@ return f(2)"#;
 }
 
 #[test]
+fn evaluates_load_with_an_explicit_nil_environment() {
+    // An explicit nil environment installs no globals. The chunk below never
+    // reads one, so it behaves exactly like the same call without a fourth
+    // argument and folds to its result.
+    let src = r#"local f = load("return 2 + 3", "chunk", "t", nil)
+return f()"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("5"), "{sig}");
+    assert!(
+        !code.contains("load"),
+        "load with an explicit nil environment was not evaluated:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_nil_load_environment_that_reads_a_global() {
+    // Lua sets _ENV to nil, so reading a global raises. The chunk cannot be
+    // evaluated against the default environment.
+    let src = r#"local f = load("return x + 1", "chunk", "t", nil)
+return f()"#;
+    let (code, _sig) = check_passes(src);
+    assert!(
+        code.contains("load"),
+        "a nil-environment chunk reading a global was folded:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_load_whose_mode_excludes_text() {
     let src = r#"local f = load("return 42", "chunk", "b")
 return f()"#;
@@ -4054,6 +4082,182 @@ fn eliminates_a_dead_literal_table_and_its_stores() {
     );
     assert!(!code.contains("out"), "{code}");
     assert!(code.contains("\"Hi\""), "{code}");
+}
+
+#[test]
+fn eliminates_a_dead_table_after_a_modelled_move() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = { 1, 2, 3 }
+           table.move(t, 1, 2, 3)
+           return t[3] + t[4]"#,
+    );
+    assert!(!code.contains("table.move"), "the dead move survived:\n{code}");
+    assert!(!code.contains("local t"), "the dead table survived:\n{code}");
+}
+
+#[test]
+fn eliminates_a_dead_setmetatable_setup() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local proto = { x = 41 }
+           local t = setmetatable({}, { __index = proto })
+           return t.x + 1"#,
+    );
+    assert!(!code.contains("setmetatable"), "a dead setmetatable survived:\n{code}");
+    assert!(!code.contains("proto"), "the dead prototype survived:\n{code}");
+}
+
+#[test]
+fn eliminates_a_dead_table_after_a_modelled_rawset() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = { 1, 2, 3 }
+           rawset(t, 1, 10)
+           return t[2]"#,
+    );
+    assert!(!code.contains("rawset"), "the dead rawset survived:\n{code}");
+    assert!(!code.contains("local t"), "the dead table survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_table_mutated_through_a_computed_bound() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = { 1, 2, 3 }
+           local i
+           if host then i = 1 else i = 2 end
+           table.move(t, i, 2, 3)
+           return t[3]"#,
+    );
+    assert!(code.contains("table.move"), "an unmodelled move was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_finalizing_metatable_on_a_dead_table() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = { 1 }
+           setmetatable(t, { __gc = function() return 1 end })
+           return t[1]"#,
+    );
+    assert!(
+        code.contains("setmetatable"),
+        "a finalizing metatable was dropped:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_an_opaque_metatable_on_a_dead_table() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local proto = { x = 41 }
+           local mt = { __index = proto }
+           local t = setmetatable({}, mt)
+           return t.x + 1"#,
+    );
+    assert!(
+        code.contains("setmetatable"),
+        "a setmetatable with an opaque metatable was dropped:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_dead_table_store_with_a_nil_key() {
+    // Lua rejects a nil table key, so the store is an observable error even
+    // though the table itself is never read.
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = {}
+           t[nil] = 1
+           return 2"#,
+    );
+    assert!(code.contains("nil"), "a nil-key store was dropped:\n{code}");
+    assert!(code.contains("local t"), "the table of a kept store was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_dead_table_store_with_a_key_that_may_be_nil() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local k
+           if host then k = 1 else k = nil end
+           local t = {}
+           t[k] = 1
+           return 2"#,
+    );
+    assert!(code.contains("t[k]"), "a store with an unchecked key was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_dead_table_with_a_newindex_metatable() {
+    // The store of an absent key dispatches __newindex, so the dead store and
+    // the table it writes must both stay.
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = {}
+           setmetatable(t, { __newindex = function() return 1 end })
+           t[1] = 2
+           return 3"#,
+    );
+    assert!(
+        code.contains("__newindex"),
+        "a store-guarding metatable was dropped:\n{code}"
+    );
+    assert!(code.contains("t[1]"), "a __newindex store was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_dead_constructor_with_a_nil_key() {
+    // Constructing the table raises, so the constructor is not a pure value.
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = {[nil] = 1}
+           return 2"#,
+    );
+    assert!(code.contains("{ [nil]") || code.contains("{[nil]"), "a raising constructor was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_local_that_a_later_effectful_store_writes() {
+    // Dropping the declaration would turn the store into a global write.
+    let (code, _) = check_passes(
+        r#"local x
+           x = io.read()
+           return 3"#,
+    );
+    assert!(code.contains("local x"), "a written local was removed:\n{code}");
+}
+
+#[test]
+fn keeps_a_dead_table_store_beside_an_unremovable_target() {
+    let (code, _) = check_passes(
+        r#"local host = io.read()
+           local t = {}
+           local x
+           t[1], x = 1, io.read()
+           return 3"#,
+    );
+    assert!(code.contains("local t"), "the table of a mixed assignment was dropped:\n{code}");
+    assert!(code.contains("t[1]"), "a store in a mixed assignment was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_an_unused_local_with_a_failing_division() {
+    let (code, _) = check_passes(
+        r#"local x = 1 // 0
+           return 2"#,
+    );
+    assert!(code.contains("//"), "an integer division by zero was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_an_unused_local_with_a_failing_bitwise_not() {
+    let (code, _) = check_passes(
+        r#"local x = ~1.5
+           return 2"#,
+    );
+    assert!(code.contains("~"), "a bitwise negation of a float was dropped:\n{code}");
 }
 
 #[test]

@@ -158,6 +158,9 @@ struct SavedModule<'a> {
     source: Rc<String>,
     map: SourceMap,
     globals: TableRef,
+    /// Whether the saved module was entered through a chunk whose explicit
+    /// environment is nil.
+    nil_env: bool,
     luau: bool,
     chunk: Option<Rc<LoadedChunk>>,
 }
@@ -416,6 +419,10 @@ pub struct Interp<'a> {
     /// The root chunk's global table, restored when returning from a loaded
     /// chunk with a custom environment.
     pub(crate) root_globals: TableRef,
+    /// The active chunk was loaded with an explicit nil environment, so every
+    /// global read or write raises until a lexical _ENV rebinding replaces it.
+    /// The globals field still points at the root table for internal setup code.
+    pub(crate) nil_env: bool,
     pub(crate) string_lib: TableRef,
     /// The metatables shared by every value of a primitive type. Lua keeps one
     /// metatable per type for numbers, booleans, functions, threads and nil,
@@ -514,6 +521,7 @@ impl<'a> Interp<'a> {
             config,
             globals: globals.clone(),
             root_globals: globals.clone(),
+            nil_env: false,
             thread_env: globals,
             string_lib,
             type_metatables: std::cell::RefCell::new(type_metatables),
@@ -591,6 +599,7 @@ impl<'a> Interp<'a> {
         self.globals = table.clone();
         self.root_globals = table.clone();
         self.thread_env = table;
+        self.nil_env = false;
     }
 
     pub(crate) fn current_globals(&self) -> TableRef {
@@ -607,7 +616,7 @@ impl<'a> Interp<'a> {
         }
         match &f.chunk {
             Some(chunk) => match &chunk.env {
-                LoadedEnv::Root => self.root_globals.clone(),
+                LoadedEnv::Root | LoadedEnv::Nil => self.root_globals.clone(),
                 LoadedEnv::Table(table) => table.clone(),
             },
             None => self.root_globals.clone(),
@@ -638,7 +647,13 @@ impl<'a> Interp<'a> {
         // A chunk that assigns `_ENV` gets a cell seeded directly by the
         // runtime, so this path serves plain reads such as `print(_ENV)`.
         if !self.luau && name == "_ENV" {
+            if self.nil_env {
+                return Ok(Value::Nil);
+            }
             return Ok(Value::Table(self.current_globals()));
+        }
+        if self.nil_env {
+            return Err(lua_err("attempt to index a nil value (upvalue '_ENV')"));
         }
         // A free name is `_ENV.name`, so it honours the environment's full
         // `__index` chain. The chain may be a table (the common sandbox
@@ -677,6 +692,9 @@ impl<'a> Interp<'a> {
     /// `_ENV.name = value`, so the environment's `__newindex` chain applies
     /// exactly as it does for any other table store.
     pub fn set_global_checked(&mut self, name: &str, v: Value) -> LuaResult<()> {
+        if self.nil_env {
+            return Err(lua_err("attempt to index a nil value (upvalue '_ENV')"));
+        }
         let env = Value::Table(self.current_globals());
         self.set_index(&env, &Value::from_str(name), v)
     }
@@ -1092,7 +1110,12 @@ impl<'a> Interp<'a> {
         // the module environment: the root/thread table, or the table passed
         // to `load`.
         if let Some(env) = self.module.env {
-            self.frame.declare(env, Value::Table(self.globals.clone()));
+            let value = if self.nil_env {
+                Value::Nil
+            } else {
+                Value::Table(self.globals.clone())
+            };
+            self.frame.declare(env, value);
         }
         self.call_stack.clear();
         self.call_stack.push(CallInfo { name: "main chunk".into(), line: 0 });
@@ -1841,6 +1864,7 @@ impl<'a> Interp<'a> {
             source: self.source.clone(),
             map: self.map.clone(),
             globals: self.globals.clone(),
+            nil_env: self.nil_env,
             luau: self.luau,
             chunk: self.chunk.clone(),
         };
@@ -1854,8 +1878,9 @@ impl<'a> Interp<'a> {
                 self.module = module;
                 self.source = chunk.source.clone();
                 self.map = chunk.map.clone();
+                self.nil_env = matches!(&chunk.env, LoadedEnv::Nil);
                 self.globals = match &chunk.env {
-                    LoadedEnv::Root => self.root_globals.clone(),
+                    LoadedEnv::Root | LoadedEnv::Nil => self.root_globals.clone(),
                     LoadedEnv::Table(table) => table.clone(),
                 };
                 self.luau = module.language == Language::Luau;
@@ -1865,6 +1890,7 @@ impl<'a> Interp<'a> {
                 self.module = self.root_module;
                 self.source = self.root_source.clone();
                 self.map = self.root_map.clone();
+                self.nil_env = false;
                 self.globals = self.root_globals.clone();
                 self.luau = self.root_module.language == Language::Luau;
                 self.chunk = None;
@@ -1878,6 +1904,7 @@ impl<'a> Interp<'a> {
         self.source = saved.source;
         self.map = saved.map;
         self.globals = saved.globals;
+        self.nil_env = saved.nil_env;
         self.luau = saved.luau;
         self.chunk = saved.chunk;
     }
@@ -1941,7 +1968,12 @@ impl<'a> Interp<'a> {
             if let Some(env) = self.module.env {
                 let bound = frame.slots.borrow().contains_key(&env);
                 if !bound {
-                    frame.declare(env, Value::Table(self.globals.clone()));
+                    let value = if self.nil_env {
+                        Value::Nil
+                    } else {
+                        Value::Table(self.globals.clone())
+                    };
+                    frame.declare(env, value);
                 }
             }
         }

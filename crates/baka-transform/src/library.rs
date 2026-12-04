@@ -398,34 +398,57 @@ fn check_environment(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) ->
     plain
 }
 
+/// Whether a table key expression is a literal that can be used as a key
+/// without raising. Lua rejects nil and NaN keys; every other literal is valid.
+/// A key that is not a literal might evaluate to one of those, so it is refused.
+pub(crate) fn safe_table_key(e: &Expr) -> bool {
+    match e.as_literal() {
+        Some(Literal::Str(_)) | Some(Literal::Int(_)) | Some(Literal::Bool(_)) => true,
+        Some(Literal::Num(v)) => !v.is_nan(),
+        _ => false,
+    }
+}
+
+/// The literal numeric value of a number expression, including an unfolded
+/// negation of a literal.
+fn literal_number(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::Const(Literal::Int(v)) => Some(*v as f64),
+        Expr::Const(Literal::Num(v)) => Some(*v),
+        Expr::Unary { op: baka_parser::UnOp::Neg, operand } => Some(-literal_number(operand)?),
+        _ => None,
+    }
+}
+
 /// Purity of read-only expressions under a verified environment. This extends
 /// Expr::is_pure to global reads and to indexing a pristine library table,
 /// both of which have no observable side effects once the environment is plain
 /// and the library tables are untouched.
+///
+/// Purity also means the evaluation cannot raise: a table constructor with a
+/// nil or NaN key, an integer division or modulo by zero and an index that
+/// would walk into a non-table library member are excluded, because dropping
+/// such an expression would remove its error.
 pub fn read_is_pure(e: &Expr, libs: &LibraryKnowledge) -> bool {
     match e {
         Expr::Const(_) | Expr::Var(_) | Expr::Closure(_) => true,
         Expr::Global(_) => libs.environment_plain,
         Expr::Index(obj, key) => {
-            if !read_is_pure(key, libs) {
+            if !safe_table_key(key) {
                 return false;
             }
             match obj.as_ref() {
-                Expr::Table(entries) => entries.iter().all(|entry| match entry {
-                    TableEntry::Value(v) | TableEntry::Named { value: v, .. } => {
-                        read_is_pure(v, libs)
-                    }
-                    TableEntry::Indexed { key, value } => {
-                        read_is_pure(key, libs) && read_is_pure(value, libs)
-                    }
-                }),
+                Expr::Table(_) => read_is_pure(obj, libs),
                 Expr::Const(Literal::Str(_)) => true,
                 other => {
                     if !libs.pristine {
                         return false;
                     }
+                    // Only a library root is a table. Indexing a member such as
+                    // string.sub or math.pi would index a function or a number
+                    // and raise.
                     match libs.path_of(other) {
-                        Some(path) if !path.is_empty() => {
+                        Some(path) if path.len() == 1 => {
                             LibraryKnowledge::is_library_root(&path[0])
                         }
                         _ => false,
@@ -436,29 +459,44 @@ pub fn read_is_pure(e: &Expr, libs: &LibraryKnowledge) -> bool {
         Expr::Table(entries) => entries.iter().all(|entry| match entry {
             TableEntry::Value(v) | TableEntry::Named { value: v, .. } => read_is_pure(v, libs),
             TableEntry::Indexed { key, value } => {
-                read_is_pure(key, libs) && read_is_pure(value, libs)
+                safe_table_key(key) && read_is_pure(value, libs)
             }
         }),
         Expr::Binary { op, lhs, rhs } => {
             if op.is_logical() {
-                read_is_pure(lhs, libs) && read_is_pure(rhs, libs)
-            } else if lhs.is_number_expr() && rhs.is_number_expr() {
-                true
-            } else {
-                matches!(lhs.as_const(), Some(Literal::Str(_)))
-                    && matches!(rhs.as_const(), Some(Literal::Str(_)))
-                    && *op == baka_parser::BinOp::Concat
+                return read_is_pure(lhs, libs) && read_is_pure(rhs, libs);
+            }
+            if *op == baka_parser::BinOp::Concat {
+                return matches!(lhs.as_const(), Some(Literal::Str(_)))
+                    && matches!(rhs.as_const(), Some(Literal::Str(_)));
+            }
+            if !(lhs.is_number_expr() && rhs.is_number_expr()) {
+                return false;
+            }
+            match op {
+                // Integer floor division and modulo raise when the divisor is
+                // zero. A float zero is refused as well, which is conservative
+                // and keeps the rule independent of the numeric subtype.
+                baka_parser::BinOp::IDiv | baka_parser::BinOp::Mod => {
+                    literal_number(rhs).is_some_and(|v| v != 0.0)
+                }
+                _ => true,
             }
         }
         // The constant-power shortcut only avoids `pow` for a numeric base.
         // Any other value dispatches `__pow`, which can run user code.
         Expr::FastPow { base, .. } => base.is_number_expr(),
         Expr::Unary { op: baka_parser::UnOp::Not, operand } => read_is_pure(operand, libs),
-        Expr::Unary { op: baka_parser::UnOp::Len, operand } => {
-            matches!(operand.as_ref(), Expr::Const(Literal::Str(_)) | Expr::Table(_))
-        }
-        Expr::Unary { op: baka_parser::UnOp::Neg | baka_parser::UnOp::BNot, operand } => {
-            operand.is_number_expr()
+        Expr::Unary { op: baka_parser::UnOp::Len, operand } => match operand.as_ref() {
+            Expr::Const(Literal::Str(_)) => true,
+            Expr::Table(_) => read_is_pure(operand, libs),
+            _ => false,
+        },
+        Expr::Unary { op: baka_parser::UnOp::Neg, operand } => operand.is_number_expr(),
+        // Bitwise negation requires an integer representation. Only an integer
+        // literal is guaranteed to have one; a float such as 1.5 raises.
+        Expr::Unary { op: baka_parser::UnOp::BNot, operand } => {
+            matches!(operand.as_ref(), Expr::Const(Literal::Int(_)))
         }
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => read_is_pure(inner, libs),
         Expr::IfExpr { cond, then_body, else_body } => {
@@ -466,9 +504,21 @@ pub fn read_is_pure(e: &Expr, libs: &LibraryKnowledge) -> bool {
                 && read_is_pure(then_body, libs)
                 && read_is_pure(else_body, libs)
         }
+        // An interpolated string coerces each part, which dispatches a
+        // __tostring metamethod for a table or userdata. Only primitive
+        // literals are guaranteed to have no effect.
         Expr::Interp(parts) => parts.iter().all(|p| match p {
             InterpPartIr::Str(_) => true,
-            InterpPartIr::Expr(e) => read_is_pure(e, libs),
+            InterpPartIr::Expr(e) => matches!(
+                e.as_const(),
+                Some(
+                    Literal::Str(_)
+                        | Literal::Int(_)
+                        | Literal::Num(_)
+                        | Literal::Bool(_)
+                        | Literal::Nil
+                )
+            ),
         }),
         Expr::Call { func, args } => {
             // Compiling a chunk never runs it. A pristine `load` or

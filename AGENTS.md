@@ -260,8 +260,9 @@ A new pass must:
 - `load`/`loadstring` accept UTF-8 text only. `load` also accepts a reader
   function (pieces are concatenated until nil or an empty string) and the
   `mode` argument; a table environment is applied, `load` without one uses the
-  global environment, `loadstring` uses the thread environment, and a non-table
-  or explicit nil environment is refused. Binary chunks, `loadfile` and
+  global environment, `loadstring` uses the thread environment, and an explicit
+  nil environment is modelled as a nil `_ENV` that raises on the first global
+  access. A non-table environment is refused. Binary chunks, `loadfile` and
   `dofile` are refused, and loading is bounded to 64 chunks per run with nesting
   limited by the sandbox stack depth.
 - `require` returns an empty table with an unsupported note.

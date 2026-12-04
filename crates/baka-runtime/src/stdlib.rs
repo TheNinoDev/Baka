@@ -1224,20 +1224,15 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     };
     i.trace.capture_chunk(text, which == "load", true);
     // The environment is applied only after a successful load, as in Lua. An
-    // explicit nil or a non-table value cannot be modelled; the entry point
-    // reports it instead of silently substituting the root environment.
+    // explicit nil installs nil as the chunk environment, so the chunk runs
+    // until it touches a global and then raises; a non-table value cannot be
+    // modelled and is refused instead of silently substituting the root
+    // environment.
     let env = if which == "load" {
         match args.get(3) {
             None => default_load_env(i, false),
             Some(Value::Table(table)) => LoadedEnv::Table(table.clone()),
-            Some(Value::Nil) => {
-                return Ok(vec![
-                    Value::Nil,
-                    Value::from_str(
-                        "an explicit nil environment is not supported; omit the fourth argument to use the global environment",
-                    ),
-                ]);
-            }
+            Some(Value::Nil) => LoadedEnv::Nil,
             Some(other) => {
                 return Ok(vec![
                     Value::Nil,
@@ -1263,11 +1258,12 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     // shares it. A chunk that rebinds `_ENV` then keeps the new table across
     // calls, and every closure it returns resolves through the same cell.
     let env_capture = module.env.map(|env_var| {
-        let table = match &env {
-            LoadedEnv::Root => i.root_globals.clone(),
-            LoadedEnv::Table(table) => table.clone(),
+        let value = match &env {
+            LoadedEnv::Root => Value::Table(i.root_globals.clone()),
+            LoadedEnv::Nil => Value::Nil,
+            LoadedEnv::Table(table) => Value::Table(table.clone()),
         };
-        (env_var, Rc::new(RefCell::new(Value::Table(table))))
+        (env_var, Rc::new(RefCell::new(value)))
     });
     let loaded = Rc::new(LoadedChunk {
         ops: RefCell::new(Default::default()),

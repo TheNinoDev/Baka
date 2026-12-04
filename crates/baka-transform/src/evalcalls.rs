@@ -2465,21 +2465,6 @@ fn load_candidates(
                 _ => continue,
             }
         }
-        // A fourth argument is an explicit environment table. It must be a
-        // fully literal constructor, so the chunk sees exactly those keys and
-        // nil for every other name.
-        let env = if args.len() == 4 {
-            match constant_argument(&args[3]) {
-                Some(ArgValue::Table(pairs))
-                    if pairs.iter().all(|(key, _)| !matches!(key, Literal::Nil)) =>
-                {
-                    Some(pairs)
-                }
-                _ => continue,
-            }
-        } else {
-            None
-        };
         let text = match std::str::from_utf8(&source) {
             Ok(t) => t,
             Err(_) => continue,
@@ -2492,6 +2477,31 @@ fn load_candidates(
             Ok(m) => m,
             Err(_) => continue,
         };
+        // A fourth argument is an explicit environment. A fully literal
+        // constructor makes the chunk see exactly those keys and nil for every
+        // other name. An explicit nil installs no environment at all, so a
+        // chunk that reads a global raises; when it reads none, the default
+        // environment produces the same result and the chunk is foldable.
+        let env = if args.len() == 4 {
+            match &args[3] {
+                Expr::Const(Literal::Nil) => {
+                    if module_reads_global(&loaded) {
+                        continue;
+                    }
+                    None
+                }
+                other => match constant_argument(other) {
+                    Some(ArgValue::Table(pairs))
+                        if pairs.iter().all(|(key, _)| !matches!(key, Literal::Nil)) =>
+                    {
+                        Some(pairs)
+                    }
+                    _ => continue,
+                },
+            }
+        } else {
+            None
+        };
         if !pure_loaded_module(&loaded, env.as_deref()) {
             continue;
         }
@@ -2500,6 +2510,28 @@ fn load_candidates(
     out
 }
 
+
+/// Whether the loaded chunk reads any free global. A chunk loaded with an
+/// explicit nil environment raises at the first such read, so it can only be
+/// folded when no read exists.
+fn module_reads_global(module: &Module) -> bool {
+    let env = module.env;
+    let mut found = false;
+    for function in &module.functions {
+        baka_analysis::walk::each_block_expr(&function.body, &mut |e| match e {
+            Expr::Global(_) => found = true,
+            // A chunk that assigns the implicit _ENV lowers later free names
+            // to an index of the synthetic cell, which is also a global read.
+            Expr::Index(obj, _) => {
+                if matches!(obj.as_ref(), Expr::Var(v) if Some(*v) == env) {
+                    found = true;
+                }
+            }
+            _ => {}
+        });
+    }
+    found
+}
 
 /// A loaded chunk may only use the same deterministic library surface as a
 /// decode closure, may not write any global or library, and may not observe

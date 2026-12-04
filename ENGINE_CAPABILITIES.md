@@ -233,8 +233,10 @@ arguments. A chunk name is ignored, the mode must permit text, and a fourth
 `load` argument may be a fully literal environment table; the chunk then reads
 exactly those keys, so `load("return n + 1", "c", "t", { n = 41 })()` folds to
 `42`, while a chunk reading `string` through an empty environment errors and is
-left intact. Extra `loadstring` arguments are never honoured: that call has no
-mode or environment slot.
+left intact. An explicit nil environment installs no globals; a chunk that
+reads no global folds as well, because both runs produce the same result. Extra
+`loadstring` arguments are never honoured: that call has no mode or environment
+slot.
 
 Limit: only closures whose captures are literals, immutable literal tables,
 pristine library aliases or other proven-pure closures, with no global writes
@@ -371,8 +373,8 @@ it when it is called, so a chunk kept alive by a script closure does not pin the
 interpreter's tables after the run; an explicit environment table is a strong
 reference, exactly as Lua keeps its `_ENV`.
 
-Limit: a custom environment must be a table, and an explicit nil environment is
-refused because Lua's nil `_ENV` cannot be modelled; binary chunks are refused
+Limit: a custom environment must be a table; an explicit nil environment is
+modelled as a nil `_ENV`, so a global access raises. Binary chunks are refused
 after the mode check, and `loadfile` and `dofile` are refused. At most 64
 distinct chunks are compiled per run; loaded-call nesting is bounded by that
 budget and the sandbox stack depth.
@@ -593,11 +595,13 @@ Unreachable statements after returns, gotos and terminating branches are
 removed; unused pure locals and pure expression statements are dropped. A fresh
 literal table that is only written and never read is removed together with its
 pure stores, including the residual stores left after flow-sensitive table
-folding. Closure bodies that no reachable expression can create are pruned, so
-their capture lists no longer block constant propagation.
+folding, plus a modelled `table.move`, `rawset` or `setmetatable` on it. A
+discarded `setmetatable` on a fresh constructor is removed as well.
 
-Limit: statements with observable effects are never removed, and reachability
-is computed conservatively from every closure value in a reachable body.
+Limit: statements with observable effects are never removed. A nil or NaN table
+key, a metatable that may define `__newindex` or `__gc`, an unmodelled
+mutation and an unproven environment all keep the setup. Reachability is
+computed conservatively from every closure value in a reachable body.
 
 ### Independent output verification - supported
 
@@ -821,12 +825,14 @@ interpreter's string library, RNG, identity counters and remaining step budget.
 `load` accepts a string, a number or a reader function, honours the `mode`
 argument and applies a table environment; without one the chunk resolves the
 global environment, while `loadstring` follows Lua 5.1/Luau and uses the thread
-environment. A loaded chunk may return closures, define global functions,
-recurse and call closures created by the host chunk; those closures keep the
-compiled module alive. At most 64 distinct chunks are compiled per run;
-loaded-call nesting is bounded by that budget and the sandbox stack depth. A
-non-table or explicit nil environment, binary chunks, `loadfile` and `dofile`
-are refused.
+environment. An explicit nil environment installs a nil `_ENV`: a chunk that
+never touches a global runs normally, a chunk that rebinds `_ENV` replaces the
+cell, and the first global read or write raises. A loaded chunk may return
+closures, define global functions, recurse and call closures created by the host
+chunk; those closures keep the compiled module alive. At most 64 distinct
+chunks are compiled per run; loaded-call nesting is bounded by that budget and
+the sandbox stack depth. A non-table environment, binary chunks, `loadfile` and
+`dofile` are refused.
 
 `getfenv` and `setfenv` model Lua 5.1/Luau function environments. A closure
 inherits the environment of the function that creates it, `setfenv(1, t)`
