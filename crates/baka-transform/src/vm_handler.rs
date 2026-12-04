@@ -742,7 +742,7 @@ fn collect_assigned_tables(
                             break;
                         }
                         let (Expr::Const(Literal::Str(name)), Expr::Closure(fid)) =
-                            (key.as_ref(), value)
+                            (key, value)
                         else {
                             break;
                         };
