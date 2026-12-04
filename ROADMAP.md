@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.7.0)
+## Current state (v0.8.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -160,6 +160,28 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.8.0 capability release
+
+- A dispatch table built by consecutive `function vm:step()` or
+  `vm.step = function()` stores directly after `local vm = {}` is now a
+  handler table; a later overwrite, computed-key write or any other write to a
+  handler name drops it, and a function with a goto or label is refused because
+  it could jump over the stores.
+- A handler table captured by a closure is expanded when the module uses no
+  environment or debug introspection and never indexes `_G` or `_ENV`; a
+  handler upvalue may name a parameter or root-block local of an enclosing
+  function that the call-site closure does not capture itself.
+- A vararg handler is copied when the call supplies a fixed number of extra
+  arguments; each is evaluated once in order into its own temporary and the
+  vararg follows Lua's expansion rule. The explicit `vm.step(vm, state)`
+  spelling resolves exactly like `vm:step(state)`.
+- Every handler round rebuilds each function's upvalue list in first-reference
+  order, so a copied handler that removes the last use of a binding no longer
+  pins the dead dispatch table as captured and `debug.getupvalue` keeps its
+  order. Only an ancestor binding counts as an upvalue.
+- A handler with exactly one tail return is copied without the once-only
+  `repeat ... until true` wrapper and result flag.
 
 ### v0.7.0 capability release
 

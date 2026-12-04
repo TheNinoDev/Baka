@@ -3,7 +3,15 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-05
+
+This release deepens dispatch-table reconstruction: a handler table filled by
+consecutive function stores and a table captured by a dispatch-only closure are
+now expanded, a vararg handler is copied for a fixed extra argument list, and
+the explicit `vm.step(vm, ...)` spelling resolves like `vm:step(...)`. Every
+handler round now rebuilds the upvalue lists, so a copied handler no longer
+pins a dead table as captured, and a straight-line handler is copied without
+the once-only loop wrapper.
 
 ### Added
 
@@ -52,9 +60,27 @@ semantic versioning once the engine leaves 0.x.
   reference already marks the module environment-tampered, so that case keeps
   the conservative refusal.
 
-Randomized families now build both spellings: a vararg step with fixed extra
-arguments, forwarding through a nested handler and returning a vararg list, and
-an explicit-self chain called from the dispatch loop.
+- **Handler upvalue refresh**: every handler round rebuilds each function's
+  upvalue list from the bindings its rewritten body still names. A copied
+  handler can remove the last use of an upvalue; the stale list kept the dead
+  dispatch table marked as captured, so dead-code elimination could not remove
+  it. The rebuilt list keeps first-reference order, which `debug.getupvalue`
+  exposes, and only a binding owned by an ancestor function counts as an
+  upvalue, so a reference left behind by a moved handler body cannot mark a
+  live local captured.
+
+- **Wrapper-free handler copy**: a handler whose body has exactly one return
+  and that return is the last root statement is copied without the once-only
+  `repeat ... until true` wrapper and result flag. Every other body keeps the
+  wrapper, because a return inside a nested loop or branch has to leave the
+  dispatch loop exactly where the original function ended; a handler body with
+  a nested dispatch site assigns its results to fresh temporaries before the
+  copied body, so the wrapper stays complete.
+
+Randomized families now build fifteen shapes: vararg steps with fixed extra
+arguments, forwarding through a nested handler and returning a vararg list, an
+explicit-self chain called from the dispatch loop, assignment-built tables,
+captured tables and handlers with their own loops.
 
 ## [0.7.0] - 2026-12-04
 
@@ -1551,7 +1577,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.8.0
 [0.7.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.7.0
 [0.6.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.6.0
 [0.5.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.5.0
