@@ -711,6 +711,10 @@ impl<'a> Check<'a> {
     fn call_ok(&self, path: &[String], args: &[Expr], scope: &BTreeSet<VarId>) -> bool {
         let receiver = match path.join(".").as_str() {
             "table.insert" | "table.remove" | "table.move" => true,
+            // rawset writes one raw cell and never consults a metatable, so a
+            // fresh local table stays deterministic. Lua rejects any other
+            // arity before it touches the table.
+            "rawset" => args.len() == 3,
             // Sorting equal keys is not ordered, but a table of distinct
             // scalars (or equal scalars, which are indistinguishable) always
             // serialises to the same sequence.

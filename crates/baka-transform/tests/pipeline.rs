@@ -3100,7 +3100,7 @@ fn refuses_a_table_field_loop_when_the_table_escapes() {
     let src = r#"local s = { i = 0 }
 while s.i < 2 do
   s.i = s.i + 1
-  table.sort(s)
+  table.sort(s, function(a, b) return a < b end)
 end
 return s.i"#;
     let (code, _sig) = check_passes(src);
@@ -5630,6 +5630,21 @@ return table.concat(out)"#,
     );
     assert!(sig.contains("ABCDE"), "{sig}");
     assert!(!code.contains("table.insert"), "the accumulator loop survived:\n{code}");
+}
+
+#[test]
+fn folds_a_prefix_using_rawset() {
+    let (code, sig) = check_prefix(
+        r#"local out = {}
+for i = 1, 3 do
+  rawset(out, i, i * 11)
+end
+local z = game
+return out[1] + out[2] + out[3]"#,
+    );
+    assert!(sig.contains("66"), "{sig}");
+    assert!(!code.contains("rawset"), "the rawset loop survived:
+{code}");
 }
 
 #[test]

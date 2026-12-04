@@ -317,9 +317,10 @@ shape where an inline bytecode interpreter or decoder runs before the script
 touches `game`, `load` or another host dependency.
 
 Deterministic array builders fold too: `table.insert`, `table.remove`,
-`table.move` and single-argument `table.sort` are executed when their
-destination is a table the prefix itself declared, so a decoder that fills an
-accumulator with `table.insert` collapses to its resulting contents.
+`table.move`, `rawset` and single-argument `table.sort` are executed when
+their destination is a table the prefix itself declared, so a decoder that
+fills an accumulator with `table.insert` or `rawset` collapses to its
+resulting contents.
 
 A local table that only ever receives validated pure closures (a handler table)
 may be indexed and the entry called, either directly as `ops[k](...)` or
@@ -342,9 +343,9 @@ value permanently invalidates that witness, so a float entry or another
 uncertified loop leaves the prefix intact.
 
 Limit: a prefix ends before the first statement that writes a global or a
-library, reads an unknown global, calls `setmetatable`/`getmetatable`/
-`rawset`, iterates with anything but `ipairs` (or a single-definition alias)
-over a compile-time array, `string.gmatch` over a provably string subject, or a
+library, reads an unknown global, calls `setmetatable`/`getmetatable`,
+iterates with anything but `ipairs` (or a single-definition alias) over a
+compile-time array, `string.gmatch` over a provably string subject, or a
 certified order-independent table reduction over a confined local table, mutates
 a table it did not create, reads varargs, passes a closure to an unknown
 function, leaves a closure or a shared table live, or jumps across the

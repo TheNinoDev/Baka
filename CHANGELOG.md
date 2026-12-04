@@ -89,6 +89,10 @@ semantic versioning once the engine leaves 0.x.
   and read with `rawget` keeps folding. `rawget` never follows the modelled
   `__index` prototype, a computed key refuses the read or drops the binding,
   and an unknown stored value leaves only its own cell unknown.
+- **`rawset` in closed prefixes**: a `rawset` call on a fresh table the
+  prefix itself declared is now executed with the prefix, so a register file or
+  accumulator built with `rawset` collapses to its resulting contents. A
+  receiver that is not a prefix-declared fresh table is still refused.
 - **Dead loader removal**: after every call of a literal `load` or
   `loadstring` function is folded, dead-code elimination now drops the loader
   itself when the global is pristine and every argument is literal. Compiling a
