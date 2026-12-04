@@ -1206,6 +1206,17 @@ fn build_table_state_family(rng: &mut Rng, variant: usize) -> Program {
     }
 }
 
+/// True when the output still calls a dispatch handler. A handler definition
+/// spells the same text (`function vm:step(n)`), so a line that opens a
+/// function is not a call site.
+fn dispatch_call_survives(code: &str) -> bool {
+    let needles = [":step(", ".step(", ":finish(", ".finish("];
+    code.lines().any(|line| {
+        !line.trim_start().starts_with("function ")
+            && needles.iter().any(|needle| line.contains(needle))
+    })
+}
+
 fn run(source: &str) -> String {
     let report = baka_core::run_sandboxed(source, &EngineOptions::default())
         .unwrap_or_else(|bag| panic!("sandbox rejected the program: {}\n{source}", bag.summary()));
@@ -1813,10 +1824,7 @@ fn randomized_function_sugar_handler_round_trip() {
             report.code
         );
         assert!(
-            !report.code.contains(":step(")
-                && !report.code.contains(".step(")
-                && !report.code.contains(":finish(")
-                && !report.code.contains(".finish("),
+            !dispatch_call_survives(&report.code),
             "seed {seed} variant {variant}: a dispatch call survived\n{}",
             report.code
         );
@@ -1878,10 +1886,7 @@ fn randomized_captured_handler_table_round_trip() {
             report.code
         );
         assert!(
-            !report.code.contains(":step(")
-                && !report.code.contains(".step(")
-                && !report.code.contains(":finish(")
-                && !report.code.contains(".finish("),
+            !dispatch_call_survives(&report.code),
             "seed {seed} variant {variant}: a dispatch call survived\n{}",
             report.code
         );

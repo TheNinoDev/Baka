@@ -370,9 +370,61 @@ pub fn run(module: &mut Module) -> HandlerStats {
             &mut budget,
         );
         module.functions[fid].body = body;
+        if sites > 0 {
+            recompute_upvalues(module, fid as FuncId);
+        }
         stats.sites += sites;
     }
     stats
+}
+
+/// Recompute the upvalue list of a function from the variables its rewritten
+/// body still names. A copied handler can remove the last use of an upvalue or
+/// add a reference to an enclosing local; a stale list would keep the table
+/// marked as captured, so a later dead-code pass could not remove it. The
+/// relative order of surviving upvalues is kept for debug introspection.
+fn recompute_upvalues(module: &mut Module, fid: FuncId) {
+    let mut used = Vec::new();
+    {
+        let body = &module.functions[fid as usize].body;
+        walk::each_block_expr(body, &mut |e| {
+            if let Expr::Var(var) = e {
+                used.push(*var);
+            }
+        });
+        // A write to a plain local is a Place target, which the expression
+        // walker does not visit; it is still a use of that binding.
+        walk::each_block(body, &mut |block| {
+            for st in &block.stmts {
+                if let StmtKind::Assign { targets, .. } = &st.kind {
+                    for target in targets {
+                        if let Place::Var(var) = target {
+                            used.push(*var);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let mut seen = BTreeSet::new();
+    let mut fresh: Vec<VarId> = Vec::new();
+    for var in used {
+        if seen.insert(var) && module.var(var).func != fid {
+            fresh.push(var);
+        }
+    }
+    let mut ordered: Vec<VarId> = Vec::with_capacity(fresh.len());
+    for var in &module.functions[fid as usize].upvalues {
+        if fresh.contains(var) && !ordered.contains(var) {
+            ordered.push(*var);
+        }
+    }
+    for var in fresh {
+        if !ordered.contains(&var) {
+            ordered.push(var);
+        }
+    }
+    module.functions[fid as usize].upvalues = ordered;
 }
 
 /// Declare the bindings of enclosing functions that any nested function can

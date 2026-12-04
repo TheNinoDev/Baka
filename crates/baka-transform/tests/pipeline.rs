@@ -7657,6 +7657,36 @@ return acc"#;
 }
 
 #[test]
+fn drops_a_captured_handler_table_after_expansion() {
+    // The loop closure was the only reader of the table. Once its dispatch
+    // call is copied, the table and its handler bodies are dead; the stale
+    // upvalue list must not keep the table marked as captured.
+    let (code, report) = vm_handler(
+        r#"local acc = 0
+local state = 1
+local vm = {
+  step = function(self, n)
+    acc = acc + 1
+    state = 0
+    return state
+  end,
+}
+local function drive()
+  while state ~= 0 do
+    state = vm:step(state)
+  end
+end
+drive()
+return acc"#,
+    );
+    assert!(
+        report.handler_sites > 0,
+        "the captured handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(!code.contains("vm"), "the dead dispatch table survived:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_that_reads_a_global() {
     let src = r#"local vm = {
   step = function(self)
