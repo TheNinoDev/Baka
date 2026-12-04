@@ -114,9 +114,6 @@ jobs:
               Copy-Item models/README.md "$stage/MODEL.md"
             }
             Compress-Archive -Path "$stage/*" -DestinationPath "dist/$($entry.Key).zip" -Force
-            $name = "$($entry.Key).zip"
-            $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
-            "$hash  $name" | Set-Content "dist/$name.sha256" -Encoding ascii
           }
 
       - name: Publish GitHub release
@@ -125,7 +122,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = $env:TAG
-          $assets = Get-ChildItem dist -Filter "BAKA-$version-*.zip*" | Select-Object -ExpandProperty FullName
+          $assets = Get-ChildItem dist -Filter "BAKA-$version-*.zip" | Select-Object -ExpandProperty FullName
           gh release upload $version @assets --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release edit $version --title "BAKA $version" --notes-file dist/release-notes.md

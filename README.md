@@ -157,8 +157,8 @@ The developer archives add `verify`, `serve`, `capabilities` and `bench`.
 GitHub release and print a one-line suggestion when a newer one exists. The
 check is cached for six hours, and `BAKA_NO_UPDATE_CHECK=1` disables it.
 `BAKA update` downloads the portable Windows archive, verifies it against the
-published `.sha256` asset, replaces the running executable and keeps the
-previous image as `BAKA.exe.old` until the next start. `--check` reports without
+SHA-256 digest GitHub publishes for that asset, replaces the running executable
+and keeps the previous image as `BAKA.exe.old` until the next start. `--check` reports without
 installing, `--json` prints the check result, and `--yes` skips the prompt.
 Developer and AI builds refuse self-update because the normal archive lacks
 their extra commands or model.

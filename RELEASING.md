@@ -20,7 +20,8 @@ only when all of the following are true:
    builds all four archives from it;
 3. the benchmark workflow was run for that release line and the numbers are
    recorded;
-4. four checksummed Windows archives are attached to the GitHub release;
+4. four Windows archives are attached to the GitHub release, each with the
+   SHA-256 digest GitHub publishes for it;
 5. the source, tag and release notes are on GitHub.
 
 The four archives are:
@@ -97,9 +98,11 @@ gh release create "vX.Y.Z" --title "BAKA vX.Y.Z" `
 
 Publishing the GitHub release starts `.github/workflows/release.yml`, which
 builds the four variants on a clean Windows runner, extracts the matching
-CHANGELOG section with `scripts/release-notes.ps1`, packages the archives,
-writes one `.sha256` file per archive and uploads everything to the existing
-release. It then replaces the placeholder notes with the changelog section.
+CHANGELOG section with `scripts/release-notes.ps1`, packages the archives and
+uploads all four to the existing release. It then replaces the placeholder
+notes with the changelog section. No separate checksum files are uploaded:
+GitHub publishes a SHA-256 digest for every asset and the self-updater reads
+that digest from the release metadata.
 
 The workflow needs the model parts committed under `models/`. They are split
 because GitHub rejects files larger than 100 MiB; see
@@ -108,7 +111,8 @@ script.
 
 ### 5. Confirm
 
-- The release page contains all four archives and their `.sha256` files.
+- The release page contains all four archives; every archive shows a SHA-256
+  digest next to it, and `BAKA update --check --json` reports the same digest.
 - The normal archive still contains `BAKA.exe`; self-update selects only that
   archive.
 - The AI archives contain `BAKA-ai.exe` and `BAKA-dev-ai.exe`, and

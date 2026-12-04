@@ -5,6 +5,19 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Changed
+
+- **Release integrity without sidecar files**: release archives no longer ship
+  `.sha256` assets. GitHub publishes a SHA-256 digest for every release asset,
+  so the self-updater reads that digest from the release metadata and verifies
+  the archive against it. A release with no digest, or a digest that is not
+  SHA-256, is refused before a byte is installed, and an update status cached
+  by an older build is discarded because it carries no verifiable digest.
+
+- **Update status schema**: the release object reports `assetSha256` (lowercase
+  hex) instead of `checksumUrl`; the check JSON and the headless API follow the
+  same shape.
+
 ### Fixed
 
 - **`pairs` metafield lookup**: `pairs` now consults `__pairs` on every value

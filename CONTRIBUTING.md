@@ -58,4 +58,5 @@ executed only inside the sandbox.
 
 `MAJOR.MINOR.PATCH`. Patches are frequent and small, minors are the normal
 feature releases, majors are breaking or architectural. Every published state is
-a GitHub release with four checksummed Windows archives built by CI.
+a GitHub release with four Windows archives built by CI, each with a SHA-256
+digest published by GitHub.

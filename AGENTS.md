@@ -214,8 +214,9 @@ public issue, development, release and security guides live in the wiki:
   work that was not done. If it cannot be fixed, leave it open and record the
   limitation in `ROADMAP.md` and `ENGINE_CAPABILITIES.md`.
 - Keep the published repository current: every release gets a GitHub release
-  with curated notes from `CHANGELOG.md`, the four checksummed Windows archives
-  and a matching tag. Follow `RELEASING.md`.
+  with curated notes from `CHANGELOG.md`, the four Windows archives (each with
+  the SHA-256 digest GitHub publishes for it) and a matching tag. Follow
+  `RELEASING.md`.
 
 ## Versioning and release cadence
 

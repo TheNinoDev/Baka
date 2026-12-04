@@ -288,11 +288,11 @@ success (verified), 1 failure, 2 unverified output, 3 usage/input error.
 
 `baka-update` is independent of the engine. It reads
 `https://api.github.com/repos/TheNinoDev/Baka/releases/latest`, accepts only the
-portable `BAKA-vX.Y.Z-win64.zip` asset from that exact tag, downloads the
-published `.sha256` beside it, verifies the digest, and extracts exactly one
-`BAKA.exe` member that must start with the DOS executable signature. Asset and
-checksum URLs must equal the canonical URLs for the release tag, not merely sit
-under the repository. The image is flushed to disk, the running image is renamed
+portable `BAKA-vX.Y.Z-win64.zip` asset from that exact tag, verifies the
+archive against the SHA-256 digest GitHub publishes for that asset, and
+extracts exactly one `BAKA.exe` member that must start with the DOS executable
+signature. Asset URLs must equal the canonical URLs for the release tag, not
+merely sit under the repository. The image is flushed to disk, the running image is renamed
 to `BAKA.exe.old`, the verified image is moved into place with retries, and the
 old name is restored if the switch fails. A `.update` marker is written last;
 the next start removes `.old` only after the front end is actually running: a

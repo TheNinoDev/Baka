@@ -2504,7 +2504,7 @@
     button.disabled = true;
     checkButton.disabled = true;
     line.classList.remove("warn", "available");
-    line.textContent = "Downloading BAKA " + (updateInfo ? updateInfo.latest : "") + " and verifying its checksum…";
+    line.textContent = "Downloading BAKA " + (updateInfo ? updateInfo.latest : "") + " and verifying its SHA-256…";
     try {
       var result = await api("/update/apply", {});
       line.textContent = "Installed " + result.installed + ". Reopening BAKA…";

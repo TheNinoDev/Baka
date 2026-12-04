@@ -98,7 +98,7 @@ an explicit `?force=1` still checks.
     "assetName": "BAKA-v0.6.0-win64.zip",
     "assetUrl": "https://github.com/.../BAKA-v0.6.0-win64.zip",
     "assetSize": 12345678,
-    "checksumUrl": "https://github.com/.../BAKA-v0.6.0-win64.zip.sha256"
+    "assetSha256": "d0f4cfeac4b3bccf538e08252dcd5361bc011a57f7d69c6a59ca42cbac853042"
   }
 }
 ```
@@ -108,7 +108,7 @@ When the running version is current, `available` is `false` and `release` is
 
 ## POST /api/v1/update/apply
 
-Downloads the archive, verifies its published SHA-256, extracts the single
+Downloads the archive, verifies the SHA-256 digest GitHub publishes for it, extracts the single
 `BAKA.exe` member and replaces the running executable. The previous image is
 kept as `BAKA.exe.old` until the updated front end is actually running (the
 desktop window exists or the server listener is bound). The process then exits
@@ -130,7 +130,7 @@ Failures return `409 update/up-to-date`, `update/in-progress` or
 update/forbidden-peer` / `update/forbidden-host` / `update/forbidden-origin`,
 `502 update/unavailable`, or `500 update/install-failed` /
 `update/restart-failed`. The running executable is left untouched unless the
-checksum matches and extraction succeeds. A crash between the two renames of
+digest matches and extraction succeeds. A crash between the two renames of
 the switch leaves `BAKA.exe.recover.cmd` beside `BAKA.exe.new` and
 `BAKA.exe.old`; running it promotes the verified new image or restores the old
 one. Installing requires write access to the directory that contains `BAKA.exe`.

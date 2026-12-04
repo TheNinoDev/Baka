@@ -4,8 +4,8 @@
 //!
 //! * releases are read from the fixed GitHub repository over HTTPS,
 //! * only the `BAKA-vX.Y.Z-win64.zip` asset is considered,
-//! * the archive is accepted only when its SHA-256 matches the published
-//!   `.sha256` asset,
+//! * the archive is accepted only when its SHA-256 matches the digest GitHub
+//!   publishes for that asset,
 //! * exactly one `BAKA.exe` member is extracted next to the running image,
 //! * the new image is flushed to disk before the switch, and the previous image
 //!   stays as `BAKA.exe.old` until the new front end is actually running.
@@ -45,8 +45,6 @@ pub const REPOSITORY: &str = "TheNinoDev/Baka";
 const RELEASE_ASSET_PREFIX: &str = "https://github.com/TheNinoDev/Baka/releases/download/";
 /// Upper bound for the downloaded archive (the real archive is a few MB).
 pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
-/// Upper bound for the published checksum file.
-const MAX_CHECKSUM_BYTES: u64 = 8 * 1024;
 /// Upper bound for the release metadata response.
 const MAX_RELEASE_BYTES: u64 = 512 * 1024;
 /// Upper bound for the executable inside the archive.
@@ -78,8 +76,13 @@ pub struct Release {
     pub asset_url: String,
     /// Size of the archive in bytes as published by GitHub.
     pub asset_size: u64,
-    /// Download URL of the matching `.sha256` file.
-    pub checksum_url: Option<String>,
+    /// Lowercase SHA-256 digest GitHub publishes for the archive, in hex.
+    ///
+    /// Required when deserialising: a cache entry written by a build that
+    /// still used a `.sha256` sidecar has no digest, so it is discarded and
+    /// the release is checked again instead of offering an unverifiable
+    /// install.
+    pub asset_sha256: Option<String>,
 }
 
 /// Result of comparing the running version with the latest release.
@@ -185,6 +188,11 @@ struct ApiAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    /// GitHub publishes `sha256:<hex>` for every uploaded asset. Older assets
+    /// may carry no digest; those cannot be installed because no checksum
+    /// would bind the download to the release metadata.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -347,7 +355,7 @@ fn select_release(api: ApiRelease) -> Result<UpdateStatus, UpdateError> {
         .iter()
         .find(|asset| expected_names.contains(&asset.name));
 
-    let checksum = if let Some(asset) = asset {
+    let digest = if let Some(asset) = asset {
         let expected = expected_asset_url(&api.tag_name, &asset.name);
         if asset.browser_download_url != expected {
             return Err(UpdateError::Protocol {
@@ -357,31 +365,6 @@ fn select_release(api: ApiRelease) -> Result<UpdateStatus, UpdateError> {
                 ),
             });
         }
-        let checksum_name = format!("{}.sha256", asset.name);
-        match api
-            .assets
-            .iter()
-            .find(|candidate| candidate.name == checksum_name)
-        {
-            Some(candidate) => {
-                let expected_checksum = format!("{expected}.sha256");
-                if candidate.browser_download_url != expected_checksum {
-                    return Err(UpdateError::Protocol {
-                        message: format!(
-                            "checksum URL '{}' does not match '{}'",
-                            candidate.browser_download_url, expected_checksum
-                        ),
-                    });
-                }
-                Some(candidate.browser_download_url.clone())
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    if let Some(asset) = asset {
         if !is_release_asset(&asset.browser_download_url) {
             return Err(UpdateError::Protocol {
                 message: format!(
@@ -390,14 +373,18 @@ fn select_release(api: ApiRelease) -> Result<UpdateStatus, UpdateError> {
                 ),
             });
         }
-    }
-    if let Some(url) = checksum.as_deref() {
-        if !is_release_asset(url) || !url.ends_with(".sha256") {
-            return Err(UpdateError::Protocol {
-                message: format!("checksum URL '{url}' is not a release asset"),
-            });
-        }
-    }
+        let published = asset.digest.as_deref().ok_or_else(|| UpdateError::Protocol {
+            message: format!(
+                "archive '{}' has no published SHA-256 digest",
+                asset.name
+            ),
+        })?;
+        Some(parse_digest(published).ok_or_else(|| UpdateError::Protocol {
+            message: format!("published digest '{published}' is not a SHA-256 digest"),
+        })?)
+    } else {
+        None
+    };
 
     let (asset_name, asset_url, asset_size) = asset
         .map(|asset| {
@@ -423,7 +410,7 @@ fn select_release(api: ApiRelease) -> Result<UpdateStatus, UpdateError> {
             asset_name,
             asset_url,
             asset_size,
-            checksum_url: checksum,
+            asset_sha256: digest,
         }),
     })
 }
@@ -451,12 +438,18 @@ fn finish_status(current: &str, mut status: UpdateStatus) -> Result<UpdateStatus
     if !status.available {
         // Older and current releases do not need installable asset details.
         status.release = None;
-    } else if status
-        .release
-        .as_ref()
-        .map(|release| release.asset_url.is_empty())
-        .unwrap_or(true)
-    {
+    } else if let Some(release) = status.release.as_ref() {
+        if release.asset_url.is_empty() {
+            return Err(UpdateError::Protocol {
+                message: "release has no downloadable archive".into(),
+            });
+        }
+        if release.asset_sha256.is_none() {
+            return Err(UpdateError::Protocol {
+                message: "release archive has no published SHA-256 digest".into(),
+            });
+        }
+    } else {
         return Err(UpdateError::Protocol {
             message: "release has no downloadable archive".into(),
         });
@@ -611,15 +604,20 @@ fn download(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, UpdateErr
     read_limited(response, limit, url)
 }
 
-/// Parse a `.sha256` file. The first 64 hexadecimal characters are the digest;
-/// the rest is the file name, which is not needed.
-pub fn parse_checksum(text: &str) -> Option<String> {
-    let text = text.trim_start_matches('\u{feff}');
-    let token = text.split_whitespace().next()?;
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+/// Parse the digest GitHub publishes for a release asset.
+///
+/// The API spells it `sha256:<64 hex>`. Only SHA-256 is accepted; a missing
+/// algorithm, another algorithm or a value of the wrong length is refused, so
+/// a metadata response can never downgrade the check to a weaker hash.
+pub fn parse_digest(text: &str) -> Option<String> {
+    let (algorithm, value) = text.trim().split_once(':')?;
+    if !algorithm.eq_ignore_ascii_case("sha256") {
         return None;
     }
-    Some(token.to_ascii_lowercase())
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -755,31 +753,23 @@ pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
             ),
         });
     }
-    let checksum_url = release
-        .checksum_url
+    let published = release
+        .asset_sha256
         .as_deref()
         .ok_or_else(|| UpdateError::Protocol {
             message: format!(
-                "release {} has no {}.sha256 asset",
+                "release {} has no published SHA-256 digest for {}",
                 release.tag, release.asset_name
             ),
         })?;
-    let expected_checksum = format!("{expected_url}.sha256");
-    if checksum_url != expected_checksum {
-        return Err(UpdateError::Protocol {
-            message: format!(
-                "checksum URL '{checksum_url}' does not match '{expected_checksum}'"
-            ),
-        });
-    }
+    let expected = parse_digest(&format!("sha256:{published}")).ok_or_else(|| {
+        UpdateError::Protocol {
+            message: "release digest is not a SHA-256 digest".into(),
+        }
+    })?;
     if !is_release_asset(&release.asset_url) || !release.asset_url.ends_with(".zip") {
         return Err(UpdateError::Protocol {
             message: format!("archive URL '{}' is not a release asset", release.asset_url),
-        });
-    }
-    if !is_release_asset(checksum_url) || !checksum_url.ends_with(".sha256") {
-        return Err(UpdateError::Protocol {
-            message: format!("checksum URL '{checksum_url}' is not a release asset"),
         });
     }
 
@@ -788,16 +778,6 @@ pub fn install(status: &UpdateStatus) -> Result<String, UpdateError> {
     let _lock = InstallLock::acquire()?;
 
     let client = download_client(Duration::from_secs(300))?;
-    // Fetch and parse the small checksum file first, so a missing or malformed
-    // checksum never costs a full archive download.
-    let checksum_text = download(&client, checksum_url, MAX_CHECKSUM_BYTES)?;
-    let checksum_text = String::from_utf8(checksum_text).map_err(|e| UpdateError::Protocol {
-        message: format!("checksum file is not UTF-8: {e}"),
-    })?;
-    let expected = parse_checksum(&checksum_text).ok_or_else(|| UpdateError::Protocol {
-        message: "checksum file does not start with a SHA-256 digest".into(),
-    })?;
-
     let archive = download(&client, &release.asset_url, MAX_ARCHIVE_BYTES)?;
     if release.asset_size != 0 && archive.len() as u64 != release.asset_size {
         return Err(UpdateError::Protocol {
@@ -1163,21 +1143,21 @@ mod tests {
     }
 
     #[test]
-    fn checksum_parser_reads_the_digest_only() {
+    fn digest_parser_accepts_only_a_sha256_digest() {
         let digest = "a".repeat(64);
         assert_eq!(
-            parse_checksum(&format!("{digest}  BAKA-v1-win64.zip\n")),
+            parse_digest(&format!("sha256:{digest}")),
             Some(digest.clone())
         );
         assert_eq!(
-            parse_checksum(&format!(
-                "\u{feff}{} BAKA-v1-win64.zip",
-                digest.to_uppercase()
-            )),
+            parse_digest(&format!("SHA256:{}", digest.to_uppercase())),
             Some(digest.clone())
         );
-        assert_eq!(parse_checksum("not-a-digest  file.zip"), None);
-        assert_eq!(parse_checksum(""), None);
+        assert_eq!(parse_digest("sha1:abc"), None);
+        assert_eq!(parse_digest(&digest), None);
+        assert_eq!(parse_digest(&format!("sha256:{}", "a".repeat(63))), None);
+        assert_eq!(parse_digest("sha256:not-a-digest"), None);
+        assert_eq!(parse_digest(""), None);
     }
 
     #[test]
@@ -1248,29 +1228,59 @@ mod tests {
     }
 
     #[test]
-    fn release_metadata_selects_the_windows_archive_and_checksum() {
-        let json = r#"{
+    fn release_metadata_selects_the_windows_archive_and_digest() {
+        let digest = "a".repeat(64);
+        let json = format!(
+            r#"{{
             "tag_name": "v0.5.0",
             "name": "BAKA 0.5.0",
             "body": "notes",
             "html_url": "https://example.invalid/release",
             "published_at": "2026-01-01T00:00:00Z",
             "assets": [
-                {"name": "BAKA-v0.5.0-win64.zip", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-win64.zip", "size": 42},
-                {"name": "BAKA-v0.5.0-win64.zip.sha256", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-win64.zip.sha256", "size": 100},
-                {"name": "BAKA-v0.5.0-linux.tar.gz", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-linux.tar.gz", "size": 1}
+                {{"name": "BAKA-v0.5.0-win64.zip", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-win64.zip", "size": 42, "digest": "sha256:{digest}"}},
+                {{"name": "BAKA-v0.5.0-linux.tar.gz", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-linux.tar.gz", "size": 1}}
             ]
-        }"#;
-        let api: ApiRelease = serde_json::from_str(json).expect("release json");
+        }}"#
+        );
+        let api: ApiRelease = serde_json::from_str(&json).expect("release json");
         let status = finish_status("0.4.0", select_release(api).expect("release")).expect("status");
         assert!(status.available);
         let release = status.release.expect("release details");
         assert_eq!(release.version, "0.5.0");
         assert_eq!(release.asset_name, "BAKA-v0.5.0-win64.zip");
-        assert_eq!(
-            release.checksum_url.as_deref(),
-            Some("https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-win64.zip.sha256")
-        );
+        assert_eq!(release.asset_sha256.as_deref(), Some(digest.as_str()));
+    }
+
+    #[test]
+    fn release_metadata_refuses_a_missing_or_non_sha256_digest() {
+        let missing = r#"{
+            "tag_name": "v0.5.0",
+            "assets": [
+                {"name": "BAKA-v0.5.0-win64.zip", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-win64.zip", "size": 42}
+            ]
+        }"#;
+        let api: ApiRelease = serde_json::from_str(missing).expect("release json");
+        assert!(matches!(
+            select_release(api),
+            Err(UpdateError::Protocol { .. })
+        ));
+
+        for digest in ["md5:abc", "sha256:abc", "", "sha256:zz"] {
+            let json = format!(
+                r#"{{
+                "tag_name": "v0.5.0",
+                "assets": [
+                    {{"name": "BAKA-v0.5.0-win64.zip", "browser_download_url": "https://github.com/TheNinoDev/Baka/releases/download/v0.5.0/BAKA-v0.5.0-win64.zip", "size": 42, "digest": "{digest}"}}
+                ]
+            }}"#
+            );
+            let api: ApiRelease = serde_json::from_str(&json).expect("release json");
+            assert!(matches!(
+                select_release(api),
+                Err(UpdateError::Protocol { .. })
+            ));
+        }
     }
 
     #[test]
