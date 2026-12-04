@@ -44,6 +44,10 @@ semantic versioning once the engine leaves 0.x.
   the returned closure body passes the same purity proof. A factory that can
   return a library member or a closure that writes a global is refused, and a
   returned closure with local state (a counter) still evaluates exactly once.
+  A factory result stored in a local (`local g = make(key); g(payload)`) folds
+  through that local when it has a single definition and every call passes
+  literal arguments; the closure must also write no captured state and capture
+  only immutable values, so repeated calls cannot diverge.
 - **Pure one-part globals**: `rawget`, `rawlen` and `select` fold from literal
   arguments and no longer count as an escape for a tracked literal table, so
   `rawget(t, 2)` and `rawlen(t)` fold alongside `#t`. A chunk that replaces one
@@ -112,6 +116,13 @@ semantic versioning once the engine leaves 0.x.
   program ends with the folded value instead of a leftover `load(...)`.
 
 ### Fixed
+
+- **Factory capture binding**: a factory whose returned closure reads a constant
+  that the factory body itself never reads (`local key = 7; local function
+  make() return function() return key end end`) now receives that constant in
+  the sandbox. The capture proof covers every closure nested in the candidate
+  body, so a synchronous callback or a returned closure can no longer silently
+  read nil where the program read a constant.
 
 - **Trailing method multi-return**: a method call in the final array field of a
   table constructor keeps every return, exactly like a direct call. Folding it

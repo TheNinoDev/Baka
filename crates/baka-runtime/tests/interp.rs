@@ -1383,12 +1383,13 @@ fn load_refuses_an_executable_binary_chunk() {
 }
 
 #[test]
-fn load_refuses_an_explicit_nil_environment() {
-    // Lua 5.4 accepts nil and installs a nil `_ENV`; the sandbox cannot model
-    // that state, so it reports the gap instead of using the root table.
-    let r = returns(r#"local f, err = load("return 1", "x", "t", nil) return f, type(err)"#);
-    assert_eq!(r[0], serde_json::Value::Null);
-    assert_eq!(r[1], "string");
+fn load_accepts_an_explicit_nil_environment() {
+    // Lua 5.4 accepts nil and installs a nil `_ENV`. A chunk that reads no
+    // global runs normally; the first global access raises instead of using
+    // the root table.
+    let r = returns(r#"local f, err = load("return 1", "x", "t", nil) return f(), err"#);
+    assert_eq!(r[0], 1);
+    assert_eq!(r[1], serde_json::Value::Null);
 }
 
 #[test]

@@ -150,6 +150,10 @@ struct Fold<'a> {
     candidates: &'a BTreeMap<CallKey, Candidate>,
     libs: &'a LibraryKnowledge,
     tables: &'a BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    /// Locals whose single definition is a call of a certified factory with
+    /// literal arguments. A call through such a local folds through the
+    /// returned closure exactly like an immediate `factory(args)(payload)`.
+    produced: &'a BTreeMap<VarId, Produced>,
     /// Locals whose only definition is a literal. A string method receiver is
     /// read through this map so `s:sub(...)` folds exactly like
     /// `string.sub(s, ...)` without changing the receiver's printed origin.
@@ -300,12 +304,14 @@ pub fn run(module: &mut Module) -> EvalStats {
         }
     }
     stats.candidates = candidates.len() as u64;
+    let produced = produced_closures(module, &candidates, &defs, &tables);
     let cfg = baka_codegen::CodegenConfig::default();
     let mut cache: BTreeMap<String, Option<Vec<Literal>>> = BTreeMap::new();
     let fold = Fold {
         candidates: &candidates,
         libs: &libs,
         tables: &tables,
+        produced: &produced,
         literals: &bindings,
         metatables_reachable,
     };
@@ -534,6 +540,17 @@ fn fold_call_values(
     }
     eval_expr(module, func, fold, cfg, cache, stats);
     eval_values(module, args, fold, cfg, cache, stats, None);
+    // `local g = factory(42); g(payload)`: the factory is not the callee of
+    // this call, but its single definition is known. A reusable closure was
+    // certified when the map was built, so the call folds through the same
+    // two-stage evaluation as the immediate form.
+    if let Expr::Var(v) = func {
+        if let Some(produced) = fold.produced.get(v) {
+            if let Some(values) = fold_produced_call(module, produced, args, fold, cache, stats) {
+                return Some(values);
+            }
+        }
+    }
     let candidate = match func {
         Expr::Var(v) => match fold.candidates.get(&CallKey::Var(*v)) {
             Some(c) => c,
@@ -1284,16 +1301,50 @@ fn fold_returned_call(
     // Every return must be exactly this closure shape. A factory that also
     // returns a literal or a library member is not called here.
     sole_returned_closure(module.function(fid))?;
+    let (outer, inner) = constant_factory_arguments(inner_args, outer_args)?;
+    fold_returned_values(module, fid, captures, &outer, &inner, cache, stats)
+}
 
+/// Fold a call through a local bound to a certified factory call.
+///
+/// The local was already proven reusable when the map was built: the returned
+/// closure writes no captured state and every captured value is immutable.
+fn fold_produced_call(
+    module: &Module,
+    produced: &Produced,
+    args: &[Expr],
+    _fold: &Fold<'_>,
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) -> Option<Vec<Literal>> {
+    let (outer, inner) = constant_factory_arguments(&produced.factory_args, args)?;
+    fold_returned_values(
+        module,
+        produced.factory,
+        &produced.captures,
+        &outer,
+        &inner,
+        cache,
+        stats,
+    )
+}
+
+/// Collect both argument lists as compile-time values. The factory parameters
+/// come first, the closure payload second; every value must be a primitive
+/// literal or a fully literal table constructor.
+fn constant_factory_arguments(
+    factory_args: &[Expr],
+    call_args: &[Expr],
+) -> Option<(Vec<ArgValue>, Vec<ArgValue>)> {
     let mut bytes = 0usize;
-    let mut outer = Vec::with_capacity(inner_args.len());
-    for arg in inner_args {
+    let mut outer = Vec::with_capacity(factory_args.len());
+    for arg in factory_args {
         let value = constant_argument(arg)?;
         bytes += arg_size(&value);
         outer.push(value);
     }
-    let mut inner = Vec::with_capacity(outer_args.len());
-    for arg in outer_args {
+    let mut inner = Vec::with_capacity(call_args.len());
+    for arg in call_args {
         let value = constant_argument(arg)?;
         bytes += arg_size(&value);
         inner.push(value);
@@ -1301,15 +1352,26 @@ fn fold_returned_call(
     if bytes > MAX_ARGUMENT_BYTES {
         return None;
     }
+    Some((outer, inner))
+}
 
-    let key = returned_cache_key(fid, &outer, &inner);
+fn fold_returned_values(
+    module: &Module,
+    fid: FuncId,
+    captures: &[Capture],
+    outer: &[ArgValue],
+    inner: &[ArgValue],
+    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    stats: &mut EvalStats,
+) -> Option<Vec<Literal>> {
+    let key = returned_cache_key(fid, outer, inner);
     let result = if let Some(hit) = cache.get(&key) {
         hit.clone()
     } else {
         let value = if cache.len() >= MAX_EVALUATIONS {
             None
         } else {
-            evaluate_returned(module, fid, captures, &outer, &inner)
+            evaluate_returned(module, fid, captures, outer, inner)
         };
         if cache.len() < MAX_EVALUATIONS {
             cache.insert(key, value.clone());
@@ -1320,6 +1382,247 @@ fn fold_returned_call(
         stats.failures += 1;
     }
     result
+}
+
+/// A local bound to a certified factory call with literal arguments.
+///
+/// `local decoder = make(key)` followed by `decoder(payload)` is a common
+/// obfuscated shape. Unlike the immediate `make(key)(payload)` form the closure
+/// is created by a statement, so it may be called more than once. Such a call
+/// folds only when the returned closure is reusable: it writes no captured
+/// state and every value it captures is immutable.
+struct Produced {
+    factory: FuncId,
+    captures: Vec<Capture>,
+    /// The factory arguments from the definition site.
+    factory_args: Vec<Expr>,
+}
+
+/// Resolve every local whose single definition is a call of a certified
+/// factory returning exactly one closure. The definition arguments and the
+/// returned closure are proven reusable here so a later call site only has to
+/// supply literal payload arguments.
+fn produced_closures(
+    module: &Module,
+    candidates: &BTreeMap<CallKey, Candidate>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+) -> BTreeMap<VarId, Produced> {
+    let mut out = BTreeMap::new();
+    for (var, writes) in defs {
+        let [Some(Expr::Call { func, args })] = writes.as_slice() else {
+            continue;
+        };
+        let candidate = match func.as_ref() {
+            Expr::Var(v) => candidates.get(&CallKey::Var(*v)),
+            Expr::Closure(fid) => candidates.get(&CallKey::Closure(*fid)),
+            _ => None,
+        };
+        let Some(Candidate {
+            kind: CandidateKind::Closure { fid: factory, captures },
+            ..
+        }) = candidate
+        else {
+            continue;
+        };
+        let Some(returned) = sole_returned_closure(module.function(*factory)) else {
+            continue;
+        };
+        if !args.iter().all(|a| constant_argument(a).is_some()) {
+            continue;
+        }
+        if !reusable_closure(
+            module, returned, *factory, args, captures, defs, tables, candidates,
+        ) {
+            continue;
+        }
+        out.insert(
+            *var,
+            Produced {
+                factory: *factory,
+                captures: captures.clone(),
+                factory_args: args.clone(),
+            },
+        );
+    }
+    out
+}
+
+/// Whether every function lexically inside `root` is reachable from it.
+fn collect_subtree_functions(module: &Module, root: FuncId, out: &mut BTreeSet<FuncId>) {
+    out.insert(root);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in &module.functions {
+            if let Some(parent) = f.parent {
+                if out.contains(&parent) && out.insert(f.id) {
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+fn capture_var(c: &Capture) -> VarId {
+    match c {
+        Capture::Literal(v, _)
+        | Capture::Table(v, _)
+        | Capture::Library(v, _)
+        | Capture::Helper(v, _) => *v,
+    }
+}
+
+/// Prove that a factory's returned closure can be called any number of times
+/// and always produce the same value for the same arguments.
+fn reusable_closure(
+    module: &Module,
+    returned: FuncId,
+    factory: FuncId,
+    factory_args: &[Expr],
+    captures: &[Capture],
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    candidates: &BTreeMap<CallKey, Candidate>,
+) -> bool {
+    let mut subtree = BTreeSet::new();
+    collect_subtree_functions(module, returned, &mut subtree);
+    // State that survives a call is either an assignment to an outer variable
+    // or a table store. Both are refused here: a decoder that keeps a counter
+    // in an upvalue or fills a captured table must not be constant folded.
+    let mut written: BTreeSet<VarId> = BTreeSet::new();
+    for f in &subtree {
+        let mut table_store = false;
+        baka_analysis::walk::each_block(&module.function(*f).body, &mut |b| {
+            for st in &b.stmts {
+                let StmtKind::Assign { targets, .. } = &st.kind else {
+                    continue;
+                };
+                for t in targets {
+                    match t {
+                        Place::Var(v) => {
+                            written.insert(*v);
+                        }
+                        Place::Index { .. } => table_store = true,
+                        Place::Global(_) => {}
+                    }
+                }
+            }
+        });
+        if table_store {
+            return false;
+        }
+    }
+    for v in &written {
+        if !subtree.contains(&module.var(*v).func) {
+            return false;
+        }
+    }
+    // Every value the subtree reads from outside must be immutable for the
+    // whole program: a primitive literal, an established constant table, a
+    // pristine library, or a certified helper closure.
+    for f in &subtree {
+        for up in &module.function(*f).upvalues {
+            let owner = module.var(*up).func;
+            if subtree.contains(&owner) {
+                continue;
+            }
+            if !reusable_capture(
+                module, *up, owner, factory, factory_args, captures, defs, tables, candidates, 0,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn reusable_capture(
+    module: &Module,
+    var: VarId,
+    owner: FuncId,
+    factory: FuncId,
+    factory_args: &[Expr],
+    captures: &[Capture],
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    candidates: &BTreeMap<CallKey, Candidate>,
+    depth: u32,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if owner != factory {
+        // A capture of the factory itself was already proven when the factory
+        // candidate was collected. A literal, a constant table, a pristine
+        // library path and a certified helper are all immutable here.
+        return matches!(
+            captures.iter().find(|c| capture_var(c) == var),
+            Some(Capture::Literal(..))
+                | Some(Capture::Table(..))
+                | Some(Capture::Library(..))
+                | Some(Capture::Helper(..))
+        );
+    }
+    let f = module.function(factory);
+    if let Some(index) = f.params.iter().position(|p| *p == var) {
+        // A table argument is shared with the caller and can be mutated by it
+        // between calls; only a primitive literal is reusable state.
+        return match factory_args.get(index) {
+            None => true,
+            Some(arg) => matches!(constant_argument(arg), Some(ArgValue::Lit(_))),
+        };
+    }
+    let Some(writes) = defs.get(&var) else {
+        return false;
+    };
+    let [Some(expr)] = writes.as_slice() else {
+        return false;
+    };
+    match expr {
+        Expr::Const(_) => true,
+        Expr::Global(g) => ALLOWED_GLOBALS.contains(&g.as_str()),
+        Expr::Var(u) => reusable_capture(
+            module,
+            *u,
+            module.var(*u).func,
+            factory,
+            factory_args,
+            captures,
+            defs,
+            tables,
+            candidates,
+            depth + 1,
+        ),
+        Expr::Closure(fid) => {
+            candidates.contains_key(&CallKey::Closure(*fid))
+                || candidates.contains_key(&CallKey::Var(var))
+        }
+        Expr::Table(_) => tables.contains_key(&var),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => match inner.as_ref() {
+            Expr::Const(_) => true,
+            Expr::Global(g) => ALLOWED_GLOBALS.contains(&g.as_str()),
+            Expr::Var(u) => reusable_capture(
+                module,
+                *u,
+                module.var(*u).func,
+                factory,
+                factory_args,
+                captures,
+                defs,
+                tables,
+                candidates,
+                depth + 1,
+            ),
+            Expr::Closure(fid) => {
+                candidates.contains_key(&CallKey::Closure(*fid))
+                    || candidates.contains_key(&CallKey::Var(var))
+            }
+            Expr::Table(_) => tables.contains_key(&var),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Evaluate a proven-pure loaded chunk with literal call arguments.
@@ -1477,11 +1780,30 @@ fn candidate_captures_inner(
     // This happens after the table pass folds every read through a captured
     // literal table: the capture entry survives in the MIR, the use does not.
     let used = referenced_vars(func);
-    let mut captures = Vec::with_capacity(func.upvalues.len());
-    for v in &func.upvalues {
-        if !used.contains(v) {
-            continue;
+    // A closure created inside this body captures every visible cell from the
+    // frame the candidate runs in, not only this function's own upvalues. Its
+    // external reads must therefore be bound too, or the sandbox would silently
+    // read nil where the real program read a constant. Including a dead nested
+    // closure only makes the proof stricter, never wrong.
+    let mut nested = BTreeSet::new();
+    collect_nested_functions(module, fid, &mut nested);
+    let mut subtree = nested.clone();
+    subtree.insert(fid);
+    let mut needed: BTreeSet<VarId> = func
+        .upvalues
+        .iter()
+        .filter(|v| used.contains(*v))
+        .copied()
+        .collect();
+    for child in &nested {
+        for v in &module.function(*child).upvalues {
+            if !subtree.contains(&module.var(*v).func) {
+                needed.insert(*v);
+            }
         }
+    }
+    let mut captures = Vec::with_capacity(needed.len());
+    for v in &needed {
         if let Some(lit) = bindings.get(v) {
             captures.push(Capture::Literal(*v, lit.clone()));
         } else if let Some(pairs) = tables.get(v) {
@@ -1759,6 +2081,23 @@ fn referenced_vars(func: &Function) -> BTreeSet<VarId> {
         }
     });
     used
+}
+
+/// Every function created lexically inside `parent`, recursively. The walk
+/// does not enter closure bodies, so each discovered closure is scanned in
+/// turn.
+fn collect_nested_functions(module: &Module, parent: FuncId, out: &mut BTreeSet<FuncId>) {
+    let mut children = BTreeSet::new();
+    baka_analysis::walk::each_block_expr(&module.function(parent).body, &mut |e| {
+        if let Expr::Closure(fid) = e {
+            children.insert(*fid);
+        }
+    });
+    for child in children {
+        if out.insert(child) {
+            collect_nested_functions(module, child, out);
+        }
+    }
 }
 
 /// Locals with exactly one literal definition. Shared with the table pass in

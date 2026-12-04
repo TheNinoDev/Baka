@@ -5710,7 +5710,135 @@ fn folds_a_factory_closure_with_local_state() {
 }
 
 #[test]
+fn folds_a_factory_closure_stored_in_a_local() {
+    let (code, _sig) = check_passes(
+        r#"local function make(n)
+             return function() return n end
+           end
+           local g = make(42)
+           return g()"#,
+    );
+    assert!(code.contains("42"), "the folded value is missing:\n{code}");
+    assert!(!code.contains("g()"), "the produced call survived:\n{code}");
+}
+
+#[test]
+fn folds_a_factory_closure_stored_in_a_local_with_arguments() {
+    let (code, _sig) = check_passes(
+        r#"local function make(n)
+             return function(x) return n + x end
+           end
+           local g = make(40)
+           return g(2), g(1)"#,
+    );
+    assert!(code.contains("42"), "the first produced call is missing:\n{code}");
+    assert!(code.contains("41"), "the second produced call is missing:\n{code}");
+    assert!(!code.contains("g("), "a produced call survived:\n{code}");
+}
+
+#[test]
+fn folds_a_factory_closure_that_reads_a_constant_the_factory_does_not() {
+    // The returned closure captures `key`, but the factory body never reads it.
+    // The sandbox must still receive the proven constant instead of nil.
+    let (code, _sig) = check_passes(
+        r#"local key = 7
+           local function make()
+             return function() return key end
+           end
+           local g = make()
+           return g()"#,
+    );
+    assert!(code.contains("7"), "the captured constant is missing:\n{code}");
+}
+
+#[test]
+fn refuses_a_stateful_factory_closure_stored_in_a_local() {
+    let (code, _sig) = check_passes(
+        r#"local function make()
+             local n = 0
+             return function()
+               n = n + 1
+               return n
+             end
+           end
+           local g = make()
+           return g(), g()"#,
+    );
+    assert!(
+        code.contains("n + 1"),
+        "a counter closure stored in a local was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_produced_factory_closure_that_mutates_a_captured_table() {
+    let (code, _sig) = check_passes(
+        r#"local function make(t)
+             return function()
+               t[1] = 1
+               return t[2]
+             end
+           end
+           local g = make({})
+           return g(), g()"#,
+    );
+    assert!(
+        code.contains("t[1]"),
+        "a closure that mutates its captured table was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_produced_closure_with_several_definitions() {
+    let (code, _sig) = check_passes(
+        r#"local function make(n)
+             return function() return n end
+           end
+           local g = make(1)
+           g = make(2)
+           return g()"#,
+    );
+    assert!(
+        code.contains("make"),
+        "a reassigned factory local was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_produced_closure_called_with_a_runtime_argument() {
+    let (code, _sig) = check_passes(
+        r#"local host = io.read()
+           local function make(n)
+             return function(x) return n + x end
+           end
+           local g = make(40)
+           return g(host)"#,
+    );
+    assert!(
+        code.contains("make"),
+        "a runtime-argument call was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_produced_closure_from_a_non_literal_factory_argument() {
+    let (code, _sig) = check_passes(
+        r#"local host = io.read()
+           local function make(n)
+             return function() return n end
+           end
+           local g = make(host)
+           return g()"#,
+    );
+    assert!(
+        code.contains("make"),
+        "a runtime factory argument was folded:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_factory_that_returns_a_library_member() {
+
     let (code, _sig) = check_passes(
         r#"local function get() return math.random end
            return get()()"#,
