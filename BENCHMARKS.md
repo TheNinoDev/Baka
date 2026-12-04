@@ -92,7 +92,7 @@ unroller and constant propagation rather than whole-program execution, while
 `region` remains verification-bound: the sandbox runs the original loop and
 the literal output for every profile.
 
-## Stage breakdown (1 run)
+## Stage breakdown (run 47387504965, 1 run)
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -113,6 +113,7 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-04 | v0.7.0 final code: oversized handler return lists stay unexpanded and handler bodies with loops are copied; no benchmark workload enters the handler pass | run 47396447673 on df76f65: 5-run medians sum to 99.16 ms with every workload verified (arith 9.49, functions 33.21, decoder 28.91, dispatcher 4.54, mixed 8.52, closed 9.82, region 4.65). A second run of nearly identical code (47392733882 on 1bc2eb1) measured 107.22 ms. Every workload is 1.6-1.9x slower than run 47387504965 on 9ab5f8b, including `arith`, which never enters the changed pass, so the spread is runner variance; no speed claim is made from a cross-run difference |
 | 2026-12-04 | v0.7.0 release line: dispatch-table handler summary, default-arm dispatcher recovery, per-asset release digest, workspace failure locator, reference `pairs` lookup | run 47387504965 on 9ab5f8b: 5-run medians sum to 59.40 ms with every workload verified (arith 5.86, functions 20.81, decoder 16.84, dispatcher 2.58, mixed 4.93, closed 6.03, region 2.35). This is a fresh benchmark-runner baseline after the handler pass, not a controlled A/B; the next release line uses it as the reference and a controlled comparison is required before claiming a speed change |
 | 2026-12-04 | v0.6.0 release line: closed-region evaluation, flow-sensitive table folding, API authentication and cooperative cancellation | controlled same-runner A/B against the v0.5.0 tree (run 47320223525, three alternating rounds): sum of per-workload medians 73.05 ms -> 75.38 ms (+3.2%). `functions` 24.51 ms -> 25.92 ms (+1.41 ms, +5.8%) accounts for most of the increase; the other six workloads add 0.92 ms together (`dispatcher` 3.27 -> 3.44 ms, `closed` 7.33 -> 7.48 ms, `arith` unchanged at 7.32 -> 7.28 ms). The release run on a faster runner measured 61.18 ms aggregate, so cross-run numbers use the same-runner comparison, never the absolute spread |
 | 2026-12-03 | v0.5.0 release line: nested helper inlining, table folding, reference-accurate diagnostics, planned-capability matrix | 5-run medians 7.15 ms (arith), 23.29 ms (functions), aggregate 69.33 ms with every workload verified; the closed loop now unrolls structurally (2,403 rewrites) instead of folding only through whole-program execution |

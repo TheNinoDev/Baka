@@ -7,7 +7,8 @@ semantic versioning once the engine leaves 0.x.
 
 This release expands dispatch-table reconstruction: a safe handler body is
 copied to its call site, handler-to-handler chains and uniform return sites are
-followed, and a default dispatcher arm that stores the next state is traced.
+followed, a handler with its own loops keeps the original early-return order,
+and a default dispatcher arm that stores the next state is traced.
 Release integrity now reads GitHub's per-asset SHA-256 digest, the workspace
 shows the sandbox failure position, and `pairs` matches the reference
 `__pairs` lookup.

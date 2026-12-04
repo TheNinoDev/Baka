@@ -24,7 +24,7 @@ fixed.
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
-| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, self-leak fixed point |
+| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, self-leak fixed point |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 512 for pure local bodies, final counter preserved |
