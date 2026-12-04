@@ -1115,6 +1115,97 @@ fn build_prefix_family(rng: &mut Rng, variant: usize) -> Program {
     Program { source, expected }
 }
 
+fn build_table_state_family(rng: &mut Rng, variant: usize) -> Program {
+    let a = rng.range(100, 900);
+    let x = rng.range(1000, 1900);
+    let w = rng.range(2000, 2900);
+    let (source, value) = match variant {
+        0 => (
+            format!(
+                "local t = setmetatable({{ a = {a} }}, {{ __index = {{ x = {x} }} }})\nreturn t.a + t.x"
+            ),
+            a + x,
+        ),
+        1 => (
+            format!(
+                "local proto = {{ x = 1 }}\nlocal t = setmetatable({{}}, {{ __index = proto }})\nproto.x = {x}\nreturn t.x"
+            ),
+            x,
+        ),
+        2 => (
+            format!(
+                "local proto = {{ x = {x} }}\nlocal t = setmetatable({{}}, {{ __index = proto }})\nt.x = {w}\nreturn t.x"
+            ),
+            w,
+        ),
+        3 => (
+            format!(
+                "local proto = {{ x = {x} }}\nlocal t = setmetatable({{ x = {w} }}, {{ __index = proto }})\nt.x = nil\nreturn t.x"
+            ),
+            x,
+        ),
+        4 => {
+            let values: Vec<i64> = (0..4).map(|_| rng.range(100, 900)).collect();
+            (
+                format!(
+                    "local t = {{ {}, {}, {}, {} }}\ntable.move(t, 1, 3, 2)\nreturn t[2] + t[3] + t[4]",
+                    values[0], values[1], values[2], values[3]
+                ),
+                values[0] + values[1] + values[2],
+            )
+        }
+        5 => (
+            format!(
+                "local t = {{ a = {a} }}\nsetmetatable(t, {{ __index = {{ x = {x} }} }})\nreturn t.a + t.x"
+            ),
+            a + x,
+        ),
+        6 => {
+            let values: Vec<i64> = (0..5).map(|_| rng.range(100, 900)).collect();
+            (
+                format!(
+                    "local t = {{ {}, {}, {}, {}, {} }}\ntable.move(t, 2, 4, 1)\nreturn t[1] + t[2] + t[3]",
+                    values[0], values[1], values[2], values[3], values[4]
+                ),
+                values[1] + values[2] + values[3],
+            )
+        }
+        7 => {
+            let y = rng.range(300, 700);
+            (
+                format!(
+                    "local p2 = {{ x = {x} }}\nlocal p1 = setmetatable({{ y = {y} }}, {{ __index = p2 }})\nlocal t = setmetatable({{}}, {{ __index = p1 }})\nreturn t.x + t.y"
+                ),
+                x + y,
+            )
+        }
+        8 => {
+            let values: Vec<i64> = (0..3).map(|_| rng.range(100, 900)).collect();
+            (
+                format!(
+                    "local t = {{ {}, {}, {} }}\ntable.insert(t, 2, {w})\nreturn t[1] + t[2] + t[3] + t[4]",
+                    values[0], values[1], values[2]
+                ),
+                values[0] + w + values[1] + values[2],
+            )
+        }
+        _ => {
+            let values: Vec<i64> = (0..4).map(|_| rng.range(100, 900)).collect();
+            (
+                format!(
+                    "local t = {{ {}, {}, {}, {} }}\ntable.remove(t, 2)\nreturn t[1] + t[2] + t[3]",
+                    values[0], values[1], values[2], values[3]
+                ),
+                values[0] + values[2] + values[3],
+            )
+        }
+    };
+    Program {
+        source,
+        expected: value.to_string(),
+    }
+}
+
 fn run(source: &str) -> String {
     let report = baka_core::run_sandboxed(source, &EngineOptions::default())
         .unwrap_or_else(|bag| panic!("sandbox rejected the program: {}\n{source}", bag.summary()));
@@ -1711,6 +1802,61 @@ fn randomized_iteration_families_round_trip() {
         assert!(
             report.code.contains(&program.expected),
             "seed {seed} variant {variant}: the iteration was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_table_state_families_round_trip() {
+    // Table-flow and constant propagation must recover these on their own, so
+    // the program-level evaluators are disabled. Every program is closed and
+    // its only observable result is the folded integer.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_prefix = false;
+    for case in 0..cases(48) {
+        let seed = 0x51D7_9C2A_E6B3_407Fu64
+            .wrapping_mul(case + 1)
+            .rotate_left(41)
+            ^ 0x0F1E_2D3C;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 10;
+        let program = build_table_state_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.code.contains(&program.expected),
+            "seed {seed} variant {variant}: the table state was not folded to its value\n--- output ---\n{}",
             report.code
         );
 

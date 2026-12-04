@@ -71,6 +71,13 @@ semantic versioning once the engine leaves 0.x.
   five-argument destination form, a computed bound and a span above 2^20 are
   refused. The move also invalidates the binding inside a loop, exactly like a
   store.
+- **`table.insert` and `table.remove` folding**: a statement
+  `table.insert(t, [position,] value)` or `table.remove(t [, position])` on a
+  dense tracked array with a literal position now shifts the tracked cells in
+  place, so the cells around the mutation still fold. An inserted value that is
+  not provably literal leaves only its own cell unknown. A hole, an unknown
+  array cell, an out-of-range or computed position and a `table.remove` whose
+  result is used all refuse the fold.
 - **Dead loader removal**: after every call of a literal `load` or
   `loadstring` function is folded, dead-code elimination now drops the loader
   itself when the global is pristine and every argument is literal. Compiling a

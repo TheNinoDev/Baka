@@ -157,7 +157,10 @@ prototype mutated before the read folds to the value seen at that point.
 tracked table. A statement `table.move(t, from, to, target)` with literal
 integer bounds and no fifth argument applies the move to the tracked cells,
 reading from a snapshot so an overlapping range matches Lua's temporary-copy
-semantics.
+semantics. A statement `table.insert` or `table.remove` on a dense tracked
+array with a literal position shifts the tracked cells in place; an inserted
+value that is not provably literal leaves only its own cell unknown, so the
+cells around it still fold.
 
 Limit: tracking stops at any escape (passing, returning, capturing or storing
 the table), a computed-key write, a write inside a loop, or a branch join where
@@ -166,8 +169,10 @@ array `1..n` whose cells are all literal. A metatable is modelled only when it
 has exactly one `__index` field whose value is a table or a tracked local; a
 function `__index`, `__newindex`, any other metamethod, a prototype cycle, a
 metatable that escapes, `debug.setmetatable` and `setmetatable(t, nil)` all
-refuse the fold. `table.move` is only followed for the four-argument in-place
-form with literal integer bounds below 2^20.
+refuse the fold. `table.insert` and `table.remove` are only followed for a
+dense array `1..n` with an in-range literal position, and `table.move` is only
+followed for the four-argument in-place form with literal integer bounds below
+2^20.
 
 ### Pure string/decoder evaluation - partial
 

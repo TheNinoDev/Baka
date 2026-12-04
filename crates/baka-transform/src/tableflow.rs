@@ -62,25 +62,37 @@ fn is_setmetatable(func: &Expr) -> bool {
     matches!(func, Expr::Global(name) if name == "setmetatable")
 }
 
-fn is_table_move(func: &Expr, libs: &LibraryKnowledge) -> bool {
+fn is_table_member(func: &Expr, libs: &LibraryKnowledge, member: &str) -> bool {
     if !libs.pristine {
         return false;
     }
     let Some(path) = libs.path_of(func) else {
         return false;
     };
-    path.len() == 2 && path[0] == "table" && path[1] == "move"
+    path.len() == 2 && path[0] == "table" && path[1] == member
+}
+
+fn is_table_move(func: &Expr, libs: &LibraryKnowledge) -> bool {
+    is_table_member(func, libs, "move")
+}
+
+fn is_table_insert(func: &Expr, libs: &LibraryKnowledge) -> bool {
+    is_table_member(func, libs, "insert")
+}
+
+fn is_table_remove(func: &Expr, libs: &LibraryKnowledge) -> bool {
+    is_table_member(func, libs, "remove")
 }
 
 /// The integer value of a literal number. `table.move` accepts a float with an
 /// exact integer value, so both literal number forms qualify.
 fn literal_int(expr: &Expr) -> Option<i64> {
     match expr.as_literal()? {
-        Literal::Int(i) => Some(*i),
+        Literal::Int(i) => Some(i),
         Literal::Num(n)
-            if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 =>
+            if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 =>
         {
-            Some(*n as i64)
+            Some(n as i64)
         }
         _ => None,
     }
@@ -586,6 +598,17 @@ fn scan_statement_expr(
             if is_table_move(func, libs) && table_move_target(expr, aliases, libs).is_some() {
                 return;
             }
+            // table.insert and table.remove mutate their receiver in place.
+            // Their other arguments are still ordinary values: a tracked table
+            // passed there is escaping into this one and must be marked.
+            if is_table_insert(func, libs) || is_table_remove(func, libs) {
+                if let Some(Expr::Var(_)) = args.first() {
+                    for arg in args.iter().skip(1) {
+                        scan_expr(arg, candidates, aliases, libs, escaped);
+                    }
+                    return;
+                }
+            }
         }
     }
     scan_expr(expr, candidates, aliases, libs, escaped);
@@ -780,6 +803,8 @@ fn fold_block(
                 // discarded here.
                 apply_setmetatable(expr, aliases, libs, env);
                 apply_table_move(expr, aliases, libs, env);
+                apply_table_insert(expr, aliases, libs, env);
+                apply_table_remove(expr, aliases, libs, env);
             }
             StmtKind::Do(inner) => fold_block(inner, candidates, aliases, libs, env, stats),
             StmtKind::If { branches, else_block } => {
@@ -962,6 +987,152 @@ fn apply_table_move(
     }
 }
 
+/// The exact array length of a tracked table: every integer key `1..n` is
+/// present with a literal non-nil value and no integer key is larger than
+/// `n`. Other keys do not affect `#t`; they are left in place by a shift.
+fn dense_array_length(entries: &PartialTable) -> Option<i64> {
+    let mut max = 0i64;
+    for key in entries.keys() {
+        if let Key::Int(index) = key {
+            if *index > max {
+                max = *index;
+            }
+        }
+    }
+    for index in 1..=max {
+        match entries.get(&Key::Int(index)) {
+            Some(Some(value)) if !matches!(value, Literal::Nil) => {}
+            _ => return None,
+        }
+    }
+    Some(max)
+}
+
+/// Apply a modelled statement `table.insert(t, value)` or
+/// `table.insert(t, position, value)` to the tracked contents of `t`. A
+/// value that is not provably literal leaves its cell unknown; the shift
+/// still moves the cells around it. A shape the pass cannot prove (a hole, an
+/// unknown cell in the array part, an out-of-range position) drops the
+/// binding.
+fn apply_table_insert(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Expr::Call { func, args } = expr else {
+        return;
+    };
+    if !is_table_insert(func, libs) {
+        return;
+    }
+    let Some(Expr::Var(receiver)) = args.first() else {
+        return;
+    };
+    let root = aliases.canonical(*receiver);
+    let Some(state) = env.get(&root) else {
+        return;
+    };
+    let Some(n) = dense_array_length(&state.entries) else {
+        env.remove(&root);
+        return;
+    };
+    let (position, value) = match args.as_slice() {
+        [_, value] => (n + 1, value),
+        [_, position, value] => {
+            let Some(position) = literal_int(position) else {
+                env.remove(&root);
+                return;
+            };
+            (position, value)
+        }
+        _ => return,
+    };
+    if position < 1 || position > n + 1 {
+        env.remove(&root);
+        return;
+    }
+    let Some(state) = env.get_mut(&root) else {
+        return;
+    };
+    for index in (position..=n).rev() {
+        match state.entries.get(&Key::Int(index)).cloned().unwrap_or(None) {
+            Some(value) => {
+                state.entries.insert(Key::Int(index + 1), Some(value));
+            }
+            None => {
+                state.entries.insert(Key::Int(index + 1), None);
+            }
+        }
+    }
+    state
+        .entries
+        .insert(Key::Int(position), resolve_literal(value, libs));
+}
+
+/// Apply a modelled statement `table.remove(t)` or `table.remove(t, position)`
+/// to the tracked contents of `t` and drop the vacated last cell. The removed
+/// value is only discarded when the call is a statement; a value use escapes
+/// the table during the scan and is never tracked here.
+fn apply_table_remove(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Expr::Call { func, args } = expr else {
+        return;
+    };
+    if !is_table_remove(func, libs) {
+        return;
+    }
+    let Some(Expr::Var(receiver)) = args.first() else {
+        return;
+    };
+    let root = aliases.canonical(*receiver);
+    let Some(state) = env.get(&root) else {
+        return;
+    };
+    let Some(n) = dense_array_length(&state.entries) else {
+        env.remove(&root);
+        return;
+    };
+    let position = match args.as_slice() {
+        [_] => n,
+        [_, position] => {
+            let Some(position) = literal_int(position) else {
+                env.remove(&root);
+                return;
+            };
+            position
+        }
+        _ => return,
+    };
+    if n == 0 {
+        // The default position is 0 and the explicit empty-table position is
+        // 1: both remove a nil cell and leave the table unchanged.
+        return;
+    }
+    if position < 1 || position > n {
+        env.remove(&root);
+        return;
+    }
+    let Some(state) = env.get_mut(&root) else {
+        return;
+    };
+    for index in position..n {
+        match state.entries.get(&Key::Int(index + 1)).cloned().unwrap_or(None) {
+            Some(value) => {
+                state.entries.insert(Key::Int(index), Some(value));
+            }
+            None => {
+                state.entries.insert(Key::Int(index), None);
+            }
+        }
+    }
+    state.entries.remove(&Key::Int(n));
+}
+
 fn apply_writes(
     targets: &[Place],
     values: &[Expr],
@@ -1057,7 +1228,11 @@ fn written_tables(block: &Block, aliases: &Aliases, libs: &LibraryKnowledge) -> 
         let Expr::Call { func, args } = expr else {
             return;
         };
-        if is_setmetatable(func) || is_table_move(func, libs) {
+        if is_setmetatable(func)
+            || is_table_move(func, libs)
+            || is_table_insert(func, libs)
+            || is_table_remove(func, libs)
+        {
             if let Some(Expr::Var(var)) = args.first() {
                 out.insert(aliases.canonical(*var));
             }

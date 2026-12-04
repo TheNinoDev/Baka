@@ -5177,6 +5177,120 @@ fn refuses_a_table_move_with_a_computed_bound() {
 }
 
 #[test]
+fn folds_table_insert_into_a_tracked_array() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2 }
+           table.insert(t, 3)
+           return t[1] + t[2] + t[3]"#,
+    );
+    assert!(
+        code.contains("return 6"),
+        "the inserted cell was not folded:
+{code}"
+    );
+}
+
+#[test]
+fn inserts_at_a_position_and_shifts_cells() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           table.insert(t, 2, 9)
+           return t[1], t[2], t[3], t[4]"#,
+    );
+    assert!(
+        code.contains("return 1, 9, 2, 3"),
+        "the shifted cells were not folded:
+{code}"
+    );
+}
+
+#[test]
+fn removes_a_cell_and_shifts_the_tail_down() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           table.remove(t, 1)
+           return t[1] + t[2]"#,
+    );
+    assert!(
+        code.contains("return 5"),
+        "the shifted tail was not folded:
+{code}"
+    );
+}
+
+#[test]
+fn removes_the_last_cell_by_default() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           table.remove(t)
+           return t[1] + t[2], #t"#,
+    );
+    assert!(
+        code.contains("return 3, 2"),
+        "the removed cell was not folded:
+{code}"
+    );
+}
+
+#[test]
+fn inserts_an_unknown_value_without_losing_the_shift() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 10, 20 }
+           table.insert(t, 1, io.write)
+           return t[2], t[3]"#,
+    );
+    assert!(
+        code.contains("return 10, 20"),
+        "the shift around an unknown value was not folded:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_a_table_insert_at_a_hole() {
+    let (code, _sig) = check_passes(
+        r#"local t = { [1] = 1, [3] = 3 }
+           table.insert(t, 2, 9)
+           return t[3]"#,
+    );
+    assert!(
+        code.contains("t[3]"),
+        "a table with a hole was treated as a dense array:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_a_table_insert_with_a_computed_position() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           local i = 1
+           i = 2
+           table.insert(t, i, 9)
+           return t[2]"#,
+    );
+    assert!(
+        code.contains("t[2]"),
+        "a computed insertion position was applied:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_a_table_remove_whose_value_is_used() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 1, 2, 3 }
+           local v = table.remove(t, 1)
+           return v"#,
+    );
+    assert!(
+        code.contains("table.remove"),
+        "a table mutation with a live result was folded:
+{code}"
+    );
+}
+
+#[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }
