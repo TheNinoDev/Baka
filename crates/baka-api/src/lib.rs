@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use baka_core::{EngineOptions, Progress};
+use baka_core::{CancelToken, EngineOptions, Progress};
 use baka_fetch::{FetchConfig, FetchError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -39,6 +39,12 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 /// requests would exhaust both the blocking pool and memory. Jobs have their
 /// own, smaller worker pool.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
+
+/// Wall-clock limit for one synchronous engine request. The engine is bounded
+/// by its step budget as well, but a caller must never wait forever: a request
+/// that exceeds the limit receives `504 server/timeout` and a cooperative run
+/// is asked to stop at its next stage boundary.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Window operations the desktop shell provides to the workspace.
 ///
@@ -66,6 +72,11 @@ pub struct AppState {
     requests: Arc<AtomicU64>,
     engine: Arc<Semaphore>,
     window: Option<Arc<dyn WindowHost>>,
+    /// When set, every API route except health requires this bearer token.
+    token: Option<Arc<str>>,
+    /// `None` waits indefinitely; the CLI disables the limit with
+    /// `--timeout-seconds 0`.
+    request_timeout: Option<Duration>,
 }
 
 impl AppState {
@@ -83,12 +94,32 @@ impl AppState {
             requests: Arc::new(AtomicU64::new(0)),
             engine: Arc::new(Semaphore::new(max_concurrent)),
             window: None,
+            token: None,
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
         }
     }
 
     /// Attach the native window once it exists.
     pub fn with_window(mut self, window: Arc<dyn WindowHost>) -> Self {
         self.window = Some(window);
+        self
+    }
+
+    /// Require `Authorization: Bearer <token>` on every API route except
+    /// `/health`. An empty or whitespace-only token disables authentication,
+    /// so a missing environment variable cannot silently lock out the caller
+    /// with an unusable empty secret.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .map(Arc::from);
+        self
+    }
+
+    /// Override the server-side wall-clock limit for one engine request.
+    pub fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -103,11 +134,122 @@ impl AppState {
             )
         })
     }
+
+    /// Wait for one blocking engine task under the server wall-clock limit.
+    ///
+    /// The semaphore permit is owned by the worker closure, not by this
+    /// future: a timed-out response therefore cannot free a slot while the
+    /// engine is still using it. `cancel` is signalled on timeout so a
+    /// cooperative run stops at its next stage boundary.
+    async fn join_engine<T: Send + 'static>(
+        &self,
+        handle: tokio::task::JoinHandle<T>,
+        cancel: Option<&CancelToken>,
+        label: &str,
+    ) -> Result<T, ApiError> {
+        let Some(limit) = self.request_timeout else {
+            return handle
+                .await
+                .map_err(|error| ApiError::internal(format!("{label} worker failed: {error}")));
+        };
+        match tokio::time::timeout(limit, handle).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => {
+                Err(ApiError::internal(format!("{label} worker failed: {error}")))
+            }
+            Err(_) => {
+                if let Some(cancel) = cancel {
+                    cancel.cancel();
+                    return Err(ApiError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "server/timeout",
+                        format!(
+                            "the request exceeded the server limit of {} s and was cancelled at the next stage boundary",
+                            limit.as_secs_f64()
+                        ),
+                    ));
+                }
+                Err(ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server/timeout",
+                    format!(
+                        "the request exceeded the server limit of {} s; the engine stage that already started may still finish",
+                        limit.as_secs_f64()
+                    ),
+                ))
+            }
+        }
+    }
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Compare two secrets without an early exit on the first differing byte.
+/// Length is not secret: the expected token's length is a server property.
+fn token_matches(supplied: &[u8], expected: &[u8]) -> bool {
+    if supplied.len() != expected.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in supplied.iter().zip(expected) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+fn unauthorized(code: &str, message: &str) -> Response {
+    let mut response = ApiError::new(StatusCode::UNAUTHORIZED, code, message).into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+/// Bearer-token gate for the API router. `/health` stays open so a supervisor
+/// can probe liveness without a secret; every other route, including unknown
+/// ones, needs the token when one is configured.
+async fn require_token(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(expected) = state.token.as_deref() else {
+        return next.run(request).await;
+    };
+    let path = request.uri().path();
+    if path == "/health" || path == "/api/v1/health" {
+        return next.run(request).await;
+    }
+    let supplied = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let (scheme, token) = value.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then(|| token.trim().as_bytes())
+        });
+    // Decide before moving the request into the inner service: the byte slice
+    // borrows the header map, so the borrow must end here.
+    let denial = match supplied {
+        Some(token) if token_matches(token, expected.as_bytes()) => None,
+        Some(_) => Some((
+            "auth/invalid",
+            "the bearer token does not match the server token",
+        )),
+        None => Some((
+            "auth/required",
+            "this server requires 'Authorization: Bearer <token>'",
+        )),
+    };
+    match denial {
+        None => next.run(request).await,
+        Some((code, message)) => unauthorized(code, message),
     }
 }
 
@@ -118,6 +260,7 @@ pub fn router() -> Router {
 }
 
 pub fn router_with_state(state: AppState) -> Router {
+    let auth = state.clone();
     let api = Router::new()
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
@@ -137,6 +280,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(job_status))
         .route("/jobs/{id}/events", get(job_events))
+        .route("/jobs/{id}/cancel", post(cancel_job))
         .fallback(api_not_found)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
 
@@ -144,6 +288,10 @@ pub fn router_with_state(state: AppState) -> Router {
     let api = api
         .route("/rename", post(rename_source))
         .route("/rename/models", post(rename_models));
+
+    // The gate is applied last so it covers every API route, including the
+    // optional Renamer routes added above and the JSON 404 fallback.
+    let api = api.layer(axum::middleware::from_fn_with_state(auth, require_token));
 
     Router::new()
         .nest("/api/v1", api)
@@ -165,8 +313,17 @@ pub async fn serve_with(
     addr: &str,
     on_ready: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_with_state(addr, AppState::new(), on_ready).await
+}
+
+/// Serve with caller-provided state, such as a token or a request timeout.
+pub async fn serve_with_state(
+    addr: &str,
+    state: AppState,
+    on_ready: impl FnOnce(),
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    serve_listener_with(listener, on_ready).await
+    serve_listener_with_state(listener, state, on_ready).await
 }
 
 /// Bind on a caller-chosen listener, useful for tests with an ephemeral port.
@@ -432,6 +589,8 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "engine": "baka",
         "uptime_ms": state.started.elapsed().as_millis() as u64,
         "requests": state.requests.load(Ordering::Relaxed),
+        "auth_required": state.token.is_some(),
+        "request_timeout_ms": state.request_timeout.map(|limit| limit.as_millis() as u64),
         "features": {
             "renamer": cfg!(feature = "slm-embedded"),
             "desktop": state.window.is_some(),
@@ -731,10 +890,14 @@ async fn deobfuscate(
     state.requests.fetch_add(1, Ordering::Relaxed);
     let options = request.options.to_engine()?;
     let source = request.resolve().await?;
-    let _permit = state.engine_permit()?;
-    let report = tokio::task::spawn_blocking(move || baka_core::deobfuscate(&source, &options))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?;
+    let permit = state.engine_permit()?;
+    let cancel = CancelToken::new();
+    let worker_cancel = cancel.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        baka_core::deobfuscate_with_cancel(&source, &options, &mut |_| {}, &worker_cancel)
+    });
+    let report = state.join_engine(handle, Some(&cancel), "deobfuscation").await?;
     Ok(Json(report))
 }
 
@@ -745,10 +908,12 @@ async fn analyze(
     state.requests.fetch_add(1, Ordering::Relaxed);
     let options = request.options.to_engine()?;
     let source = request.resolve().await?;
-    let _permit = state.engine_permit()?;
-    let outcome = tokio::task::spawn_blocking(move || baka_core::analyze_source(&source, &options))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?;
+    let permit = state.engine_permit()?;
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        baka_core::analyze_source(&source, &options)
+    });
+    let outcome = state.join_engine(handle, None, "analysis").await?;
     Ok(Json(outcome))
 }
 
@@ -767,10 +932,14 @@ async fn verify(
     let options = request.options.to_engine()?;
     let original = request.original;
     let generated = request.generated;
-    let _permit = state.engine_permit()?;
-    tokio::task::spawn_blocking(move || baka_core::verify_sources(&original, &generated, &options))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?
+    let permit = state.engine_permit()?;
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        baka_core::verify_sources(&original, &generated, &options)
+    });
+    state
+        .join_engine(handle, None, "verification")
+        .await?
         .map(Json)
         .map_err(ApiError::from_bag)
 }
@@ -782,11 +951,16 @@ async fn run(
     state.requests.fetch_add(1, Ordering::Relaxed);
     let options = request.options.to_engine()?;
     let source = request.resolve().await?;
-    let _permit = state.engine_permit()?;
-    let outcome = tokio::task::spawn_blocking(move || baka_core::run_sandboxed(&source, &options))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?;
-    outcome.map(Json).map_err(ApiError::from_bag)
+    let permit = state.engine_permit()?;
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        baka_core::run_sandboxed(&source, &options)
+    });
+    state
+        .join_engine(handle, None, "sandbox")
+        .await?
+        .map(Json)
+        .map_err(ApiError::from_bag)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -924,6 +1098,13 @@ async fn job_status(
         .ok_or_else(|| ApiError::not_found("job/unknown", format!("no job with id '{id}'")))
 }
 
+async fn cancel_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<jobs::JobSnapshot>, ApiError> {
+    state.jobs.cancel(&id).map(Json)
+}
+
 async fn job_events(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -955,7 +1136,11 @@ async fn job_events(
             }
             if snapshot.state != "queued" && snapshot.state != "running" {
                 let payload = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into());
-                let name = if snapshot.state == "done" { "result" } else { "failed" };
+                let name = match snapshot.state.as_str() {
+                    "done" => "result",
+                    "cancelled" => "cancelled",
+                    _ => "failed",
+                };
                 let _ = tx.send(Ok(Event::default().event(name).data(payload))).await;
                 break;
             }

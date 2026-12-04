@@ -8,12 +8,26 @@ contract backs the desktop workspace and the CLI's `--json` output.
 ```powershell
 .\\BAKA.exe serve                 # headless, 127.0.0.1:8787
 .\\BAKA.exe serve --bind 0.0.0.0:9000
+.\\BAKA.exe serve --token $env:BAKA_API_TOKEN
+.\\BAKA.exe serve --timeout-seconds 120
 .\\BAKA.exe ui                    # start and open the workspace
 .\\BAKA.exe ui --bind 127.0.0.1:8788 --no-open
 ```
 
-The server binds to loopback by default. There is no authentication: do not bind
-a public interface unless the network is trusted.
+The server binds to loopback by default. A token is optional: without
+`--token` (or `BAKA_API_TOKEN`) every local caller is accepted. When a token is
+set, every route except `/health` requires
+`Authorization: Bearer <token>`; missing or wrong credentials return
+`401 auth/required` or `auth/invalid` with a `WWW-Authenticate: Bearer`
+header. The bundled workspace asks for the token once and keeps it only in
+`sessionStorage`; it polls job status instead of using SSE because
+`EventSource` cannot send a header. A token is not transport encryption: put a
+TLS reverse proxy in front of a non-loopback bind.
+
+Every engine request has a 600-second server limit by default. Set
+`--timeout-seconds 0` to wait indefinitely. A request past the limit returns
+`504 server/timeout`; a reconstruction is asked to cancel and stops at its next
+stage boundary, while a stage that has already started is allowed to finish.
 
 ## Conventions
 
@@ -28,6 +42,9 @@ a public interface unless the network is trusted.
   with four pending slots (`429 server/busy` beyond that).
 - Retry a `429` after a short delay. The envelope carries the stable code
   `server/busy` in `error.code`.
+- Engine requests return `504 server/timeout` after the server limit. The
+  semaphore slot is held until the engine actually stops, so a timeout cannot
+  silently raise the concurrency limit.
 
 ## GET /health
 
@@ -38,6 +55,8 @@ a public interface unless the network is trusted.
   "engine": "baka",
   "uptime_ms": 1234,
   "requests": 7,
+  "auth_required": false,
+  "request_timeout_ms": 600000,
   "features": { "renamer": false, "desktop": false }
 }
 ```
@@ -45,7 +64,8 @@ a public interface unless the network is trusted.
 `features.renamer` is true only in a build that embeds the local naming model
 (the AI archives); `features.desktop` is true when the window host is
 available. The workspace uses `renamer` to decide whether to show the Renamer
-tab and the AI settings section.
+tab and the AI settings section. `auth_required` says whether a bearer token is
+configured; `request_timeout_ms` is `null` when the limit is disabled.
 
 ## GET /api/v1/capabilities
 
@@ -462,13 +482,28 @@ every progress event. Submitting beyond that capacity is refused with
 }
 ```
 
-States: `queued`, `running`, `done`, `error`. Up to 32 finished jobs are retained.
+States: `queued`, `running`, `done`, `error`, `cancelled`. Up to 32
+finished jobs are retained; a cancelled job keeps the progress events it had
+already recorded and no result.
+
+### POST /api/v1/jobs/{id}/cancel
+
+Requests cancellation. A queued job becomes `cancelled` immediately because no
+engine work started. A running reconstruction sets a cooperative token: the
+current stage finishes, then the engine stops at the next stage boundary and the
+job becomes `cancelled` with an `error` string and no result. Cancelling an
+unknown job is `404 job/unknown`; cancelling a finished one is
+`409 job/finished` so a recorded result is never rewritten. Response: the job
+snapshot.
 
 ### GET /api/v1/jobs/{id}/events
 
 Server-sent events. Each `progress` event carries `{stage, fraction, detail}`.
-Exactly one terminal event follows: `result` with the job snapshot, or `failed`
-with the error. A keep-alive comment is sent every 20 seconds.
+Exactly one terminal event follows: `result` with the job snapshot, `cancelled`
+with the cancelled snapshot, or `failed` with the error. A keep-alive comment is
+sent every 20 seconds. When authentication is enabled, use polling
+(`GET /api/v1/jobs/{id}`) instead of `EventSource`, which cannot attach an
+`Authorization` header.
 
 ```javascript
 const events = new EventSource("/api/v1/jobs/job-000001/events");
@@ -492,9 +527,11 @@ All API errors use one envelope:
 ```
 
 Stable codes include `options/mode`, `options/dialect`, `options/indent`,
-`request/source`, `api/unknown`, `job/unknown`, `internal/error`, the `fetch/`
-family and the engine diagnostic codes (`parse/invalid-syntax`, `input/empty`,
-`input/binary`, `input/too-large`, `lower/failed`, `verify/rejected`).
+`request/source`, `api/unknown`, `job/unknown`, `job/finished`,
+`auth/required`, `auth/invalid`, `server/timeout`, `internal/error`, the
+`fetch/` family and the engine diagnostic codes (`parse/invalid-syntax`,
+`input/empty`, `input/binary`, `input/too-large`, `lower/failed`,
+`verify/rejected`, `engine/cancelled`).
 
 ## Static workspace
 
@@ -510,6 +547,9 @@ Unknown `/api/...` paths return the JSON 404 envelope.
 
 ## Security notes
 
+- A configured bearer token is compared byte by byte without an early exit,
+  and the token is never written to a log. `/health` stays open; `/update/apply`
+  additionally requires a loopback peer and a matching Host/Origin.
 - Analyzed scripts never execute outside the sandbox.
 - Fetching refuses credentials in URLs, non-HTTP schemes, private/loopback/
   link-local/multicast/reserved addresses and bodies above the cap.

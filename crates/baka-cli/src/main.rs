@@ -198,6 +198,13 @@ struct ServeArgs {
     /// Address to bind (default 127.0.0.1:8787).
     #[arg(long, default_value = baka_api::DEFAULT_BIND, value_name = "HOST:PORT")]
     bind: String,
+    /// Require "Authorization: Bearer <TOKEN>" on every API route except
+    /// /health. Defaults to BAKA_API_TOKEN when the environment sets it.
+    #[arg(long, value_name = "TOKEN")]
+    token: Option<String>,
+    /// Wall-clock limit for one engine request in seconds (0 waits forever).
+    #[arg(long, default_value_t = 600, value_name = "SECONDS")]
+    timeout: u64,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1227,6 +1234,18 @@ fn run_fetch(args: FetchArgs) -> u8 {
 #[cfg(feature = "dev")]
 fn run_server(args: ServeArgs) -> u8 {
     let bind = args.bind.clone();
+    let token = args
+        .token
+        .clone()
+        .or_else(|| std::env::var("BAKA_API_TOKEN").ok())
+        .filter(|token| !token.trim().is_empty());
+    let timeout = if args.timeout == 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_secs(args.timeout))
+    };
+    let auth_required = token.is_some();
+    let state = baka_api::AppState::new().with_request_timeout(timeout);
     let port = bind.rsplit(':').next().unwrap_or("8787");
     let url = if bind.starts_with("0.0.0.0:") || bind.starts_with("[::]:") {
         format!("http://127.0.0.1:{port}")
@@ -1241,11 +1260,15 @@ fn run_server(args: ServeArgs) -> u8 {
             return EXIT_FAIL;
         }
     };
-    let ready = || {
+    let ready = move || {
         eprintln!("The headless API is ready. Press Ctrl+C to stop.");
+        if auth_required {
+            eprintln!("A bearer token is required on every API route except /health.");
+        }
         baka_update::confirm_started();
     };
-    match runtime.block_on(baka_api::serve_with(&bind, ready)) {
+    let state = state.with_token(token);
+    match runtime.block_on(baka_api::serve_with_state(&bind, state, ready)) {
         Ok(()) => EXIT_OK,
         Err(e) => {
             if e.to_string().contains("address already in use") {

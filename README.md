@@ -196,7 +196,8 @@ CLI's `--help`.
 The HTTP API ships in both developer archives:
 
 ```powershell
-BAKA-dev.exe serve --no-open --bind 127.0.0.1:8787
+BAKA-dev.exe serve --bind 127.0.0.1:8787
+BAKA-dev.exe serve --token $env:BAKA_API_TOKEN   # require a bearer token
 ```
 
 ```powershell
@@ -206,8 +207,10 @@ curl -X POST http://127.0.0.1:8787/api/v1/deobfuscate `
 ```
 
 The server exposes `/health`, `/api/v1/capabilities`, `/deobfuscate`,
-`/analyze`, `/verify`, `/run`, `/fetch`, background jobs and server-sent
-progress events. Requests are bounded by fixed worker pools. See
+`/analyze`, `/verify`, `/run`, `/fetch`, background jobs with cancellation
+and server-sent progress events. Requests are bounded by fixed worker pools
+and a 600-second default limit; `--token` requires
+`Authorization: Bearer <token>` on everything except `/health`. See
 [API.md](API.md) for the full schema.
 
 ### Desktop workspace

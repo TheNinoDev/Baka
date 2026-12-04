@@ -5,6 +5,20 @@ fn opts() -> EngineOptions {
 }
 
 #[test]
+fn a_cancelled_run_returns_the_unchanged_input() {
+    let src = "local a = 2 * 3 + 4\nreturn a\n";
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let mut updates = 0usize;
+    let report = deobfuscate_with_cancel(src, &opts(), &mut |_| updates += 1, &cancel);
+    assert_eq!(report.status, Status::Error);
+    assert!(!report.ok);
+    assert_eq!(report.code, src);
+    assert_eq!(report.diagnostics.items[0].code, "engine/cancelled");
+    assert_eq!(updates, 0, "a cancelled run must not report stage progress");
+}
+
+#[test]
 fn folds_constant_arithmetic_and_verifies() {
     let src = "local a = 2 * 3 + 4\nreturn a\n";
     let report = deobfuscate(src, &opts());

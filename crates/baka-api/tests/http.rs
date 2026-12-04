@@ -375,3 +375,106 @@ async fn job_pool_runs_several_jobs() {
         assert!(done, "job {id} did not finish");
     }
 }
+
+#[tokio::test]
+async fn bearer_token_protects_every_api_route_but_health() {
+    let base = spawn_with(
+        baka_api::AppState::new().with_token(Some("s3cret-token".into())),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // Liveness stays open so a supervisor needs no secret.
+    let health = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .expect("health");
+    assert_eq!(health.status().as_u16(), 200);
+    let body: Value = health.json().await.expect("health json");
+    assert_eq!(body["auth_required"], true);
+
+    let missing = client
+        .post(format!("{base}/api/v1/deobfuscate"))
+        .json(&json!({ "source": "return 1" }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(missing.status().as_u16(), 401);
+    assert_eq!(missing.headers()["www-authenticate"], "Bearer");
+    let body: Value = missing.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "auth/required");
+
+    let wrong = client
+        .post(format!("{base}/api/v1/deobfuscate"))
+        .bearer_auth("not-the-token")
+        .json(&json!({ "source": "return 1" }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(wrong.status().as_u16(), 401);
+    let body: Value = wrong.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "auth/invalid");
+
+    let allowed = client
+        .post(format!("{base}/api/v1/deobfuscate"))
+        .bearer_auth("s3cret-token")
+        .json(&json!({ "source": "return 1" }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(allowed.status().as_u16(), 200);
+    let body: Value = allowed.json().await.expect("json");
+    assert_eq!(body["status"], "verified");
+}
+
+#[tokio::test]
+async fn engine_request_timeout_is_reported() {
+    let base = spawn_with(
+        baka_api::AppState::new().with_request_timeout(Some(Duration::ZERO)),
+    )
+    .await;
+    let (status, body) = post(
+        &base,
+        "/deobfuscate",
+        json!({ "source": "local a = 2 * 3 + 4\nreturn a\n" }),
+    )
+    .await;
+    assert_eq!(status, 504, "{body}");
+    assert_eq!(body["error"]["code"], "server/timeout");
+}
+
+#[tokio::test]
+async fn cancelling_an_unknown_or_finished_job_is_reported() {
+    let base = spawn().await;
+    let (status, body) = post(&base, "/jobs/nope/cancel", json!({})).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "job/unknown");
+
+    let (status, created) = post(
+        &base,
+        "/jobs",
+        json!({
+            "kind": "deobfuscate",
+            "source": "return 1",
+            "options": { "verify": false }
+        }),
+    )
+    .await;
+    assert_eq!(status, 202, "{created}");
+    let id = created["id"].as_str().expect("job id").to_string();
+    let mut finished = false;
+    for _ in 0..200 {
+        let (_, snapshot) = get(&base, &format!("/jobs/{id}")).await;
+        if snapshot["state"] == "done" {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(finished, "job did not finish");
+
+    let (status, body) = post(&base, &format!("/jobs/{id}/cancel"), json!({})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "job/finished");
+}

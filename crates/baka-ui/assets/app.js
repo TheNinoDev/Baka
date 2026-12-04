@@ -951,6 +951,38 @@
 
   /* ---------- api ---------- */
 
+  var TOKEN_KEY = "baka.api-token";
+
+  function apiToken() {
+    try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; }
+  }
+
+  function setApiToken(token) {
+    try {
+      if (token) sessionStorage.setItem(TOKEN_KEY, token);
+      else sessionStorage.removeItem(TOKEN_KEY);
+    } catch (e) { /* storage may be disabled; the request still works */ }
+  }
+
+  function authHeaders(base) {
+    var headers = base || {};
+    var token = apiToken();
+    if (token) headers["Authorization"] = "Bearer " + token;
+    return headers;
+  }
+
+  function promptToken() {
+    var entered = window.prompt(
+      "This BAKA server requires a bearer token. Enter it once for this tab:",
+      ""
+    );
+    if (entered == null) return false;
+    entered = entered.trim();
+    if (!entered) return false;
+    setApiToken(entered);
+    return true;
+  }
+
   function apiError(data, status) {
     if (data && data.error && data.error.message) return data.error.message;
     if (data && data.message) return data.message;
@@ -962,12 +994,23 @@
     var controller = new AbortController();
     var timer = setTimeout(function () { controller.abort(); }, ms);
     try {
-      var res = await fetch("/api/v1" + path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body || {}),
-        signal: controller.signal
-      });
+      var send = function () {
+        return fetch("/api/v1" + path, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify(body || {}),
+          signal: controller.signal
+        });
+      };
+      var res = await send();
+      if (res.status === 401) {
+        if (apiToken()) {
+          setApiToken("");
+          throw new Error("the API token was rejected; enter it again on the next request");
+        }
+        if (!promptToken()) throw new Error("this server requires an API token");
+        res = await send();
+      }
       var data = null;
       try { data = await res.json(); } catch (e) { data = null; }
       if (!res.ok) throw new Error(apiError(data, res.status));
@@ -987,7 +1030,21 @@
     var controller = new AbortController();
     var timer = setTimeout(function () { controller.abort(); }, ms);
     try {
-      var res = await fetch("/api/v1" + path, { signal: controller.signal });
+      var send = function () {
+        return fetch("/api/v1" + path, {
+          headers: authHeaders(),
+          signal: controller.signal
+        });
+      };
+      var res = await send();
+      if (res.status === 401) {
+        if (apiToken()) {
+          setApiToken("");
+          throw new Error("the API token was rejected; enter it again on the next request");
+        }
+        if (!promptToken()) throw new Error("this server requires an API token");
+        res = await send();
+      }
       var data = null;
       try { data = await res.json(); } catch (e) { data = null; }
       if (!res.ok) throw new Error(apiError(data, res.status));
@@ -1057,6 +1114,12 @@
   function subscribe(id, kind) {
     closeStreams();
     var seq = state.runSeq;
+    // EventSource cannot attach the Authorization header, so a token-protected
+    // server uses the polling path, which goes through apiGet().
+    if (apiToken()) {
+      pollJob(id, kind);
+      return;
+    }
     var es = new EventSource("/api/v1/jobs/" + encodeURIComponent(id) + "/events");
     state.es = es;
     es.addEventListener("progress", function (ev) {
@@ -1077,6 +1140,13 @@
       try { snapshot = JSON.parse(ev.data); } catch (e) { snapshot = null; }
       closeStreams();
       fail(snapshot && snapshot.error ? snapshot.error : "the engine reported a failure");
+    });
+    es.addEventListener("cancelled", function (ev) {
+      if (seq !== state.runSeq || !state.running) return;
+      var snapshot = null;
+      try { snapshot = JSON.parse(ev.data); } catch (e) { snapshot = null; }
+      closeStreams();
+      fail(snapshot && snapshot.error ? snapshot.error : "the job was cancelled");
     });
     es.onerror = function () {
       if (seq !== state.runSeq || !state.running) return;
@@ -1115,6 +1185,10 @@
           clearInterval(state.poll);
           state.poll = null;
           fail(snapshot.error || "job failed");
+        } else if (snapshot.state === "cancelled") {
+          clearInterval(state.poll);
+          state.poll = null;
+          fail(snapshot.error || "the job was cancelled");
         }
       } catch (e) {
         if (seq !== state.runSeq || !state.running) return;

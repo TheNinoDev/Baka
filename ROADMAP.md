@@ -37,7 +37,7 @@ fixed.
 | Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
 | Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
 | CLI | DONE | 8 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
-| Headless API | DONE | 18 HTTP integration tests, bounded request and job pools |
+| Headless API | DONE | 22 HTTP integration tests, bounded request and job pools, optional bearer token and cooperative cancellation |
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Self-update | DONE | fixed GitHub release channel, published SHA-256 required, atomic replace with rollback, cached checks, CLI and workspace flows |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
@@ -132,11 +132,13 @@ Done: the workspace reports progress as percent plus a smoothed ETA; the
 desktop window has its own chrome and no console in release; settings cover
 General, AI providers and About; the Runtime tab exposes the environment log and
 captured chunks; the Renamer is a separate explicit action in AI builds; the
-fetch dialog extracts a URL from pasted text and always cancels.
+fetch dialog extracts a URL from pasted text and always cancels; the API has
+cooperative job cancellation, a 600-second default request limit, and an
+optional bearer token (the workspace prompts once and keeps it in
+`sessionStorage`).
 
 Next:
 
-- API: request cancellation, per-request timeouts, optional bearer token.
 - UI: full keyboard navigation for diagnostics, explicit capability badges,
   and a dedicated side-by-side diff mode.
 - Packaging: Linux and macOS release builds.

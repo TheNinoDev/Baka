@@ -19,6 +19,8 @@ use baka_transform::{TransformConfig, TransformReport};
 use baka_verify::{VerifyConfig, VerifyStatus, VerificationReport};
 use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Why the engine did or did not produce output.
@@ -370,6 +372,75 @@ pub struct Progress {
 
 pub type ProgressFn<'a> = dyn FnMut(&Progress) + 'a;
 
+/// A cooperative cancellation flag for a long engine run.
+///
+/// The engine checks the flag between pipeline stages. A stage that has
+/// already started (one transform round, one verification run) is allowed to
+/// finish, so a cancelled run always leaves a consistent report and never
+/// aborts in the middle of a rewrite. Cloning the token shares the flag.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Ask the run to stop after the current stage.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The report for a run stopped by a [`CancelToken`].
+///
+/// It is deliberately an error, not an empty reconstruction: the unchanged
+/// input is returned so a caller can never mistake cancellation for a rewrite.
+fn cancelled_report(
+    source: &str,
+    options: &EngineOptions,
+    started: Instant,
+    stage: &str,
+) -> DeobfuscateReport {
+    let mut diagnostics = DiagnosticBag::new();
+    diagnostics.push(
+        Diagnostic::error(
+            "engine/cancelled",
+            format!("The run was cancelled between stages while it was in '{stage}'."),
+        )
+        .stage(stage),
+    );
+    DeobfuscateReport {
+        status: Status::Error,
+        ok: false,
+        language: "unknown".into(),
+        output_dialect: options.dialect_label(),
+        code: source.to_string(),
+        input_bytes: source.len() as u64,
+        output_bytes: source.len() as u64,
+        input_lines: source.lines().count() as u64,
+        output_lines: source.lines().count() as u64,
+        diagnostics,
+        notes: vec!["The input was returned unchanged because the request was cancelled.".into()],
+        findings: Vec::new(),
+        metrics_before: None,
+        metrics_after: None,
+        transform: TransformSummary::default(),
+        dynamic: Vec::new(),
+        rename: None,
+        verification: None,
+        fallback_used: false,
+        timings: Timings {
+            total_ms: started.elapsed().as_secs_f64() * 1000.0,
+            ..Timings::default()
+        },
+    }
+}
+
 /// Process one source text end to end.
 pub fn deobfuscate(source: &str, options: &EngineOptions) -> DeobfuscateReport {
     deobfuscate_with_progress(source, options, &mut |_| {})
@@ -380,6 +451,22 @@ pub fn deobfuscate_with_progress(
     options: &EngineOptions,
     progress: &mut ProgressFn<'_>,
 ) -> DeobfuscateReport {
+    deobfuscate_with_cancel(source, options, progress, &CancelToken::new())
+}
+
+/// Process one source text and stop at the next stage boundary when `cancel`
+/// is set.
+///
+/// Cancellation is cooperative. A stage that has already started finishes
+/// first, so the result is either the normal report or the unchanged input with
+/// an `engine/cancelled` diagnostic; there is no partially rewritten output.
+pub fn deobfuscate_with_cancel(
+    source: &str,
+    options: &EngineOptions,
+    progress: &mut ProgressFn<'_>,
+    cancel: &CancelToken,
+) -> DeobfuscateReport {
+    let cancel = cancel.clone();
     // A library bug must never abort the process that is merely inspecting an
     // untrusted script. Unwinding here converts an internal panic into an
     // honest error report; the input is never executed outside the sandbox.
@@ -397,7 +484,7 @@ pub fn deobfuscate_with_progress(
                         // caring about stage updates; the run continues.
                         let _ = sender.send(update.clone());
                     };
-                    deobfuscate_impl(source, options, &mut emit)
+                    deobfuscate_impl(source, options, &mut emit, &cancel)
                 })
                 .expect("failed to start the engine stack");
             for update in receiver.iter() {
@@ -566,7 +653,15 @@ fn deobfuscate_impl(
     source: &str,
     options: &EngineOptions,
     progress: &mut ProgressFn<'_>,
+    cancel: &CancelToken,
 ) -> DeobfuscateReport {
+    macro_rules! cancel_check {
+        ($stage:expr) => {
+            if cancel.is_cancelled() {
+                return cancelled_report(source, options, started, $stage);
+            }
+        };
+    }
     let started = Instant::now();
     let mut diagnostics = DiagnosticBag::new();
     let mut notes = Vec::new();
@@ -607,6 +702,7 @@ fn deobfuscate_impl(
             return report;
         }
     };
+    cancel_check!("prepare");
     notes.extend(prepared);
 
     // -- 2. parse ------------------------------------------------------------
@@ -625,6 +721,7 @@ fn deobfuscate_impl(
             return report;
         }
     };
+    cancel_check!("parse");
     timings.parse_ms = t.elapsed().as_secs_f64() * 1000.0;
     // The union parser accepts every dialect; when no dialect marker exists the
     // syntax is reported as plain Lua rather than as an unknown language.
@@ -663,6 +760,7 @@ fn deobfuscate_impl(
         );
     }
     let original = module.clone();
+    cancel_check!("lower");
 
     // -- 4. analysis ---------------------------------------------------------
     if options.analysis {
@@ -677,6 +775,7 @@ fn deobfuscate_impl(
             detail: format!("{} findings", report.findings.len()),
         });
     }
+    cancel_check!("analysis");
 
     // -- 5. transforms -------------------------------------------------------
     let t = Instant::now();
@@ -688,6 +787,7 @@ fn deobfuscate_impl(
         fraction: 0.55,
         detail: format!("{} changes", report.transform.total_changes),
     });
+    cancel_check!("transform");
 
     // -- 5b. naming ----------------------------------------------------------
     // Naming is deliberately not part of reconstruction. It is a separate,
@@ -719,6 +819,7 @@ fn deobfuscate_impl(
         fraction: 0.7,
         detail: format!("{} lines", generated.lines),
     });
+    cancel_check!("codegen");
 
     // -- 7. verification -----------------------------------------------------
     let mut status = Status::Unverified;
@@ -765,6 +866,7 @@ fn deobfuscate_impl(
     } else {
         notes.push("Verification was disabled for this request; the output is not behaviorally confirmed.".into());
     }
+    cancel_check!("verify");
 
     // -- 7b. dynamic evidence ------------------------------------------------
     // Static rewriting can reach a fixpoint while the script still builds a
@@ -798,6 +900,7 @@ fn deobfuscate_impl(
         }
     }
 
+    cancel_check!("dynamic");
     if options.analysis {
         // After a fallback the returned `code` is the input again, so the
         // metrics of the attempted rewrite would describe a program the caller
@@ -812,6 +915,7 @@ fn deobfuscate_impl(
         }
     }
 
+    cancel_check!("finish");
     report.status = status;
     report.ok = status.ok();
     report.code = code;

@@ -9,7 +9,7 @@
 //! Each job keeps its full event list, which makes late SSE subscribers and
 //! status polling see the same history.
 
-use crate::{ApiError, OptionsRequest};
+use crate::{ApiError, CancelToken, OptionsRequest};
 use baka_core::Progress;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -97,6 +97,9 @@ struct Job {
     filename: Option<String>,
     started: Instant,
     finished: Option<Instant>,
+    /// Shared with the worker. Setting it stops the engine at the next stage
+    /// boundary; the worker turns the result into a cancelled job.
+    cancel: CancelToken,
 }
 
 impl Job {
@@ -130,6 +133,7 @@ struct Task {
     source: Option<String>,
     url: Option<String>,
     options: baka_core::EngineOptions,
+    cancel: CancelToken,
 }
 
 #[derive(Default)]
@@ -217,6 +221,7 @@ impl JobStore {
         if self.workers == 0 {
             return Err(ApiError::internal("no engine worker thread could be started"));
         }
+        let cancel = CancelToken::new();
         let id = {
             let mut inner = self.inner.lock().map_err(|_| ApiError::internal("job store poisoned"))?;
             if inner.active() >= self.max_active {
@@ -246,6 +251,7 @@ impl JobStore {
                 filename: request.filename.clone(),
                 started: Instant::now(),
                 finished: None,
+                cancel: cancel.clone(),
             };
             inner.jobs.insert(id.clone(), job);
             inner.order.push(id.clone());
@@ -261,6 +267,7 @@ impl JobStore {
                 source: request.source,
                 url: request.url,
                 options,
+                cancel,
             })
             .is_err()
         {
@@ -273,6 +280,51 @@ impl JobStore {
     pub fn snapshot(&self, id: &str) -> Option<JobSnapshot> {
         let inner = self.inner.lock().ok()?;
         inner.jobs.get(id).map(Job::snapshot)
+    }
+
+    /// Ask a queued or running job to stop.
+    ///
+    /// A queued job is finished immediately because no engine work has started.
+    /// A running job observes the shared token at stage boundaries; the engine
+    /// never aborts in the middle of a rewrite, so the response reports
+    /// `cancelled` once that boundary is reached. Cancelling a finished job is
+    /// a conflict instead of silently changing its recorded result.
+    pub fn cancel(&self, id: &str) -> Result<JobSnapshot, ApiError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| ApiError::internal("job store poisoned"))?;
+        let job = inner.jobs.get_mut(id).ok_or_else(|| {
+            ApiError::not_found("job/unknown", format!("no job with id '{id}'"))
+        })?;
+        if !job.active() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "job/finished",
+                format!("job '{id}' already finished with state '{}'", job.state),
+            ));
+        }
+        job.cancel.cancel();
+        if job.state == "queued" {
+            job.state = "cancelled".into();
+            job.ok = Some(false);
+            job.error = Some(
+                "cancelled: the job was cancelled before an engine worker started it".into(),
+            );
+            job.finished = Some(Instant::now());
+            job.events.push(ProgressEvent {
+                stage: "cancelled".into(),
+                fraction: 0.0,
+                detail: "cancelled before it started".into(),
+            });
+        } else {
+            job.events.push(ProgressEvent {
+                stage: "cancel".into(),
+                fraction: 0.0,
+                detail: "cancellation requested; the current stage finishes first".into(),
+            });
+        }
+        Ok(job.snapshot())
     }
 }
 
@@ -287,6 +339,14 @@ fn worker_loop(inner: Arc<Mutex<Inner>>, rx: Arc<Mutex<Receiver<Task>>>) {
             Err(_) => return,
         };
         let job_id = task.id.clone();
+        if task.cancel.is_cancelled() {
+            store_cancelled(
+                &inner,
+                &job_id,
+                "cancelled before an engine worker started it",
+            );
+            continue;
+        }
         if std::panic::catch_unwind(AssertUnwindSafe(|| run_job(&inner, task))).is_err() {
             store_fail(&inner, &job_id, "internal/panic", "the job worker panicked".into());
         }
@@ -359,8 +419,42 @@ fn store_fail(inner: &Mutex<Inner>, id: &str, code: &str, message: String) {
     }
 }
 
+/// Record a cancellation as its own state, not as an engine error: no result
+/// exists, and the request did not fail because the script was invalid.
+fn store_cancelled(inner: &Mutex<Inner>, id: &str, detail: &str) {
+    if let Ok(mut inner) = inner.lock() {
+        if let Some(job) = inner.jobs.get_mut(id) {
+            // A cancellation requested after the engine already produced a
+            // result must not erase that result.
+            if job.state == "done" || job.state == "error" || job.state == "cancelled" {
+                return;
+            }
+            job.state = "cancelled".into();
+            job.ok = Some(false);
+            job.error = Some(format!("cancelled: {detail}"));
+            job.finished = Some(Instant::now());
+            if job
+                .events
+                .last()
+                .map(|event| event.stage != "cancelled")
+                .unwrap_or(true)
+            {
+                job.events.push(ProgressEvent {
+                    stage: "cancelled".into(),
+                    fraction: 0.0,
+                    detail: detail.to_string(),
+                });
+            }
+        }
+    }
+}
+
 fn run_job(inner: &Arc<Mutex<Inner>>, task: Task) {
-    let Task { id, kind, source, url, options } = task;
+    let Task { id, kind, source, url, options, cancel } = task;
+    if cancel.is_cancelled() {
+        store_cancelled(inner, &id, "cancelled before the engine started");
+        return;
+    }
     store_begin(inner, &id);
     store_push(
         inner,
@@ -401,13 +495,19 @@ fn run_job(inner: &Arc<Mutex<Inner>>, task: Task) {
         }
     };
 
+    if cancel.is_cancelled() {
+        store_cancelled(inner, &id, "the job was cancelled before the engine started");
+        return;
+    }
     let progress_inner = inner.clone();
     let progress_id = id.clone();
+    let worker_cancel = cancel.clone();
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| match kind {
         JobKind::Deobfuscate => {
-            let report = baka_core::deobfuscate_with_progress(&text, &options, &mut |p| {
-                store_push(&progress_inner, &progress_id, ProgressEvent::from(p));
-            });
+            let report =
+                baka_core::deobfuscate_with_cancel(&text, &options, &mut |p| {
+                    store_push(&progress_inner, &progress_id, ProgressEvent::from(p));
+                }, &worker_cancel);
             serde_json::to_value(&report)
         }
         JobKind::Analyze => {
@@ -424,6 +524,15 @@ fn run_job(inner: &Arc<Mutex<Inner>>, task: Task) {
             serde_json::to_value(&outcome)
         }
     }));
+
+    if cancel.is_cancelled() {
+        store_cancelled(
+            inner,
+            &id,
+            "the job was cancelled; the engine stopped at the next stage boundary",
+        );
+        return;
+    }
 
     match outcome {
         Ok(Ok(value)) => store_finish(inner, &id, value),

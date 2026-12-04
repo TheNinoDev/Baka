@@ -7,6 +7,21 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **API authentication**: `BAKA serve --token` (or `BAKA_API_TOKEN`) requires
+  `Authorization: Bearer <token>` on every route except `/health`. Tokens are
+  compared without an early exit, a wrong or missing token returns
+  `401 auth/required` or `auth/invalid` with `WWW-Authenticate: Bearer`, and
+  the workspace asks for the token once, keeps it in `sessionStorage` and uses
+  polling for job status because `EventSource` cannot send a header.
+
+- **Bounded requests and job cancellation**: synchronous engine requests get a
+  600-second default limit (`--timeout-seconds 0` disables it) and return
+  `504 server/timeout`. The engine semaphore is owned by the worker until it
+  actually stops, and reconstruction checks a cooperative cancellation token at
+  stage boundaries. `POST /api/v1/jobs/{id}/cancel` cancels a queued job
+  immediately or asks a running one to stop after the current stage; a finished
+  job returns `409 job/finished` and never loses its recorded result.
+
 - **Closed-region evaluation**: the deterministic evaluation pass no longer
   stops at the first opaque statement. A statement that cannot change the global
   environment (a checked pure statement, or a host read stored in a local the
