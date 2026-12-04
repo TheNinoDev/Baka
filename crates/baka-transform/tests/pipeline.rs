@@ -61,7 +61,7 @@ fn check_passes(src: &str) -> (String, String) {
         whole_program: false,
         // These tests isolate the structural passes; prefix evaluation would
         // execute the whole example and hide what the pass under test did.
-        closed_prefix: false,
+        closed_region: false,
         ..TransformConfig::default()
     };
     let original = run(src);
@@ -4816,12 +4816,12 @@ fn check_prefix(src: &str) -> (String, String) {
         src,
         code
     );
-    assert!(report.evaluated_prefixes > 0, "the prefix was not evaluated: {:?}", report);
+    assert!(report.evaluated_regions > 0, "the prefix was not evaluated: {:?}", report);
     (code, signature(&original))
 }
 
 #[test]
-fn folds_a_closed_prefix_before_an_unknown_global() {
+fn folds_a_closed_region_before_an_unknown_global() {
     let (code, sig) = check_prefix(
         r#"local a = 1
 local b = a + 41
@@ -4834,7 +4834,7 @@ return b, z"#,
 }
 
 #[test]
-fn replays_a_closed_prefix_print() {
+fn replays_a_closed_region_print() {
     let (code, _sig) = check_prefix(
         r#"local x = ("abc"):upper()
 print(x)
@@ -4882,7 +4882,7 @@ print(table.concat(out, ","))"#;
         src,
         code
     );
-    assert!(report.evaluated_prefixes > 0, "the region was not evaluated: {report:?}");
+    assert!(report.evaluated_regions > 0, "the region was not evaluated: {report:?}");
     assert!(code.contains("io.read()"), "the host probe was removed:\n{code}");
     assert!(code.contains("print(\"ONE,TWO\")"), "the payload was not replayed:\n{code}");
     assert!(!code.contains("gmatch"), "the decoding loop survived:\n{code}");
@@ -4915,7 +4915,7 @@ print(host or "nil")"#;
         &mut module,
         &TransformConfig { whole_program: false, ..TransformConfig::default() },
     );
-    assert_eq!(report.evaluated_prefixes, 0, "a host-dependent region was folded: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "a host-dependent region was folded: {report:?}");
     let cfg = baka_codegen::CodegenConfig::default();
     let code = baka_codegen::generate(&module, &cfg).code;
     assert!(code.contains("io.read"), "the host probe was removed:\n{code}");
@@ -4945,7 +4945,7 @@ return a"#;
         src,
         code
     );
-    assert!(report.evaluated_prefixes > 0, "the region was not evaluated: {report:?}");
+    assert!(report.evaluated_regions > 0, "the region was not evaluated: {report:?}");
     assert!(code.contains("print(\"AB\")"), "the output was not replayed:\n{code}");
 }
 
@@ -4963,7 +4963,7 @@ return z"#;
         ..TransformConfig::default()
     };
     let report = transform(&mut module, &config);
-    assert!(report.evaluated_prefixes > 0, "the prefix was not evaluated: {report:?}");
+    assert!(report.evaluated_regions > 0, "the prefix was not evaluated: {report:?}");
     let cfg = baka_codegen::CodegenConfig::default();
     let code = baka_codegen::generate(&module, &cfg).code;
     assert!(
@@ -4984,7 +4984,7 @@ return x"#,
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
     assert_eq!(
-        report.evaluated_prefixes, 0,
+        report.evaluated_regions, 0,
         "a chunk loaded inside pcall was treated as inert: {report:?}"
     );
 }
@@ -4999,7 +4999,7 @@ return x"#,
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
     assert_eq!(
-        report.evaluated_prefixes, 0,
+        report.evaluated_regions, 0,
         "a chunk loaded inside gsub was treated as a pure callback: {report:?}"
     );
 }
@@ -5038,7 +5038,7 @@ return f(), z"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "a live closure was replaced: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "a live closure was replaced: {report:?}");
     let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(out.contains("game"), "{out}");
 }
@@ -5054,7 +5054,7 @@ return a == b, a[1] + b[2]"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "aliased live tables were split: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "aliased live tables were split: {report:?}");
     let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(out.contains("a[2] = 2"), "{out}");
 }
@@ -5083,7 +5083,7 @@ return t, z"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "a nondeterministic prefix was evaluated: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "a nondeterministic prefix was evaluated: {report:?}");
     let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(out.contains("os.time"), "{out}");
 }
@@ -5109,7 +5109,7 @@ return s, z"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "an address string was folded: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "an address string was folded: {report:?}");
     let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(out.contains("string.format"), "{out}");
 }
@@ -5131,7 +5131,7 @@ fn folds_randomized_prefix_tables_before_a_runtime_dependency() {
             ..TransformConfig::default()
         };
         let report = transform(&mut module, &config);
-        assert_eq!(report.evaluated_prefixes, 1, "seed {seed}: {report:?}");
+        assert_eq!(report.evaluated_regions, 1, "seed {seed}: {report:?}");
         let out = run_module(&module, &src);
         match out.returns.first() {
             Some(baka_runtime::Value::Str(s)) => {
@@ -5146,7 +5146,7 @@ fn folds_randomized_prefix_tables_before_a_runtime_dependency() {
 }
 
 #[test]
-fn folds_a_pairs_sum_in_a_closed_prefix() {
+fn folds_a_pairs_sum_in_a_closed_region() {
     let (code, sig) = check_prefix(
         r#"local t = { a = 1, b = 2, c = 3 }
 local total = 0
@@ -5162,7 +5162,7 @@ return total"#,
 }
 
 #[test]
-fn folds_a_generalized_sum_in_a_closed_prefix() {
+fn folds_a_generalized_sum_in_a_closed_region() {
     let (code, sig) = check_prefix(
         r#"local t = { a = 1, b = 2, c = 3 }
 local total = 0
@@ -5177,7 +5177,7 @@ return total"#,
 }
 
 #[test]
-fn folds_a_pairs_expression_in_a_closed_prefix() {
+fn folds_a_pairs_expression_in_a_closed_region() {
     let (code, sig) = check_prefix(
         r#"local t = { a = 1, b = 2, c = 3 }
 local total = 0
@@ -5342,7 +5342,7 @@ fn refuses_to_unroll_gfind_on_a_luau_chunk() {
     assert_eq!(module.language.as_str(), "luau");
     let config = TransformConfig {
         whole_program: false,
-        closed_prefix: false,
+        closed_region: false,
         ..TransformConfig::default()
     };
     transform(&mut module, &config);
@@ -6110,7 +6110,7 @@ return 1"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "an unvalidated method ran: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "an unvalidated method ran: {report:?}");
     let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(out.contains("t:insert"), "{out}");
 }
@@ -6125,7 +6125,7 @@ return 1"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "an aliased mutator ran: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "an aliased mutator ran: {report:?}");
 }
 
 #[test]
@@ -6226,7 +6226,7 @@ return 1"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "a parameter receiver was mutated: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "a parameter receiver was mutated: {report:?}");
 }
 
 #[test]
@@ -6312,7 +6312,7 @@ fn refuses_to_replay_a_table_with_a_hole() {
                  return t, #t"#;
     let mut module = lower(src);
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "{report:?}");
+    assert_eq!(report.evaluated_regions, 0, "{report:?}");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("t[2] = nil"), "the hole was replayed away:\n{code}");
 }
@@ -6407,7 +6407,7 @@ return pc, z"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "a tainted dispatch table was used: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "a tainted dispatch table was used: {report:?}");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("not a function"), "{code}");
 }
@@ -6423,7 +6423,7 @@ return pc, escaped, z"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "an escaped dispatch table was used: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "an escaped dispatch table was used: {report:?}");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("escaped"), "{code}");
 }
@@ -6438,7 +6438,7 @@ return pc, z"#,
     );
     let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_prefixes, 0, "an impure handler was dispatched: {report:?}");
+    assert_eq!(report.evaluated_regions, 0, "an impure handler was dispatched: {report:?}");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("ops[1]"), "{code}");
 }
@@ -6491,8 +6491,8 @@ local z = game
 ::done::
 return x, z"#,
     );
-    let stats = baka_transform::prefix::run(&mut module, true);
-    assert_eq!(stats.prefixes, 0, "a cross-boundary goto was folded");
+    let stats = baka_transform::region::run(&mut module, true);
+    assert_eq!(stats.regions, 0, "a cross-boundary goto was folded");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("goto done"), "{code}");
 }
@@ -6505,8 +6505,8 @@ fn refuses_a_suffix_goto_into_a_replaced_prefix_label() {
 local z = game
 goto top"#,
     );
-    let stats = baka_transform::prefix::run(&mut module, true);
-    assert_eq!(stats.prefixes, 0, "a suffix goto was left dangling");
+    let stats = baka_transform::region::run(&mut module, true);
+    assert_eq!(stats.regions, 0, "a suffix goto was left dangling");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("::top::"), "{code}");
 }

@@ -93,7 +93,7 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.5.0-win64.zip` from
+Download `BAKA-v0.6.0-win64.zip` from
 [Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
 double-click `BAKA.exe` for the desktop workspace or run:
 
@@ -105,10 +105,10 @@ The same release ships four Windows archives:
 
 | Archive | Executable | Purpose |
 | --- | --- | --- |
-| `BAKA-v0.5.0-win64.zip` | `BAKA.exe` | normal build, no model |
-| `BAKA-v0.5.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
-| `BAKA-v0.5.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
-| `BAKA-v0.5.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
+| `BAKA-v0.6.0-win64.zip` | `BAKA.exe` | normal build, no model |
+| `BAKA-v0.6.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
+| `BAKA-v0.6.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
+| `BAKA-v0.6.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
 
 The AI archives embed the model, so they are much larger. They unlock the
 Renamer tab and the AI settings section: naming is always an explicit action,
@@ -249,7 +249,7 @@ Update now button that installs it and reopens the window.
    behavioral findings.
 4. **Transform** to a fixpoint: constant propagation and folding, table
    folding, decoder evaluation, inlining, loop unrolling, dispatcher recovery,
-   closed-prefix evaluation, whole-program evaluation and DCE.
+   closed-region evaluation, whole-program evaluation and DCE.
 5. **Print** precedence-aware source in Lua or Luau.
 6. **Verify** by reparsing, re-lowering, checking the printer fixed point and
    executing original and output under deterministic profiles.
@@ -341,8 +341,8 @@ Recovery highlights:
 - **Whole-program evaluation** — closed, pure chunks folded to their returned
   values and replayed output; order-independent table reductions certified by
   the runtime integer type.
-- **Closed-prefix evaluation** — the longest deterministic prefix of an impure
-  chunk folds into literal locals and replayed output.
+- **Closed-region evaluation** — every deterministic region of an impure chunk
+  folds into literal locals and replayed output.
 - **Control flow** — literal dispatchers and state machines linearised,
   numeric/while/repeat loops unrolled, backward-goto loops traced, single-use
   helpers inlined.

@@ -1008,7 +1008,7 @@ fn program(seed: u64) -> String {
 fn structural_config() -> TransformConfig {
     TransformConfig {
         whole_program: false,
-        closed_prefix: false,
+        closed_region: false,
         ..TransformConfig::default()
     }
 }

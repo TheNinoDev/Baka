@@ -16,7 +16,7 @@ pub mod dce;
 pub mod evalcalls;
 pub mod inline;
 pub mod simplify;
-pub mod prefix;
+pub mod region;
 pub mod program;
 pub mod reduction;
 pub mod tables;
@@ -99,7 +99,7 @@ pub struct TransformReport {
     pub evaluated_calls: u64,
     pub folded_table_reads: u64,
     pub evaluated_programs: u64,
-    pub evaluated_prefixes: u64,
+    pub evaluated_regions: u64,
     pub unrolled_loops: u64,
     pub unrolled_iterations: u64,
 }
@@ -120,9 +120,9 @@ pub struct TransformConfig {
     pub unroll: bool,
     /// Evaluate a fully closed, pure main chunk to its returned literals.
     pub whole_program: bool,
-    /// Evaluate the longest closed, deterministic prefix of the main chunk and
+    /// Evaluate every closed, deterministic region of the main chunk and
     /// replace it by the literal values of the locals that outlive it.
-    pub closed_prefix: bool,
+    pub closed_region: bool,
     /// Stop as soon as a full round makes no changes.
     pub stop_on_fixpoint: bool,
 }
@@ -140,7 +140,7 @@ impl Default for TransformConfig {
             table_constants: true,
             unroll: true,
             whole_program: true,
-            closed_prefix: true,
+            closed_region: true,
             stop_on_fixpoint: true,
         }
     }
@@ -162,9 +162,9 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
     // behind one sandbox run, so its counters and its benchmark would be
     // meaningless. Purity is decided once, before any rewrite: a chunk that is
     // closed at entry stays with whole-program evaluation, and one that is not
-    // may still become closed after a prefix fold, which whole-program then
+    // may still become closed after a region fold, which whole-program then
     // handles with its own provenance checks.
-    let prefix_allowed = config.closed_prefix && !program::pure_program(module);
+    let region_allowed = config.closed_region && !program::pure_program(module);
     for round in 0..config.max_rounds.max(1) {
         report.rounds = round + 1;
         let mut phase = 0u64;
@@ -177,13 +177,13 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
             }
             record(&mut report, &mut phase, "unflatten", s.dispatchers);
         }
-        // Prefix evaluation runs before the structural passes: it is the only
+        // Region evaluation runs before the structural passes: it is the only
         // pass that can execute a loop written directly in the main chunk, and
         // the passes then simplify the literal locals it leaves behind.
-        if config.closed_prefix {
-            let s = prefix::run(module, prefix_allowed);
-            report.evaluated_prefixes += s.prefixes;
-            record(&mut report, &mut phase, "closed_prefix", s.prefixes);
+        if config.closed_region {
+            let s = region::run(module, region_allowed);
+            report.evaluated_regions += s.regions;
+            record(&mut report, &mut phase, "closed_region", s.regions);
         }
         if config.constant_propagation {
             let mut p = constprop::Propagator::new(module);

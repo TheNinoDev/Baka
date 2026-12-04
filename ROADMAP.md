@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.5.0)
+## Current state (v0.6.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ fixed.
 | Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay |
-| Closed-prefix evaluation | DONE | longest deterministic prefix of an impure chunk folds to literal locals; `prefix` benchmark |
+| Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals; jumps, live values and neutral locals are proven; `region` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
@@ -145,6 +145,22 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.6.0 capability release
+
+- Closed-region evaluation replaces closed-prefix evaluation: every
+  deterministic region between host dependencies is executed and replayed, with
+  jumps, live values and neutral locals proven before the region runs.
+- Flow-sensitive table folding understands `__index` prototypes,
+  `table.move`/`insert`/`remove`/`sort` and `rawget`/`rawset`/`rawlen`, and
+  removes dead table setup after the last read.
+- Literal `load` environments, string method and receiver folding, factory
+  closures, vararg helpers, literal `gmatch` unrolling and table-field
+  multi-return extend deterministic reconstruction.
+- The headless API gained optional bearer authentication, a request time limit
+  and cooperative job cancellation; hosted stdin is modelled for verification;
+  analysis counts capabilities in dispatch tables and groups equal opaque
+  branches.
 
 ### v0.5.0 capability release
 

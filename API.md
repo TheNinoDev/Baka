@@ -51,7 +51,7 @@ stage boundary, while a stage that has already started is allowed to finish.
 ```json
 {
   "status": "ok",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "engine": "baka",
   "uptime_ms": 1234,
   "requests": 7,
@@ -85,20 +85,20 @@ an explicit `?force=1` still checks.
 
 ```json
 {
-  "current": "0.5.0",
-  "latest": "0.5.0",
+  "current": "0.6.0",
+  "latest": "0.6.0",
   "available": true,
   "release": {
-    "tag": "v0.5.0",
-    "version": "0.5.0",
-    "name": "BAKA 0.5.0",
+    "tag": "v0.6.0",
+    "version": "0.6.0",
+    "name": "BAKA 0.6.0",
     "notes": "...",
-    "url": "https://github.com/TheNinoDev/Baka/releases/tag/v0.5.0",
+    "url": "https://github.com/TheNinoDev/Baka/releases/tag/v0.6.0",
     "publishedAt": "2026-01-01T00:00:00Z",
-    "assetName": "BAKA-v0.5.0-win64.zip",
-    "assetUrl": "https://github.com/.../BAKA-v0.5.0-win64.zip",
+    "assetName": "BAKA-v0.6.0-win64.zip",
+    "assetUrl": "https://github.com/.../BAKA-v0.6.0-win64.zip",
     "assetSize": 12345678,
-    "checksumUrl": "https://github.com/.../BAKA-v0.5.0-win64.zip.sha256"
+    "checksumUrl": "https://github.com/.../BAKA-v0.6.0-win64.zip.sha256"
   }
 }
 ```
@@ -122,7 +122,7 @@ name into `Host`. Development builds return
 image that lacks their commands.
 
 ```json
-{ "installed": "0.5.0", "restarting": true }
+{ "installed": "0.6.0", "restarting": true }
 ```
 
 Failures return `409 update/up-to-date`, `update/in-progress` or
@@ -151,7 +151,7 @@ Request:
     "evaluate_calls": true,
     "inline": true,
     "whole_program": true,
-    "closed_prefix": true,
+    "closed_region": true,
     "indent": 2,
     "max_rounds": 16,
     "compare_profiles": 5,
@@ -181,7 +181,7 @@ CLI.
 | `inline` | bool | true | single-return inlining |
 | `unroll` | bool | true | unroll short literal-bound numeric loops |
 | `whole_program` | bool | true | fold a closed, pure main chunk to its primitive result and replayed output |
-| `closed_prefix` | bool | true | fold the longest deterministic prefix of an impure chunk into literal locals |
+| `closed_region` | bool | true | fold every deterministic region of an impure chunk into literal locals |
 | `fallback_on_mismatch` | bool | true | return the reprint on mismatch |
 | `compare_profiles` | int | 5 | 1-16 |
 | `max_steps` | int | 5000000 | 1000-500000000 |
@@ -203,7 +203,7 @@ Response: `DeobfuscateReport`.
 | `notes` | honest notes about simulations or skipped checks |
 | `findings` | behavioural findings from analysis |
 | `metrics_before`, `metrics_after` | programme metrics |
-| `transform` | rounds, total changes, `evaluated_prefixes`, `evaluated_programs` and per-pass counters |
+| `transform` | rounds, total changes, `evaluated_regions`, `evaluated_programs` and per-pass counters |
 | `dynamic` | text chunks the original built and loaded during the bounded probe; evidence, never injected |
 | `rename` | always null during reconstruction; naming is an explicit action ([AI_USAGE.md](AI_USAGE.md)) |
 | `verification` | full verifier report, or null when disabled |

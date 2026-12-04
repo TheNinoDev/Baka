@@ -1,6 +1,6 @@
 # ENGINE_CAPABILITIES.md
 
-This is the authoritative capability matrix for BAKA 0.5.0. It is generated from
+This is the authoritative capability matrix for BAKA 0.6.0. It is generated from
 the same constants the engine exposes through `GET /api/v1/capabilities` and
 `BAKA capabilities --json`, so the product, the API and this document cannot
 drift apart without an obvious diff. The `baka-core` test
@@ -312,21 +312,26 @@ because the parser reports one dialect for 5.1-5.4 and a removed alias would
 break an older script while an extra name never changes a newer one.
 Every folded result is still differentially verified against the input.
 
-### Closed-prefix evaluation - partial
+### Closed-region evaluation - partial
 
-When the main chunk is not fully closed, the longest leading sequence that only
-touches its own locals is executed on its own: the sandbox receives that prefix
-plus a synthetic `return` of the locals the remaining suffix reads. The prefix
-is then replaced by literal `print` calls for what it printed and one `local`
-declaration with the serialised live values. Primitives, tables whose contents
-are entirely literal and whose identity is not shared with another live local,
-and aliases of a pristine library path are supported. This recovers the common
-shape where an inline bytecode interpreter or decoder runs before the script
-touches `game`, `load` or another host dependency.
+When the main chunk is not fully closed, every deterministic region between host
+boundaries is executed on its own: the sandbox receives that region plus a
+synthetic `return` of the locals the remaining suffix reads. The region is then
+replaced by literal `print` calls for what it printed and one `local`
+declaration with the serialised live values. The statements before a region must
+be environment-neutral: a checked pure statement, or a host read whose result is
+discarded or held in a local the region never reads. A `local host = io.read()`
+header therefore stays while the decoder after it is recovered, and a later
+fixpoint round may recover another region after the same host statement.
+Primitives, tables whose contents are entirely literal and whose identity is not
+shared with another live local, and aliases of a pristine library path are
+supported. This recovers the common shape where an inline bytecode interpreter
+or decoder runs before or after the script touches `game`, `load` or another
+host dependency.
 
 Deterministic array builders fold too: `table.insert`, `table.remove`,
 `table.move`, `rawset` and single-argument `table.sort` are executed when
-their destination is a table the prefix itself declared, so a decoder that
+their destination is a table the region itself declared, so a decoder that
 fills an accumulator with `table.insert` or `rawset` collapses to its
 resulting contents.
 
@@ -334,13 +339,13 @@ A local table that only ever receives validated pure closures (a handler table)
 may be indexed and the entry called, either directly as `ops[k](...)` or
 through a single-definition alias such as `local h = ops[k]; h(...)`. A
 non-closure write or any plain-value use demotes the table, so no unproven
-function can be reached through it. `goto` and labels inside the prefix execute
+function can be reached through it. `goto` and labels inside the region execute
 normally; only a jump that crosses the replacement boundary refuses the fold.
 `assert(load(<literal source>))` is unwrapped to the loaded chunk when the
 assert form is the one-argument global, so a decoder that wraps its dynamic load
 in `assert` still folds.
 
-A table reduction inside the prefix is admitted only under the same
+A table reduction inside the region is admitted only under the same
 order-independence proof whole-program evaluation uses: one accumulator, one
 commutative and associative operation, a confined subject and a runtime
 certificate after the probe. The loop may use `pairs`, `next` or Luau
@@ -348,17 +353,18 @@ generalized iteration. In Lua the certificate is an `Int` final value; in Luau
 it is the monotone exact non-negative write history described above. Any write
 that is not an exact non-negative integer, any decrease and any later invalid
 value permanently invalidates that witness, so a float entry or another
-uncertified loop leaves the prefix intact.
+uncertified loop leaves the region intact.
 
-Limit: a prefix ends before the first statement that writes a global or a
+Limit: a region ends before the first statement that writes a global or a
 library, reads an unknown global, calls `setmetatable`/`getmetatable`,
 iterates with anything but `ipairs` (or a single-definition alias) over a
 compile-time array, `string.gmatch` over a provably string subject, or a
 certified order-independent table reduction over a confined local table, mutates
 a table it did not create, reads varargs, passes a closure to an unknown
 function, leaves a closure or a shared table live, or jumps across the
-replacement boundary. Replay is refused when it would produce more lines than
-the program has expressions. A prefix that errors,
+replacement boundary. A host read is neutral only when its result is discarded
+or stored in a local the region never reads. Replay is refused when it would
+produce more lines than the program has expressions. A region that errors,
 times out, reports an unsupported feature or depends on simulation is kept. A
 fully closed chunk is left to whole-program evaluation. The result is still
 checked by the differential verifier, so a wrong serialisation falls back to the

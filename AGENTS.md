@@ -73,7 +73,7 @@ No network service, language model or cloud API is involved in reconstruction
 | `baka-parser` | lexer, union Lua 5.1-5.4 / Luau parser, AST, dialect detection |
 | `baka-ir` | structured MIR types and AST to MIR lowering |
 | `baka-analysis` | facts (defs/reads/capture), call graph, metrics, findings, walk helpers |
-| `baka-transform` | constant propagation, folding, flow-sensitive table folding, inlining, loop unrolling, decoder evaluation, dispatcher recovery, closed-prefix evaluation, DCE, whole-program evaluation |
+| `baka-transform` | constant propagation, folding, flow-sensitive table folding, inlining, loop unrolling, decoder evaluation, dispatcher recovery, closed-region evaluation, DCE, whole-program evaluation |
 | `baka-codegen` | precedence-aware printer with Lua/Luau dialects and output modes |
 | `baka-rename` | optional local-model naming hints for already-reconstructed locals ([policy](AI_USAGE.md)) |
 | `baka-verify` | reparse, re-lower, printer fixed point, sandboxed differential execution |
@@ -100,7 +100,7 @@ transform and codegen. The runtime depends on ir and parser only.
 5. **Transform** - fixpoint over the enabled structural passes, with a round
    budget. Every pass reports real change counts; a pass that changes nothing is
    not counted. An impure main chunk first folds its longest deterministic
-   prefix into literal locals and replayed output (`closed_prefix`), then a
+   region into literal locals and replayed output (`closed_region`), then a
    closed, pure main chunk is folded once to its primitive returned values and
    replayed output (`whole_program`).
 6. **Print** - precedence-aware, dialect-aware emission.

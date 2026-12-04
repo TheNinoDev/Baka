@@ -3,7 +3,15 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-04
+
+Minor release. Reconstruction now evaluates every closed region between host
+dependencies instead of stopping at the first one, folds table prototypes,
+moves, inserts, removes, sorts and raw accesses, and models an empty hosted
+stdin as an explicit verification approximation. The headless API gained
+optional bearer authentication, a request time limit and cooperative job
+cancellation; behavioral analysis now counts capabilities hidden in dispatch
+tables and groups equal opaque branches.
 
 ### Added
 
@@ -30,7 +38,7 @@ semantic versioning once the engine leaves 0.x.
   computation never reads, such as `local host = io.read()`) stays in place and
   the next closed region is executed and replayed. Statements before the region,
   live values out of it and jumps across its boundary are all proven first; a
-  region that reads or writes a local from the neutral prefix is refused. A
+  region that reads or writes a local from the neutral setup is refused. A
   script shaped as `local host = io.read()` followed by a decoder now folds the
   decoder, its output and the values a final `return` needs.
 
@@ -138,10 +146,10 @@ semantic versioning once the engine leaves 0.x.
   and read with `rawget` keeps folding. `rawget` never follows the modelled
   `__index` prototype, a computed key refuses the read or drops the binding,
   and an unknown stored value leaves only its own cell unknown.
-- **`rawset` in closed prefixes**: a `rawset` call on a fresh table the
-  prefix itself declared is now executed with the prefix, so a register file or
+- **`rawset` in closed regions**: a `rawset` call on a fresh table the
+  region itself declared is now executed with the region, so a register file or
   accumulator built with `rawset` collapses to its resulting contents. A
-  receiver that is not a prefix-declared fresh table is still refused.
+  receiver that is not a region-declared fresh table is still refused.
 - **Dead loader removal**: after every call of a literal `load` or
   `loadstring` function is folded, dead-code elimination now drops the loader
   itself when the global is pristine and every argument is literal. Compiling a
@@ -189,8 +197,6 @@ semantic versioning once the engine leaves 0.x.
   to its first value changed `{ ("abc"):byte(1, 3) }` from three entries to
   one; the field now expands (`97, 98, 99`) before the surrounding constructor
   is folded.
-
-### Fixed
 
 - **Risk inventory through dispatch tables**: a capability stored as a literal
   table value (`{ [1] = os.execute, open = io.open }`) is now counted. A
@@ -1396,7 +1402,7 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.5.0...HEAD
+[0.6.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.6.0
 [0.5.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.5.0
 [0.4.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.4.1
 [0.4.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.4.0

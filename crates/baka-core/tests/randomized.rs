@@ -1030,7 +1030,7 @@ fn build_table_loop_family(rng: &mut Rng, variant: usize) -> Program {
 }
 
 /// A payload builder that runs before the script touches a host dependency.
-/// Only the closed-prefix pass can fold it when whole-program evaluation is
+/// Only the closed-region pass can fold it when whole-program evaluation is
 /// disabled, so every shape exercises prefix execution and serialisation.
 fn build_prefix_family(rng: &mut Rng, variant: usize) -> Program {
     let mut source = String::new();
@@ -1702,7 +1702,7 @@ fn randomized_goto_families_round_trip() {
     // could hide whether the label and back edge were actually recovered.
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
-    options.transform.closed_prefix = false;
+    options.transform.closed_region = false;
     for case in 0..cases(48) {
         let seed = 0x6D5A_3F41_B27C_E919u64
             .wrapping_mul(case + 1)
@@ -1821,7 +1821,7 @@ fn randomized_table_state_families_round_trip() {
     // its only observable result is the folded integer.
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
-    options.transform.closed_prefix = false;
+    options.transform.closed_region = false;
     for case in 0..cases(48) {
         let seed = 0x51D7_9C2A_E6B3_407Fu64
             .wrapping_mul(case + 1)
@@ -1875,7 +1875,7 @@ fn randomized_table_field_loop_families_round_trip() {
     // remove these loops and the table-field counter proof is what is tested.
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
-    options.transform.closed_prefix = false;
+    options.transform.closed_region = false;
     for case in 0..cases(40) {
         let seed = 0x7A19_C5E3_2B84_D06Fu64
             .wrapping_mul(case + 1)

@@ -186,16 +186,16 @@ fn workloads() -> Vec<Workload> {
             source: closed(),
         },
         Workload {
-            name: "prefix",
-            source: prefix(),
+            name: "region",
+            source: region(),
         },
     ]
 }
 
 /// A deterministic table-building loop followed by a host dependency: the
-/// whole chunk cannot be folded, so the closed prefix is executed on its own
+/// whole chunk cannot be folded, so the closed region is executed on its own
 /// and serialised back into literals.
-fn prefix() -> String {
+fn region() -> String {
     let mut src = String::from("local acc = {}\nfor i = 1, 200 do\n");
     src.push_str("  acc[i] = (i * 37) % 101\n");
     src.push_str("end\nif game then\n  return acc[7]\nend\nreturn 0\n");

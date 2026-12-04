@@ -112,7 +112,7 @@ pub fn run(module: &mut Module) -> ProgramStats {
         // Tables, functions, threads and userdata have no general literal MIR
         // representation; a nested, shared or cyclic table is refused because
         // the replay cannot preserve its geometry or identity.
-        let Some(expr) = crate::prefix::value_expr(value, &mut seen_tables, &mut bytes) else {
+        let Some(expr) = crate::region::value_expr(value, &mut seen_tables, &mut bytes) else {
             return stats;
         };
         if bytes > MAX_RESULT_BYTES {

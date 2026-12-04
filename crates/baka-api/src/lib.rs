@@ -434,7 +434,7 @@ pub struct OptionsRequest {
     pub inline: Option<bool>,
     pub unroll: Option<bool>,
     pub whole_program: Option<bool>,
-    pub closed_prefix: Option<bool>,
+    pub closed_region: Option<bool>,
     pub fallback_on_mismatch: Option<bool>,
     pub compare_profiles: Option<usize>,
     pub max_steps: Option<u64>,
@@ -512,8 +512,8 @@ impl OptionsRequest {
         if let Some(v) = self.whole_program {
             options.transform.whole_program = v;
         }
-        if let Some(v) = self.closed_prefix {
-            options.transform.closed_prefix = v;
+        if let Some(v) = self.closed_region {
+            options.transform.closed_region = v;
         }
         if let Some(v) = self.fallback_on_mismatch {
             options.fallback_on_mismatch = v;

@@ -244,9 +244,9 @@ struct EngineArgs {
     /// Keep a closed pure main chunk instead of folding it to its result.
     #[arg(long, help_heading = "Rewrite")]
     no_whole_program: bool,
-    /// Keep a deterministic prefix of the main chunk instead of folding it.
+    /// Keep deterministic regions of the main chunk instead of folding them.
     #[arg(long, help_heading = "Rewrite")]
-    no_prefix: bool,
+    no_region: bool,
     /// Keep short numeric loops instead of unrolling them.
     #[arg(long, help_heading = "Rewrite")]
     no_unroll: bool,
@@ -264,7 +264,7 @@ impl EngineArgs {
         };
         options.transform.max_rounds = self.max_rounds.clamp(1, 64);
         options.transform.whole_program = !self.no_whole_program;
-        options.transform.closed_prefix = !self.no_prefix;
+        options.transform.closed_region = !self.no_region;
         options.transform.unroll = !self.no_unroll;
         options
     }

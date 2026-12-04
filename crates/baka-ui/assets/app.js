@@ -1067,7 +1067,7 @@
       differential: $("opt-verify").checked && $("opt-differential").checked,
       analysis: $("opt-analysis").checked,
       evaluate_calls: $("opt-evaluate").checked,
-      closed_prefix: $("opt-prefix").checked,
+      closed_region: $("opt-region").checked,
       inline: $("opt-inline").checked,
       unroll: $("opt-unroll").checked,
       whole_program: $("opt-whole").checked,
@@ -1513,8 +1513,8 @@
       addKv(kv, "Folded table reads", fmtNum(report.transform.folded_table_reads));
       addKv(kv, "Unrolled loops", fmtNum(report.transform.unrolled_loops));
       addKv(kv, "Unrolled iterations", fmtNum(report.transform.unrolled_iterations));
-      if (report.transform.evaluated_prefixes > 0) {
-        addKv(kv, "Folded prefixes", fmtNum(report.transform.evaluated_prefixes));
+      if (report.transform.evaluated_regions > 0) {
+        addKv(kv, "Folded regions", fmtNum(report.transform.evaluated_regions));
       }
       if (report.transform.evaluated_programs > 0) {
         addKv(kv, "Evaluated programs", fmtNum(report.transform.evaluated_programs));
@@ -2562,7 +2562,7 @@
       if (typeof o.differential === "boolean") $("opt-differential").checked = o.differential;
       if (typeof o.analysis === "boolean") $("opt-analysis").checked = o.analysis;
       if (typeof o.evaluate_calls === "boolean") $("opt-evaluate").checked = o.evaluate_calls;
-      if (typeof o.closed_prefix === "boolean") $("opt-prefix").checked = o.closed_prefix;
+      if (typeof o.closed_region === "boolean") $("opt-region").checked = o.closed_region;
       if (typeof o.inline === "boolean") $("opt-inline").checked = o.inline;
       if (typeof o.unroll === "boolean") $("opt-unroll").checked = o.unroll;
       if (typeof o.whole_program === "boolean") $("opt-whole").checked = o.whole_program;
@@ -3240,7 +3240,7 @@
   $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
   $("about-install").addEventListener("click", installUpdate);
 
-  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-prefix", "opt-inline", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps"].forEach(function (id) {
+  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-region", "opt-inline", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps"].forEach(function (id) {
     $(id).addEventListener("change", function () {
       syncVerifyOptions();
       updateModeHint();

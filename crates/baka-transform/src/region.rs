@@ -53,12 +53,12 @@ const MAX_REGION_ATTEMPTS: usize = 32;
 const MAX_REGION_PROBES: u32 = 8;
 
 #[derive(Default)]
-pub struct PrefixStats {
-    pub prefixes: u64,
+pub struct RegionStats {
+    pub regions: u64,
 }
 
-pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
-    let mut stats = PrefixStats::default();
+pub fn run(module: &mut Module, allow: bool) -> RegionStats {
+    let mut stats = RegionStats::default();
     if !allow {
         return stats;
     }
@@ -129,7 +129,7 @@ pub fn run(module: &mut Module, allow: bool) -> PrefixStats {
                 body.extend(replacement);
                 body.extend(stmts[end..].iter().cloned());
                 module.functions[main].body.stmts = body;
-                stats.prefixes += 1;
+                stats.regions += 1;
                 return stats;
             }
         }

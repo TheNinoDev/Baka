@@ -116,7 +116,7 @@ printed with the same chosen spelling.
 
 - **Reconstruction stays model-free.** Detection, constant propagation, folding,
   inlining, dispatcher recovery, loop unrolling, decoder evaluation,
-  dead-code elimination, whole-program evaluation and closed-prefix evaluation
+  dead-code elimination, whole-program evaluation and closed-region evaluation
   never consult a model. The Renamer only accepts a source that has already been
   reconstructed and verified.
 - **Verification is unchanged.** The named output is reparsed and re-lowered; a
