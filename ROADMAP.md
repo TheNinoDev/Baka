@@ -112,9 +112,17 @@ gains the four entry points while Luau keeps its smaller `debug` library.
 Dialect inference treats the `math` names Luau inherits from Lua 5.1/5.2
 (`atan2`, `frexp`, `ldexp`, `log10`, `cosh`, `sinh`, `tanh`, `pow`) as neutral
 evidence instead of proof of Luau. Differential probes of the reference
-interpreters found no other divergence outside the documented host spellings
-(NaN text, timezone, addresses, the location prefix of a caught error message
-and the identity text of an object).
+interpreters also exposed the table-library, sort, gsub and fmod gaps that are
+now fixed. The remaining differences are documented host spellings (NaN text,
+timezone, addresses, the location prefix of a caught error message and the
+identity text of an object).
+
+The table library and `ipairs` in Lua mode now follow `__len`/`__index`/
+`__newindex`; Lua's `pairs` honours `__pairs` and pushes the builtin `next`
+instead of the global, while Luau keeps its raw slots. `table.sort` uses the
+language's own `<` so `__lt` applies, `gsub` replacement tables follow
+`__index` in both dialects, and a missing `math.fmod` operand raises a
+catchable argument error instead of panicking the worker.
 
 Next:
 
