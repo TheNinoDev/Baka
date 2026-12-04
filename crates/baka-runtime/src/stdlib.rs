@@ -29,6 +29,20 @@ fn arg_description(args: &[Value], i: usize) -> String {
     }
 }
 
+/// Error for a required numeric argument that was never passed.
+///
+/// Lua reports "got no value", Luau reports a missing argument; neither may be
+/// confused with an explicit nil.
+fn number_argument_error(luau: bool, fname: &str, arg: usize) -> Flow {
+    if luau {
+        lua_err(format!("missing argument #{arg} to '{fname}' (number expected)"))
+    } else {
+        lua_err(format!(
+            "bad argument #{arg} to '{fname}' (number expected, got no value)"
+        ))
+    }
+}
+
 fn arg_str(args: &[Value], i: usize, fname: &str) -> LuaResult<Rc<[u8]>> {
     expect_string(&arg(args, i), fname, i + 1)
 }
@@ -659,18 +673,28 @@ fn l_tonumber(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn l_ipairs(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let t = arg(&args, 0);
-    if !matches!(t, Value::Table(_)) {
-        return Err(lua_err(format!("ipairs: table expected, got {}", t.type_name())));
+    // luaL_checkany: any present value is accepted, including a number. The
+    // iterator raises when it actually tries to index a non-table.
+    if args.is_empty() {
+        return Err(lua_err("bad argument #1 to 'ipairs' (value expected)"));
     }
+    let t = arg(&args, 0);
     let iter = builtin("ipairs_iter", vec![], ipairs_iter);
     Ok(vec![iter, t, Value::Int(0)])
 }
 
 fn ipairs_iter(i: &mut Interp, _state: &mut Vec<Value>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let t = expect_table(&arg(&args, 0), "ipairs iterator", 1)?;
+    let t = arg(&args, 0);
     let n = i.check_int(&arg(&args, 1), "ipairs iterator", 2)? + 1;
-    let v = t.borrow().get(&LuaKey::Int(n));
+    // Lua 5.4's ipairsaux reads through lua_geti, so __index is consulted and
+    // a non-table raises the indexing error. Luau reads the raw slot after a
+    // table check.
+    let v = if i.luau {
+        let tab = expect_table(&t, "ipairs iterator", 1)?;
+        tab.borrow().get(&LuaKey::Int(n))
+    } else {
+        i.get_index(&t, &Value::Int(n))?
+    };
     if v.is_nil() {
         Ok(vec![Value::Nil])
     } else {
@@ -679,25 +703,30 @@ fn ipairs_iter(i: &mut Interp, _state: &mut Vec<Value>, args: Vec<Value>) -> Lua
 }
 
 fn l_pairs(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    // luaL_checkany, like ipairs: a non-table is returned untouched and the
+    // eventual next() call raises.
+    if args.is_empty() {
+        return Err(lua_err("bad argument #1 to 'pairs' (value expected)"));
+    }
     let t = arg(&args, 0);
-    if let Value::Table(tab) = &t {
-        let mm = tab.borrow().get_metamethod("__pairs");
-        if let Some(mm) = mm {
-            let mut r = i.call_value(&mm, vec![t.clone()])?;
-            while r.len() < 3 {
-                r.push(Value::Nil);
+    // Lua 5.4 honours __pairs; Luau's pairs ignores the metamethod.
+    if !i.luau {
+        if let Value::Table(tab) = &t {
+            let mm = tab.borrow().get_metamethod("__pairs");
+            if let Some(mm) = mm {
+                let mut r = i.call_value(&mm, vec![t.clone()])?;
+                while r.len() < 3 {
+                    r.push(Value::Nil);
+                }
+                r.truncate(3);
+                return Ok(r);
             }
-            r.truncate(3);
-            return Ok(r);
         }
     }
-    match t {
-        Value::Table(_) => {
-            let next = i.get_global("next")?;
-            Ok(vec![next, t, Value::Nil])
-        }
-        other => Err(lua_err(format!("pairs: table expected, got {}", other.type_name()))),
-    }
+    // Lua pushes its own next function, not the global, so reassigning the
+    // global 'next' never changes pairs.
+    let next = builtin("next", vec![], l_next);
+    Ok(vec![next, t, Value::Nil])
 }
 
 fn l_next(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -893,12 +922,7 @@ fn l_unpack(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = arg_table(&args, 0, "unpack")?;
     let i0 = opt_int(i, &args, 1, "unpack", 1)?;
     let i1 = match args.get(2) {
-        None | Some(Value::Nil) => {
-            if t.borrow().has_holes() {
-                i.note_simulated("length of a table with holes");
-            }
-            t.borrow().length()
-        }
+        None | Some(Value::Nil) => table_len(i, &t)?,
         Some(v) => i.check_int(v, "unpack", 3)?,
     };
     // Lua rejects both absurdly large ranges and ranges whose element count
@@ -909,7 +933,7 @@ fn l_unpack(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     }
     let mut out = Vec::new();
     for n in i0..=i1 {
-        out.push(t.borrow().get(&LuaKey::Int(n)));
+        out.push(table_get(i, &t, n)?);
     }
     Ok(out)
 }
@@ -2402,7 +2426,12 @@ fn s_gsub(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             Value::Int(_) | Value::Num(_) => substitute(tostring(&repl, false).as_bytes(), &whole, &caps)?,
             Value::Table(t) => {
                 let key = caps.first().cloned().unwrap_or_else(|| Value::str(whole.clone()));
-                let got = LuaKey::from_value(&key).map(|k| t.borrow().get(&k)).unwrap_or(Value::Nil);
+                // Lua's add_value performs an ordinary lua_gettable, so a
+                // prototype __index drives the replacement map.
+                let got = match LuaKey::from_value(&key) {
+                    Some(_) => i.get_index(&Value::Table(t.clone()), &key)?,
+                    None => Value::Nil,
+                };
                 if got.is_nil() || matches!(got, Value::Bool(false)) {
                     whole.clone()
                 } else {
@@ -2551,18 +2580,74 @@ fn s_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
 // Table library
 // ---------------------------------------------------------------------------
 
+/// Length of a table-library subject.
+///
+/// Lua 5.4's `aux_getn` uses the `#` operator, so a `__len` metamethod is
+/// honoured and its result must be an integer. Luau's table library uses the
+/// raw length instead, matching `lua_objlen`.
+fn table_len(i: &mut Interp, t: &TableRef) -> LuaResult<i64> {
+    if !i.luau {
+        let mm = t.borrow().get_metamethod("__len");
+        if let Some(mm) = mm {
+            let r = i.call_value(&mm, vec![Value::Table(t.clone())])?;
+            let value = r.into_iter().next().unwrap_or(Value::Nil);
+            return match value {
+                Value::Int(n) => Ok(n),
+                Value::Num(n)
+                    if n.fract() == 0.0
+                        && n >= i64::MIN as f64
+                        && n < 9_223_372_036_854_775_808.0 =>
+                {
+                    Ok(n as i64)
+                }
+                _ => Err(lua_err("object length is not an integer")),
+            };
+        }
+    }
+    if t.borrow().has_holes() {
+        i.note_simulated("length of a table with holes");
+    }
+    Ok(t.borrow().length())
+}
+
+/// Read one integer-keyed cell for the table library.
+///
+/// Lua 5.4 indexes through `lua_geti`, which follows `__index`; Luau reads the
+/// raw slot. A proxy table therefore supports the library functions in Lua
+/// mode exactly as it does in the reference interpreter.
+fn table_get(i: &mut Interp, t: &TableRef, key: i64) -> LuaResult<Value> {
+    if i.luau {
+        Ok(t.borrow().get(&LuaKey::Int(key)))
+    } else {
+        i.get_index(&Value::Table(t.clone()), &Value::Int(key))
+    }
+}
+
+/// Write one integer-keyed cell for the table library.
+///
+/// Lua 5.4 writes through `lua_seti`, so `__newindex` is honoured; Luau writes
+/// the raw slot. Library tables the sandbox marks readonly stay protected.
+fn table_set(i: &mut Interp, t: &TableRef, key: i64, value: Value) -> LuaResult<()> {
+    if t.borrow().readonly {
+        return Err(lua_err("attempt to modify a readonly table"));
+    }
+    if i.luau {
+        t.borrow_mut().set(LuaKey::Int(key), value);
+        Ok(())
+    } else {
+        i.set_index(&Value::Table(t.clone()), &Value::Int(key), value)
+    }
+}
+
 fn t_insert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = arg_table(&args, 0, "table.insert")?;
     if t.borrow().readonly {
         return Err(lua_err("attempt to modify a readonly table"));
     }
-    if t.borrow().has_holes() {
-        i.note_simulated("length of a table with holes");
-    }
-    let n = t.borrow().length();
+    let n = table_len(i, &t)?;
     if args.len() == 2 {
         let v = arg(&args, 1);
-        t.borrow_mut().set(LuaKey::Int(n + 1), v);
+        table_set(i, &t, n + 1, v)?;
         return Ok(vec![]);
     }
     if args.len() != 3 {
@@ -2577,11 +2662,11 @@ fn t_insert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         // and may leave a hole. Lua rejects it instead.
         if pos >= 1 && pos <= n {
             for k in (pos..=n).rev() {
-                let prev = t.borrow().get(&LuaKey::Int(k));
-                t.borrow_mut().set(LuaKey::Int(k + 1), prev);
+                let prev = table_get(i, &t, k)?;
+                table_set(i, &t, k + 1, prev)?;
             }
         }
-        t.borrow_mut().set(LuaKey::Int(pos), v);
+        table_set(i, &t, pos, v)?;
         return Ok(vec![]);
     }
     if pos < 1 || pos > n + 1 {
@@ -2590,10 +2675,10 @@ fn t_insert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         ));
     }
     for k in (pos..=n).rev() {
-        let prev = t.borrow().get(&LuaKey::Int(k));
-        t.borrow_mut().set(LuaKey::Int(k + 1), prev);
+        let prev = table_get(i, &t, k)?;
+        table_set(i, &t, k + 1, prev)?;
     }
-    t.borrow_mut().set(LuaKey::Int(pos), v);
+    table_set(i, &t, pos, v)?;
     Ok(vec![])
 }
 
@@ -2602,10 +2687,7 @@ fn t_remove(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if t.borrow().readonly {
         return Err(lua_err("attempt to modify a readonly table"));
     }
-    if t.borrow().has_holes() {
-        i.note_simulated("length of a table with holes");
-    }
-    let n = t.borrow().length();
+    let n = table_len(i, &t)?;
     let pos = match args.get(1) {
         None | Some(Value::Nil) => n,
         Some(v) => i.check_int(v, "table.remove", 2)?,
@@ -2622,15 +2704,18 @@ fn t_remove(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             "bad argument #2 to 'table.remove' (position out of bounds)",
         ));
     }
-    if !i.luau && pos == n + 1 {
-        return one(Value::Nil);
+    // Lua reads the removed slot first, shifts the tail down and finally
+    // writes nil at the position the loop stopped at. For `pos == size + 1`
+    // that final write is at `size + 1`, and the returned value is whatever
+    // the read produced (possibly through __index).
+    let removed = table_get(i, &t, pos)?;
+    let mut at = pos;
+    while at < n {
+        let next = table_get(i, &t, at + 1)?;
+        table_set(i, &t, at, next)?;
+        at += 1;
     }
-    let removed = t.borrow().get(&LuaKey::Int(pos));
-    for k in pos..n {
-        let next = t.borrow().get(&LuaKey::Int(k + 1));
-        t.borrow_mut().set(LuaKey::Int(k), next);
-    }
-    t.borrow_mut().set(LuaKey::Int(n), Value::Nil);
+    table_set(i, &t, at, Value::Nil)?;
     one(removed)
 }
 
@@ -2653,12 +2738,7 @@ fn t_concat(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     };
     let i0 = opt_int(i, &args, 2, "concat", 1)?;
     let i1 = match args.get(3) {
-        None | Some(Value::Nil) => {
-            if t.borrow().has_holes() {
-                i.note_simulated("length of a table with holes");
-            }
-            t.borrow().length()
-        }
+        None | Some(Value::Nil) => table_len(i, &t)?,
         Some(v) => i.check_int(v, "concat", 4)?,
     };
     let mut out: Vec<u8> = Vec::new();
@@ -2666,7 +2746,7 @@ fn t_concat(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         if k > i0 {
             out.extend_from_slice(&sep);
         }
-        let v = t.borrow().get(&LuaKey::Int(k));
+        let v = table_get(i, &t, k)?;
         match &v {
             Value::Str(s) => out.extend_from_slice(s),
             Value::Int(_) | Value::Num(_) => {
@@ -2701,19 +2781,19 @@ fn t_sort(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             )));
         }
     }
-    if t.borrow().has_holes() {
-        i.note_simulated("length of a table with holes");
-    }
-    let n = t.borrow().length();
-    let mut items: Vec<Value> = (1..=n).map(|k| t.borrow().get(&LuaKey::Int(k))).collect();
+    let n = table_len(i, &t)?;
     if n > 1_000_000 {
         return Err(LuaError::fatal(ErrorKind::Budget, "table too large to sort").into());
+    }
+    let mut items: Vec<Value> = Vec::new();
+    for k in 1..=n {
+        items.push(table_get(i, &t, k)?);
     }
     if n > 1 {
         sort_aux(i, &mut items, 1, n as usize, comp.as_ref())?;
     }
     for (idx, v) in items.into_iter().enumerate() {
-        t.borrow_mut().set(LuaKey::Int(idx as i64 + 1), v);
+        table_set(i, &t, idx as i64 + 1, v)?;
     }
     Ok(vec![])
 }
@@ -2724,7 +2804,7 @@ fn sort_comp_value(i: &mut Interp, a: &Value, b: &Value, comp: Option<&Value>) -
             let r = i.call_value(c, vec![a.clone(), b.clone()])?;
             Ok(r.first().map(|v| v.truthy()).unwrap_or(false))
         }
-        None => less_than_values(a, b),
+        None => i.less_than(a, b),
     }
 }
 
@@ -2807,17 +2887,6 @@ fn sort_partition(
     }
 }
 
-fn less_than_values(a: &Value, b: &Value) -> LuaResult<bool> {
-    match (a, b) {
-        (Value::Int(x), Value::Int(y)) => Ok(x < y),
-        (Value::Int(_) | Value::Num(_), Value::Int(_) | Value::Num(_)) => {
-            Ok(a.as_f64().unwrap() < b.as_f64().unwrap())
-        }
-        (Value::Str(x), Value::Str(y)) => Ok(x.as_ref() < y.as_ref()),
-        _ => Err(lua_err(format!("attempt to compare {} with {}", a.type_name(), b.type_name()))),
-    }
-}
-
 fn t_pack(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     // Like lua_createtable(L, n, 1): the array part is sized to n even when
     // an argument is nil, so '#' is n when the last slot is non-nil.
@@ -2862,13 +2931,13 @@ fn t_move(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         let count = count as i64;
         if Rc::ptr_eq(&a1, &a2) && t > f && t <= e {
             for k in (0..count).rev() {
-                let v = a1.borrow().get(&LuaKey::Int(f + k));
-                a2.borrow_mut().set(LuaKey::Int(t + k), v);
+                let v = table_get(i, &a1, f + k)?;
+                table_set(i, &a2, t + k, v)?;
             }
         } else {
             for k in 0..count {
-                let v = a1.borrow().get(&LuaKey::Int(f + k));
-                a2.borrow_mut().set(LuaKey::Int(t + k), v);
+                let v = table_get(i, &a1, f + k)?;
+                table_set(i, &a2, t + k, v)?;
             }
         }
     }
@@ -3108,8 +3177,10 @@ fn m_pow(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     one(Value::Num(a.powf(b)))
 }
 
-fn m_fmod(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    if let (Value::Int(a), Value::Int(b)) = (&args[0], &args[1]) {
+fn m_fmod(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    // Indexing args directly would panic on a missing operand instead of
+    // raising a catchable Lua error.
+    if let (Some(Value::Int(a)), Some(Value::Int(b))) = (args.first(), args.get(1)) {
         if *b == 0 {
             return Err(lua_err("bad argument #2 to 'math.fmod' (zero)"));
         }
@@ -3118,8 +3189,14 @@ fn m_fmod(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
         return one(Value::Int(a % b));
     }
-    let a = arg_num(&args, 0, "fmod")?;
-    let b = arg_num(&args, 1, "fmod")?;
+    let a = match args.first() {
+        Some(v) => expect_number(v, "math.fmod", 1)?,
+        None => return Err(number_argument_error(i.luau, "math.fmod", 1)),
+    };
+    let b = match args.get(1) {
+        Some(v) => expect_number(v, "math.fmod", 2)?,
+        None => return Err(number_argument_error(i.luau, "math.fmod", 2)),
+    };
     one(Value::Num(a % b))
 }
 

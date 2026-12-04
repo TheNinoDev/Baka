@@ -367,6 +367,161 @@ fn tables_pairs_and_ipairs() {
 }
 
 #[test]
+fn lua_54_table_library_honours_metamethods() {
+    // Lua 5.4's table library routes its length and integer accesses through
+    // the '#' and indexing operators, so a proxy with __len/__index works.
+    // Luau instead reads raw slots, which luau_table_library_stays_raw pins
+    // separately.
+    let r = lua_returns(
+        r#"local proxy = setmetatable({}, {
+             __len = function() return 3 end,
+             __index = function(_, k) return "v" .. k end,
+           })
+           local concatenated = table.concat(proxy, ",")
+           local unpacked = table.concat({ table.unpack(proxy, 1, 3) }, ",")
+           local moved = table.move(proxy, 1, 3, 1, {})
+           local iterated = {}
+           for i, v in ipairs(proxy) do iterated[#iterated + 1] = i .. ":" .. v end
+           table.insert(proxy, 2, "X")
+           local inserted = proxy[1] .. "," .. proxy[2] .. "," .. proxy[3] .. "," .. proxy[4]
+           local removed = table.remove(setmetatable({10, 20, 30}, { __len = function() return 3 end }), 1)
+           local removed_proxy = table.remove(setmetatable({10, 20}, { __index = function(_, k) return "v" .. k end }), 3)
+           local sorted = setmetatable({}, {
+             __len = function() return 3 end,
+             __index = function(_, k) return 4 - k end,
+           })
+           table.sort(sorted)
+           local order = table.concat({ sorted[1], sorted[2], sorted[3] }, ",")
+           local objects = {
+             setmetatable({ v = 3 }, { __lt = function(a, b) return a.v < b.v end }),
+             setmetatable({ v = 1 }, { __lt = function(a, b) return a.v < b.v end }),
+             setmetatable({ v = 2 }, { __lt = function(a, b) return a.v < b.v end }),
+           }
+           table.sort(objects)
+           return concatenated, unpacked, table.concat(moved, ","), table.concat(iterated, ","),
+                  inserted, removed, removed_proxy, order,
+                  objects[1].v .. "," .. objects[2].v .. "," .. objects[3].v"#,
+    );
+    assert_eq!(r[0], "v1,v2,v3");
+    assert_eq!(r[1], "v1,v2,v3");
+    assert_eq!(r[2], "v1,v2,v3");
+    assert_eq!(r[3], "1:v1,2:v2,3:v3");
+    assert_eq!(r[4], "v1,X,v2,v3");
+    assert_eq!(r[5], 10);
+    assert_eq!(r[6], "v3");
+    assert_eq!(r[7], "1,2,3");
+    assert_eq!(r[8], "1,2,3");
+}
+
+#[test]
+fn lua_54_ipairs_and_pairs_accept_any_value() {
+    // luaL_checkany: a non-table is returned as the state and only the
+    // iterator/next call raises. __pairs is honourd in Lua mode.
+    let r = lua_returns(
+        r#"local ok_i = pcall(ipairs, 5)
+           local ok_p = pcall(pairs, 5)
+           local f, t, s = ipairs(5)
+           local later = pcall(f, t, s)
+           local p = setmetatable({}, { __pairs = function()
+             local state = { only = true }
+             return function(st, k)
+               if k == nil then return "only", st.only end
+             end, state, nil
+           end })
+           local seen = 0
+           for _ in pairs(p) do seen = seen + 1 end
+           local empty = 0
+           for _ in ipairs(setmetatable({}, { __index = function() return 1 end })) do empty = empty + 1 end
+           return ok_i, ok_p, later, seen, empty"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], 1);
+    assert_eq!(r[4], 0);
+}
+
+#[test]
+fn luau_table_library_stays_raw() {
+    // Luau's table library uses lua_objlen and raw slots; __index/__len must
+    // not leak into it, and pairs ignores __pairs.
+    let r = luau_returns(
+        r#"local proxy = setmetatable({}, {
+             __index = function(_, k) return k end,
+             __len = function() return 2 end,
+             __pairs = function()
+               local state = { only = true }
+               return function(st, k)
+                 if k == nil then return "only", st.only end
+               end, state, nil
+             end,
+           })
+           local n = 0
+           for _ in ipairs(proxy) do n = n + 1 end
+           local pairs_n = 0
+           for _ in pairs(proxy) do pairs_n = pairs_n + 1 end
+           return n, pairs_n, table.concat(proxy, ","), table.unpack(proxy, 1, 2)"#,
+    );
+    assert_eq!(r[0], 0);
+    assert_eq!(r[1], 0);
+    assert_eq!(r[2], "");
+    assert_eq!(r[3], serde_json::Value::Null);
+    assert_eq!(r[4], serde_json::Value::Null);
+}
+
+#[test]
+fn gsub_replacement_tables_honour_index() {
+    // Lua and Luau both query the replacement table with lua_gettable, so a
+    // prototype __index drives the substitution.
+    let r = lua_returns(
+        r#"local upper = setmetatable({}, { __index = function(_, k) return k:upper() end })
+           local brackets = setmetatable({}, { __index = function(_, k) return "[" .. k .. "]" end })
+           local a, na = ("abc"):gsub("%a", upper)
+           local b, nb = ("abc"):gsub("%a", brackets)
+           local c, nc = ("abc"):gsub("%a", { a = false })
+           return a, na, b, nb, c, nc"#,
+    );
+    assert_eq!(r[0], "ABC");
+    assert_eq!(r[1], 3);
+    assert_eq!(r[2], "[a][b][c]");
+    assert_eq!(r[3], 3);
+    assert_eq!(r[4], "abc");
+    assert_eq!(r[5], 3);
+
+    let luau = luau_returns(
+        r#"local upper = setmetatable({}, { __index = function(_, k) return k:upper() end })
+           local s, count = ("abc"):gsub("%a", upper)
+           return s, count"#,
+    );
+    assert_eq!(luau[0], "ABC");
+    assert_eq!(luau[1], 3);
+}
+
+#[test]
+fn fmod_missing_operands_raise_catchable_errors() {
+    let r = lua_returns(
+        r#"local ok1, err1 = pcall(math.fmod, 1)
+           local ok2, err2 = pcall(math.fmod)
+           local ok3, err3 = pcall(math.fmod, 1, 0)
+           return ok1, string.find(err1, "number expected") ~= nil, ok2,
+                  string.find(err2, "number expected") ~= nil, ok3, err3"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "bad argument #2 to 'math.fmod' (zero)");
+
+    let luau = luau_returns(
+        r#"local ok, err = pcall(math.fmod, 1)
+           return ok, string.find(err, "missing argument #2 to 'math.fmod'") ~= nil"#,
+    );
+    assert_eq!(luau[0], false);
+    assert_eq!(luau[1], true);
+}
+
+#[test]
 fn pcall_and_error() {
     let r = returns(
         r#"local ok, err = pcall(function() error("boom") end)

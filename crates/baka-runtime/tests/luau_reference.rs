@@ -232,6 +232,19 @@ const CASES: &[(&str, &str)] = &[
          print(utf8.offset(\"h\\u{e9}llo\", 3))",
     ),
     (
+        "table library raw semantics",
+        "local p = setmetatable({}, {__len = function() return 2 end, __index = function(_, k) return k end, __pairs = function() return function() return nil end, nil, nil end})\n\
+         print(table.concat(p, ','))\n\
+         print(table.unpack(p, 1, 2))\n\
+         local n = 0\n\
+         for _ in ipairs(p) do n = n + 1 end\n\
+         print(n)\n\
+         local seen = 0\n\
+         for _ in pairs(p) do seen = seen + 1 end\n\
+         print(seen)\n\
+         print(('abc'):gsub('%a', setmetatable({}, {__index = function(_, k) return k:upper() end})))",
+    ),
+    (
         "metatables",
         "local mt = {__index = function(t, k) return k .. \"!\" end}\n\
          local t = setmetatable({}, mt)\n\

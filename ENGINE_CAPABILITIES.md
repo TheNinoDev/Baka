@@ -94,6 +94,14 @@ byte-identical `print` output, including integer and float spelling. When no
 reference interpreter is available those checks report a skip; they never fake a
 pass.
 
+The table library and the iterators follow the dialect they run in. Lua mode
+uses the operator semantics of Lua 5.4: `ipairs` and `pairs` accept any value,
+`__index`, `__len`, `__newindex` and `__pairs` participate, and a non-table
+raises only when the iterator indexes it. Luau mode keeps Luau's raw
+`lua_objlen`/slot access and ignores `__pairs`. Both modes sort with the
+language's own `<`, including `__lt`, and query a `gsub` replacement table
+through ordinary indexing.
+
 ### Behavioral risk assessment - supported
 
 Analysis resolves API reference paths on the MIR and classifies what a program

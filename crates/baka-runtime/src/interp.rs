@@ -2393,6 +2393,16 @@ impl<'a> Interp<'a> {
         Ok(Value::Bool(result))
     }
 
+    /// The language's own `<` comparison, including the `__lt` metamethod.
+    /// The table library uses it for its default sort comparator, which Lua
+    /// evaluates with the ordinary operator instead of a raw primitive check.
+    pub(crate) fn less_than(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
+        match self.compare(BinOp::Lt, a, b)? {
+            Value::Bool(result) => Ok(result),
+            _ => Ok(false),
+        }
+    }
+
     fn order_lt(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
         if let Some(mm) = self.metamethod2(a, b, "__lt") {
             let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;

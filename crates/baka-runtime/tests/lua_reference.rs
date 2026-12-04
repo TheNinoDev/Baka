@@ -183,6 +183,40 @@ const CASES: &[(&str, &str)] = &[
          print(dst[1], dst[2])",
     ),
     (
+        "table library and iterators honour metamethods",
+        "local p = setmetatable({}, {__len = function() return 3 end, __index = function(_, k) return 'v' .. k end})\n\
+         print(table.concat(p, ','))\n\
+         print(table.unpack(p, 1, 3))\n\
+         local moved = table.move(p, 1, 3, 1, {})\n\
+         print(table.concat(moved, ','))\n\
+         for i, v in ipairs(p) do print(i, v) end\n\
+         table.insert(p, 2, 'X')\n\
+         print(p[1], p[2], p[3], p[4])\n\
+         print(table.remove(setmetatable({10, 20}, {__index = function(_, k) return 'v' .. k end}), 3))\n\
+         local sorted = setmetatable({}, {__len = function() return 3 end, __index = function(_, k) return 4 - k end})\n\
+         table.sort(sorted)\n\
+         print(sorted[1], sorted[2], sorted[3])\n\
+         local objects = {setmetatable({v = 3}, {__lt = function(a, b) return a.v < b.v end}), setmetatable({v = 1}, {__lt = function(a, b) return a.v < b.v end}), setmetatable({v = 2}, {__lt = function(a, b) return a.v < b.v end})}\n\
+         table.sort(objects)\n\
+         print(objects[1].v, objects[2].v, objects[3].v)\n\
+         print(pcall(ipairs, 5), pcall(pairs, 5))\n\
+         local f, state, n = ipairs(5)\n\
+         print(pcall(f, state, n))\n\
+         print(select(2, pcall(math.fmod, 1)))\n\
+         print(select(2, pcall(math.fmod)))\n\
+         print(('abc'):gsub('%a', setmetatable({}, {__index = function(_, k) return k:upper() end})))\n\
+         local seen = 0\n\
+         local with_pairs = setmetatable({}, {__pairs = function() return function() return nil end, nil, nil end})\n\
+         for _ in pairs(with_pairs) do seen = seen + 1 end\n\
+         print(seen)\n\
+         local saved = next\n\
+         next = function() return nil end\n\
+         local stable = 0\n\
+         for _ in pairs({1, 2}) do stable = stable + 1 end\n\
+         next = saved\n\
+         print(stable)",
+    ),
+    (
         "metatable index",
         "local mt = {__index = function(t, k) return k .. \"!\" end}\n\
          local t = setmetatable({}, mt)\n\

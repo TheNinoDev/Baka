@@ -166,6 +166,18 @@ tables and groups equal opaque branches.
 
 ### Fixed
 
+- **Lua table-library metamethods**: in Lua mode, `ipairs` and `pairs` accept
+  any value, honour `__index`/`__pairs` and raise only when the iterator
+  actually indexes a non-table, while `table.concat`, `insert`, `remove`,
+  `sort`, `move` and `unpack` route their length and integer accesses through
+  `__len`, `__index` and `__newindex` exactly like Lua 5.4. A decoder proxy
+  table now iterates and concatenates instead of silently yielding nothing, and
+  `table.sort`'s default comparator honours `__lt`. Luau mode keeps the raw
+  `lua_objlen`/slot semantics that Luau specifies and ignores `__pairs`.
+  A missing `math.fmod` operand now raises a catchable argument error instead
+  of panicking the worker, and a `gsub` replacement table follows `__index`
+  in both dialects.
+
 - **Callback and library-state proofs**: `pcall` and `string.gsub` no longer
   accept `next`, `pairs` or `ipairs` as a proven callback, because a returned
   key or function value would encode an unspecified table order. A library
