@@ -40,6 +40,10 @@
 //!   * a handler that calls `error` with a non-literal level other than 0 or 1
 //!     is not copied, because the copied call would report a different stack
 //!     position;
+//!   * a dispatch call may be a method call or a plain call that reads a
+//!     literal handler field and passes the same stable table as its explicit
+//!     first argument. Both forms bind the receiver once; a first argument that
+//!     is not that table refuses the site;
 //!   * every explicit argument is evaluated once, left to right, into fresh
 //!     temporaries before the body; the last argument keeps its expansion,
 //!     every missing parameter is nil, and parameter locals keep their source
@@ -869,6 +873,20 @@ fn scan_expr_uses(
             }
         }
         Expr::Call { func, args } => {
+            // A plain call that passes the stable dispatch table as its first
+            // argument is the explicit spelling of a method dispatch. The
+            // field read is proven to be a handler and the table is not used
+            // as a value, so it does not escape.
+            if let Some((obj, method, rest, _)) = dispatch_call(e) {
+                if let Some((_, table)) = table_index(obj, tables) {
+                    if table.names.contains(method) {
+                        for arg in rest {
+                            scan_expr_uses(arg, tables, escaped);
+                        }
+                        return;
+                    }
+                }
+            }
             scan_expr_uses(func, tables, escaped);
             for arg in args {
                 scan_expr_uses(arg, tables, escaped);
@@ -1106,13 +1124,33 @@ fn scan_handler_expr(
             }
         }
         Expr::Call { func, args } => {
+            let mut dispatch = false;
             if let Expr::Index(obj, key) = func.as_ref() {
                 if is_self(obj, p0) {
-                    if matches!(key.as_ref(), Expr::Const(Literal::Str(name)) if table.names.contains(name))
-                    {
-                        // The handler is called with an arbitrary first
-                        // argument instead of this table.
-                        scan.direct_self_unsafe = true;
+                    let name = match key.as_ref() {
+                        Expr::Const(Literal::Str(name)) => Some(name),
+                        _ => None,
+                    };
+                    let passes_self = args.first().is_some_and(|arg| is_self(arg, p0));
+                    match name.and_then(|name| table.handlers.get(name)) {
+                        Some(callee) if passes_self => {
+                            // `self.step(self, ...)` is the explicit spelling
+                            // of `self:step(...)`: the same handler, provably
+                            // running against this table.
+                            scan.calls.insert(*callee);
+                            dispatch = true;
+                        }
+                        Some(_) => {
+                            // A known handler called with an arbitrary first
+                            // argument instead of this table.
+                            scan.direct_self_unsafe = true;
+                        }
+                        None if passes_self => {
+                            // An unknown callee receives the table as its
+                            // first argument and may store it.
+                            scan.direct_self_unsafe = true;
+                        }
+                        None => {}
                     }
                 }
             }
@@ -1129,8 +1167,13 @@ fn scan_handler_expr(
                     scan.error_position = true;
                 }
             }
-            scan_handler_expr(module, func, p0, table, scan);
-            for arg in args {
+            if !dispatch {
+                scan_handler_expr(module, func, p0, table, scan);
+            }
+            for (index, arg) in args.iter().enumerate() {
+                if dispatch && index == 0 {
+                    continue;
+                }
                 scan_handler_expr(module, arg, p0, table, scan);
             }
         }
@@ -1324,9 +1367,34 @@ fn return_expr_arities(
                 Some(arities.clone())
             }
         }
-        // A method on another receiver and any plain call expand an unknown
-        // number of values. A vararg depends on the caller of this handler.
-        Expr::MethodCall { .. } | Expr::Call { .. } | Expr::Vararg => None,
+        // The explicit spelling of a self handler call: `self.step(self, ...)`.
+        Expr::Call { func, args } => {
+            let Expr::Index(obj, key) = func.as_ref() else {
+                return None;
+            };
+            if !is_self(obj, p0) {
+                return None;
+            }
+            let Expr::Const(Literal::Str(name)) = key.as_ref() else {
+                return None;
+            };
+            if !args.first().is_some_and(|arg| is_self(arg, p0)) {
+                return None;
+            }
+            let arities = table
+                .handlers
+                .get(name)
+                .and_then(|callee| possible.get(callee))?;
+            if arities.iter().any(|n| *n > MAX_RETURN_ARITY) {
+                None
+            } else {
+                Some(arities.clone())
+            }
+        }
+        // A method on another receiver and any other plain call expand an
+        // unknown number of values. A vararg depends on the caller of this
+        // handler.
+        Expr::MethodCall { .. } | Expr::Vararg => None,
         // A type assertion does not truncate its expression.
         Expr::TypeAssert(inner, _) => return_expr_arities(inner, p0, table, possible),
         // Every other expression produces exactly one value.
@@ -1457,8 +1525,28 @@ fn prove_self_tables(
             let p0 = function.params.first().copied();
             let self_key = unique.get(&(fid as FuncId)).copied();
             walk::each_block_expr(&function.body, &mut |e| {
-                let Expr::MethodCall { obj, method, .. } = e else {
-                    return;
+                // A method call and the explicit `table.step(table, ...)`
+                // spelling carry the same receiver identity.
+                let (obj, method) = match e {
+                    Expr::MethodCall { obj, method, .. } => (obj.as_ref(), method),
+                    Expr::Call { func, args } => {
+                        let Expr::Index(obj, key) = func.as_ref() else {
+                            return;
+                        };
+                        let Expr::Const(Literal::Str(method)) = key.as_ref() else {
+                            return;
+                        };
+                        let (Some(var), Some(first)) =
+                            (obj.as_var(), args.first().and_then(|arg| arg.as_var()))
+                        else {
+                            return;
+                        };
+                        if var != first {
+                            return;
+                        }
+                        (obj.as_ref(), method)
+                    }
+                    _ => return,
                 };
                 let Some(key) = receiver_key(obj, p0, self_key, tables) else {
                     return;
@@ -1513,13 +1601,36 @@ struct Site {
     truncated: bool,
 }
 
-fn method_call(e: &Expr) -> Option<(&Expr, &[u8], &[Expr], bool)> {
+/// Recognise a dispatch call: a method call `vm:step(...)`, or a plain call
+/// that reads a literal handler field and passes the same stable table as its
+/// explicit first argument (`vm.step(vm, ...)`). The explicit form is a common
+/// spelling of the same dispatch, and the table is proven stable, so the field
+/// read cannot raise or change and the receiver can be bound once.
+fn dispatch_call(e: &Expr) -> Option<(&Expr, &[u8], &[Expr], bool)> {
     match e {
         Expr::MethodCall { obj, method, args } => Some((obj, method, args, false)),
-        Expr::Truncate(inner) => match inner.as_ref() {
-            Expr::MethodCall { obj, method, args } => Some((obj, method, args, true)),
-            _ => None,
-        },
+        Expr::Call { func, args } => {
+            let Expr::Index(obj, key) = func.as_ref() else {
+                return None;
+            };
+            let Expr::Const(Literal::Str(method)) = key.as_ref() else {
+                return None;
+            };
+            let Expr::Var(receiver) = obj.as_ref() else {
+                return None;
+            };
+            let Expr::Var(first) = args.first()? else {
+                return None;
+            };
+            if receiver != first {
+                return None;
+            }
+            Some((obj, method, &args[1..], false))
+        }
+        Expr::Truncate(inner) => {
+            let (receiver, method, args, _) = dispatch_call(inner)?;
+            Some((receiver, method, args, true))
+        }
         _ => None,
     }
 }
@@ -1533,7 +1644,7 @@ fn match_site(
 ) -> Option<Site> {
     let (receiver, method, args, truncated, sink) = match &st.kind {
         StmtKind::Local { vars, values } if values.len() == 1 => {
-            let (obj, method, args, truncated) = method_call(&values[0])?;
+            let (obj, method, args, truncated) = dispatch_call(&values[0])?;
             (obj, method, args, truncated, Sink::Local(vars.clone()))
         }
         StmtKind::Assign { targets, values } if values.len() == 1 => {
@@ -1544,15 +1655,15 @@ fn match_site(
                 };
                 vars.push(*var);
             }
-            let (obj, method, args, truncated) = method_call(&values[0])?;
+            let (obj, method, args, truncated) = dispatch_call(&values[0])?;
             (obj, method, args, truncated, Sink::Assign(vars))
         }
         StmtKind::Expr(e) => {
-            let (obj, method, args, truncated) = method_call(e)?;
+            let (obj, method, args, truncated) = dispatch_call(e)?;
             (obj, method, args, truncated, Sink::Discard)
         }
         StmtKind::Return { values } if values.len() == 1 => {
-            let (obj, method, args, truncated) = method_call(&values[0])?;
+            let (obj, method, args, truncated) = dispatch_call(&values[0])?;
             (obj, method, args, truncated, Sink::Return)
         }
         _ => return None,

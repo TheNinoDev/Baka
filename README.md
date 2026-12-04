@@ -354,7 +354,8 @@ Recovery highlights:
 - **Dispatch-table handlers** — a method call through a provably stable
   literal handler table is replaced by the exact handler body, preserving
   visible upvalues, handler-to-handler chains, loop early returns, the
-  handler's return arity and a fixed vararg argument list.
+  handler's return arity, a fixed vararg argument list and the explicit
+  `vm.step(vm, ...)` spelling.
 
 What BAKA does **not** claim:
 

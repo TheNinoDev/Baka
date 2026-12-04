@@ -24,7 +24,7 @@ fixed.
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
-| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point |
+| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 512 for pure local bodies, final counter preserved |
@@ -59,9 +59,10 @@ fixed.
   loop-carried state. Every case runs four ways (source, structural MIR,
   structural reprint, full deobfuscation reprint) and the ordered print log must
   match. Raising shapes require the same error kind and message.
-- The parser/printer grammar fuzzing is in place; extend the randomized
-  generator to mixed Lua/Luau syntax, metatables, varargs and capture-heavy
-  closures.
+- The parser/printer grammar fuzzing is in place; metatables and varargs are
+  covered by the randomized family generator, and the handler families exercise
+  captured upvalue reads and writes. The remaining extension is mixed Lua/Luau
+  syntax inside one generated program.
 - The differential generator covers string pattern captures, `__index` chains
   and numeric edge cases (division and modulo by zero, shift counts at the
   integer limit, `math.tointeger` boundaries, signed zero and infinity).
@@ -396,6 +397,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-056 | A single-line VM produced one identical `opaque-predicate` finding per provable branch | fixed: equal verdicts on one line are grouped with an occurrence count |
 | F-058 | A dispatch-table interpreter kept `vm:step(...)` calls behind table lookups, so its handler bodies stayed hidden even when whole-program evaluation could not run | fixed: a provably stable literal handler table and a `setmetatable({...}, {}):method()` seed resolve method calls; a safe handler body is copied with self bound through a named local, arguments evaluated once, parameter names preserved and returns adjusted; a copied body is expanded again so handler-to-handler chains are followed within a depth bound, and a `return vm:step(...)` site is expanded when the handler's return arity is uniform on every path; a handler body may contain loops, and a return inside one writes a result flag that exits every enclosing loop; handler-to-handler calls feed a self-leak fixed point; table escape, writes or reads of handler names, upvalues that are not visible at the call site, a dynamically sized extra argument list for a vararg handler, dynamic self indexes, unsafe `error` levels, shadowing globals and a free global under a lexical `_ENV` refuse the site |
 | F-059 | A dispatch handler declared with `...` was never copied, so a vararg VM step kept its table call | fixed: a vararg handler is copied when every extra argument has a fixed position, each value is evaluated once into its own temporary, and `...` follows Lua's expansion rule; a trailing call or vararg at the site keeps the dispatch call, a `return ...` keeps a return site, and a vararg handler without a named first parameter is never copied because its receiver arrives through `...` |
+| F-060 | A dispatcher that called a handler with the explicit `vm.step(vm, ...)` spelling kept its table lookup because only method calls were recognised | fixed: a plain call that reads a literal handler field and passes the same stable table as its first argument is expanded like a method call; the field read is proven to be the handler and the table is not used as a value, a handler-to-handler chain and the return-arity fixed point follow the explicit form too, and a different first argument refuses the site |
 
 ## How to use this file
 

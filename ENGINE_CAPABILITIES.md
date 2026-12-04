@@ -509,7 +509,10 @@ A call such as `vm:step(state)` whose method is a closure field of a literal
 dispatch table is replaced by a copy of the handler body, with `self` bound
 through a named local, every argument evaluated once in order into fresh
 temporaries, every missing parameter bound to nil and every return adjusted to
-the call site. A local table must have a single definition; an anonymous
+the call site. A plain call that reads such a handler field and passes the same
+stable table as its explicit first argument, `vm.step(vm, state)`, is the same
+dispatch and is expanded the same way; a first argument that is not that table
+is refused. A local table must have a single definition; an anonymous
 `setmetatable({...}, {}):method()` receiver seeds the table for self calls
 inside the handler. Every handler field must stay the same closure, and a
 handler is copied only when it has no nested closure, goto or continue,
@@ -540,7 +543,8 @@ handler can change a handler field or let `self` escape. A handler is not
 copied when it has a nested closure, goto or continue, references an
 upvalue that is not visible at the call site, reads an `_ENV` binding other
 than the innermost visible one, uses a free global while a lexical `_ENV` is
-visible at the call site, uses an unknown self method, reads a handler field,
+visible at the call site, uses an unknown self method, calls a handler with a
+first argument other than the table, reads a handler field,
 indexes `self` dynamically, calls `error` with a level other than 0 or 1, or
 uses a global in a module that can change an environment. A `setmetatable`-based table additionally
 needs a provably standard `setmetatable` and an untouched environment. The

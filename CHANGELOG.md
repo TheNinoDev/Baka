@@ -20,6 +20,12 @@ semantic versioning once the engine leaves 0.x.
   also keeps a `return vm:step(...)` site, because its arity is not uniform. A
   vararg handler without a named first parameter is never copied: the receiver
   arrives through `...`, where the self-safety scan cannot follow it.
+- **Explicit-self handler calls**: a dispatch call written as
+  `vm.step(vm, state)` is now resolved exactly like `vm:step(state)`. The call
+  must read a literal handler field and pass the same stable table as its first
+  argument; the field read is proven to be the handler and the table is not used
+  as a value, so the removed read cannot raise or change. A different first
+  argument keeps the call, because the handler would run against another self.
 
 ## [0.7.0] - 2026-12-04
 

@@ -7304,6 +7304,67 @@ return vm:step(7)"#;
 }
 
 #[test]
+fn expands_an_explicit_self_call() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return n + 1
+  end,
+}
+local out = vm.step(vm, 4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the explicit-self handler call was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(".step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_nested_explicit_self_call() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return self.finish(self, n)
+  end,
+  finish = function(self, n)
+    return n + 1
+  end,
+}
+local out = vm.step(vm, 4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 1,
+        "the explicit-self chain was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(".step(") && !code.contains(".finish("),
+        "a dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_an_explicit_self_call_with_another_receiver() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return n
+  end,
+}
+local other = { x = 1 }
+local out = vm.step(other, 4)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an explicit-self call with another receiver was expanded: {report:?}\n{code}"
+    );
+    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_that_reads_a_global() {
     let src = r#"local vm = {
   step = function(self)
