@@ -43,7 +43,11 @@
 //!     keep their source name as well;
 //!   * every `return` becomes an assignment to result locals plus a `break` out
 //!     of a once-only `repeat`, so a nested return leaves the copied body
-//!     exactly as the original function left.
+//!     exactly as the original function left;
+//!   * a copied body is rewritten again with the self binding it now has, so a
+//!     handler that calls another handler of the same table is expanded too; a
+//!     depth bound and the global site budget stop a mutual pair, and the call
+//!     that reaches the bound stays as written.
 //!
 //! Refusal is always safe. A handler that is merely non-inlinable (a loop, an
 //! upvalue, a nested closure) does not invalidate the table unless it can let
@@ -67,6 +71,9 @@ const MAX_HANDLER_PARAMS: usize = 32;
 const MAX_TABLES: usize = 64;
 const MAX_SITES: u64 = 256;
 const MAX_INLINED_STATEMENTS: usize = 16_384;
+/// Bound the nested expansion of handler-to-handler calls. A real dispatch
+/// chain is short; the bound also keeps a mutual pair from growing without end.
+const MAX_INLINE_DEPTH: u32 = 16;
 
 /// One table identity. A local table is its variable. An anonymous constructor
 /// is identified by its first handler closure: a closure literal is created at
@@ -96,7 +103,6 @@ struct Ctx {
     tables: BTreeMap<TableKey, HandlerTable>,
     summaries: BTreeMap<(TableKey, FuncId), Handler>,
     unique_self: BTreeMap<FuncId, TableKey>,
-    stable_self: BTreeSet<FuncId>,
 }
 
 #[derive(Default)]
@@ -200,13 +206,11 @@ pub fn run(module: &mut Module) -> HandlerStats {
     }
 
     let unique_self = prove_self_tables(module, &reachable, &tables);
-    let stable_self: BTreeSet<FuncId> = unique_self.keys().copied().collect();
 
     let ctx = Ctx {
         tables,
         summaries,
         unique_self,
-        stable_self,
     };
     let mut names = NamePool::default();
     for var in &module.vars {
@@ -229,6 +233,10 @@ pub fn run(module: &mut Module) -> HandlerStats {
         for upvalue in &module.functions[fid].upvalues {
             scope.insert(module.var(*upvalue).name.clone());
         }
+        let self_binding = module.functions[fid].params.first().copied().and_then(|p0| {
+            let key = *ctx.unique_self.get(&(fid as FuncId))?;
+            Some((p0, key))
+        });
         let body = std::mem::take(&mut module.functions[fid].body);
         let (body, sites) = rewrite_block(
             module,
@@ -237,6 +245,8 @@ pub fn run(module: &mut Module) -> HandlerStats {
             fid as FuncId,
             body,
             &scope,
+            self_binding,
+            0,
             &mut budget,
         );
         module.functions[fid].body = body;
@@ -1215,7 +1225,7 @@ enum Sink {
 }
 
 struct Site {
-    receiver: VarId,
+    receiver: Expr,
     key: TableKey,
     handler: FuncId,
     args: Vec<Expr>,
@@ -1236,11 +1246,10 @@ fn method_call(e: &Expr) -> Option<(&Expr, &[u8], &[Expr], bool)> {
 }
 
 fn match_site(
-    module: &Module,
     ctx: &Ctx,
-    fid: FuncId,
     st: &Statement,
-    p0: Option<VarId>,
+    self_binding: Option<(VarId, TableKey)>,
+    depth: u32,
     scope: &BTreeSet<String>,
 ) -> Option<Site> {
     let (receiver, method, args, truncated, sink) = match &st.kind {
@@ -1265,11 +1274,25 @@ fn match_site(
         }
         _ => return None,
     };
-    let receiver = receiver.as_var()?;
-    let key = if ctx.tables.contains_key(&TableKey::Local(receiver)) {
-        TableKey::Local(receiver)
-    } else if Some(receiver) == p0 && ctx.stable_self.contains(&fid) {
-        *ctx.unique_self.get(&fid)?
+    // The copy is bounded by the depth limit. Once it is reached, a self call
+    // stays as written; a local table call is still safe because its receiver
+    // is a stable variable.
+    let receiver = receiver.clone();
+    let key = if let Some(var) = receiver.as_var() {
+        let local = TableKey::Local(var);
+        if ctx.tables.contains_key(&local) {
+            local
+        } else if let Some((self_var, key)) = self_binding {
+            if self_var == var && depth < MAX_INLINE_DEPTH {
+                key
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else if depth < MAX_INLINE_DEPTH {
+        anon_table_key(&receiver)?
     } else {
         return None;
     };
@@ -1303,9 +1326,10 @@ fn rewrite_block(
     fid: FuncId,
     block: Block,
     scope: &BTreeSet<String>,
+    self_binding: Option<(VarId, TableKey)>,
+    depth: u32,
     budget: &mut Budget,
 ) -> (Block, u64) {
-    let p0 = module.functions[fid as usize].params.first().copied();
     let mut scope = scope.clone();
     let mut sites = 0u64;
     let mut out = Vec::with_capacity(block.stmts.len());
@@ -1317,9 +1341,11 @@ fn rewrite_block(
                 .collect(),
             _ => Vec::new(),
         };
-        if let Some(site) = match_site(module, ctx, fid, &st, p0, &scope) {
-            if let Some(replacement) = inline_site(module, ctx, names, fid, &site, budget) {
-                sites += 1;
+        if let Some(site) = match_site(ctx, &st, self_binding, depth, &scope) {
+            if let Some((replacement, expanded)) =
+                inline_site(module, ctx, names, fid, &site, &scope, depth, budget)
+            {
+                sites += expanded;
                 out.extend(replacement);
                 for name in declared {
                     scope.insert(name);
@@ -1332,7 +1358,7 @@ fn rewrite_block(
             StmtKind::Do(b) => {
                 let taken = std::mem::take(b);
                 let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                    rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
                 *b = rewritten;
                 sites += more;
             }
@@ -1343,14 +1369,14 @@ fn rewrite_block(
                 for (_, body) in branches {
                     let taken = std::mem::take(body);
                     let (rewritten, more) =
-                        rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                        rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
                     *body = rewritten;
                     sites += more;
                 }
                 if let Some(body) = else_block {
                     let taken = std::mem::take(body);
                     let (rewritten, more) =
-                        rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                        rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
                     *body = rewritten;
                     sites += more;
                 }
@@ -1358,7 +1384,7 @@ fn rewrite_block(
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
                 let taken = std::mem::take(body);
                 let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &scope, budget);
+                    rewrite_block(module, ctx, names, fid, taken, &scope, self_binding, depth, budget);
                 *body = rewritten;
                 sites += more;
             }
@@ -1369,7 +1395,7 @@ fn rewrite_block(
                 }
                 let taken = std::mem::take(body);
                 let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &inner, budget);
+                    rewrite_block(module, ctx, names, fid, taken, &inner, self_binding, depth, budget);
                 *body = rewritten;
                 sites += more;
             }
@@ -1382,7 +1408,7 @@ fn rewrite_block(
                 }
                 let taken = std::mem::take(body);
                 let (rewritten, more) =
-                    rewrite_block(module, ctx, names, fid, taken, &inner, budget);
+                    rewrite_block(module, ctx, names, fid, taken, &inner, self_binding, depth, budget);
                 *body = rewritten;
                 sites += more;
             }
@@ -1402,8 +1428,10 @@ fn inline_site(
     names: &mut NamePool,
     fid: FuncId,
     site: &Site,
+    scope: &BTreeSet<String>,
+    depth: u32,
     budget: &mut Budget,
-) -> Option<Vec<Statement>> {
+) -> Option<(Vec<Statement>, u64)> {
     if budget.sites >= MAX_SITES {
         return None;
     }
@@ -1436,6 +1464,23 @@ fn inline_site(
 
     let span = site.span;
     let mut prelude: Vec<Statement> = Vec::new();
+    // A method call evaluates its receiver before the arguments. A stable
+    // local cannot change or raise, so reading it later is equivalent. Any
+    // other receiver, including the anonymous `setmetatable(...):method()`
+    // seed, is hoisted first so the order stays the same.
+    let receiver = if site.receiver.as_var().is_some() {
+        site.receiver.clone()
+    } else {
+        let temp = fresh_var(module, names, fid, "recv", span)?;
+        prelude.push(Statement::new(
+            StmtKind::Local {
+                vars: vec![temp],
+                values: vec![site.receiver.clone()],
+            },
+            span,
+        ));
+        Expr::Var(temp)
+    };
     let mut temp_for: Vec<Option<VarId>> = vec![None; nparams];
     let last = site.args.len().checked_sub(1);
     for (index, arg) in site.args.iter().enumerate() {
@@ -1476,20 +1521,24 @@ fn inline_site(
     }
 
     let mut map: BTreeMap<VarId, VarId> = BTreeMap::new();
+    let mut bound_names: Vec<String> = Vec::new();
+    let mut nested_self: Option<(VarId, TableKey)> = None;
     if let Some(self_param) = handler.params.first() {
         let (name, ty) = {
             let source = module.vars.get(*self_param as usize)?;
             (source.name.clone(), source.ty.clone())
         };
-        let binding = push_var(module, fid, name, false, false, ty, span)?;
+        let binding = push_var(module, fid, name.clone(), false, false, ty, span)?;
         prelude.push(Statement::new(
             StmtKind::Local {
                 vars: vec![binding],
-                values: vec![Expr::Var(site.receiver)],
+                values: vec![receiver],
             },
             span,
         ));
         map.insert(*self_param, binding);
+        nested_self = Some((binding, site.key));
+        bound_names.push(name);
     }
     for index in 0..nparams {
         let param = handler.params[index + 1];
@@ -1499,7 +1548,7 @@ fn inline_site(
         };
         // The binding keeps the parameter's source name so error messages that
         // name a parameter are identical after the copy.
-        let binding = push_var(module, fid, name, false, false, ty, span)?;
+        let binding = push_var(module, fid, name.clone(), false, false, ty, span)?;
         let values = match temp_for[index] {
             Some(temp) => vec![Expr::Var(temp)],
             None => Vec::new(),
@@ -1512,6 +1561,7 @@ fn inline_site(
             span,
         ));
         map.insert(param, binding);
+        bound_names.push(name);
     }
 
     let mut locals: BTreeSet<VarId> = BTreeSet::new();
@@ -1547,7 +1597,28 @@ fn inline_site(
     for _ in 0..arity {
         results.push(fresh_var(module, names, fid, "ret", span)?);
     }
-    let mut body = rewrite_returns(body, &results);
+    // Returns are lowered first: `return self:step(...)` becomes an assignment
+    // with the handler's result arity, which is exactly the shape the site
+    // matcher inspects. The assignment keeps the multi-value distribution of
+    // the original return.
+    let body = rewrite_returns(body, &results);
+
+    // A copied handler may call another handler of the same table. Rewrite the
+    // copy with the self binding it now has so the chain is expanded too; the
+    // depth bound and the global site budget stop a mutual pair.
+    let mut body_scope = scope.clone();
+    body_scope.extend(bound_names);
+    let (mut body, nested_sites) = rewrite_block(
+        module,
+        ctx,
+        names,
+        fid,
+        body,
+        &body_scope,
+        nested_self,
+        depth.saturating_add(1),
+        budget,
+    );
     body.stmts.push(Statement::new(StmtKind::Break, span));
     let mut inner = prelude;
     inner.push(Statement::new(
@@ -1586,7 +1657,7 @@ fn inline_site(
     }
     budget.sites += 1;
     budget.statements = budget.statements.saturating_add(estimate);
-    Some(out)
+    Some((out, nested_sites.saturating_add(1)))
 }
 
 fn collect_locals(block: &Block, out: &mut BTreeSet<VarId>) {

@@ -6700,8 +6700,68 @@ return out"#;
         "the seeded call survived:\n{code}"
     );
     assert!(
-        code.contains(":init("),
-        "the seed call was removed without proof:\n{code}"
+        !code.contains(":init("),
+        "the seed call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_chain_inside_the_copy() {
+    let src = r#"local vm = {
+  init = function(self, n)
+    return self:step(n)
+  end,
+  step = function(self, n)
+    return n + 1
+  end,
+}
+local out = vm:init(1)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 1,
+        "the chained handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":init("),
+        "the dispatch call survived:\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the chained handler call survived:\n{code}"
+    );
+}
+
+#[test]
+fn stops_a_mutual_handler_chain_at_the_depth_bound() {
+    let src = r#"local vm = {
+  ping = function(self, n)
+    if n == 0 then
+      return "done"
+    end
+    return self:pong(n - 1)
+  end,
+  pong = function(self, n)
+    if n == 0 then
+      return "done"
+    end
+    return self:ping(n - 1)
+  end,
+}
+return vm:ping(4)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 1,
+        "the mutual chain was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":ping(4)"),
+        "the outermost dispatch call survived:\n{code}"
+    );
+    let remaining = code.matches(":ping(").count() + code.matches(":pong(").count();
+    assert!(
+        remaining <= 2,
+        "the mutual chain grew past the depth bound ({remaining} calls left):\n{code}"
     );
 }
 

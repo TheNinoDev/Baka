@@ -17,7 +17,10 @@ semantic versioning once the engine leaves 0.x.
   replaced or written through a computed key, and no handler may change a
   handler field or let `self` escape. Calls to other handlers of the same
   table are allowed when those handlers are themselves proven not to leak
-  `self`; loops, upvalues, nested closures, varargs, `goto`, `debug`/
+  `self`, and a copied body is expanded again so a handler-to-handler chain is
+  followed; a depth bound and the global site budget stop a mutual pair and
+  leave the call that reaches the bound as written. Loops, upvalues, nested
+  closures, varargs, `goto`, `debug`/
   `getfenv`/`setfenv`/`load`, dynamic self indexes, handler-field reads,
   unsafe `error` levels and shadowed globals make a handler non-inlinable or
   refuse the table. This exposes a dispatch loop's steps without decoding the
