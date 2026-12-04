@@ -20,8 +20,8 @@
 //!   * a local table receiver is a variable with a single definition and it is
 //!     never captured, assigned, returned, passed to a call or stored in
 //!     another table;
-//!   * a handler has no upvalue, nested closure, loop, goto, break, continue or
-//!     vararg. It never assigns its self parameter and never lets self escape:
+//!   * a handler has no upvalue, nested closure, goto, continue or vararg. It
+//!     never assigns its self parameter and never lets self escape:
 //!     a bare read, an unknown method call, a handler field read, a dynamic
 //!     self index and any write to a handler field are refused. Calls to
 //!     another handler of the same table are allowed only when that handler is
@@ -41,9 +41,10 @@
 //!     names so an error message that names a parameter is unchanged;
 //!   * `self` is bound to the receiver through a named local, so `self` reads
 //!     keep their source name as well;
-//!   * every `return` becomes an assignment to result locals plus a `break` out
-//!     of a once-only `repeat`, so a nested return leaves the copied body
-//!     exactly as the original function left;
+//!   * every `return` becomes an assignment to result locals, a write to a
+//!     return flag and a `break` out of a once-only `repeat`. A copied loop is
+//!     followed by `if returned then break end`, so a return from inside a
+//!     nested loop leaves the body exactly as the original function left;
 //!   * a copied body is rewritten again with the self binding it now has, so a
 //!     handler that calls another handler of the same table is expanded too; a
 //!     depth bound and the global site budget stop a mutual pair, and the call
@@ -52,10 +53,10 @@
 //!     handler returns the same number of values; the arity is inferred across
 //!     handler-to-handler calls, and an ambiguous arity keeps the call.
 //!
-//! Refusal is always safe. A handler that is merely non-inlinable (a loop, an
-//! upvalue, a nested closure) does not invalidate the table unless it can let
-//! the table escape or change a handler field; the transform then keeps the
-//! original call.
+//! Refusal is always safe. A handler that is merely non-inlinable (an upvalue,
+//! a nested closure) does not invalidate the table unless it can let the table
+//! escape or change a handler field; the transform then keeps the original
+//! call.
 
 use baka_analysis::walk;
 use baka_ir::*;
@@ -939,12 +940,10 @@ fn scan_handler_block(
                 }
             }
             StmtKind::While { cond, body } => {
-                scan.forbidden = true;
                 scan_handler_expr(module, cond, p0, table, scan);
                 scan_handler_block(module, body, p0, table, scan);
             }
             StmtKind::Repeat { body, cond } => {
-                scan.forbidden = true;
                 scan_handler_block(module, body, p0, table, scan);
                 scan_handler_expr(module, cond, p0, table, scan);
             }
@@ -955,7 +954,6 @@ fn scan_handler_block(
                 body,
                 ..
             } => {
-                scan.forbidden = true;
                 scan_handler_expr(module, start, p0, table, scan);
                 scan_handler_expr(module, limit, p0, table, scan);
                 if let Some(step) = step {
@@ -964,7 +962,6 @@ fn scan_handler_block(
                 scan_handler_block(module, body, p0, table, scan);
             }
             StmtKind::GenericFor { exprs, body, .. } => {
-                scan.forbidden = true;
                 for e in exprs {
                     scan_handler_expr(module, e, p0, table, scan);
                 }
@@ -975,8 +972,8 @@ fn scan_handler_block(
                     scan_handler_expr(module, value, p0, table, scan);
                 }
             }
-            StmtKind::Break
-            | StmtKind::Continue
+            StmtKind::Break => {}
+            StmtKind::Continue
             | StmtKind::Goto(_)
             | StmtKind::Label(_)
             | StmtKind::TypeAlias { .. } => scan.forbidden = true,
@@ -1847,8 +1844,14 @@ fn inline_site(
     // Returns are lowered first: `return self:step(...)` becomes an assignment
     // with the handler's result arity, which is exactly the shape the site
     // matcher inspects. The assignment keeps the multi-value distribution of
-    // the original return.
-    let body = rewrite_returns(body, &results);
+    // the original return. Only a body with a loop needs a return flag: without
+    // one the rewritten `break` already leaves the once-only wrapper.
+    let returned = if block_has_loop(&body) {
+        Some(fresh_var(module, names, fid, "returned", span)?)
+    } else {
+        None
+    };
+    let body = rewrite_returns(body, &results, returned);
 
     // A copied handler may call another handler of the same table. Rewrite the
     // copy with the self binding it now has so the chain is expanded too; the
@@ -1867,7 +1870,17 @@ fn inline_site(
         budget,
     );
     body.stmts.push(Statement::new(StmtKind::Break, span));
-    let mut inner = prelude;
+    let mut inner = Vec::with_capacity(prelude.len() + 2);
+    if let Some(returned) = returned {
+        inner.push(Statement::new(
+            StmtKind::Local {
+                vars: vec![returned],
+                values: vec![Expr::Const(Literal::Bool(false))],
+            },
+            span,
+        ));
+    }
+    inner.extend(prelude);
     inner.push(Statement::new(
         StmtKind::Repeat {
             body,
@@ -2019,7 +2032,23 @@ fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>) -> bool {
     true
 }
 
-fn rewrite_returns(block: Block, results: &[VarId]) -> Block {
+fn block_has_loop(block: &Block) -> bool {
+    block.stmts.iter().any(|st| match &st.kind {
+        StmtKind::While { .. } | StmtKind::Repeat { .. } => true,
+        StmtKind::NumericFor { .. } | StmtKind::GenericFor { .. } => true,
+        StmtKind::Do(b) => block_has_loop(b),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            branches.iter().any(|(_, b)| block_has_loop(b))
+                || else_block.as_ref().is_some_and(block_has_loop)
+        }
+        _ => false,
+    })
+}
+
+fn rewrite_returns(block: Block, results: &[VarId], returned: Option<VarId>) -> Block {
     let mut out = Vec::with_capacity(block.stmts.len());
     for st in block.stmts {
         match st.kind {
@@ -2033,13 +2062,23 @@ fn rewrite_returns(block: Block, results: &[VarId]) -> Block {
                         st.span,
                     ));
                 }
+                if let Some(returned) = returned {
+                    out.push(Statement::new(
+                        StmtKind::Assign {
+                            targets: vec![Place::Var(returned)],
+                            values: vec![Expr::Const(Literal::Bool(true))],
+                        },
+                        st.span,
+                    ));
+                }
                 out.push(Statement::new(StmtKind::Break, st.span));
             }
             mut kind => {
+                let mut loop_statement = false;
                 match &mut kind {
                     StmtKind::Do(b) => {
                         let taken = std::mem::take(b);
-                        *b = rewrite_returns(taken, results);
+                        *b = rewrite_returns(taken, results, returned);
                     }
                     StmtKind::If {
                         branches,
@@ -2047,26 +2086,49 @@ fn rewrite_returns(block: Block, results: &[VarId]) -> Block {
                     } => {
                         for (_, body) in branches {
                             let taken = std::mem::take(body);
-                            *body = rewrite_returns(taken, results);
+                            *body = rewrite_returns(taken, results, returned);
                         }
                         if let Some(body) = else_block {
                             let taken = std::mem::take(body);
-                            *body = rewrite_returns(taken, results);
+                            *body = rewrite_returns(taken, results, returned);
                         }
                     }
                     StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
                         let taken = std::mem::take(body);
-                        *body = rewrite_returns(taken, results);
+                        *body = rewrite_returns(taken, results, returned);
+                        loop_statement = true;
                     }
                     StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
                         let taken = std::mem::take(body);
-                        *body = rewrite_returns(taken, results);
+                        *body = rewrite_returns(taken, results, returned);
+                        loop_statement = true;
                     }
                     _ => {}
                 }
                 out.push(Statement::new(kind, st.span));
+                // A return inside a copied loop breaks that loop. The check
+                // after it breaks the next enclosing loop, all the way out of
+                // the once-only repeat.
+                if loop_statement {
+                    if let Some(returned) = returned {
+                        out.push(return_check(returned, st.span));
+                    }
+                }
             }
         }
     }
     Block::new(out)
+}
+
+fn return_check(returned: VarId, span: Span) -> Statement {
+    Statement::new(
+        StmtKind::If {
+            branches: vec![(
+                Expr::Var(returned),
+                Block::new(vec![Statement::new(StmtKind::Break, span)]),
+            )],
+            else_block: None,
+        },
+        span,
+    )
 }

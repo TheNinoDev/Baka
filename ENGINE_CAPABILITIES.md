@@ -512,10 +512,13 @@ temporaries, every missing parameter bound to nil and every return adjusted to
 the call site. A local table must have a single definition; an anonymous
 `setmetatable({...}, {}):method()` receiver seeds the table for self calls
 inside the handler. Every handler field must stay the same closure, and a
-handler is copied only when it has no upvalue, nested closure, loop, goto,
-break, continue or vararg, never assigns `self`, never lets `self` escape,
-and calls only handlers of the same table that are themselves proven not to
-leak `self`. A copied body is rewritten again with its new self binding, so a
+handler is copied only when it has no upvalue, nested closure, goto, continue
+or vararg, never assigns `self`, never lets `self` escape, and calls only
+handlers of the same table that are themselves proven not to leak `self`. A
+handler body may contain loops: every `return` writes an internal result flag,
+and a check after each copied loop leaves the enclosing loops, so an early
+return from a nested loop ends the body exactly where the original function
+ended. A copied body is rewritten again with its new self binding, so a
 handler-to-handler chain is followed; a depth bound and the global site budget
 stop a mutual pair and leave the call that reaches the bound as written. A
 `return vm:step(...)` site is replaced only when every path through the
@@ -529,8 +532,8 @@ Limit: the whole table is refused when a handler field is read as a value,
 written by name or through a computed key, when the table is captured, assigned,
 returned, passed to a call or used as an unknown method receiver, and when any
 handler can change a handler field or let `self` escape. A handler is not
-copied when it has a loop, upvalue, nested closure, vararg, goto, break,
-continue, an unknown self method, a handler field read, a dynamic self index, a
+copied when it has an upvalue, nested closure, vararg, goto, continue, an
+unknown self method, a handler field read, a dynamic self index, a
 call to `error` with a level other than 0 or 1, or a global use in a module
 that can change an environment. A `setmetatable`-based table additionally
 needs a provably standard `setmetatable` and an untouched environment. The

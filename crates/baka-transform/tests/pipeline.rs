@@ -6836,6 +6836,66 @@ return vm:step(0)"#;
 }
 
 #[test]
+fn expands_a_handler_that_returns_from_inside_nested_loops() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local i = 0
+    while i < n do
+      local j = 0
+      while j < n do
+        if i + j == 3 then
+          return i * 10 + j
+        end
+        j = j + 1
+      end
+      i = i + 1
+    end
+    return -1
+  end,
+}
+return vm:step(4)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the loop handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+    assert!(
+        code.contains("__baka_returned"),
+        "the early-return flag is missing:\n{code}"
+    );
+}
+
+#[test]
+fn copies_a_loop_break_without_treating_it_as_a_return() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local i = 0
+    while true do
+      if i >= n then
+        break
+      end
+      i = i + 1
+    end
+    return i
+  end,
+}
+return vm:step(7)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the loop handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
 fn expands_a_last_argument_and_missing_parameters() {
     let src = r#"local function pair()
   return 4, 5

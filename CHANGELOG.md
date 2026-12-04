@@ -29,13 +29,15 @@ shows the sandbox failure position, and `pairs` matches the reference
   leave the call that reaches the bound as written. A `return vm:step(...)`
   site is expanded when every path through the handler returns the same number
   of values, inferred across handler-to-handler calls; a handler whose arity is
-  ambiguous keeps the call. Loops, upvalues, nested
-  closures, varargs, `goto`, `debug`/
-  `getfenv`/`setfenv`/`load`, dynamic self indexes, handler-field reads,
-  unsafe `error` levels and shadowed globals make a handler non-inlinable or
-  refuse the table. This exposes a dispatch loop's steps without decoding the
-  instruction set and is reported as `handler_sites` plus the
-  `handler_summary` pass.
+  ambiguous keeps the call. A handler body may contain loops: every `return`
+  writes an internal result flag, and a check after each copied loop leaves the
+  enclosing loops, so an early return from a nested loop ends the body exactly
+  where the original function ended. Upvalues, nested closures, varargs,
+  `goto`, `debug`/`getfenv`/`setfenv`/`load`, dynamic self indexes,
+  handler-field reads, unsafe `error` levels and shadowed globals make a
+  handler non-inlinable or refuse the table. This exposes a dispatch loop's
+  steps without decoding the instruction set and is reported as
+  `handler_sites` plus the `handler_summary` pass.
 
 - **Default-arm dispatcher handlers**: a flattened dispatcher whose default
   `else` arm stores the next state (`else s = 3 end`) is now traced as the last

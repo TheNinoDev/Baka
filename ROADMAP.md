@@ -80,7 +80,9 @@ Implemented today: a closed interpreter that decodes a byte string and returns a
 primitive is executed once by whole-program evaluation and replaced by that
 primitive. Separately, a method call through a provably stable literal handler
 table is expanded to the exact handler body (the `vm-handler-summary`
-capability), which exposes a dispatch loop's steps without decoding them. The randomized suite builds a random opcode map and embeds it in
+capability), which exposes a dispatch loop's steps without decoding them; a
+handler with its own loops is copied with an early-return flag. The randomized
+suite builds a random opcode map and embeds it in
 while, repeat, table-cell, handler-table and nested-function shapes, so the
 recovery does not depend on a known instruction set. A decoder call inside a
 larger program is folded to the literal payload it produces even when the loaded
@@ -391,7 +393,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-054 | A nested `load` inherited the caller's custom environment, and a reader function was refused, so Lua 5.4 loader programs fell back to an unverified reprint | fixed: `load` without a fourth argument uses the global environment, `loadstring` uses the thread environment, reader functions concatenate until nil or an empty string, numbers convert to source text, reader failures become nil plus the message, and the mode checks both chunk kinds; an explicit nil environment installs a nil `_ENV` and raises on the first global access |
 | F-055 | A capability stored in a literal dispatch table was not counted, so a VM with `[70] = setfenv` scored as if it could not change its environment | fixed: literal table values are resolved and classified; a path that is only tested and a reassigned alias still do not count |
 | F-056 | A single-line VM produced one identical `opaque-predicate` finding per provable branch | fixed: equal verdicts on one line are grouped with an occurrence count |
-| F-058 | A dispatch-table interpreter kept `vm:step(...)` calls behind table lookups, so its handler bodies stayed hidden even when whole-program evaluation could not run | fixed: a provably stable literal handler table and a `setmetatable({...}, {}):method()` seed resolve method calls; a safe handler body is copied with self bound through a named local, arguments evaluated once, parameter names preserved and returns adjusted; a copied body is expanded again so handler-to-handler chains are followed within a depth bound, and a `return vm:step(...)` site is expanded when the handler's return arity is uniform on every path; handler-to-handler calls feed a self-leak fixed point; table escape, writes or reads of handler names, loops, upvalues, varargs, dynamic self indexes, unsafe `error` levels and shadowing globals refuse the site |
+| F-058 | A dispatch-table interpreter kept `vm:step(...)` calls behind table lookups, so its handler bodies stayed hidden even when whole-program evaluation could not run | fixed: a provably stable literal handler table and a `setmetatable({...}, {}):method()` seed resolve method calls; a safe handler body is copied with self bound through a named local, arguments evaluated once, parameter names preserved and returns adjusted; a copied body is expanded again so handler-to-handler chains are followed within a depth bound, and a `return vm:step(...)` site is expanded when the handler's return arity is uniform on every path; a handler body may contain loops, and a return inside one writes a result flag that exits every enclosing loop; handler-to-handler calls feed a self-leak fixed point; table escape, writes or reads of handler names, upvalues, varargs, dynamic self indexes, unsafe `error` levels and shadowing globals refuse the site |
 
 ## How to use this file
 
