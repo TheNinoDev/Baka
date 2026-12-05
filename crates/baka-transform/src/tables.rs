@@ -19,6 +19,19 @@
 //! return #vm.code, vm.code[2]
 //! ~~~
 //!
+//! A table declared empty and filled immediately is folded like the inline
+//! form: a straight-line prefix of literal-key stores of literal-only values is
+//! merged into the constructor before the model is built, so
+//!
+//! ~~~lua
+//! local vm = {}
+//! vm.code = { 1, 2, 3 }
+//! ~~~
+//!
+//! is modelled as `local vm = { code = { 1, 2, 3 } }`. A computed key, a call
+//! value or any intervening statement stops the merge, and the stores that stay
+//! taint the cell they write.
+//!
 //! Preconditions, all proved by scanning the whole module:
 //!
 //! * the binding has exactly one definition;
@@ -50,6 +63,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub struct TableStats {
     pub folded_reads: u64,
+    /// Construction stores merged into the constructor they extend.
+    pub materialized: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -339,6 +354,10 @@ fn read_length(expr: &Expr, group: &KnownTables, escapes: &Escapes) -> Option<i6
 
 pub fn run(module: &mut Module) -> TableStats {
     let mut stats = TableStats::default();
+    for f in &mut module.functions {
+        let merged = materialize_constructors(&mut f.body);
+        stats.materialized += merged;
+    }
     let defs = collect_definitions(module);
     let mut group = KnownTables::default();
     for (v, writes) in &defs {
@@ -384,6 +403,155 @@ pub fn run(module: &mut Module) -> TableStats {
         module.functions[f].body = body;
     }
     stats
+}
+
+/// Whether a value can be moved ahead of the statement it used to follow: a
+/// literal, or a constructor made only of such values. It has no side effect,
+/// so evaluating it earlier is unobservable.
+fn literal_only(value: &Expr) -> bool {
+    if value.as_literal().is_some() {
+        return true;
+    }
+    let Some(entries) = table_entries(value) else {
+        return false;
+    };
+    entries.iter().all(|entry| match entry {
+        TableEntry::Value(v) | TableEntry::Named { value: v, .. } => literal_only(v),
+        TableEntry::Indexed { key, value } => {
+            key.as_literal()
+                .and_then(|lit| normalize_key(&lit))
+                .is_some()
+                && literal_only(value)
+        }
+    })
+}
+
+/// The field a construction store appends, when it is a single literal-key
+/// assignment of a literal-only value to `root`.
+fn merged_entry(stmt: &Statement, root: VarId) -> Option<TableEntry> {
+    let StmtKind::Assign { targets, values } = &stmt.kind else {
+        return None;
+    };
+    if targets.len() != 1 || values.len() != 1 {
+        return None;
+    }
+    let Place::Index { obj, key } = &targets[0] else {
+        return None;
+    };
+    if obj.as_var() != Some(root) {
+        return None;
+    }
+    let key_lit = key.as_literal()?;
+    normalize_key(&key_lit)?;
+    let value = &values[0];
+    if !literal_only(value) {
+        return None;
+    }
+    Some(TableEntry::Indexed {
+        key: key.clone(),
+        value: value.clone(),
+    })
+}
+
+fn table_entries_mut(e: &mut Expr) -> Option<&mut Vec<TableEntry>> {
+    match e {
+        Expr::Table(entries) => Some(entries),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => table_entries_mut(inner),
+        _ => None,
+    }
+}
+
+/// Merge a straight-line construction prefix into the constructor it extends:
+///
+/// ~~~lua
+/// local vm = {}
+/// vm.code = { 1, 2, 3 }
+/// ~~~
+///
+/// becomes
+///
+/// ~~~lua
+/// local vm = { code = { 1, 2, 3 } }
+/// ~~~
+///
+/// so the immutable model can fold the later reads instead of refusing the
+/// binding at the first store. A store moves only when it directly follows the
+/// declaration (or another moved store) in the same block, targets a literal
+/// key of that binding, and its value is a literal or a constructor of
+/// literals. No statement between the declaration and the store may read the
+/// binding, and a literal-only value has no side effect, so moving it can
+/// change nothing. A store that does not qualify stops the run; later stores
+/// stay where they are.
+fn materialize_constructors(block: &mut Block) -> u64 {
+    let mut merged = 0u64;
+    for stmt in &mut block.stmts {
+        match &mut stmt.kind {
+            StmtKind::Do(inner) => merged += materialize_constructors(inner),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, inner) in branches {
+                    merged += materialize_constructors(inner);
+                }
+                if let Some(inner) = else_block {
+                    merged += materialize_constructors(inner);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::NumericFor { body, .. }
+            | StmtKind::GenericFor { body, .. } => merged += materialize_constructors(body),
+            _ => {}
+        }
+    }
+    let mut index = 0;
+    while index < block.stmts.len() {
+        let root = match &block.stmts[index].kind {
+            StmtKind::Local { vars, values } if vars.len() == 1 && values.len() == 1 => {
+                match table_entries(&values[0]) {
+                    // The model must already be valid, so appending a field
+                    // cannot turn a trailing positional call into a fixed one.
+                    Some(entries) if table_node(entries, 0).is_some() => Some(vars[0]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(root) = root else {
+            index += 1;
+            continue;
+        };
+        let mut entries = Vec::new();
+        while let Some(entry) = block
+            .stmts
+            .get(index + 1 + entries.len())
+            .and_then(|stmt| merged_entry(stmt, root))
+        {
+            entries.push(entry);
+        }
+        if entries.is_empty() {
+            index += 1;
+            continue;
+        }
+        let count = entries.len();
+        let appended = match &mut block.stmts[index].kind {
+            StmtKind::Local { values, .. } => match table_entries_mut(&mut values[0]) {
+                Some(target) => {
+                    target.extend(entries);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if appended {
+            block.stmts.drain(index + 1..index + 1 + count);
+            merged += count as u64;
+        }
+        index += 1;
+    }
+    merged
 }
 
 /// Resolve `local alias = table` chains to the immutable constructor binding.

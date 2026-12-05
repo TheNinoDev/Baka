@@ -12,7 +12,11 @@ semantic versioning once the engine leaves 0.x.
   length of a dense nested array fold when every key is literal and the binding
   never escapes. A write or a read that hands a nested table out taints the
   first-level cell it can reach, so its siblings keep folding, while passing or
-  returning the binding by value still disables the whole root.
+  returning the binding by value still disables the whole root. A table declared
+  empty and filled immediately (`local vm = {}; vm.code = { ... }`) is folded
+  like an inline literal: a straight-line prefix of literal-key stores of
+  literal-only values merges into the constructor, and a computed key, a call
+  value or an intervening statement stops the merge.
 - **Numeric and positional handler keys**: a dispatch table may now key its
   handlers by any literal, not only a name. Positional constructor entries take
   the consecutive integer keys Lua assigns them, so

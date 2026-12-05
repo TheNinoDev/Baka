@@ -85,7 +85,7 @@ pub fn matrix() -> Vec<Capability> {
         "constant-folding",
         "Constant propagation and folding",
         Support::Supported,
-        "Flow-sensitive propagation with branch refinement; arithmetic, comparison, concat and bitwise folding with Lua number semantics. An immutable constructor is modelled recursively, so a literal read at a nested path, a missing-key nil and the length of a dense array fold while the binding never escapes; a store or a nested hand-out taints only the first-level cell it can reach, while handing out the binding itself taints every cell.",
+        "Flow-sensitive propagation with branch refinement; arithmetic, comparison, concat and bitwise folding with Lua number semantics. An immutable constructor is modelled recursively, so a literal read at a nested path, a missing-key nil and the length of a dense array fold while the binding never escapes; a store or a nested hand-out taints only the first-level cell it can reach, while handing out the binding itself taints every cell. A straight-line prefix of literal-key stores of literal-only values merges into the constructor first, so a table declared empty and filled once is modelled like an inline literal.",
         Some("Values that depend on unspecified table iteration order are never folded."),
     );
     add(
