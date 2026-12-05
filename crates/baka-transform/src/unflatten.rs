@@ -39,6 +39,9 @@ pub struct UnflattenStats {
 
 enum Next {
     Jump(State),
+    /// Evaluate the update against the state the trace reached this block
+    /// with. Only a default arm needs this: a branch's state is its key.
+    Deferred(Expr),
     Stop,
     Return,
 }
@@ -53,8 +56,9 @@ enum FallbackEnd {
     /// continues with the default block as one more arm.
     Shared,
     /// The default arm itself stores the next state, so the trace continues
-    /// from that literal after the arm's effects.
-    Jump(State),
+    /// from that value after the arm's effects. The expression is evaluated
+    /// against the incoming state, which the trace knows when the arm runs.
+    Update(Expr),
 }
 
 /// A dispatcher state value. Integer states are the common shape; string and
@@ -1298,30 +1302,25 @@ fn trace(
             return None;
         }
         let mut seq = block.stmts.clone();
-        // A default arm can be a handler itself: `else state = 3 end`. It is
-        // reached from a state with no matching branch, so the update is only
-        // usable when it does not read the incoming state; the literal it
-        // stores then becomes the next state after the arm's effects.
+        // A default arm can be a handler itself: `else state = 3 end`. The
+        // incoming state is known when the trace reaches the arm, so a value
+        // such as `state + 1` or `names[state]` is evaluated then. If the
+        // state does not follow the traced path the visit refuses, which is
+        // safe; a dispatcher whose trace never reaches the default is still
+        // recovered.
         let mut jumped = None;
         if let Some(last) = seq.last() {
             if let Some((residual, targets, values)) = split_state_update(last) {
                 if targets.len() == 1
                     && matches!(&targets[0], Place::Var(v) if *v == pc)
                     && values.len() == 1
-                    && !expr_reads_var(&values[0], pc)
                 {
-                    let next = next_state(
-                        &values[0],
-                        pc,
-                        &State::Nil,
-                        trans.as_ref().map(|(table, cells)| (*table, *cells)),
-                        transition_fns,
-                    )?;
+                    let value = values[0].clone();
                     seq.pop();
                     if let Some(residual) = residual {
                         seq.push(residual);
                     }
-                    jumped = Some(FallbackEnd::Jump(next));
+                    jumped = Some(FallbackEnd::Update(value));
                 }
             }
         }
@@ -1345,13 +1344,9 @@ fn trace(
         if seq.iter().any(|s| stmt_unsafe_for_unflatten(s, pc)) {
             return None;
         }
-        // A recovered block may not observe the dispatcher state: the
-        // loop and its assignments are removed, so a read would see a
-        // stale value. The only permitted read is inside the popped
-        // next-state assignment, which the trace consumes.
-        if seq.iter().any(|s| stmt_reads_var(s, pc)) {
-            return None;
-        }
+        // Reads of the state inside the arm are substituted with the literal
+        // state known at the visit, so they are observations of a known value
+        // rather than a live dispatcher and do not refuse the arm.
         Some((Block::new(seq), end))
     });
     let mut map: BTreeMap<State, (Block, Next)> = BTreeMap::new();
@@ -1439,14 +1434,18 @@ fn trace(
             }
         }
         let next = next?;
-        // The remaining statements must not touch or observe the state,
-        // escape the dispatcher, or depend on loop break semantics.
-        if seq.iter().any(|s| stmt_unsafe_for_unflatten(s, pc))
-            || seq.iter().any(|s| stmt_reads_var(s, pc))
-        {
+        // The remaining statements must not write the state, escape the
+        // dispatcher, or depend on loop break semantics. Reads are allowed:
+        // the trace replaces each one with the literal branch state when the
+        // block is emitted, so they are counted as explained reads.
+        if seq.iter().any(|s| stmt_unsafe_for_unflatten(s, pc)) {
             return None;
         }
-        map.insert(key, (Block::new(seq), next));
+        let seq = Block::new(seq);
+        let mut handler_reads: BTreeMap<VarId, u32> = BTreeMap::new();
+        count_reads_block(&seq, &mut handler_reads);
+        consumed_reads += handler_reads.get(&pc).copied().unwrap_or(0);
+        map.insert(key, (seq, next));
     }
     // The loop body must read the state exactly where the parsed conditions
     // and the consumed next-state updates do. A read anywhere else inside the
@@ -1458,8 +1457,18 @@ fn trace(
     // part of body_reads; a loop condition is not in the body and is accounted
     // for by Shape::extra_reads when observation is decided.
     let guard_read = if guard { 1 } else { 0 };
+    // A default arm may read the state too: its reads are substituted when
+    // the trace reaches it, so they are explained rather than observed.
+    let fallback_reads = else_block
+        .as_ref()
+        .map(|block| {
+            let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+            count_reads_block(block, &mut reads);
+            reads.get(&pc).copied().unwrap_or(0)
+        })
+        .unwrap_or(0);
     if body_reads.get(&pc).copied().unwrap_or(0)
-        != branches.len() as u32 + guard_read + extra_reads + consumed_reads
+        != branches.len() as u32 + guard_read + extra_reads + consumed_reads + fallback_reads
     {
         return None;
     }
@@ -1523,7 +1532,9 @@ fn trace(
                     break;
                 }
                 let (block, end) = fallback.as_ref()?;
-                out.extend(block.stmts.iter().cloned());
+                let mut block = block.clone();
+                substitute_state_reads(&mut block, pc, &state);
+                out.extend(block.stmts);
                 count += 1;
                 match end {
                     FallbackEnd::Shared => {
@@ -1545,8 +1556,14 @@ fn trace(
                         }
                         continue;
                     }
-                    FallbackEnd::Jump(next) => {
-                        state = next.clone();
+                    FallbackEnd::Update(expr) => {
+                        state = next_state(
+                            expr,
+                            pc,
+                            &state,
+                            trans.as_ref().map(|(table, cells)| (*table, *cells)),
+                            transition_fns,
+                        )?;
                         if guard && shape.exited(&state) {
                             break;
                         }
@@ -1559,7 +1576,11 @@ fn trace(
                 }
             }
         };
-        out.extend(block.stmts.iter().cloned());
+        // The branch state is known, so a handler that reads it as a key or a
+        // value observes a constant; replace those reads before emission.
+        let mut block = block.clone();
+        substitute_state_reads(&mut block, pc, &state);
+        out.extend(block.stmts);
         count += 1;
         if count > 1024 {
             return None;
@@ -1572,6 +1593,7 @@ fn trace(
                     break;
                 }
             }
+            Next::Deferred(_) => return None,
             Next::Stop | Next::Return => break,
         }
     }
@@ -1942,6 +1964,45 @@ fn substitute_state(e: &Expr, pc: VarId, current: &State) -> Option<Expr> {
     }
 }
 
+/// Replace every read of the dispatcher state inside a recovered block with
+/// the value known at this visit. A recovered block never writes the state
+/// (that is refused when the block is collected), so the replacement is exact
+/// and lets a handler use the state as a table key or a value without keeping
+/// the dispatcher loop alive.
+fn substitute_state_reads(block: &mut Block, pc: VarId, state: &State) {
+    let known = Expr::Const(state.literal());
+    for st in &mut block.stmts {
+        baka_analysis::walk::each_stmt_expr_mut(st, &mut |e| {
+            if matches!(e, Expr::Var(v) if *v == pc) {
+                *e = known.clone();
+            }
+        });
+    }
+}
+
+/// Replace every read of the dispatcher cell and of its snapshot with the
+/// value known at this visit. A recovered block never writes either (that is
+/// refused when the block is collected), so the replacement is exact.
+fn substitute_cell_reads(
+    block: &mut Block,
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    state: &State,
+) {
+    let known = Expr::Const(state.literal());
+    for st in &mut block.stmts {
+        baka_analysis::walk::each_stmt_expr_mut(st, &mut |e| {
+            if cell_expr(e) == Some((cell.table, cell.key.clone())) {
+                *e = known.clone();
+            } else if let Expr::Var(v) = e {
+                if Some(*v) == snapshot {
+                    *e = known.clone();
+                }
+            }
+        });
+    }
+}
+
 /// The next state of a scalar dispatcher: a literal, an arithmetic update on
 /// the current state, or a lookup in a literal transition table.
 fn next_state(
@@ -2039,7 +2100,9 @@ fn cell_candidate(
         if vars.len() == 1 && values.len() == 1 {
             if let Some((table, key)) = cell_expr(&values[0]) {
                 let cell = Cell { table, key };
-                if !captured.contains(&table) {
+                // The snapshot local is dropped with the loop body, so a
+                // closure that captures it would lose its cell.
+                if !captured.contains(&table) && !captured.contains(&vars[0]) {
                     if let Some(initial) = pending.get(&cell) {
                         return Some((cell, vars[0], initial.clone()));
                     }
@@ -2349,25 +2412,6 @@ fn contains_label(block: &Block) -> bool {
     contains_kind(block, |kind| matches!(kind, StmtKind::Label(_)))
 }
 
-fn stmt_reads_var(st: &Statement, var: VarId) -> bool {
-    let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
-    count_reads_block(&Block::new(vec![st.clone()]), &mut reads);
-    reads.get(&var).copied().unwrap_or(0) > 0
-}
-
-/// Whether a single expression reads a variable. Used for a default-arm update,
-/// whose target place is removed but whose value must be foldable without
-/// knowing the incoming state.
-fn expr_reads_var(e: &Expr, var: VarId) -> bool {
-    let mut found = false;
-    baka_analysis::walk::each_expr(e, &mut |e| {
-        if matches!(e, Expr::Var(v) if *v == var) {
-            found = true;
-        }
-    });
-    found
-}
-
 /// A statement that must not appear next to a consumed state update: local
 /// control flow, a jump, a return, or another write to the state.
 fn stmt_unsafe_for_unflatten(st: &Statement, pc: VarId) -> bool {
@@ -2475,28 +2519,18 @@ fn stmt_writes_cell(st: &Statement, cell: &Cell) -> bool {
     found
 }
 
-/// Whether a statement reads the state cell (as a value), its table, or the
-/// snapshot local. The receiver of an indexed assignment is a read too, which
-/// is why an update has to be split off before this check runs.
+/// Whether a statement still mentions the state cell, its table or the
+/// snapshot local. Every exact state read has been replaced by a literal before
+/// this runs, so any remaining mention would observe the stale cell value that
+/// the recovered block no longer advances.
 fn stmt_reads_cell(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool {
     let mut found = false;
-    baka_analysis::walk::each_block_expr(&Block::new(vec![st.clone()]), &mut |e| match e {
-        Expr::Index(..) if cell_expr(e) == Some((cell.table, cell.key.clone())) => found = true,
-        Expr::Var(v) if Some(*v) == snapshot || *v == cell.table => found = true,
-        _ => {}
-    });
-    found
-}
-
-/// Whether a value expression reads the dispatcher cell, its table or its
-/// snapshot. The target place of an update is not part of the expression, so a
-/// pure `t[1] = 3` is not a read and can be folded without the current state.
-fn expr_reads_cell(e: &Expr, cell: &Cell, snapshot: Option<VarId>) -> bool {
-    let mut found = false;
-    baka_analysis::walk::each_expr(e, &mut |e| match e {
-        Expr::Index(..) if cell_expr(e) == Some((cell.table, cell.key.clone())) => found = true,
-        Expr::Var(v) if Some(*v) == snapshot || *v == cell.table => found = true,
-        _ => {}
+    baka_analysis::walk::each_block_expr(&Block::new(vec![st.clone()]), &mut |e| {
+        if let Expr::Var(v) = e {
+            if Some(*v) == snapshot || *v == cell.table {
+                found = true;
+            }
+        }
     });
     found
 }
@@ -2512,7 +2546,11 @@ fn cell_stmt_unsafe(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> boo
                 | StmtKind::Return { .. }
         )
     });
-    unsafe_control || stmt_reads_cell(st, cell, snapshot) || stmt_writes_cell(st, cell)
+    // A snapshot local is a per-iteration copy of the state cell, so a write to
+    // it would invalidate the substituted value. The cell itself is covered by
+    // stmt_writes_cell. Reads are allowed and replaced when emitted.
+    let snapshot_write = snapshot.is_some_and(|s| stmt_writes_var(st, s));
+    unsafe_control || snapshot_write || stmt_writes_cell(st, cell)
 }
 
 fn cell_condition(cond: &Expr, cell: &Cell, snapshot: Option<VarId>) -> Option<State> {
@@ -2576,22 +2614,19 @@ fn trace_cell(
         }
         let mut seq = block.stmts.clone();
         // The default arm may store the next state itself, exactly like the
-        // scalar dispatcher case. The arm is reached from an unknown state, so
-        // the update is only usable when its value does not read that state.
+        // scalar dispatcher case. The arm is reached from a traced state, so a
+        // cell update that reads it is evaluated at the visit.
         let mut jumped = None;
         if let Some(last) = seq.last() {
             if let Some((residual, targets, values)) = split_state_update(last) {
-                if targets.len() == 1
-                    && values.len() == 1
-                    && place_writes_cell(&targets[0], cell)
-                    && !expr_reads_cell(&values[0], cell, snapshot)
+                if targets.len() == 1 && values.len() == 1 && place_writes_cell(&targets[0], cell)
                 {
-                    let next = next_cell_state(&values[0], cell, snapshot, &State::Nil)?;
+                    let value = values[0].clone();
                     seq.pop();
                     if let Some(residual) = residual {
                         seq.push(residual);
                     }
-                    jumped = Some(Next::Jump(next));
+                    jumped = Some(Next::Deferred(value));
                 }
             }
         }
@@ -2646,10 +2681,17 @@ fn trace_cell(
             }
             next = Some(Next::Jump(step));
         }
-        if seq.iter().any(|st| cell_stmt_unsafe(st, cell, snapshot)) {
+        // The branch state is its key, so substitute the known value now and
+        // then refuse any remaining use of the state table or snapshot. A
+        // handler may read the state; the table itself must not escape.
+        let mut seq = Block::new(seq);
+        substitute_cell_reads(&mut seq, cell, snapshot, &key);
+        if seq.stmts.iter().any(|st| cell_stmt_unsafe(st, cell, snapshot))
+            || seq.stmts.iter().any(|st| stmt_reads_cell(st, cell, snapshot))
+        {
             return None;
         }
-        map.insert(key, (Block::new(seq), next?));
+        map.insert(key, (seq, next?));
     }
     if !shape.supports(initial) {
         return None;
@@ -2675,11 +2717,25 @@ fn trace_cell(
                 break;
             }
             let (block, end) = fallback.as_ref()?;
-            out.extend(block.stmts.iter().cloned());
+            let mut block = block.clone();
+            substitute_cell_reads(&mut block, cell, snapshot, &state);
+            // The fallback depends on the state it is reached with, so its
+            // remaining table uses can only be checked now.
+            if block.stmts.iter().any(|st| stmt_reads_cell(st, cell, snapshot)) {
+                return None;
+            }
+            out.extend(block.stmts);
             count += 1;
             match end {
                 Next::Jump(next) => {
                     state = next.clone();
+                    if count > 1024 {
+                        return None;
+                    }
+                    continue;
+                }
+                Next::Deferred(expr) => {
+                    state = next_cell_state(expr, cell, snapshot, &state)?;
                     if count > 1024 {
                         return None;
                     }
@@ -2695,6 +2751,7 @@ fn trace_cell(
         }
         match next {
             Next::Jump(next) => state = next.clone(),
+            Next::Deferred(expr) => state = next_cell_state(expr, cell, snapshot, &state)?,
             Next::Stop | Next::Return => break,
         }
     }

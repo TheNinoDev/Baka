@@ -15,6 +15,12 @@ semantic versioning once the engine leaves 0.x.
   or contains a hole or a cycle is left in place. A stored factory result stays
   primitive-only, because the closure outlives the factory call and a table it
   returns may be the same object on every call.
+- **Handlers that read the dispatcher state**: a branch or default arm of a
+  recovered scalar dispatcher may now read the state as a value or a table key.
+  The trace replaces each read with the literal state it reached the arm with,
+  and a default arm's trailing update (`else state = state + 1 end`) is
+  evaluated against that state instead of refusing the loop. A state written
+  elsewhere, captured by a closure, or observed after the loop still refuses.
 - **Handlers that use `continue`**: a handler whose body loops with a
   `continue` is now copied to its dispatch site. A `continue` binds to a loop
   inside the handler body, so it cannot skip the tail return and the
