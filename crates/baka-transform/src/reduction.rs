@@ -635,20 +635,22 @@ fn recognize_build_shape(
     let [value] = values.as_slice() else {
         return None;
     };
-    let Expr::Var(output) = obj.as_ref() else {
+    let Expr::Var(output) = obj else {
         return None;
     };
-    let Expr::Var(key_var) = key.as_ref() else {
+    let output = *output;
+    let Expr::Var(key_var) = key else {
         return None;
     };
-    let position = vars.iter().position(|v| v == key_var)?;
+    let key_var = *key_var;
+    let position = vars.iter().position(|v| *v == key_var)?;
     // The first loop variable is the pair key. Keying by the value needs the
     // subject's values to be pairwise distinct; a literal constructor proves
     // that for the inverse-map idiom, anything else does not.
     if position > 1 || (position == 1 && !distinct_entry_values(subject, defs)) {
         return None;
     }
-    if *output == subject || key_var == output {
+    if output == subject || key_var == output {
         return None;
     }
     if !matches!(
@@ -658,24 +660,21 @@ fn recognize_build_shape(
         return None;
     }
     if !matches!(
-        defs.get(output).map(Vec::as_slice),
+        defs.get(&output).map(Vec::as_slice),
         Some([Some(Expr::Table(_))])
     ) {
         return None;
     }
-    if captured.contains(&subject) || captured.contains(output) {
+    if captured.contains(&subject) || captured.contains(&output) {
         return None;
     }
     // The stored value must be a pure function of this entry. Reading the
     // output would see earlier entries; calls, globals, constructors, varargs
     // and closures either have effects or create identity.
-    if !addend_ok(value, *output) {
+    if !addend_ok(value, output) {
         return None;
     }
-    Some(BuildReduction {
-        subject,
-        output: *output,
-    })
+    Some(BuildReduction { subject, output })
 }
 
 /// Count uses of `output` and how many of them are the receiver of an index.

@@ -2702,7 +2702,7 @@ fn inline_site(
     } else {
         None
     };
-    let mut body = match flat {
+    let body = match flat {
         Some(values) => {
             let mut body = body;
             body.stmts.pop();
