@@ -74,26 +74,34 @@
 //!     temporary and replaces `...`, with the Lua adjustment rules (a trailing
 //!     `...` expands, anywhere else it is the first value or nil). A trailing
 //!     call or vararg at the call site expands to a count the copy cannot name,
-//!     so that site keeps the dispatch call; a handler that returns `...` also
-//!     has no proven return arity and is kept at a `return` site. A handler
-//!     without a named first parameter receives the receiver through `...`,
-//!     where the self-safety scan cannot follow it, so it is never copied;
+//!     so that site keeps the dispatch call; at a direct `return` site the
+//!     substitution still keeps the expansion. A handler without a named
+//!     first parameter receives the receiver through `...`, where the
+//!     self-safety scan cannot follow it, so it is never copied;
 //!   * `self` is bound to the receiver through a named local, so `self` reads
 //!     keep their source name as well;
-//!   * every `return` becomes an assignment to result locals, a write to a
-//!     return flag and a `break` out of a once-only `repeat`. A copied loop is
-//!     followed by `if returned then break end`, so a return from inside a
-//!     nested loop leaves the body exactly as the original function left;
+//!   * when every path returns the same number of values, every `return`
+//!     becomes an assignment to result locals, a write to a return flag and a
+//!     `break` out of a once-only `repeat`. A copied loop is followed by
+//!     `if returned then break end`, so a return from inside a nested loop
+//!     leaves the body exactly as the original function left. When the arity is
+//!     unknown, a direct `return vm:step(...)` site copies the body verbatim
+//!     instead: every copied `return` returns from the caller, which is what
+//!     the caller did after the handler returned, and a fall-through returns
+//!     no values;
 //!   * a copied body is rewritten again with the self binding it now has, so a
 //!     handler that calls another handler of the same table is expanded too; a
 //!     depth bound and the global site budget stop a mutual pair, and the call
 //!     that reaches the bound stays as written;
-//!   * a `return vm:step(...)` site is replaced only when every path through the
-//!     handler returns the same number of values; the arity is inferred across
-//!     handler-to-handler calls, and an ambiguous arity keeps the call.
+//!   * a non-return site takes one value or a fixed number from the sink, so
+//!     the adjusted returns are distributed by the assignment. A direct
+//!     `return vm:step(...)` site passes every return through: the arity is
+//!     inferred across handler-to-handler calls when it is uniform, and the
+//!     body is copied verbatim otherwise. A parenthesized return site still
+//!     truncates to one value and needs that value to be proven;
 //!
-//! Refusal is always safe. A handler that is merely non-inlinable (a nested
-//! closure, an upvalue that is not visible at this site) does not invalidate
+//! Refusal is always safe. A handler that is merely non-inlinable (a closure
+//! that captures the receiver, an upvalue that is not visible at this site) does not invalidate
 //! the table unless it can let the table escape or change a handler field; the
 //! transform then keeps the original call.
 
