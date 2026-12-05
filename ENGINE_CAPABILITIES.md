@@ -152,12 +152,15 @@ constructor with a non-literal key stays unknown rather than being guessed.
 
 A table declared empty and filled immediately is folded like an inline literal:
 a store that directly follows the declaration (or another moved store) in the
-same block, targets a literal key of that binding, and carries a literal or a
-constructor of literals is merged into the constructor. No statement between
-the declaration and the store can read the binding and a literal-only value has
-no side effect, so moving it is unobservable. A computed key, a call value, a
-store that would collide with a positional key or a store of nil stops the run;
-the remaining stores stay in place and the reads they may affect stay unfolded.
+same block, targets a literal key path of that binding, and carries a literal
+or a constructor of literals is merged into the constructor at that path. Every
+intermediate cell on the path must itself be a constructor written in place,
+because the original store would otherwise index nil. No statement between the
+declaration and the store can read the binding and a literal-only value has no
+side effect, so moving it is unobservable. A computed key, a call value, a path
+through a missing or non-table cell, a store that would collide with a
+positional key or a store of nil stops the run; the remaining stores stay in
+place and the reads they may affect stay unfolded.
 
 Limit: values that depend on unspecified table iteration order are never folded.
 

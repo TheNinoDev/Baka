@@ -15,8 +15,10 @@ semantic versioning once the engine leaves 0.x.
   returning the binding by value still disables the whole root. A table declared
   empty and filled immediately (`local vm = {}; vm.code = { ... }`) is folded
   like an inline literal: a straight-line prefix of literal-key stores of
-  literal-only values merges into the constructor, and a computed key, a call
-  value or an intervening statement stops the merge.
+  literal-only values merges into the constructor, including a nested path such
+  as `vm.code = {}; vm.code[1] = ...` when every intermediate cell is itself a
+  constructor written in place. A computed key, a call value, a path through a
+  missing or non-table cell or an intervening statement stops the merge.
 - **Numeric and positional handler keys**: a dispatch table may now key its
   handlers by any literal, not only a name. Positional constructor entries take
   the consecutive integer keys Lua assigns them, so
