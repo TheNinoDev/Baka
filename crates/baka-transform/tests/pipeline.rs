@@ -980,7 +980,7 @@ end
 return out"#;
     let (code, sig) = check_passes(src);
     assert!(!code.contains("while true"), "dispatcher survived:\n{code}");
-    assert!(sig.contains("\"a\""), "wrong result: {sig}");
+    assert!(sig.contains("\"1\""), "wrong result: {sig}");
 }
 
 #[test]
@@ -4963,8 +4963,10 @@ fn recovers_a_while_true_dispatcher_with_a_trailing_guard() {
 }
 
 #[test]
-fn refuses_a_guard_dispatcher_that_reads_the_state_in_a_branch() {
-    let (code, _) = check_passes(
+fn unflattens_a_guard_dispatcher_that_reads_the_state_in_a_branch() {
+    // The branch and the trailing guard both observe the state; the trace
+    // replaces each read with the state the arm is reached with.
+    let (code, sig) = check_passes(
         r#"local state = 1
            local out = ""
            while true do
@@ -4978,8 +4980,8 @@ fn refuses_a_guard_dispatcher_that_reads_the_state_in_a_branch() {
            end
            return out"#,
     );
-    assert!(code.contains("while"), "{code}");
-    assert!(code.contains("state"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("\"1\""), "wrong result: {sig}");
 }
 
 #[test]
@@ -5053,8 +5055,10 @@ fn resolves_a_nested_false_state_guard_into_its_else_branch() {
 }
 
 #[test]
-fn refuses_a_nested_guard_branch_that_observes_the_state() {
-    let (code, _) = check_passes(
+fn unflattens_a_nested_guard_branch_that_observes_the_state() {
+    // The inner literal comparison disappears once the outer branch is taken
+    // and the state read is substituted.
+    let (code, sig) = check_passes(
         r#"local state = 1
            local out = ""
            while state ~= 0 do
@@ -5069,7 +5073,8 @@ fn refuses_a_nested_guard_branch_that_observes_the_state() {
            end
            return out"#,
     );
-    assert!(code.contains("while"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("a1b"), "wrong result: {sig}");
 }
 
 #[test]
