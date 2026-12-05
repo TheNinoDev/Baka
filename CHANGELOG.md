@@ -7,6 +7,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Effectful transition helpers**: a dispatcher whose next state comes from a
+  closure that does real work is now recovered. The helper must map its only
+  parameter to a literal state through a flat comparison chain, but it may write
+  captured locals, call functions and contain nested control flow on the way.
+  The recovered sequence keeps the call with the literal state as its argument,
+  so every effect still runs in the iteration position the original update ran
+  in, and only the loop is removed. A helper that captures the dispatcher
+  state, returns a computed state or returns conditionally still keeps the loop.
 - **Table results from pure decoders**: a certified pure closure or immediate
   factory call whose result is a fully literal table is rebuilt as a table
   constructor, so a decoder that returns a lookup table now folds through the

@@ -758,6 +758,38 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             ));
             expected = format!("{base}:7:9");
         }
+        20 => {
+            // A transition helper whose body does real work before returning
+            // the literal next state. The loop is linearised, but the call has
+            // to survive and run once per visited state so its effect stays
+            // observable.
+            let count = 2 + rng.below(3) as usize;
+            let mut adds = Vec::new();
+            let mut markers = String::new();
+            source.push_str("local trace = \"\"\nlocal function step(s)\n");
+            for i in 0..count {
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                let marker = char::from(b'a' + i as u8);
+                markers.push(marker);
+                source.push_str(&format!(
+                    "  if s == {} then trace = trace .. \"{marker}\" return {next} end\n",
+                    i + 1
+                ));
+                adds.push(rng.range(1, 50));
+            }
+            source.push_str(
+                "  return 0\nend\nlocal state = 1\nlocal acc = 0\nwhile state ~= 0 do\n",
+            );
+            for i in 0..count {
+                let keyword = if i == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} state == {} then\n", i + 1));
+                source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, adds[i])));
+            }
+            source.push_str(
+                "  end\n  state = step(state)\nend\nreturn tostring(acc) .. \":\" .. trace\n",
+            );
+            expected = format!("{}:{markers}", adds.iter().sum::<i64>());
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -1743,7 +1775,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 20;
+        let variant = case as usize % 21;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -1782,7 +1814,7 @@ fn randomized_structural_families_round_trip() {
             12 => {
                 assert!(!report.code.contains("ipairs"), "seed {seed}: ipairs survived\n{}", report.code);
             }
-            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 => {
+            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 | 20 => {
                 assert!(
                     !report.code.contains("while") && !report.code.contains("repeat"),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",
@@ -1828,6 +1860,7 @@ fn randomized_structural_families_round_trip() {
         // shape has to collapse to its primitive result.
         assert!(
             variant == 0
+                || variant == 20
                 || report.code.contains(&format!("\"{}\"", program.expected))
                 || report.code.contains(&program.expected),
             "seed {seed} variant {variant}: result was not folded\n--- output ---\n{}",
