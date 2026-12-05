@@ -21,6 +21,15 @@ semantic versioning once the engine leaves 0.x.
   allowance. `--max-steps` is accepted on every command that runs the engine,
   not only `run`.
 
+### Security
+
+- **Pinned fetch connections**: the fetch client validated the resolved
+  addresses and then let the HTTP library resolve the host again, which left a
+  DNS-rebinding window between the check and the dial. The validated addresses
+  are now pinned for the connection, and every redirect hop is validated and
+  pinned the same way. A unit test reaches a non-resolving host through its
+  pinned address to prove the second lookup no longer happens.
+
 ## [0.12.0] - 2026-12-05
 
 This release copies closures created inside dispatch handlers, distributes

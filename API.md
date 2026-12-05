@@ -552,7 +552,10 @@ Unknown `/api/...` paths return the JSON 404 envelope.
   additionally requires a loopback peer and a matching Host/Origin.
 - Analyzed scripts never execute outside the sandbox.
 - Fetching refuses credentials in URLs, non-HTTP schemes, private/loopback/
-  link-local/multicast/reserved addresses and bodies above the cap.
+  link-local/multicast/reserved addresses and bodies above the cap. The
+  addresses that passed the check are pinned for the connection, so a DNS
+  answer that changes between the check and the dial cannot reach a blocked
+  network (DNS rebinding).
 - `/run` executes with step and time limits and captures output.
 - The server has no shell, file-write or process endpoint.
 - The workspace document is served with `X-Content-Type-Options: nosniff`,
