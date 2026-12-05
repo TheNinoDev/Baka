@@ -3691,3 +3691,51 @@ fn trace_names_the_nil_read_that_a_failed_index_came_from() {
     assert_eq!(last.kind, baka_runtime::TraceKind::Error);
     assert_eq!(last.detail, "attempt to index nil with 'new'");
 }
+
+#[test]
+fn constructors_assign_fields_in_the_dialect_order() {
+    // Verified against Lua 5.4.5 and Luau 0.749. PUC Lua buffers the list
+    // fields and flushes a batch after the keyed field that follows, so a list
+    // field written before a colliding key still wins; Luau stores in source
+    // order, so the later keyed field wins.
+    let source = r#"local a = { 10, [1] = 20 }
+local b = { [1] = 20, 10 }
+local c = { [1] = 20, [1] = 30 }
+local d = { 5, [1] = nil }
+local e = { nil, [1] = 5 }
+return d[1], e[1], a[1], b[1], c[1]"#;
+    let lua = lua_returns(source);
+    assert_eq!(lua[0].as_i64(), Some(5), "lua d: {lua:?}");
+    assert_eq!(lua[1], serde_json::Value::Null, "lua e: {lua:?}");
+    assert_eq!(lua[2].as_i64(), Some(10), "lua a: {lua:?}");
+    assert_eq!(lua[3].as_i64(), Some(20), "lua b: {lua:?}");
+    assert_eq!(lua[4].as_i64(), Some(30), "lua c: {lua:?}");
+
+    let luau = luau_returns(source);
+    assert_eq!(luau[0], serde_json::Value::Null, "luau d: {luau:?}");
+    assert_eq!(luau[1].as_i64(), Some(5), "luau e: {luau:?}");
+    assert_eq!(luau[2].as_i64(), Some(20), "luau a: {luau:?}");
+    assert_eq!(luau[3].as_i64(), Some(20), "luau b: {luau:?}");
+    assert_eq!(luau[4].as_i64(), Some(30), "luau c: {luau:?}");
+
+    // PUC Lua flushes a full batch of 50 list fields before the following
+    // field, so the boundary sits between 49 and 50. Luau has no batch.
+    let list = |n: usize| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let boundary =
+        |n: usize| format!("local t = {{ {}, [1] = 99 }} return t[1]", list(n));
+    assert_eq!(lua_returns(&boundary(49))[0].as_i64(), Some(1));
+    assert_eq!(lua_returns(&boundary(50))[0].as_i64(), Some(99));
+    assert_eq!(lua_returns(&boundary(51))[0].as_i64(), Some(99));
+    assert_eq!(luau_returns(&boundary(49))[0].as_i64(), Some(99));
+    assert_eq!(luau_returns(&boundary(50))[0].as_i64(), Some(99));
+}
+
+#[test]
+fn a_nil_constructor_field_removes_the_key_it_names() {
+    // A keyed nil field is a store of nil, not an absent field: it removes an
+    // earlier keyed value. The list flush order decides whether a list field
+    // wins over it, which the dialect-order test covers.
+    let source = "local t = { [1] = 5, [1] = nil } return type(t[1])";
+    assert_eq!(lua_returns(source)[0].as_str(), Some("nil"));
+    assert_eq!(luau_returns(source)[0].as_str(), Some("nil"));
+}

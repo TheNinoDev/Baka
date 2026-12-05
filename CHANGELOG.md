@@ -39,6 +39,20 @@ semantic versioning once the engine leaves 0.x.
 - **Trailing multi-return handler field**: a dispatch table whose final
   positional entry is a call or a vararg is refused, because the expansion can
   overwrite explicit handler keys after the modelled list position.
+- **Constructor field order follows the dialect**: the sandbox stored a list
+  field and a colliding keyed field in source order, which matches Luau but not
+  PUC Lua. PUC Lua buffers list fields and flushes a batch of up to 50 just
+  before the field that follows, so `{ 10, [1] = 20 }` is 10 in Lua and 20 in
+  Luau. The runtime now reproduces each dialect's assignment order, and a keyed
+  `nil` field removes the key instead of being ignored, so verification no
+  longer accepts a rewrite the reference interpreter disproves.
+- **Dialect-dependent table fields stay unfolded**: the immutable table model
+  and the construction-prefix merge refused to distinguish a keyed field that
+  repeats a positional key. `{ 10, [1] = 20 }` and
+  `local t = { 1, 2 }; t[1] = 9` folded the wrong value for one of the two
+  dialects; such a constructor is no longer modelled or merged, and a store of
+  `nil` is not merged because a constructor field holding nil is dropped while
+  the store clears the key.
 
 ## [0.12.1] - 2026-12-05
 

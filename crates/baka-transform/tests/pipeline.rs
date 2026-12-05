@@ -9278,6 +9278,25 @@ return out"#;
 }
 
 #[test]
+fn refuses_a_handler_table_with_a_keyed_list_collision() {
+    // `{ first, [1] = second }` selects first in PUC Lua and second in Luau,
+    // so the dispatch table does not name a fixed handler for key 1.
+    let src = r#"local function first() return 1 end
+local function second() return 2 end
+local ops = { first, [1] = second }
+return ops[1]()"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a dialect-dependent handler table was expanded: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains("ops[1]()"),
+        "the refused dispatch call did not survive:\n{code}"
+    );
+}
+
+#[test]
 fn cancels_the_self_proof_when_a_plain_call_passes_another_receiver() {
     // The same handler is reached by a provable self call and by a plain call
     // whose first argument is another table. Rewriting the body for `vm`

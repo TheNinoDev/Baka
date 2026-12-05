@@ -421,6 +421,69 @@ fn refuses_a_root_length_after_an_integer_key_write() {
 }
 
 #[test]
+fn refuses_a_constructor_key_that_collides_with_a_list_field() {
+    // `{ 10, [1] = 20 }` is 10 in PUC Lua (the list batch is flushed after
+    // the keyed field) and 20 in Luau (source order), so neither value is
+    // provable from the source alone.
+    for src in [
+        "local t = { 10, [1] = 20 } return t[1]",
+        "local t = { [1] = 20, 10 } return t[1]",
+        "local t = { nil, [1] = 5 } return t[1]",
+    ] {
+        let mut module = lower(src);
+        tables::run(&mut module);
+        let folded = code(&module);
+        assert!(
+            folded.contains("t[1]"),
+            "a dialect-dependent constructor field was folded: {folded}"
+        );
+    }
+}
+
+#[test]
+fn folds_a_keyed_field_beyond_the_list_part() {
+    // Key 2 is outside the single positional key, so both dialects store 20
+    // there and the read folds.
+    let mut module = lower("local t = { 10, [2] = 20 } return t[2]");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("return 20"),
+        "a non-colliding keyed field did not fold: {folded}"
+    );
+}
+
+#[test]
+fn refuses_to_merge_a_store_that_collides_with_a_list_field() {
+    // Appending `[1] = 9` after the list fields would let PUC Lua's flush
+    // overwrite it, while the original statement runs after the constructor.
+    let mut module = lower("local t = { 1, 2 } t[1] = 9 return t[1]");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t[1] = 9"),
+        "the colliding store was moved into the constructor: {folded}"
+    );
+    assert!(
+        folded.contains("return t[1]"),
+        "the read was folded across the surviving store: {folded}"
+    );
+}
+
+#[test]
+fn refuses_to_merge_a_nil_store() {
+    // The store clears the field, while a constructor field holding nil is
+    // dropped, so merging would keep an earlier value.
+    let mut module = lower("local t = { 1 } t[1] = nil return t[1]");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t[1] = nil"),
+        "the nil store was moved into the constructor: {folded}"
+    );
+}
+
+#[test]
 fn keeps_folding_a_sibling_nested_table_after_a_dynamic_read() {
     let mut module =
         lower(r#"local t = { a = { 1 }, c = { 2 } } local k = 1 local x = t.a[k] return t.c[1]"#);
