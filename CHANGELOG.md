@@ -22,7 +22,9 @@ semantic versioning once the engine leaves 0.x.
   (`os.time`, `print`, `math.random`, ...), unknown globals, global and library
   writes, and table-mutating library calls (`table.insert`, `table.sort`,
   ...). A closure that keeps state through `table.insert` could otherwise bake
-  the order in which the original calls ran.
+  the order in which the original calls ran. A call through a resolved
+  constant library path (`string.char`) stays allowed; only an unresolved
+  dynamic member (`string[op]`) refuses.
 - **Returned fresh table arguments**: a pure call that returns the literal
   table it was handed, or a table containing it, is now replayed from the
   table's final contents. The argument is an inline constructor with no other

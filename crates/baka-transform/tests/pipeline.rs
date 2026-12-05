@@ -7187,6 +7187,25 @@ return g()"#;
 }
 
 #[test]
+fn folds_a_stored_factory_closure_that_calls_a_pure_library_member() {
+    // A constant library path in a reusable closure is pure: the reuse proof
+    // resolves `string.char`, so a stored decoder may build its result from
+    // library calls without blocking the fold. A dynamic member still
+    // refuses; only the resolved form is allowed.
+    let src = r#"local function make(seed)
+  return function(payload) return string.char(seed + payload) end
+end
+local g = make(64)
+return g(1), g(2)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("g("),
+        "a pure library call blocked the fold: {code}"
+    );
+    assert_eq!(sig, "Completed|[\"A\", \"B\"]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
 fn refuses_a_stored_factory_closure_with_a_banned_call() {
     let src = r#"local function make()
   return function()

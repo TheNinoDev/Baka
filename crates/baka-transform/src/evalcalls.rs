@@ -1726,13 +1726,17 @@ fn reusable_call_is_unsafe(block: &Block, aliases: &BTreeMap<VarId, Vec<String>>
         }
         match e {
             Expr::Call { func, .. } => {
-                // An unresolved index into a standard library is a dynamic
-                // member. A constant string key would have resolved above.
-                if let Expr::Index(obj, _) = func.as_ref() {
-                    if crate::library::path_with(aliases, obj)
-                        .is_some_and(|base| is_library_root(&base))
-                    {
-                        unsafe_call = true;
+                // An index into a standard library that does not resolve to a
+                // constant path is a dynamic member: `string[op](...)` could
+                // name any function. A constant key was already resolved and
+                // checked above, so only an unresolved key refuses here.
+                if crate::library::path_with(aliases, func).is_none() {
+                    if let Expr::Index(obj, _) = func.as_ref() {
+                        if crate::library::path_with(aliases, obj)
+                            .is_some_and(|base| is_library_root(&base))
+                        {
+                            unsafe_call = true;
+                        }
                     }
                 }
             }
