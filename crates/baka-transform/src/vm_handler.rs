@@ -154,6 +154,9 @@ struct Handler {
 
 struct Ctx {
     tables: BTreeMap<TableKey, HandlerTable>,
+    /// Locals whose only write is a closure literal; a table field that names
+    /// one certainly holds that closure.
+    aliases: BTreeMap<VarId, FuncId>,
     summaries: BTreeMap<(TableKey, FuncId), Handler>,
     unique_self: BTreeMap<FuncId, TableKey>,
     /// A handler's uniform return arity. A `return vm:step(...)` site passes
@@ -223,13 +226,24 @@ impl NamePool {
 }
 
 pub fn run(module: &mut Module) -> HandlerStats {
-    if !has_closure_table(module) {
+    let defs = crate::library::collect_definitions(module);
+    // A local whose only write is a closure literal always holds that same
+    // closure. It is the readable spelling of a handler table filled from
+    // named functions, and resolving it cannot go stale because a function
+    // value is immutable and a second write excludes the variable.
+    let aliases: BTreeMap<VarId, FuncId> = defs
+        .iter()
+        .filter_map(|(var, writes)| match writes.as_slice() {
+            [Some(Expr::Closure(fid))] => Some((*var, *fid)),
+            _ => None,
+        })
+        .collect();
+    if !has_closure_table(module, &aliases) {
         return HandlerStats::default();
     }
     let env_tampered = env_introspection(module);
     let setmetatable_written = global_written(module, "setmetatable");
     let reachable = crate::reachable_functions(module);
-    let defs = crate::library::collect_definitions(module);
     let captured: BTreeSet<VarId> = module
         .functions
         .iter()
@@ -252,19 +266,20 @@ pub fn run(module: &mut Module) -> HandlerStats {
     collect_local_tables(
         module,
         &defs,
+        &aliases,
         &captured,
         allow_captured,
         allow_setmetatable,
         &mut tables,
     );
-    collect_assigned_tables(module, &defs, &captured, allow_captured, &mut tables);
+    collect_assigned_tables(module, &defs, &aliases, &captured, allow_captured, &mut tables);
     if allow_setmetatable {
-        collect_anonymous_tables(module, &reachable, &mut tables);
+        collect_anonymous_tables(module, &reachable, &aliases, &mut tables);
     }
     if tables.is_empty() {
         return HandlerStats::default();
     }
-    drop_escaped_tables(module, &reachable, &mut tables);
+    drop_escaped_tables(module, &reachable, &aliases, &mut tables);
     if tables.is_empty() {
         return HandlerStats::default();
     }
@@ -317,11 +332,12 @@ pub fn run(module: &mut Module) -> HandlerStats {
         return HandlerStats::default();
     }
 
-    let unique_self = prove_self_tables(module, &reachable, &tables);
+    let unique_self = prove_self_tables(module, &reachable, &aliases, &tables);
     let return_arity = handler_return_arities(module, &tables);
 
     let ctx = Ctx {
         tables,
+        aliases,
         summaries,
         unique_self,
         return_arity,
@@ -608,10 +624,25 @@ fn setmetatable_constructor(e: &Expr) -> Option<&[TableEntry]> {
     }
 }
 
+/// Resolve a table field value to the closure it certainly holds. A closure
+/// literal is itself; a local variable whose only write is a closure literal
+/// always holds that same closure, because a function value is immutable. A
+/// parameter, a variable with another write or a non-closure value is unknown.
+fn handler_value(aliases: &BTreeMap<VarId, FuncId>, value: &Expr) -> Option<FuncId> {
+    match value {
+        Expr::Closure(fid) => Some(*fid),
+        Expr::Var(var) => aliases.get(var).copied(),
+        _ => None,
+    }
+}
+
 /// Extract the named closure fields from a literal constructor. The final value
 /// for a key wins, exactly as the constructor executes. A computed key refuses
 /// the table because it could shadow or replace a handler field.
-fn handler_entries(entries: &[TableEntry]) -> Option<HandlerTable> {
+fn handler_entries(
+    entries: &[TableEntry],
+    aliases: &BTreeMap<VarId, FuncId>,
+) -> Option<HandlerTable> {
     let mut fields: BTreeMap<Vec<u8>, Option<FuncId>> = BTreeMap::new();
     for entry in entries {
         let (key, value) = match entry {
@@ -628,11 +659,7 @@ fn handler_entries(entries: &[TableEntry]) -> Option<HandlerTable> {
             }
             TableEntry::Value(_) => continue,
         };
-        let handler = match value {
-            Expr::Closure(fid) => Some(*fid),
-            _ => None,
-        };
-        fields.insert(key, handler);
+        fields.insert(key, handler_value(aliases, value));
     }
     let mut handlers = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -649,14 +676,17 @@ fn handler_entries(entries: &[TableEntry]) -> Option<HandlerTable> {
     })
 }
 
-fn anon_table_key(e: &Expr) -> Option<TableKey> {
+fn anon_table_key(
+    e: &Expr,
+    aliases: &BTreeMap<VarId, FuncId>,
+) -> Option<TableKey> {
     let entries = setmetatable_constructor(e)?;
-    let table = handler_entries(entries)?;
+    let table = handler_entries(entries, aliases)?;
     let first = table.handlers.values().next().copied()?;
     Some(TableKey::Anon(first))
 }
 
-fn has_closure_table(module: &Module) -> bool {
+fn has_closure_table(module: &Module, aliases: &BTreeMap<VarId, FuncId>) -> bool {
     for function in &module.functions {
         let mut found = false;
         walk::each_block_expr(&function.body, &mut |e| {
@@ -664,7 +694,7 @@ fn has_closure_table(module: &Module) -> bool {
                 return;
             }
             if let Expr::Table(entries) = e {
-                if entries.iter().any(entry_is_closure) {
+                if entries.iter().any(|entry| entry_is_closure(entry, aliases)) {
                     found = true;
                 }
             }
@@ -682,7 +712,7 @@ fn has_closure_table(module: &Module) -> bool {
                 if let StmtKind::Assign { targets, values } = &st.kind {
                     if targets.iter().zip(values).any(|(target, value)| {
                         matches!(target, Place::Index { .. })
-                            && matches!(value, Expr::Closure(_))
+                            && handler_value(aliases, value).is_some()
                     }) {
                         found = true;
                     }
@@ -696,12 +726,12 @@ fn has_closure_table(module: &Module) -> bool {
     false
 }
 
-fn entry_is_closure(entry: &TableEntry) -> bool {
+fn entry_is_closure(entry: &TableEntry, aliases: &BTreeMap<VarId, FuncId>) -> bool {
     match entry {
         TableEntry::Value(value) | TableEntry::Named { value, .. } => {
-            matches!(value, Expr::Closure(_))
+            handler_value(aliases, value).is_some()
         }
-        TableEntry::Indexed { value, .. } => matches!(value, Expr::Closure(_)),
+        TableEntry::Indexed { value, .. } => handler_value(aliases, value).is_some(),
     }
 }
 
@@ -858,6 +888,7 @@ fn collect_global_names(module: &Module, out: &mut BTreeSet<String>) {
 fn collect_local_tables(
     module: &Module,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    aliases: &BTreeMap<VarId, FuncId>,
     captured: &BTreeSet<VarId>,
     allow_captured: bool,
     allow_setmetatable: bool,
@@ -884,7 +915,7 @@ fn collect_local_tables(
             },
             _ => continue,
         };
-        let Some(table) = handler_entries(entries) else {
+        let Some(table) = handler_entries(entries, aliases) else {
             continue;
         };
         if table.handlers.is_empty() {
@@ -904,6 +935,7 @@ fn collect_local_tables(
 fn collect_assigned_tables(
     module: &Module,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    aliases: &BTreeMap<VarId, FuncId>,
     captured: &BTreeSet<VarId>,
     allow_captured: bool,
     tables: &mut BTreeMap<TableKey, HandlerTable>,
@@ -932,7 +964,7 @@ fn collect_assigned_tables(
                     let Some(Expr::Table(entries)) = values.get(slot) else {
                         continue;
                     };
-                    let Some(mut table) = handler_entries(entries) else {
+                    let Some(mut table) = handler_entries(entries, aliases) else {
                         continue;
                     };
                     let mut seen: BTreeSet<Vec<u8>> = table.handlers.keys().cloned().collect();
@@ -952,19 +984,20 @@ fn collect_assigned_tables(
                         if target != var {
                             break;
                         }
-                        let (Expr::Const(Literal::Str(name)), Expr::Closure(fid)) =
-                            (key, value)
-                        else {
+                        let Expr::Const(Literal::Str(name)) = key else {
+                            break;
+                        };
+                        let Some(fid) = handler_value(aliases, value) else {
                             break;
                         };
                         if !seen.insert(name.clone()) {
                             break;
                         }
-                        table.handlers.insert(name.clone(), *fid);
+                        table.handlers.insert(name.clone(), fid);
                         table.names.insert(name.clone());
                         table
                             .initializers
-                            .insert((later.span.start, name.clone(), *fid));
+                            .insert((later.span.start, name.clone(), fid));
                         added = added.saturating_add(1);
                     }
                     if added == 0 || table.handlers.is_empty() {
@@ -992,6 +1025,7 @@ fn has_goto(block: &Block) -> bool {
 fn collect_anonymous_tables(
     module: &Module,
     reachable: &[bool],
+    aliases: &BTreeMap<VarId, FuncId>,
     tables: &mut BTreeMap<TableKey, HandlerTable>,
 ) {
     for (fid, function) in module.functions.iter().enumerate() {
@@ -1002,7 +1036,7 @@ fn collect_anonymous_tables(
             let Expr::MethodCall { obj, .. } = e else {
                 return;
             };
-            let Some(key) = anon_table_key(obj) else {
+            let Some(key) = anon_table_key(obj, aliases) else {
                 return;
             };
             if tables.contains_key(&key) || tables.len() >= MAX_TABLES {
@@ -1011,7 +1045,7 @@ fn collect_anonymous_tables(
             let Some(entries) = setmetatable_constructor(obj) else {
                 return;
             };
-            let Some(table) = handler_entries(entries) else {
+            let Some(table) = handler_entries(entries, aliases) else {
                 return;
             };
             if table.handlers.is_empty() {
@@ -1027,6 +1061,7 @@ fn collect_anonymous_tables(
 fn drop_escaped_tables(
     module: &Module,
     reachable: &[bool],
+    aliases: &BTreeMap<VarId, FuncId>,
     tables: &mut BTreeMap<TableKey, HandlerTable>,
 ) {
     let by_var: BTreeMap<VarId, &HandlerTable> = tables
@@ -1042,7 +1077,7 @@ fn drop_escaped_tables(
     let mut escaped: BTreeSet<VarId> = BTreeSet::new();
     for (fid, function) in module.functions.iter().enumerate() {
         if reachable.get(fid).copied().unwrap_or(false) {
-            scan_block_uses(&function.body, &by_var, &mut escaped);
+            scan_block_uses(&function.body, &by_var, aliases, &mut escaped);
         }
     }
     for var in escaped {
@@ -1053,16 +1088,18 @@ fn drop_escaped_tables(
 fn scan_block_uses(
     block: &Block,
     tables: &BTreeMap<VarId, &HandlerTable>,
+    aliases: &BTreeMap<VarId, FuncId>,
     escaped: &mut BTreeSet<VarId>,
 ) {
     for st in &block.stmts {
-        scan_stmt_uses(st, tables, escaped);
+        scan_stmt_uses(st, tables, aliases, escaped);
     }
 }
 
 fn scan_stmt_uses(
     st: &Statement,
     tables: &BTreeMap<VarId, &HandlerTable>,
+    aliases: &BTreeMap<VarId, FuncId>,
     escaped: &mut BTreeSet<VarId>,
 ) {
     match &st.kind {
@@ -1088,17 +1125,17 @@ fn scan_stmt_uses(
                                     // collected with, so it is not a read and
                                     // does not let the table escape. Any other
                                     // write to a handler name does.
-                                    let construction = match values.get(slot) {
-                                        Some(Expr::Closure(fid)) => {
-                                            table.handlers.get(name) == Some(fid)
+                                    let construction = values
+                                        .get(slot)
+                                        .and_then(|value| handler_value(aliases, value))
+                                        .is_some_and(|fid| {
+                                            table.handlers.get(name).copied() == Some(fid)
                                                 && table.initializers.contains(&(
                                                     st.span.start,
                                                     name.clone(),
-                                                    *fid,
+                                                    fid,
                                                 ))
-                                        }
-                                        _ => false,
-                                    };
+                                        });
                                     if !construction {
                                         escaped.insert(var);
                                     }
@@ -1122,25 +1159,25 @@ fn scan_stmt_uses(
             }
         }
         StmtKind::Expr(e) => scan_expr_uses(e, tables, escaped),
-        StmtKind::Do(b) => scan_block_uses(b, tables, escaped),
+        StmtKind::Do(b) => scan_block_uses(b, tables, aliases, escaped),
         StmtKind::If {
             branches,
             else_block,
         } => {
             for (cond, body) in branches {
                 scan_expr_uses(cond, tables, escaped);
-                scan_block_uses(body, tables, escaped);
+                scan_block_uses(body, tables, aliases, escaped);
             }
             if let Some(body) = else_block {
-                scan_block_uses(body, tables, escaped);
+                scan_block_uses(body, tables, aliases, escaped);
             }
         }
         StmtKind::While { cond, body } => {
             scan_expr_uses(cond, tables, escaped);
-            scan_block_uses(body, tables, escaped);
+            scan_block_uses(body, tables, aliases, escaped);
         }
         StmtKind::Repeat { body, cond } => {
-            scan_block_uses(body, tables, escaped);
+            scan_block_uses(body, tables, aliases, escaped);
             scan_expr_uses(cond, tables, escaped);
         }
         StmtKind::NumericFor {
@@ -1155,13 +1192,13 @@ fn scan_stmt_uses(
             if let Some(step) = step {
                 scan_expr_uses(step, tables, escaped);
             }
-            scan_block_uses(body, tables, escaped);
+            scan_block_uses(body, tables, aliases, escaped);
         }
         StmtKind::GenericFor { exprs, body, .. } => {
             for e in exprs {
                 scan_expr_uses(e, tables, escaped);
             }
-            scan_block_uses(body, tables, escaped);
+            scan_block_uses(body, tables, aliases, escaped);
         }
         StmtKind::Return { values } => {
             for value in values {
@@ -1845,6 +1882,7 @@ fn receiver_key(
     obj: &Expr,
     p0: Option<VarId>,
     self_key: Option<TableKey>,
+    aliases: &BTreeMap<VarId, FuncId>,
     tables: &BTreeMap<TableKey, HandlerTable>,
 ) -> Option<TableKey> {
     match obj {
@@ -1858,7 +1896,7 @@ fn receiver_key(
                 None
             }
         }
-        Expr::Call { .. } => anon_table_key(obj),
+        Expr::Call { .. } => anon_table_key(obj, aliases),
         _ => None,
     }
     .filter(|key| tables.contains_key(key))
@@ -1867,6 +1905,7 @@ fn receiver_key(
 fn prove_self_tables(
     module: &Module,
     reachable: &[bool],
+    aliases: &BTreeMap<VarId, FuncId>,
     tables: &BTreeMap<TableKey, HandlerTable>,
 ) -> BTreeMap<FuncId, TableKey> {
     let mut sets: BTreeMap<FuncId, BTreeSet<TableKey>> = BTreeMap::new();
@@ -1903,7 +1942,7 @@ fn prove_self_tables(
                     }
                     _ => return,
                 };
-                let Some(key) = receiver_key(obj, p0, self_key, tables) else {
+                let Some(key) = receiver_key(obj, p0, self_key, aliases, tables) else {
                     return;
                 };
                 let Some(handler) = tables.get(&key).and_then(|t| t.handlers.get(method)) else {
@@ -2041,7 +2080,7 @@ fn match_site(
             return None;
         }
     } else if depth < MAX_INLINE_DEPTH {
-        anon_table_key(&receiver)?
+        anon_table_key(&receiver, &ctx.aliases)?
     } else {
         return None;
     };

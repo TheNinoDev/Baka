@@ -7415,6 +7415,58 @@ return out"#;
 }
 
 #[test]
+fn expands_a_handler_table_filled_from_a_local_function() {
+    let src = r#"local total = 0
+local function step(self, n)
+  total = total + n
+  return 0
+end
+local vm = {}
+vm.step = step
+local state = 4
+while state ~= 0 do
+  state = vm:step(state)
+end
+return total"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a handler installed from a local function was not expanded: {report:?}\n{code}"
+    );
+    assert!(!code.contains(".step("), "the dispatch call survived:\n{code}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    // The constructor form of the same install.
+    let (code, report) = vm_handler(
+        r#"local function step(self, n)
+  return n - 1
+end
+local vm = { step = step }
+local out = vm:step(4)
+return out"#,
+    );
+    assert!(
+        report.handler_sites > 0,
+        "a handler installed through a constructor was not expanded: {report:?}\n{code}"
+    );
+    assert!(!code.contains(".step("), "the dispatch call survived:\n{code}");
+    assert!(code.contains("return 3"), "the handler result was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_field_installed_from_an_unknown_value() {
+    let src = r#"local step = nil
+local vm = { step = step }
+local out = vm:step(1)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a field with an unknown value was treated as a handler: {report:?}\n{code}"
+    );
+    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
 fn expands_a_contiguous_handler_chain_built_by_assignment() {
     let src = r#"local vm = {}
 function vm:step(n)

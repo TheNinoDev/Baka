@@ -3,6 +3,18 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Handlers installed from a local function**: a handler field whose value
+  names a local variable is resolved when that variable has exactly one write
+  and the write is a closure literal. Both the constructor form
+  (`local vm = { step = step }`) and the assignment form
+  (`vm.step = step`, including `local function step(self, ...)`) are
+  recognised; a parameter, a variable with another write or a non-closure value
+  keeps the field unknown, because it is not proven to hold one closure.
+
 ## [0.8.0] - 2026-12-05
 
 This release deepens dispatch-table reconstruction: a handler table filled by

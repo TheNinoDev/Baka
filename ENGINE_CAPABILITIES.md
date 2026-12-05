@@ -523,7 +523,11 @@ inside the handler. A table declared empty may take its handlers from
 consecutive `t.name = function(...) ... end` stores immediately after the
 declaration, which is what `function t:name() end` lowers to; those stores
 must precede every use, the enclosing function may contain no goto or label,
-and any other write to a handler name refuses the table. Every handler field must stay the same closure, and a
+and any other write to a handler name refuses the table. A field value may name
+a local variable whose only write is a closure literal, so a table filled from
+named functions (`local function step(...) ... end; vm.step = step`) is
+recognised too; a parameter, a second write or a non-closure value leaves the
+field unknown. Every handler field must stay the same closure, and a
 handler is copied only when it has no nested closure, goto or continue,
 references an upvalue only when the same binding is visible at the call
 site, including a parameter or root-block local of an enclosing function that
