@@ -338,7 +338,10 @@ Recovery highlights:
   comparison, concat, bitwise and boolean folding, branch refinement, DCE.
 - **Tables** — single-definition literal tables tracked through literal-key
   stores, `t[#t + 1]` appends, `#t`, `table.concat` and table-valued results
-  rebuilt as constructors.
+  rebuilt as constructors; an immutable constructor is modelled recursively, so
+  nested reads such as `vm.code[1]` and `#vm.code` fold until a cell is written
+  or handed out, and a table declared empty and filled by a straight-line prefix
+  of literal stores is folded like an inline literal.
 - **Decoders** — pure closures and callbacks executed in the sandbox against
   literal arguments, including `gsub` replacement maps and function callbacks.
 - **Whole-program evaluation** — closed, pure chunks folded to their returned

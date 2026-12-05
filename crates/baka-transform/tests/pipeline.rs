@@ -2384,6 +2384,40 @@ fn folds_literal_table_reads() {
 }
 
 #[test]
+fn folds_nested_literal_table_reads_and_length() {
+    let src = "local vm = { code = { 10, 20, 30 } } return vm.code[1] + vm.code[3], #vm.code";
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("vm.code"), "nested reads survived:\n{code}");
+    assert!(sig.contains("40, 3"), "wrong values after folding: {sig}");
+}
+
+#[test]
+fn folds_a_table_built_by_a_construction_prefix() {
+    let src = "local vm = {} vm.code = { 10, 20, 30 } return vm.code[1] + vm.code[3], #vm.code";
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("vm.code"), "nested reads survived:\n{code}");
+    assert!(sig.contains("40, 3"), "wrong values after folding: {sig}");
+}
+
+#[test]
+fn keeps_a_write_that_follows_a_construction_prefix() {
+    let src = "local vm = {} vm.code = { 1, 2, 3 } vm.code[1] = 9 return vm.code[1], #vm.code";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9, 3"), "wrong values after the write: {sig}");
+}
+
+#[test]
+fn refuses_to_fold_a_nested_read_after_a_deep_write() {
+    let src = "local t = { a = { 1 } } t.a[1] = 5 return t.a[1]";
+    let (code, sig) = check_passes(src);
+    assert!(
+        code.contains("t.a[1]"),
+        "a nested read survived its write:\n{code}"
+    );
+    assert!(sig.contains("5"), "wrong runtime result: {sig}");
+}
+
+#[test]
 fn folds_missing_table_key_to_nil() {
     let src = "local t = {[1] = \"a\", [3] = \"c\"} return t[1] .. tostring(t[2]) .. t[3]";
     let (code, sig) = check(src);

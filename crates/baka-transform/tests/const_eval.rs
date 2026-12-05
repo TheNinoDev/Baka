@@ -234,6 +234,285 @@ fn refuses_alias_reads_after_a_write_through_the_alias() {
 }
 
 #[test]
+fn folds_nested_literal_table_reads() {
+    let mut module =
+        lower(r#"local vm = { code = { 10, 20, 30 } } return vm.code[1] + vm.code[3]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("vm.code["),
+        "a nested literal read survived: {folded}"
+    );
+    assert!(folded.contains("10") && folded.contains("30"), "{folded}");
+}
+
+#[test]
+fn folds_the_length_of_a_nested_literal_table() {
+    let mut module = lower(r#"local vm = { code = { 1, 2, 3 } } return #vm.code"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("return 3"),
+        "the nested length was not folded: {folded}"
+    );
+}
+
+#[test]
+fn folds_the_length_of_a_literal_table() {
+    let mut module = lower("local t = { 1, 2, 3, 4 } return #t");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("return 4"),
+        "the length was not folded: {folded}"
+    );
+}
+
+#[test]
+fn refuses_the_length_of_a_table_with_a_hole() {
+    let mut module = lower("local t = { 1, nil, 3 } return #t");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("#t"),
+        "a holey table has no portable border: {folded}"
+    );
+}
+
+#[test]
+fn refuses_the_length_of_an_array_with_a_huge_hole() {
+    let mut module = lower("local t = { [1000000000] = true } return #t");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("#t"),
+        "a huge sparse index has no dense border: {folded}"
+    );
+}
+
+#[test]
+fn folds_sibling_keys_around_a_nested_table() {
+    let mut module = lower(r#"local t = { a = { 1 }, b = "x" } return t.b"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains(r#"return "x""#),
+        "the literal sibling was not folded: {folded}"
+    );
+}
+
+#[test]
+fn refuses_nested_reads_after_a_deep_write() {
+    let mut module = lower(r#"local t = { a = { 1 } } t.a[1] = 5 return t.a[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a[1]"),
+        "a nested read survived its own write: {folded}"
+    );
+    assert!(
+        !folded.contains("return 1"),
+        "a stale nested read was folded: {folded}"
+    );
+}
+
+#[test]
+fn refuses_nested_reads_after_a_dynamic_write() {
+    let mut module = lower(r#"local t = { a = { 1 } } local k = 2 t.a[k] = 5 return t.a[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("return 1"),
+        "a read survived a write through a dynamic chain: {folded}"
+    );
+}
+
+#[test]
+fn refuses_nested_reads_after_the_nested_table_escapes() {
+    let mut module = lower(r#"local t = { a = { 1 } } local x = t.a consume(x) return t.a[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a[1]"),
+        "the nested table was handed out, so the read must stay: {folded}"
+    );
+}
+
+#[test]
+fn refuses_nested_reads_when_a_dynamic_read_can_hand_out_the_table() {
+    let mut module =
+        lower(r#"local t = { a = { 1 }, b = "y" } local k = "a" local x = t[k] return t.a[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a[1]"),
+        "a dynamic read handed out a nested table: {folded}"
+    );
+}
+
+#[test]
+fn folds_siblings_of_a_dynamic_read_of_a_flat_table() {
+    let mut module = lower(r#"local t = { a = "x", b = "y" } local k = "a" return t[k], t.b"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains(r#""y""#),
+        "a flat sibling was not folded: {folded}"
+    );
+    assert!(
+        folded.contains("t[k]"),
+        "the dynamic read must stay: {folded}"
+    );
+}
+
+#[test]
+fn refuses_a_nested_constructor_with_a_dynamic_key() {
+    let mut module = lower(r#"local t = { a = { [k] = 1, [1] = 2 } } return t.a[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a[1]"),
+        "a dynamic nested key could collide with the read: {folded}"
+    );
+}
+
+#[test]
+fn refuses_the_length_of_an_unknown_array_cell() {
+    let mut module = lower("local t = { 1, make(), 3 } return #t");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("#t"),
+        "a call result could be nil, so the border is not proven: {folded}"
+    );
+}
+
+#[test]
+fn folds_nested_reads_after_a_sibling_write() {
+    let mut module = lower(r#"local t = { a = { 1 }, b = "x" } t.b = "y" return t.a[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("return 1"),
+        "a sibling write blocked an untouched nested read: {folded}"
+    );
+}
+
+#[test]
+fn folds_a_root_length_after_a_string_key_write() {
+    let mut module = lower(r#"local t = { 1, 2, 3 } t.name = "x" return #t"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("return 3"),
+        "a string key cannot change the array border: {folded}"
+    );
+}
+
+#[test]
+fn refuses_a_root_length_after_an_integer_key_write() {
+    let mut module = lower("local t = { 1, 2, 3 } t[1] = 0 return #t");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("#t"),
+        "an integer write may change the border, so the length must stay: {folded}"
+    );
+}
+
+#[test]
+fn keeps_folding_a_sibling_nested_table_after_a_dynamic_read() {
+    let mut module =
+        lower(r#"local t = { a = { 1 }, c = { 2 } } local k = 1 local x = t.a[k] return t.c[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("return 2"),
+        "an untouched sibling nested table did not fold: {folded}"
+    );
+}
+
+#[test]
+fn materializes_a_construction_prefix() {
+    let mut module =
+        lower("local vm = {} vm.code = { 10, 20, 30 } return vm.code[1] + vm.code[3]");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("vm.code ="),
+        "the construction store survived: {folded}"
+    );
+    assert!(
+        !folded.contains("vm.code["),
+        "the nested read did not fold: {folded}"
+    );
+    assert!(folded.contains("10") && folded.contains("30"), "{folded}");
+}
+
+#[test]
+fn materializes_several_construction_stores_in_order() {
+    let mut module = lower(r#"local t = {} t.a = 1 t.b = { 2 } return t.a + t.b[1]"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("t.a =") && !folded.contains("t.b ="),
+        "a construction store survived: {folded}"
+    );
+    assert!(
+        !folded.contains("t.a") && !folded.contains("t.b["),
+        "a stored read did not fold: {folded}"
+    );
+}
+
+#[test]
+fn stops_materializing_at_an_intervening_statement() {
+    let mut module = lower("local t = {} local n = 1 t.a = 1 return t.a");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a = 1"),
+        "the store was moved past an intervening statement: {folded}"
+    );
+    assert!(
+        folded.contains("return t.a"),
+        "a read was folded across a store that stayed: {folded}"
+    );
+}
+
+#[test]
+fn refuses_to_move_a_store_with_a_call_value() {
+    let mut module = lower("local t = {} t.a = make() return t.a");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a = make()"),
+        "the store with a call value was moved: {folded}"
+    );
+}
+
+#[test]
+fn stops_materializing_at_a_computed_key() {
+    let mut module = lower("local t = {} t[K] = 1 t.a = 2 return t.a");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t[K] = 1") && folded.contains("t.a = 2"),
+        "a store after a computed key was moved: {folded}"
+    );
+}
+
+#[test]
+fn materializes_a_construction_prefix_inside_a_loop() {
+    let mut module = lower("for i = 1, 1 do local t = {} t.a = 1 local x = t.a end return 1");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("t.a"),
+        "a loop-local table built by a store did not fold: {folded}"
+    );
+}
+
+#[test]
 fn repeat_with_break_is_not_collapsed_to_a_plain_block() {
     let mut module = lower("repeat break until true return 1");
     simplify::run(&mut module);
