@@ -25,7 +25,8 @@ a local `goto`.
   The trace replaces each read with the literal state it reached the arm with,
   and a default arm's trailing update (`else state = state + 1 end`) is
   evaluated against that state instead of refusing the loop. A state written
-  elsewhere, captured by a closure, or observed after the loop still refuses.
+  elsewhere or captured by a closure still refuses, and a read after the loop
+  keeps the value the trace ended with through an explicit store.
 - **Handlers that use `continue`**: a handler whose body loops with a
   `continue` is now copied to its dispatch site. A `continue` binds to a loop
   inside the handler body, so it cannot skip the tail return and the
