@@ -561,9 +561,12 @@ a local variable whose only write is a closure literal, so a table filled from
 named functions (`local function step(...) ... end; vm.step = step`) is
 recognised too; a parameter, a second write or a non-closure value leaves the
 field unknown. Every handler field must stay the same closure, and a
-handler is copied only when it has no nested closure and no goto or label (a
-`continue` binds to a loop inside the body, so it cannot skip the tail
-return), references an upvalue only when the same binding is visible at the call
+handler is copied only when it has no nested closure and no goto or label,
+except that a `continue` is always allowed (it binds to a loop inside the body,
+so it cannot skip the tail return) and a goto or label is allowed when the body
+has exactly one return as its last root statement and every copied label is
+renamed with a module-fresh name, so no jump can bypass the return or collide
+with a caller label; references an upvalue only when the same binding is visible at the call
 site, including a parameter or root-block local of an enclosing function that
 the call-site function does not itself use (and, for an `_ENV` upvalue, when it
 is the innermost visible environment binding), never assigns `self`, never lets `self` escape, and calls only
@@ -596,7 +599,8 @@ returned, passed to a call or used as an unknown method receiver, when it is
 captured in a module that uses environment or debug introspection or indexes
 `_G` or `_ENV`, and when any
 handler can change a handler field or let `self` escape. A handler is not
-copied when it has a nested closure or a goto/label, references an
+copied when it has a nested closure, or a goto/label outside the
+one-tail-return shape, references an
 upvalue that is not visible at the call site, reads an `_ENV` binding other
 than the innermost visible one, uses a free global while a lexical `_ENV` is
 visible at the call site, uses an unknown self method, calls a handler with a

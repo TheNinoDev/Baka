@@ -21,6 +21,12 @@ semantic versioning once the engine leaves 0.x.
   return-arity proof stays exact. A `goto` or a label still refuses the
   handler, because a jump can bypass the credited return or collide with a
   caller label after copying.
+- **Handlers with a local goto loop**: a handler whose body has exactly one
+  return as its last root statement may now use `goto` and labels. Every jump
+  target then lies inside the body, so it cannot bypass the return, and each
+  copied label is renamed with a module-fresh name so it can neither collide
+  with a caller label nor be entered from the caller. A handler with several
+  returns and a jump still keeps its dispatch call.
 
 ## [0.9.0] - 2026-12-05
 

@@ -34,9 +34,12 @@
 //!     an enclosing function that the call-site function does not itself use;
 //!     a copied body keeps the original VarId, and the printed name must
 //!     resolve to that binding and not to a same-named local. A nested
-//!     closure or a goto/label refuses the handler. A `continue` is allowed:
-//!     it binds to a loop inside the handler body, so it cannot skip the tail
-//!     return and the return-arity proof stays exact.
+//!     closure or a goto/label refuses the handler, except that a `continue`
+//!     is always allowed (it binds to a loop inside the body) and a goto/label
+//!     is allowed when the body has exactly one return as its last root
+//!     statement: then every target lies inside the body and cannot bypass the
+//!     return. Copied labels are renamed with a module-fresh name so they can
+//!     neither collide with a caller label nor be entered from the caller.
 //!     It never assigns its self parameter and never lets self escape:
 //!     a bare read, an unknown method call, a handler field read, a dynamic
 //!     self index and any write to a handler field are refused. Calls to
@@ -152,6 +155,9 @@ struct Handler {
     /// Names the body resolved as globals. A caller local with one of these
     /// names would capture the global read after inlining.
     globals: BTreeSet<String>,
+    /// The body contains a goto or a label. Only a body with one tail return
+    /// reaches this set, and its labels are renamed when it is copied.
+    has_jump: bool,
 }
 
 struct Ctx {
@@ -306,6 +312,12 @@ pub fn run(module: &mut Module) -> HandlerStats {
             let scan = &scans[fid];
             let function = &module.functions[*fid as usize];
             let inlinable = !scan.forbidden
+                // A goto or label may only be copied when the body has one
+                // return as its last root statement. Then every jump target
+                // lies inside the body and cannot bypass that return, so the
+                // return-arity proof stays exact; the labels are renamed when
+                // the body is copied.
+                && (!scan.has_jump || flat_tail_return(&function.body).is_some())
                 && function.params.len() <= MAX_HANDLER_PARAMS
                 // Without a named first parameter the receiver itself arrives
                 // through `...`, where the self-safety scan cannot follow it.
@@ -322,6 +334,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
                     inlinable,
                     uses_vararg: scan.uses_vararg,
                     globals: scan.globals.clone(),
+                    has_jump: scan.has_jump,
                 },
             );
         }
@@ -348,6 +361,11 @@ pub fn run(module: &mut Module) -> HandlerStats {
     let mut names = NamePool::default();
     for var in &module.vars {
         names.used.insert(var.name.clone());
+    }
+    // Labels are a separate namespace, but a copied label still must not
+    // collide with any label the module already contains.
+    for function in &module.functions {
+        collect_jump_names(&function.body, &mut names.used);
     }
     for name in module.globals.keys() {
         names.used.insert(name.clone());
@@ -1335,6 +1353,10 @@ fn scan_expr_uses(
 struct Scan {
     statements: usize,
     forbidden: bool,
+    /// The handler body contains a goto or a label. Such a body is copied
+    /// only when it has one tail return and cannot jump past it; every label
+    /// is then renamed so the copy cannot collide with a caller label.
+    has_jump: bool,
     uses_vararg: bool,
     direct_self_unsafe: bool,
     error_position: bool,
@@ -1454,9 +1476,8 @@ fn scan_handler_block(
             // exact. Goto and labels stay refused: a jump can bypass the
             // credited return or collide with a caller label after copying.
             StmtKind::Continue => {}
-            StmtKind::Goto(_)
-            | StmtKind::Label(_)
-            | StmtKind::TypeAlias { .. } => scan.forbidden = true,
+            StmtKind::Goto(_) | StmtKind::Label(_) => scan.has_jump = true,
+            StmtKind::TypeAlias { .. } => scan.forbidden = true,
         }
     }
 }
@@ -2461,6 +2482,42 @@ fn substitute_expr_varargs(e: &mut Expr, extras: &[VarId]) {
     }
 }
 
+/// Collect every goto and label name in a body, so a generated label can be
+/// checked against the whole module rather than only the copied block.
+fn collect_jump_names(block: &Block, out: &mut BTreeSet<String>) {
+    walk::each_block(block, &mut |block| {
+        for st in &block.stmts {
+            if let StmtKind::Goto(name) | StmtKind::Label(name) = &st.kind {
+                out.insert(name.clone());
+            }
+        }
+    });
+}
+
+/// Rename every goto and label in a copied handler body with a module-fresh
+/// name. Labels are function-scoped: an unrenamed copy could collide with a
+/// caller label, and a caller `goto` could then jump into the copied block.
+fn rename_jumps(body: &mut Block, names: &mut NamePool) {
+    let mut mapping: BTreeMap<String, String> = BTreeMap::new();
+    walk::each_block_mut(body, &mut |block| {
+        for st in &mut block.stmts {
+            let name = match &mut st.kind {
+                StmtKind::Goto(name) | StmtKind::Label(name) => name,
+                _ => continue,
+            };
+            let fresh = match mapping.get(name) {
+                Some(fresh) => fresh.clone(),
+                None => {
+                    let fresh = names.fresh("label");
+                    mapping.insert(name.clone(), fresh.clone());
+                    fresh
+                }
+            };
+            *name = fresh;
+        }
+    });
+}
+
 fn inline_site(
     module: &mut Module,
     ctx: &Ctx,
@@ -2663,6 +2720,12 @@ fn inline_site(
     }
 
     let mut body = handler.body.clone();
+    // This body passed the flat tail-return check, so every goto target lies
+    // inside it and cannot jump past the single return. Renaming every label
+    // keeps the copy from colliding with, or being entered from, the caller.
+    if handler.has_jump {
+        rename_jumps(&mut body, names);
+    }
     if !fix_decls(&mut body, &map, &upvalues) {
         return None;
     }
