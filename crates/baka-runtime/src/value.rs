@@ -1128,7 +1128,7 @@ fn shortest_digits(value: f64) -> (String, i32) {
     let text = buffer.format_finite(value);
     let (mantissa, exponent) = match text.find(['e', 'E']) {
         Some(at) => (&text[..at], text[at + 1..].parse::<i32>().unwrap_or(0)),
-        None => (text.as_str(), 0),
+        None => (text, 0),
     };
     let (int_part, frac_part) = match mantissa.split_once('.') {
         Some((a, b)) => (a, b),
