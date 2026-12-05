@@ -51,7 +51,7 @@ stage boundary, while a stage that has already started is allowed to finish.
 ```json
 {
   "status": "ok",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "engine": "baka",
   "uptime_ms": 1234,
   "requests": 7,
@@ -86,17 +86,17 @@ an explicit `?force=1` still checks.
 ```json
 {
   "current": "0.6.0",
-  "latest": "0.11.0",
+  "latest": "0.12.0",
   "available": true,
   "release": {
-    "tag": "v0.11.0",
-    "version": "0.11.0",
-    "name": "BAKA 0.11.0",
+    "tag": "v0.12.0",
+    "version": "0.12.0",
+    "name": "BAKA 0.12.0",
     "notes": "...",
-    "url": "https://github.com/TheNinoDev/Baka/releases/tag/v0.11.0",
+    "url": "https://github.com/TheNinoDev/Baka/releases/tag/v0.12.0",
     "publishedAt": "2026-12-05T00:00:00Z",
-    "assetName": "BAKA-v0.11.0-win64.zip",
-    "assetUrl": "https://github.com/.../BAKA-v0.11.0-win64.zip",
+    "assetName": "BAKA-v0.12.0-win64.zip",
+    "assetUrl": "https://github.com/.../BAKA-v0.12.0-win64.zip",
     "assetSize": 12345678,
     "assetSha256": "d0f4cfeac4b3bccf538e08252dcd5361bc011a57f7d69c6a59ca42cbac853042"
   }
@@ -122,7 +122,7 @@ name into `Host`. Development builds return
 image that lacks their commands.
 
 ```json
-{ "installed": "0.11.0", "restarting": true }
+{ "installed": "0.12.0", "restarting": true }
 ```
 
 Failures return `409 update/up-to-date`, `update/in-progress` or

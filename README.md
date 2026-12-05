@@ -93,7 +93,7 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.11.0-win64.zip` from
+Download `BAKA-v0.12.0-win64.zip` from
 [Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
 double-click `BAKA.exe` for the desktop workspace or run:
 
@@ -105,10 +105,10 @@ The same release ships four Windows archives:
 
 | Archive | Executable | Purpose |
 | --- | --- | --- |
-| `BAKA-v0.11.0-win64.zip` | `BAKA.exe` | normal build, no model |
-| `BAKA-v0.11.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
-| `BAKA-v0.11.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
-| `BAKA-v0.11.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
+| `BAKA-v0.12.0-win64.zip` | `BAKA.exe` | normal build, no model |
+| `BAKA-v0.12.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
+| `BAKA-v0.12.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
+| `BAKA-v0.12.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
 
 The AI archives embed the model, so they are much larger. They unlock the
 Renamer tab and the AI settings section: naming is always an explicit action,
@@ -161,7 +161,10 @@ SHA-256 digest GitHub publishes for that asset, replaces the running executable
 and keeps the previous image as `BAKA.exe.old` until the next start. `--check` reports without
 installing, `--json` prints the check result, and `--yes` skips the prompt.
 Developer and AI builds refuse self-update because the normal archive lacks
-their extra commands or model.
+their extra commands or model. A build up to 0.6.0 requires a `.sha256` sidecar
+that later releases no longer publish; install the current release manually
+once, after which the updater verifies the digest GitHub publishes for the
+archive.
 
 Common examples:
 
