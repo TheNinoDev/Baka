@@ -880,6 +880,15 @@ fn fold_library_path(
     if !LibraryKnowledge::call_is_foldable(path) {
         return None;
     }
+    // A fresh-table member may retain an argument inside its result. That is
+    // only replayable when the argument is a constructor written here: the
+    // fold removes the call and with it the only reference to that table, so
+    // the rebuilt nested constructor recreates a table no caller can alias. A
+    // named constant table stays refused, because the result would share the
+    // caller's live object.
+    let fresh_args = args
+        .iter()
+        .all(|a| a.as_literal().is_some() || literal_table(a).is_some());
     let mut parsed = Vec::with_capacity(args.len());
     let mut values = Vec::with_capacity(args.len());
     let mut callbacks = Vec::new();
@@ -924,13 +933,13 @@ fn fold_library_path(
         parsed.push(arg);
     }
     if callbacks.is_empty() {
-        let key = library_cache_key(path, &parsed);
+        let key = library_cache_key(path, &parsed, fresh_args);
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
         }
         let result = (|| {
             let returns = baka_runtime::call_library_function(path, values, fold.libs.luau)?;
-            fold_library_returns(path, &parsed, &returns)
+            fold_library_returns(path, fresh_args, &returns)
         })();
         if cache.len() < MAX_EVALUATIONS {
             cache.insert(key, result.clone());
@@ -940,26 +949,22 @@ fn fold_library_path(
         let returns = baka_runtime::call_library_function_with_callbacks(
             module, path, values, &callbacks,
         )?;
-        fold_library_returns(path, &parsed, &returns)
+        fold_library_returns(path, fresh_args, &returns)
     }
 }
 
 /// Convert the returns of a pristine library call. A primitive is always a
 /// portable literal. A member that allocates a fresh table may also be
-/// replayed as a constructor, but only when every argument is a primitive:
-/// then the result graph holds no caller-visible identity, and the constructor
-/// recreates exactly what the next evaluation of the original call would.
-fn fold_library_returns(
-    path: &[String],
-    args: &[ArgValue],
-    returns: &[Value],
-) -> Option<Folded> {
+/// replayed as a constructor when every argument is a literal or a fresh
+/// literal constructor: then the result graph holds no caller-visible
+/// identity, and the constructor recreates exactly what the next evaluation of
+/// the original call would. A shared node in the result (for example the same
+/// table stored twice) is still refused by the expression builder.
+fn fold_library_returns(path: &[String], fresh_args: bool, returns: &[Value]) -> Option<Folded> {
     if let Some(folded) = literal_folded(returns) {
         return Some(folded);
     }
-    if !LibraryKnowledge::returns_fresh_table(path)
-        || !args.iter().all(|arg| matches!(arg, ArgValue::Lit(_)))
-    {
+    if !LibraryKnowledge::returns_fresh_table(path) || !fresh_args {
         return None;
     }
     let mut seen = BTreeSet::new();
@@ -1022,8 +1027,14 @@ fn capture_size(capture: &Capture) -> usize {
 
 /// Cache key for a library fold. Every component is length-prefixed through
 /// `key_bits`, so distinct argument lists cannot collide.
-fn library_cache_key(path: &[String], args: &[ArgValue]) -> String {
+///
+/// The freshness of the argument list is part of the key. A fresh literal
+/// constructor and a named constant table with identical contents materialise
+/// to the same values, but only the constructor is detached from caller state,
+/// so a cached fold of one must never satisfy the other.
+fn library_cache_key(path: &[String], args: &[ArgValue], fresh_args: bool) -> String {
     let mut key = String::from("lib");
+    key.push(if fresh_args { '+' } else { '-' });
     for part in path {
         key.push('/');
         key.push_str(part);

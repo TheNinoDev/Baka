@@ -133,9 +133,11 @@ impl LibraryKnowledge {
     /// Whether a standard-library member allocates a new table on every call.
     ///
     /// Rebuilding such a result as a constructor preserves its identity only
-    /// when every argument is a primitive literal. A table argument would
+    /// when every argument is a primitive literal or a constructor written at
+    /// the call site: the fold removes the call, so such an argument table has
+    /// no other reference and its contents can be inlined. A named table would
     /// appear in the result by identity, and inlining its contents would
-    /// replace that alias with a copy.
+    /// replace a caller-visible alias with a copy.
     pub fn returns_fresh_table(path: &[String]) -> bool {
         if path.len() != 2 {
             return false;

@@ -210,9 +210,12 @@ or argument table, is shared between two returned values, contains a metatable,
 a hole or a cycle, or comes from a call through a helper is left in place. A
 pristine library member that allocates a fresh table on every call
 (`table.pack`, Luau `table.create` and `string.split`) is executed when every
-argument is a primitive literal and its result is rebuilt as a constructor; a
-table argument keeps the call because the result would embed that table by
-identity. A helper that returns several values is folded when the call site
+argument is a primitive literal or a literal constructor written at the call
+site, and its result is rebuilt as a constructor. A named table argument keeps
+the call because the result would embed the caller's live object by identity;
+a constructor argument is detached once the call that created it is removed, so
+its contents can be rebuilt as a nested constructor. A table the result stores
+twice is still refused, because one shared object cannot become two. A helper that returns several values is folded when the call site
 observes only the first (a parenthesised call, a non-final value or a non-final call
 argument), and a trailing call in a local, assignment, return, argument or final
 table-field list is expanded into all its materialised values. A vararg helper
