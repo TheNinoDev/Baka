@@ -9219,21 +9219,28 @@ return out"#;
 }
 
 #[test]
-fn refuses_an_explicit_self_call_with_another_receiver() {
+fn expands_a_plain_call_with_another_receiver() {
+    // A plain t.f(o, ...) call passes every argument positionally, so the
+    // handler's first parameter is o, not the table. The copy has to bind o
+    // there; treating the call as an explicit-self spelling would have been
+    // unsound, but refusing it is not necessary either.
     let src = r#"local vm = {
   step = function(self, n)
-    return n
+    return self.base + n
   end,
 }
-local other = { x = 1 }
+local other = { base = 40 }
 local out = vm.step(other, 4)
 return out"#;
     let (code, report) = vm_handler(src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "an explicit-self call with another receiver was expanded: {report:?}\n{code}"
+    assert!(
+        report.handler_sites > 0,
+        "the plain call with another receiver was not expanded: {report:?}\n{code}"
     );
-    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+    assert!(
+        !code.contains(".step("),
+        "the dispatch call survived:\n{code}"
+    );
 }
 
 #[test]
