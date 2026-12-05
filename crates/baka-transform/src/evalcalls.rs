@@ -555,6 +555,13 @@ fn fold_call_values(
     }
     eval_expr(module, func, fold, cfg, cache, stats);
     eval_values(module, args, fold, cfg, cache, stats, None);
+    // `pcall(decoder, payload)`: the protected call of a certified pure
+    // closure succeeds deterministically, so its result is `true` followed by
+    // the closure's own returns. A raising call keeps its `false, message`
+    // pair in place; the fold never guesses error text.
+    if let Some(values) = fold_pcall(module, func, args, fold, cfg, cache, stats) {
+        return Some(values);
+    }
     // `local g = factory(42); g(payload)`: the factory is not the callee of
     // this call, but its single definition is known. A reusable closure was
     // certified when the map was built, so the call folds through the same
@@ -633,6 +640,48 @@ fn fold_call_values(
         stats.failures += 1;
     }
     result
+}
+
+/// Fold `pcall(f, args...)` when `f` is a certified closure and the protected
+/// call completes. The first argument list is re-used as the inner call, so
+/// the candidate proof, the literal argument check and the cache all apply
+/// unchanged. A call that raises is refused instead of reproducing the error
+/// message, and a rebound `pcall` disables the fold through the pristine proof.
+fn fold_pcall(
+    module: &Module,
+    func: &Expr,
+    args: &[Expr],
+    fold: &Fold<'_>,
+    cfg: &baka_codegen::CodegenConfig,
+    cache: &mut FoldCache,
+    stats: &mut EvalStats,
+) -> Option<Folded> {
+    let path = fold.libs.path_of(func)?;
+    let has_handler = match path.as_slice() {
+        [only] if only.as_str() == "pcall" => false,
+        [only] if only.as_str() == "xpcall" => true,
+        _ => return None,
+    };
+    let (callee, rest) = args.split_first()?;
+    // `xpcall` evaluates its message handler before the protected call, and a
+    // successful call never runs it. Only an inert value may be elided;
+    // indexing, a call or an operator could have an observable effect.
+    let inner = if has_handler {
+        let handler = rest.first()?;
+        if !matches!(handler, Expr::Closure(_) | Expr::Var(_) | Expr::Const(_)) {
+            return None;
+        }
+        &rest[1..]
+    } else {
+        rest
+    };
+    let mut inner_func = callee.clone();
+    let mut inner_args = inner.to_vec();
+    let values = fold_call_values(module, &mut inner_func, &mut inner_args, fold, cfg, cache, stats)?;
+    let mut out = Vec::with_capacity(values.len() + 1);
+    out.push(Expr::Const(Literal::Bool(true)));
+    out.extend(values);
+    Some(out)
 }
 
 /// Fold a call in a context that observes one value. A multi-return helper is
@@ -1238,6 +1287,13 @@ fn evaluate(
         trace: baka_runtime::TraceLevel::Off,
         capture_output: false,
         roblox: false,
+        // Every compile-time evaluation runs under the strict text rule: a
+        // default rendering of a table, function, buffer or other object
+        // aborts the run instead of yielding an address. The literal filter
+        // also rejects address-shaped text, but the runtime proof does not
+        // depend on the output spelling and also covers a value derived from
+        // the rendering, such as its length or a prefix.
+        stable_strings: true,
         watch: watch.into_iter().collect(),
         ..Default::default()
     };
@@ -1372,6 +1428,7 @@ fn evaluate_returned(
         trace: baka_runtime::TraceLevel::Off,
         capture_output: false,
         roblox: false,
+        stable_strings: true,
         ..Default::default()
     };
     if mode == ReturnMode::Fresh {
@@ -1989,6 +2046,7 @@ fn runtime_config() -> baka_runtime::RuntimeConfig {
         trace: baka_runtime::TraceLevel::Off,
         capture_output: false,
         roblox: false,
+        stable_strings: true,
         ..Default::default()
     }
 }

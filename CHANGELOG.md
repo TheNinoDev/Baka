@@ -5,8 +5,26 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Added
+
+- **Protected calls of certified decoders**: `pcall(f, args...)` folds to
+  `true` followed by every return of `f` when `f` is a certified pure closure
+  and the protected call completes. A raising call keeps its `false, message`
+  pair in place instead of guessing error text. `xpcall` folds the same way
+  when its message handler is an inert closure, variable or literal, because a
+  successful call never runs it. Replacing the global `pcall` or `xpcall`
+  disables compile-time call evaluation exactly like replacing `setmetatable`
+  or `load`; the prefix evaluator already executed a callback passed to
+  `pcall`, so the pristine rule closes that path too.
+
 ### Fixed
 
+- **Object renderings never reach a fold**: compile-time evaluation of a
+  certified closure or a loaded chunk now runs with the strict text rule, so a
+  default table, function or buffer rendering aborts the sandbox instead of
+  producing an address. A closure that reaches `string.format` through a local
+  alias bypassed the name-based banned-call list, and `#string.format("%s", {})`
+  could fold the length of an identity-dependent address.
 - **Stored closures with table results**: a stored factory closure that builds
   a fresh table is now replayed. The sandbox calls the closure twice with the
   same arguments; when no table is reachable from both results, every table in

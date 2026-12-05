@@ -195,7 +195,10 @@ literal; `rawlen` requires the same clean dense array as `#t`.
 
 Closures proven independent of program state are executed in the sandbox against
 literal arguments and their result is inlined: a primitive becomes a literal and
-a fresh literal table is rebuilt as a constructor. Both named helpers and
+a fresh literal table is rebuilt as a constructor. A run that renders an object
+as text aborts instead of producing an address, so an evaluated result never
+depends on object identity, not even through the length of the rendered text.
+Both named helpers and
 immediately invoked function expressions are evaluated, and an argument may be
 a table constructor whose keys and values are all literals. A returned table is
 only rebuilt when its identity is provably its own: a table that is a captured
@@ -229,6 +232,15 @@ literal table argument is built again for the probe call, so a returned
 argument table is rebuilt as the fresh constructor the call site evaluates,
 while a captured or factory-created table shared between the calls, also
 nested inside a fresh wrapper, keeps the original call.
+
+A protected call `pcall(f, args...)` folds when `f` is one of these certified
+closures and the call completes: the result is `true` followed by every return
+of `f`. A raising call keeps its `false, message` pair, because the fold never
+reproduces error text. `xpcall` folds the same way when its message handler is
+an inert closure, variable or literal, because a successful call never runs it;
+a handler expression with an observable evaluation keeps the call. Replacing
+the global `pcall` or `xpcall` disables compile-time call evaluation, exactly
+like replacing `setmetatable` or `load`.
 
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own

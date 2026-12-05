@@ -7206,6 +7206,90 @@ return g(1), g(2)"#;
 }
 
 #[test]
+fn folds_a_successful_pcall_of_a_pure_decoder() {
+    // `pcall` returns `true` followed by every return of the handler. A pure
+    // decoder cannot raise under the same literal arguments, so the protected
+    // call folds to those values; the `false, message` shape is never guessed.
+    let src = r#"local function decode(n)
+  return n * 2, "ok"
+end
+local ok, value, note = pcall(decode, 21)
+return ok, value, note"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("pcall("),
+        "a successful pcall was not folded: {code}"
+    );
+    assert_eq!(
+        sig, "Completed|[true, 42, \"ok\"]|[]",
+        "wrong value: {sig}\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_value_derived_from_an_object_rendering() {
+    // `string.format("%s", table)` renders an address. The length of that
+    // text is host state even though the string itself never appears in the
+    // result. The call reaches the sandbox through a local alias, so the
+    // name-based banned list cannot see it; the strict text rule refuses the
+    // rendering instead.
+    let src = r#"local function decode(n)
+  local fmt = string.format
+  return #fmt("%s", {})
+end
+return decode(1)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        code.contains("fmt("),
+        "a value derived from an object address was folded: {code}"
+    );
+    assert!(sig.starts_with("Completed|["), "unexpected result: {sig}");
+}
+
+#[test]
+fn folds_a_successful_xpcall_with_an_inert_handler() {
+    // A successful protected call never runs the message handler, and a
+    // closure literal is inert to evaluate, so the pair collapses to `true`
+    // plus the decoder's returns.
+    let src = r#"local function decode(n) return n + 1 end
+local ok, value = xpcall(decode, function(err) return err end, 41)
+return ok, value"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("xpcall("),
+        "a successful xpcall was not folded: {code}"
+    );
+    assert_eq!(sig, "Completed|[true, 42]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_an_xpcall_whose_handler_is_not_inert() {
+    // `make_handler()` could observe or change state, so the protected call
+    // stays even though the handler would not run on success.
+    let src = r#"local function decode(n) return n + 1 end
+local function make_handler() return function(err) return err end end
+local ok, value = xpcall(decode, make_handler(), 41)
+return ok, value"#;
+    let (code, sig) = check_evalcalls(src);
+    assert_eq!(sig, "Completed|[true, 42]|[]", "wrong value: {sig}\n{code}");
+    assert!(code.contains("xpcall("), "a non-inert handler was elided: {code}");
+}
+
+#[test]
+fn refuses_a_failing_pcall_of_a_pure_decoder() {
+    // The failing pair carries error text; leaving the call in place keeps the
+    // original message and the protected error path untouched.
+    let src = r#"local function decode()
+  return nil + 1
+end
+local ok = pcall(decode)
+return ok"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(code.contains("pcall("), "a failing pcall was folded: {code}");
+    assert_eq!(sig, "Completed|[false]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
 fn refuses_a_stored_factory_closure_with_a_banned_call() {
     let src = r#"local function make()
   return function()
