@@ -1261,7 +1261,13 @@ fn refuses_a_returned_table_with_a_metatable() {
 local t = make(7)
 return getmetatable(t) ~= nil, t[1]"#;
     let (code, _sig) = check_passes(src);
-    assert!(code.contains("make("), "metatable-bearing table was rebuilt: {code}");
+    // Inlining may copy the helper body to the call site, but the setmetatable
+    // call itself must survive: collapsing it into a bare constructor would
+    // drop the metatable the caller observes.
+    assert!(
+        code.contains("setmetatable("),
+        "metatable-bearing table was rebuilt: {code}"
+    );
 }
 
 #[test]
