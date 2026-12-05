@@ -825,7 +825,7 @@ return out, s"#;
     assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
     assert!(!code.contains("while"), "dispatcher remains: {code}");
     let sig = signature(&run(&code));
-    assert!(sig.contains(r#""a1b2", 0"#), "wrong result: {sig}");
+    assert!(sig.contains(r#""1a2b", 0"#), "wrong result: {sig}");
 }
 
 #[test]

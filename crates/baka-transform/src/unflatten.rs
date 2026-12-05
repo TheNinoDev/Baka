@@ -1485,13 +1485,14 @@ fn trace(
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
 ) -> Option<(Vec<Statement>, u64, State)> {
-    let (branches, else_block) = match &body.stmts.first()?.kind {
-        StmtKind::If { branches, else_block } => (branches, else_block.as_ref()),
-        _ => return None,
-    };
-    if branches.is_empty() {
-        return None;
-    }
+    let (branches, else_block): (&[(Expr, Block)], Option<&Block>) =
+        match &body.stmts.first()?.kind {
+            StmtKind::If { branches, else_block } => (branches.as_slice(), else_block.as_ref()),
+            // A branchless dispatcher has only its shared update in the body:
+            // every visited state takes that same update and nothing runs per
+            // state, so the recovered code is just the sequence of updates.
+            _ => (&[], None),
+        };
     // A trailing guard is part of the loop control, not of a branch.
     let guard = matches!(shape, Shape::WhileGuard(_));
     let payload = if guard {
@@ -1506,20 +1507,35 @@ fn trace(
     // every branch: `if ... end; state = next[state]`. The update must be a
     // single assignment to the state variable; branch-local updates are then
     // refused because the shared one would overwrite them.
-    let shared_update: Option<(&Statement, &Expr)> = match payload {
-        1 => None,
-        2 => {
-            let (targets, values) = state_update(&body.stmts[1])?;
-            if targets.len() == 1
-                && matches!(&targets[0], Place::Var(v) if *v == pc)
-                && values.len() == 1
-            {
-                Some((&body.stmts[1], &values[0]))
-            } else {
-                return None;
-            }
+    let shared_update: Option<(&Statement, &Expr)> = if branches.is_empty() {
+        if payload != 1 {
+            return None;
         }
-        _ => return None,
+        let (targets, values) = state_update(&body.stmts[0])?;
+        if targets.len() == 1
+            && matches!(&targets[0], Place::Var(v) if *v == pc)
+            && values.len() == 1
+        {
+            Some((&body.stmts[0], &values[0]))
+        } else {
+            return None;
+        }
+    } else {
+        match payload {
+            1 => None,
+            2 => {
+                let (targets, values) = state_update(&body.stmts[1])?;
+                if targets.len() == 1
+                    && matches!(&targets[0], Place::Var(v) if *v == pc)
+                    && values.len() == 1
+                {
+                    Some((&body.stmts[1], &values[0]))
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
     };
     // Reads are accounted for after the branches are parsed: a condition reads
     // the state once, and an arithmetic update such as pc = pc + 1 reads it
@@ -1548,7 +1564,7 @@ fn trace(
     // example a call to error) is therefore not an immediate refusal: if the
     // trace stays inside the dispatch set, the default is unreachable and may
     // be dropped. A trace that does reach an unmatched state still refuses.
-    let fallback: Option<(Block, FallbackEnd)> = else_block.as_ref().and_then(|block| {
+    let mut fallback: Option<(Block, FallbackEnd)> = else_block.as_ref().and_then(|block| {
         if contains_goto(block) || contains_continue(block) || contains_label(block) {
             return None;
         }
@@ -1600,6 +1616,12 @@ fn trace(
         // rather than a live dispatcher and do not refuse the arm.
         Some((Block::new(seq), end))
     });
+    // With no handler branch every state is unmatched, so the shared update is
+    // the one transition the loop has. Apply it on each visit through an empty
+    // fallback block.
+    if fallback.is_none() && branches.is_empty() && shared_update.is_some() {
+        fallback = Some((Block::new(Vec::new()), FallbackEnd::Shared));
+    }
     let mut map: BTreeMap<State, (Block, Next)> = BTreeMap::new();
     let mut consumed_reads = 0u32;
     for (cond, block) in branches {
