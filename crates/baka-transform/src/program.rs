@@ -34,14 +34,17 @@ pub struct ProgramStats {
 
 pub fn run(module: &mut Module) -> ProgramStats {
     let mut stats = ProgramStats::default();
-    // A recognised `pairs` reduction is order-independent conditional on an
-    // integer accumulator. Watch the final cell and read its runtime type as
-    // the certificate; a Num or missing value refuses the fold. The purity
-    // probe runs on a clone whose sanctioned reduction loops are marked, so
-    // `pairs` itself stays banned everywhere else.
+    // A recognised `pairs` reduction is order-independent either because an
+    // integer accumulator certifies its fold or because every iteration of a
+    // construction loop writes a distinct key of a fresh table with a value
+    // that depends only on the entry. Watch the final fold cell and read its
+    // runtime type as the certificate; a build needs no runtime value because
+    // its content is the same in every order. The purity probe runs on a clone
+    // whose sanctioned reduction loops are marked, so `pairs` itself stays
+    // banned everywhere else.
     let defs = crate::library::collect_definitions(module);
     let captured = crate::reduction::captured(module);
-    let shapes = crate::reduction::shapes(module, &defs);
+    let shapes = crate::reduction::program_shapes(module, &defs);
     let (pure, reductions) = if shapes.is_empty() {
         (pure_program(module), Vec::new())
     } else {
@@ -49,11 +52,13 @@ pub fn run(module: &mut Module) -> ProgramStats {
         // cleared first, so the sanctioned `pairs(t)` argument is not counted
         // as an escape. A subject that is only ever indexed cannot be given a
         // metatable by helper code.
-        let subjects: std::collections::BTreeSet<VarId> =
-            shapes.iter().map(|shape| shape.subject).collect();
+        let subjects: std::collections::BTreeSet<VarId> = shapes
+            .iter()
+            .map(|shape| shape.reduction.subject())
+            .collect();
         let mut scan = module.clone();
         let scan_main = scan.main as usize;
-        crate::reduction::neutralize_all(
+        crate::reduction::neutralize_program_all(
             &mut scan.functions[scan_main].body,
             &captured,
             &defs,
@@ -64,13 +69,15 @@ pub fn run(module: &mut Module) -> ProgramStats {
         );
         let reductions: Vec<_> = shapes
             .into_iter()
-            .filter(|shape| !escaped.contains(&shape.subject))
+            .filter(|shape| !escaped.contains(&shape.reduction.subject()))
             .collect();
-        let sanctioned: std::collections::BTreeSet<VarId> =
-            reductions.iter().map(|shape| shape.subject).collect();
+        let sanctioned: std::collections::BTreeMap<usize, (VarId, VarId)> = reductions
+            .iter()
+            .map(|shape| (shape.index, shape.reduction.key()))
+            .collect();
         let mut probe = module.clone();
         let probe_main = probe.main as usize;
-        crate::reduction::neutralize_sanctioned(
+        crate::reduction::neutralize_program_sanctioned(
             &mut probe.functions[probe_main].body,
             &sanctioned,
             &captured,
@@ -87,7 +94,13 @@ pub fn run(module: &mut Module) -> ProgramStats {
         capture_output: true,
         print_limit: MAX_OUTPUT_LINES,
         roblox: false,
-        watch: reductions.iter().map(|r| r.accumulator).collect(),
+        watch: reductions
+            .iter()
+            .filter_map(|entry| match entry.reduction {
+                crate::reduction::LoopReduction::Fold(fold) => Some(fold.accumulator),
+                crate::reduction::LoopReduction::Build(_) => None,
+            })
+            .collect(),
         // Every string conversion in the run must observe a primitive value.
         // A default rendering would embed an allocation address, so it aborts
         // the run instead of producing text that is not portable.
@@ -101,7 +114,11 @@ pub fn run(module: &mut Module) -> ProgramStats {
     {
         return stats;
     }
-    if !crate::reduction::certified(&result.watched, &result.watched_monotone, &reductions) {
+    if !crate::reduction::certified_program(
+        &result.watched,
+        &result.watched_monotone,
+        &reductions,
+    ) {
         return stats;
     }
     let mut values = Vec::new();
@@ -394,8 +411,10 @@ fn pure_module(module: &Module, depth: u32, outer: bool) -> bool {
 /// Generic-for loops whose iteration order is defined by the language.
 pub(crate) fn portable_generic_for(exprs: &[Expr], libs: &LibraryKnowledge) -> bool {
     // An empty iterator list is the internal marker set by
-    // `reduction::neutralize_reductions` for a loop whose order-dependence was
-    // already proven away. Parsed source can never produce it.
+    // `reduction::neutralize_program_all` and
+    // `reduction::neutralize_program_sanctioned` for a loop whose
+    // order-dependence was already proven away. Parsed source can never
+    // produce it.
     if exprs.is_empty() {
         return true;
     }

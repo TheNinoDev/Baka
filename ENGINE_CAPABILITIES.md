@@ -293,6 +293,18 @@ no helper can attach a metatable or a `__iter` metamethod), and the accumulator
 must have exactly the initializer and the loop update as writes. Every other
 iteration shape is refused.
 
+A construction loop over a fresh local table is certified without a runtime
+value. When every iteration stores one key of a second fresh table and the
+stored value is a pure function of the entry (literals, the loop variables,
+other locals, arithmetic and index reads, with no call and no read of the
+filled table), the final mapping is the same in every order because the writes target
+distinct keys that no later iteration revisits. The inverse-map form
+`out[v] = k` is included when every value in the subject's literal constructor
+is a distinct primitive, so the subject values are distinct keys. The filled
+table may be read or written by index afterwards and may be the final
+main-chunk return; passing it to a call, taking `#t`, storing it as a value or
+otherwise using it as a bare value refuses the proof.
+
 String conversion of a primitive is deterministic. `tostring` and
 `string.format` are therefore admitted during whole-program evaluation, but the
 sandbox run carries a stable-string certificate: converting a table, function,
@@ -306,9 +318,12 @@ compile-time folding, so no address can be embedded in reconstructed source.
 Limit: programs that mutate globals or libraries, read unknown globals, read
 main-chunk varargs, iterate a table directly outside a certified reduction,
 convert an object to text, return functions or threads, or produce address-like
-output are preserved. A table result is refused when it
-carries a metatable, has a hole or an out-of-range integer key, contains a
-non-literal value, is shared between two results, or is cyclic. Errors, budget
+output are preserved. A construction loop is refused when its value calls or
+reads the filled table, the filled table is used as a bare value other than the
+final main-chunk return, or an inverse-map subject value is not a distinct
+literal. A table result is refused when it carries a metatable, has a hole or
+an out-of-range integer key, contains a non-literal value, is shared between
+two results, or is cyclic. Errors, budget
 exhaustion and any simulated or unsupported call refuse the fold. Replay is also
 refused when the captured output has more lines than the program has
 expressions, so a compact output loop is not expanded into hundreds of prints.

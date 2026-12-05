@@ -2336,6 +2336,108 @@ return s"#,
 }
 
 #[test]
+fn folds_a_pairs_loop_that_builds_a_table() {
+    let (code, _sig) = check(
+        r#"local source = { a = 1, b = 2 }
+local out = {}
+for k, v in pairs(source) do
+  out[k] = v * 2
+end
+return out"#,
+    );
+    assert!(
+        !code.contains("pairs"),
+        "an order-independent table build was not folded:\n{code}"
+    );
+    assert!(
+        code.contains("a = 2") && code.contains("b = 4"),
+        "the built table was not serialised:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_pairs_loop_that_builds_an_inverse_map() {
+    let (code, _sig) = check(
+        r#"local source = { x = "a", y = "b" }
+local out = {}
+for k, v in pairs(source) do
+  out[v] = k
+end
+return out.a .. out.b"#,
+    );
+    assert!(
+        !code.contains("pairs"),
+        "the inverse map loop was not folded:\n{code}"
+    );
+    assert!(
+        code.contains("\"xy\""),
+        "the decoded result was not folded:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_generalized_iteration_table_build() {
+    let (code, _sig) = check(
+        r#"local source = { a = 1, b = 2 }
+local out = {}
+for k, v in source do
+  out[k] = v + 1
+end
+return out.a + out.b"#,
+    );
+    assert_eq!(
+        code.trim(),
+        "return 5",
+        "the generalized build loop was not folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_build_loop_whose_value_reads_the_output() {
+    let src = r#"local source = { a = 1, b = 2 }
+local out = {}
+for k, v in pairs(source) do
+  out[k] = (out[k] or 0) + v
+end
+return out"#;
+    let code = deobfuscate_to_code(src);
+    assert!(
+        code.contains("pairs"),
+        "a build that reads its own partial output was folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_an_inverse_map_with_repeated_values() {
+    let src = r#"local source = { x = "a", y = "a" }
+local out = {}
+for k, v in pairs(source) do
+  out[v] = k
+end
+return out.a"#;
+    let code = deobfuscate_to_code(src);
+    assert!(
+        code.contains("pairs"),
+        "a repeated subject value was treated as a distinct key:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_build_that_exposes_the_table() {
+    let src = r#"local source = { [1] = "a", [2] = "b" }
+local out = {}
+for k, v in pairs(source) do
+  out[k] = v
+end
+return #out"#;
+    let code = deobfuscate_to_code(src);
+    assert!(
+        code.contains("pairs"),
+        "a bare use of the built table was folded:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_pairs_reduction_with_a_float_entry() {
     // A float addend makes the running sum a float, so the final type cannot
     // certify exact integer folding; the order could change the rounding.

@@ -391,17 +391,6 @@ pub(crate) fn neutralize_all(
     neutralize(block, None, captured, defs)
 }
 
-/// Clear the iterator expression only of the loops that survived the escape
-/// check, so a refused loop still fails the purity scan.
-pub(crate) fn neutralize_sanctioned(
-    block: &mut Block,
-    sanctioned: &BTreeSet<VarId>,
-    captured: &BTreeSet<VarId>,
-    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
-) {
-    neutralize(block, Some(sanctioned), captured, defs)
-}
-
 fn neutralize(
     block: &mut Block,
     sanctioned: Option<&BTreeSet<VarId>>,
@@ -470,13 +459,389 @@ pub(crate) fn escaped_subjects(
         .collect()
 }
 
-/// Every reduction's runtime certificate must be present and integral.
-pub(crate) fn certified(
-    watched: &BTreeMap<VarId, Value>,
-    monotone: &BTreeSet<VarId>,
-    reductions: &[PairsReduction],
-) -> bool {
-    reductions.iter().all(|reduction| {
-        reduction.certified(watched.get(&reduction.accumulator), monotone)
+// -- order-independent table construction -----------------------------------
+
+/// A fresh table filled by an order-independent `pairs` loop:
+///
+/// ~~~lua
+/// local source = { a = 1, b = 2 }
+/// local out = {}
+/// for k, v in pairs(source) do
+///   out[k] = v * 2
+/// end
+/// ~~~
+///
+/// Every iteration writes one key of `out` and the written value is a pure
+/// function of that entry, so the final mapping is the same in every order.
+/// When the write is keyed by the entry value (`out[v] = k`, the inverse-map
+/// idiom), the subject's values must be pairwise distinct literals so the
+/// writes still target distinct keys. `out` is a fresh local table and may be
+/// read or written only by index; any other use would expose the iteration
+/// order or the table identity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BuildReduction {
+    pub subject: VarId,
+    pub output: VarId,
+}
+
+/// One loop shape the whole-program pass may execute without an iteration
+/// order assumption.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LoopReduction {
+    Fold(PairsReduction),
+    Build(BuildReduction),
+}
+
+impl LoopReduction {
+    pub(crate) fn subject(&self) -> VarId {
+        match self {
+            LoopReduction::Fold(reduction) => reduction.subject,
+            LoopReduction::Build(reduction) => reduction.subject,
+        }
+    }
+
+    /// The pair that identifies this exact loop's effect: the watched
+    /// accumulator for a fold, the filled table for a build.
+    pub(crate) fn key(&self) -> (VarId, VarId) {
+        match self {
+            LoopReduction::Fold(reduction) => (reduction.subject, reduction.accumulator),
+            LoopReduction::Build(reduction) => (reduction.subject, reduction.output),
+        }
+    }
+}
+
+/// A recognised loop and its position among all generic-for statements in a
+/// preorder walk, so the clearing probe can identify the same statement in a
+/// clone without relying on source spans (synthetic statements may share one).
+pub(crate) struct ProgramLoop {
+    pub index: usize,
+    pub reduction: LoopReduction,
+}
+
+/// Every order-independent loop in the main chunk, nested blocks included.
+/// Fold entries are certified at runtime; build entries are certified by their
+/// construction proof. The caller still filters a subject that escapes.
+pub(crate) fn program_shapes(
+    module: &Module,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+) -> Vec<ProgramLoop> {
+    let captured = captured(module);
+    let root = &module.functions[module.main as usize].body;
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    program_shapes_block(root, root, &captured, defs, &mut index, &mut out);
+    out
+}
+
+fn program_shapes_block(
+    block: &Block,
+    root: &Block,
+    captured: &BTreeSet<VarId>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    index: &mut usize,
+    out: &mut Vec<ProgramLoop>,
+) {
+    for statement in &block.stmts {
+        match &statement.kind {
+            StmtKind::GenericFor { vars, exprs, body } => {
+                let position = *index;
+                *index += 1;
+                let reduction = if let Some(fold) = recognize(exprs, body, captured, defs) {
+                    Some(LoopReduction::Fold(fold))
+                } else {
+                    recognize_build(exprs, body, vars, captured, defs, root)
+                        .map(LoopReduction::Build)
+                };
+                if let Some(reduction) = reduction {
+                    out.push(ProgramLoop {
+                        index: position,
+                        reduction,
+                    });
+                }
+                program_shapes_block(body, root, captured, defs, index, out);
+            }
+            StmtKind::Do(inner) => program_shapes_block(inner, root, captured, defs, index, out),
+            StmtKind::If { branches, else_block } => {
+                for (_, inner) in branches {
+                    program_shapes_block(inner, root, captured, defs, index, out);
+                }
+                if let Some(inner) = else_block {
+                    program_shapes_block(inner, root, captured, defs, index, out);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                program_shapes_block(body, root, captured, defs, index, out)
+            }
+            StmtKind::NumericFor { body, .. } => {
+                program_shapes_block(body, root, captured, defs, index, out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Recognise a build loop and prove that the filled table never escapes as a
+/// bare value. `root` is the whole main chunk, because the table may be read
+/// after the loop.
+fn recognize_build(
+    exprs: &[Expr],
+    body: &Block,
+    vars: &[VarId],
+    captured: &BTreeSet<VarId>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    root: &Block,
+) -> Option<BuildReduction> {
+    let build = recognize_build_shape(exprs, body, vars, captured, defs)?;
+    let (uses, receivers) = output_uses(root, build.output);
+    match uses.checked_sub(receivers)? {
+        0 => {}
+        1 => {
+            // The only permitted bare use is returning the table itself. A
+            // bare use anywhere else could observe the table object, its
+            // identity or a structural property that depends on insertion
+            // order.
+            let last = root.stmts.last()?;
+            let StmtKind::Return { values } = &last.kind else {
+                return None;
+            };
+            if !matches!(values.as_slice(), [Expr::Var(v)] if *v == build.output) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(build)
+}
+
+/// The structural half of the build proof, without the use scan. The clearing
+/// probe reuses it because it runs on a mutable block.
+fn recognize_build_shape(
+    exprs: &[Expr],
+    body: &Block,
+    vars: &[VarId],
+    captured: &BTreeSet<VarId>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+) -> Option<BuildReduction> {
+    let subject = iteration_subject(exprs)?;
+    let [statement] = body.stmts.as_slice() else {
+        return None;
+    };
+    let StmtKind::Assign { targets, values } = &statement.kind else {
+        return None;
+    };
+    let [Place::Index { obj, key }] = targets.as_slice() else {
+        return None;
+    };
+    let [value] = values.as_slice() else {
+        return None;
+    };
+    let Expr::Var(output) = obj.as_ref() else {
+        return None;
+    };
+    let Expr::Var(key_var) = key.as_ref() else {
+        return None;
+    };
+    let position = vars.iter().position(|v| v == key_var)?;
+    // The first loop variable is the pair key. Keying by the value needs the
+    // subject's values to be pairwise distinct; a literal constructor proves
+    // that for the inverse-map idiom, anything else does not.
+    if position > 1 || (position == 1 && !distinct_entry_values(subject, defs)) {
+        return None;
+    }
+    if *output == subject || key_var == output {
+        return None;
+    }
+    if !matches!(
+        defs.get(&subject).map(Vec::as_slice),
+        Some([Some(Expr::Table(_))])
+    ) {
+        return None;
+    }
+    if !matches!(
+        defs.get(output).map(Vec::as_slice),
+        Some([Some(Expr::Table(_))])
+    ) {
+        return None;
+    }
+    if captured.contains(&subject) || captured.contains(output) {
+        return None;
+    }
+    // The stored value must be a pure function of this entry. Reading the
+    // output would see earlier entries; calls, globals, constructors, varargs
+    // and closures either have effects or create identity.
+    if !addend_ok(value, *output) {
+        return None;
+    }
+    Some(BuildReduction {
+        subject,
+        output: *output,
     })
 }
+
+/// Count uses of `output` and how many of them are the receiver of an index.
+/// The difference is the number of bare uses, which the caller restricts to a
+/// final return.
+fn output_uses(block: &Block, output: VarId) -> (usize, usize) {
+    let mut uses = 0;
+    let mut receivers = 0;
+    baka_analysis::walk::each_block_expr(block, &mut |e| match e {
+        Expr::Var(v) if *v == output => uses += 1,
+        Expr::Index(obj, _) => {
+            if matches!(obj.as_ref(), Expr::Var(v) if *v == output) {
+                receivers += 1;
+            }
+        }
+        _ => {}
+    });
+    (uses, receivers)
+}
+
+/// Whether every value in the subject's literal constructor is a distinct
+/// primitive. Two equal values would become the same output key, so the last
+/// iteration would win and the result would depend on the order.
+fn distinct_entry_values(
+    subject: VarId,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+) -> bool {
+    let Some([Some(Expr::Table(entries))]) = defs.get(&subject).map(Vec::as_slice) else {
+        return false;
+    };
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for entry in entries {
+        let value = match entry {
+            TableEntry::Value(value) | TableEntry::Named { value, .. } => value,
+            TableEntry::Indexed { value, .. } => value,
+        };
+        let Expr::Const(literal) = value else {
+            return false;
+        };
+        let Some(identity) = key_identity(literal) else {
+            return false;
+        };
+        if !seen.insert(identity) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The identity a literal has as a table key. An integral float and an integer
+/// with the same value are the same key in Lua, so both use the integer form;
+/// a nil or NaN key raises at runtime and refuses the proof.
+fn key_identity(literal: &Literal) -> Option<Vec<u8>> {
+    let mut identity = Vec::new();
+    match literal {
+        Literal::Nil => return None,
+        Literal::Bool(value) => {
+            identity.push(b'b');
+            identity.push(u8::from(*value));
+        }
+        Literal::Str(bytes) => {
+            identity.push(b's');
+            identity.extend_from_slice(bytes);
+        }
+        Literal::Int(value) => {
+            identity.push(b'i');
+            identity.extend_from_slice(&value.to_le_bytes());
+        }
+        Literal::Num(value) => {
+            if !value.is_finite() {
+                return None;
+            }
+            if let Some(int) = baka_ir::num::float_to_int(*value) {
+                identity.push(b'i');
+                identity.extend_from_slice(&int.to_le_bytes());
+            } else {
+                identity.push(b'n');
+                identity.extend_from_slice(&value.to_bits().to_le_bytes());
+            }
+        }
+    }
+    Some(identity)
+}
+
+/// Clear every loop that is order-independent by shape. Used for the escape
+/// scan, which must not count the sanctioned iterator argument itself.
+pub(crate) fn neutralize_program_all(
+    block: &mut Block,
+    captured: &BTreeSet<VarId>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+) {
+    let mut index = 0usize;
+    neutralize_program(block, None, captured, defs, &mut index)
+}
+
+/// Clear only the loops whose exact sanctioned effect is recorded in the span
+/// map. Used for the purity probe, so a refused loop still fails the scan.
+pub(crate) fn neutralize_program_sanctioned(
+    block: &mut Block,
+    sanctioned: &BTreeMap<usize, (VarId, VarId)>,
+    captured: &BTreeSet<VarId>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+) {
+    let mut index = 0usize;
+    neutralize_program(block, Some(sanctioned), captured, defs, &mut index)
+}
+
+fn neutralize_program(
+    block: &mut Block,
+    sanctioned: Option<&BTreeMap<usize, (VarId, VarId)>>,
+    captured: &BTreeSet<VarId>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    index: &mut usize,
+) {
+    for statement in &mut block.stmts {
+        match &mut statement.kind {
+            StmtKind::GenericFor { vars, exprs, body } => {
+                let position = *index;
+                *index += 1;
+                let key = if let Some(fold) = recognize(exprs, body, captured, defs) {
+                    Some((fold.subject, fold.accumulator))
+                } else {
+                    recognize_build_shape(exprs, body, vars, captured, defs)
+                        .map(|build| (build.subject, build.output))
+                };
+                if let Some(key) = key {
+                    if sanctioned.map_or(true, |map| {
+                        map.get(&position).copied() == Some(key)
+                    }) {
+                        exprs.clear();
+                    }
+                }
+                neutralize_program(body, sanctioned, captured, defs, index);
+            }
+            StmtKind::Do(inner) => neutralize_program(inner, sanctioned, captured, defs, index),
+            StmtKind::If { branches, else_block } => {
+                for (_, inner) in branches {
+                    neutralize_program(inner, sanctioned, captured, defs, index);
+                }
+                if let Some(inner) = else_block {
+                    neutralize_program(inner, sanctioned, captured, defs, index);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                neutralize_program(body, sanctioned, captured, defs, index)
+            }
+            StmtKind::NumericFor { body, .. } => {
+                neutralize_program(body, sanctioned, captured, defs, index)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every fold must present its runtime certificate; a build is certified by
+/// its construction proof.
+pub(crate) fn certified_program(
+    watched: &BTreeMap<VarId, Value>,
+    monotone: &BTreeSet<VarId>,
+    loops: &[ProgramLoop],
+) -> bool {
+    loops.iter().all(|entry| match &entry.reduction {
+        LoopReduction::Fold(reduction) => {
+            reduction.certified(watched.get(&reduction.accumulator), monotone)
+        }
+        LoopReduction::Build(_) => true,
+    })
+}
+

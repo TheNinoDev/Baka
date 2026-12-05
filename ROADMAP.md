@@ -276,7 +276,9 @@ Next:
   geometry and identity are exact; shared, cyclic, holed and metatable-bearing
   tables are refused. A `pairs`, `next` or Luau generalized-iteration loop that
   folds a fresh local table into one integer accumulator with a commutative
-  integer operation is proven order-independent and sanctioned; every other
+  integer operation is proven order-independent and sanctioned, as is a loop
+  that fills a fresh local table with one distinct key per entry, including the
+  inverse-map form when the seed values are distinct literals; every other
   direct iteration stays refused. String conversion of a primitive is folded
   under a certificate that aborts on any object rendering, so no address text is
   captured even indirectly.

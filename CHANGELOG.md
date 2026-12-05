@@ -7,6 +7,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Order-independent table construction**: a `pairs`, `next` or Luau
+  generalized-iteration loop that writes one distinct key of a fresh local
+  table from a value that depends only on the current entry is now sanctioned
+  for whole-program evaluation, so a decoder that first builds a lookup or
+  inverse map from a literal seed table folds even though its iteration order is
+  unspecified. The inverse-map form `out[v] = k` requires the seed values to be
+  distinct literals, and the filled table may only be indexed or be the final
+  main-chunk return, never handed out as another bare value.
 - **Handlers installed from a local function**: a handler field whose value
   names a local variable is resolved when that variable has exactly one write
   and the write is a closure literal. Both the constructor form

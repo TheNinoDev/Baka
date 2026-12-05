@@ -340,7 +340,8 @@ Recovery highlights:
   literal arguments, including `gsub` replacement maps and function callbacks.
 - **Whole-program evaluation** — closed, pure chunks folded to their returned
   values and replayed output; order-independent table reductions certified by
-  the runtime integer type.
+  the runtime integer type, and construction loops that fill a fresh table with
+  one distinct key per entry.
 - **Closed-region evaluation** — every deterministic region of an impure chunk
   folds into literal locals and replayed output.
 - **Control flow** — literal dispatchers and state machines linearised,
