@@ -3,6 +3,19 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Table results from pure decoders**: a certified pure closure or immediate
+  factory call whose result is a fully literal table is rebuilt as a table
+  constructor, so a decoder that returns a lookup table now folds through the
+  reads that follow it. The table must be fresh: a table that is an argument or
+  a captured table, is shared between two returned values, carries a metatable,
+  or contains a hole or a cycle is left in place. A stored factory result stays
+  primitive-only, because the closure outlives the factory call and a table it
+  returns may be the same object on every call.
+
 ## [0.9.0] - 2026-12-05
 
 This release extends whole-program and closed-region evaluation to

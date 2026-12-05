@@ -1178,6 +1178,106 @@ return twice(4)"#;
 }
 
 #[test]
+fn folds_a_table_result_from_a_pure_helper() {
+    // A helper that returns a fresh literal table is rebuilt in place; the
+    // following constant read then folds in a later round.
+    let src = r#"local function make(n) return { n, n + 1, label = "x" } end
+local t = make(41)
+return t[2]"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("make("), "table-returning helper survived: {code}");
+    assert!(sig.contains("42"), "{sig}: {code}");
+}
+
+#[test]
+fn folds_a_table_result_from_an_immediate_factory() {
+    let src = r#"local function make(n)
+  return function() return { n, n + 1 } end
+end
+local t = make(4)()
+return t[2]"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("make("), "immediate factory table result survived: {code}");
+    assert!(sig.contains("5"), "{sig}: {code}");
+}
+
+#[test]
+fn keeps_a_stored_factory_table_result_primitive_only() {
+    // The stored closure outlives the factory call, so a table it returns may
+    // be the same object on every call; rebuilding it per call site could make
+    // two observations distinct.
+    let src = r#"local function make(n)
+  return function() return { n, n + 1 } end
+end
+local g = make(4)
+local t = g()
+t[1] = 9
+return t[1]"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("g("), "stored factory table was rebuilt: {code}");
+}
+
+#[test]
+fn folds_a_nested_literal_table_result() {
+    let src = r#"local function pair(n) return { n, { n + 1 } } end
+local t = pair(5)
+return t[1] + t[2][1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("pair("), "nested table result survived: {code}");
+    assert!(sig.contains("11"), "{sig}: {code}");
+}
+
+#[test]
+fn refuses_a_helper_that_returns_a_captured_table() {
+    // The returned table is the same object as `shared`; rebuilding it would
+    // make `copy` and `shared` distinct after the mutation below.
+    let src = r#"local shared = {}
+local function get() return shared end
+local copy = get()
+copy[1] = 7
+return shared[1]"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("get("), "captured table was duplicated: {code}");
+}
+
+#[test]
+fn refuses_a_table_shared_between_two_returns() {
+    let src = r#"local function twice()
+  local t = { 1 }
+  return t, t
+end
+local a, b = twice()
+a[1] = 5
+return b[1]"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("twice("), "shared return table was duplicated: {code}");
+}
+
+#[test]
+fn refuses_a_returned_table_with_a_metatable() {
+    // The metatable is created inside the decoder, so the table result itself
+    // is the only reason to refuse: a constructor cannot carry it.
+    let src = r#"local function make(n) return setmetatable({ n }, {}) end
+local t = make(7)
+return getmetatable(t) ~= nil, t[1]"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("make("), "metatable-bearing table was rebuilt: {code}");
+}
+
+#[test]
+fn refuses_a_cyclic_table_result() {
+    let src = r#"local function loop()
+  local t = {}
+  t[1] = t
+  return t
+end
+local t = loop()
+return t[1] == t"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("loop("), "cyclic table was rebuilt: {code}");
+}
+
+#[test]
 fn does_not_fold_a_decoder_whose_helper_writes_a_global() {
     let src = r#"local function touch(x) written = x return x end
 local function twice(x) return touch(x) + touch(x) end

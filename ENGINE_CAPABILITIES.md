@@ -194,30 +194,37 @@ literal; `rawlen` requires the same clean dense array as `#t`.
 ### Pure string/decoder evaluation - partial
 
 Closures proven independent of program state are executed in the sandbox against
-literal arguments and their primitive result is inlined. Both named helpers and
+literal arguments and their result is inlined: a primitive becomes a literal and
+a fresh literal table is rebuilt as a constructor. Both named helpers and
 immediately invoked function expressions are evaluated, and an argument may be
-a table constructor whose keys and values are all literals. A helper that
-returns several values is folded when the call site observes only the first (a
-parenthesised call, a non-final value or a non-final call argument), and a
-trailing call in a local, assignment, return, argument or final table-field
-list is expanded into all its literal values. A vararg helper is evaluated when
-the call site supplies only literal arguments, because the sandbox binds
-exactly those values; only the main chunk's varargs are runtime state. A
-trailing table-constructor field also expands a multi-return library call such
-as `table.unpack` or `string.byte`, because Lua keeps every value of the final
-field.
+a table constructor whose keys and values are all literals. A returned table is
+only rebuilt when its identity is provably its own: a table that is a captured
+or argument table, is shared between two returned values, contains a metatable,
+a hole or a cycle, or comes from a call through a helper is left in place. A
+helper that returns several values is folded when the call site observes only
+the first (a parenthesised call, a non-final value or a non-final call
+argument), and a trailing call in a local, assignment, return, argument or final
+table-field list is expanded into all its materialised values. A vararg helper
+is evaluated when the call site supplies only literal arguments, because the
+sandbox binds exactly those values; only the main chunk's varargs are runtime
+state. A trailing table-constructor field also expands a multi-return library
+call such as `table.unpack` or `string.byte`, because Lua keeps every value of
+the final field.
 
 A factory whose single return is a closure evaluates when the call is immediate
 (`make(args)(payload)`) and both argument lists are literal. The factory runs,
-its returned closure runs in the same sandbox, and the final primitive is
-inlined. The returned closure body passes the same purity proof; a factory that
-can return a library member, a table or a closure that writes a global is
-refused. A factory result stored in a local (`local g = make(key)`) is folded
-through `g(payload)` as well, when the local has one definition and every call
-supplies literal arguments. The closure must then be reusable: it writes no
-captured state and every value it captures is a primitive literal, a
-proven-constant table, a pristine library path or a certified helper, so calling
-it repeatedly cannot change the folded value.
+its returned closure runs in the same sandbox, and the final result is inlined
+(a primitive or a fresh literal table). The returned closure body passes the
+same purity proof; a factory that can return a library member or a closure that
+writes a global is refused. A factory result stored in a local
+(`local g = make(key)`) is folded through `g(payload)` as well, when the local
+has one definition and every call supplies literal arguments. The closure must
+then be reusable: it writes no captured state and every value it captures is a
+primitive literal, a proven-constant table, a pristine library path or a
+certified helper, so calling it repeatedly cannot change the folded value. Such
+a stored factory result stays primitive-only: the closure outlives the factory
+call, so a table it returns may be the same object on every call and rebuilding
+it per call site would change identity.
 
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
@@ -507,9 +514,10 @@ sandbox's own standard library.
 
 Limit: only members proven independent of time, randomness, table iteration
 order, object identity, output and mutation. Buffer functions are excluded
-because their arguments are non-primitive, a non-primitive result is never
-folded. A callback must not capture runtime state or write globals, and any
-closure it creates must itself be used only as a synchronous callback.
+because their arguments are non-primitive, and a library result that is not
+primitive is never folded. A callback must not capture runtime state or write
+globals, and any closure it creates must itself be used only as a synchronous
+callback.
 
 ### VM interpretation recovery - partial
 

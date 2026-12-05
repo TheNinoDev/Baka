@@ -10,8 +10,9 @@
 //! The decoder is ordinary Lua. BAKA does not pattern-match the decoder; it
 //! proves the closure is independent of program state (no upvalues, no global
 //! writes, only a whitelist of deterministic library functions), runs it in the
-//! sandbox with the concrete literal arguments, and folds the resulting
-//! primitive value. When any part of that proof fails the call is left alone.
+//! sandbox with the concrete literal arguments, and folds the resulting value:
+//! a primitive becomes a literal and a fresh literal table becomes a
+//! constructor. When any part of that proof fails the call is left alone.
 //!
 //! Table iteration order is deliberately not whitelisted: pairs order is
 //! unspecified across Lua implementations, so a value derived from it cannot be
@@ -116,17 +117,25 @@ struct Candidate {
 }
 
 /// A successful compile-time call and the runtime witness that came with it.
+/// Values are already materialised: primitives are literals and a table result
+/// is a constructor that rebuilds the same contents.
 struct Evaluated {
-    values: Vec<Literal>,
+    values: Vec<Expr>,
     monotone: BTreeSet<VarId>,
 }
+
+/// A folded call result: literal constants and table constructors.
+type Folded = Vec<Expr>;
+
+/// Memoised fold results keyed by callee and constant arguments.
+type FoldCache = BTreeMap<String, Option<Folded>>;
 
 fn certified_returns(candidate: &Candidate, evaluated: &Evaluated) -> bool {
     let Some((accumulator, op)) = candidate.int_certificate else {
         return true;
     };
     match evaluated.values.as_slice() {
-        [value] => crate::reduction::certified_value(
+        [Expr::Const(value)] => crate::reduction::certified_value(
             Some(&literal_value(value)),
             op,
             accumulator,
@@ -306,7 +315,7 @@ pub fn run(module: &mut Module) -> EvalStats {
     stats.candidates = candidates.len() as u64;
     let produced = produced_closures(module, &candidates, &defs, &tables);
     let cfg = baka_codegen::CodegenConfig::default();
-    let mut cache: BTreeMap<String, Option<Vec<Literal>>> = BTreeMap::new();
+    let mut cache: FoldCache = BTreeMap::new();
     let fold = Fold {
         candidates: &candidates,
         libs: &libs,
@@ -328,7 +337,7 @@ fn eval_block(
     block: &mut Block,
     fold: &Fold<'_>,
     cfg: &baka_codegen::CodegenConfig,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
 ) {
     for st in &mut block.stmts {
@@ -406,24 +415,24 @@ fn eval_expr(
     e: &mut Expr,
     fold: &Fold<'_>,
     cfg: &baka_codegen::CodegenConfig,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
 ) {
     match e {
         Expr::Call { func, args } => {
-            if let Some(lit) = fold_call(module, func, args, fold, cfg, cache, stats) {
-                *e = Expr::Const(lit);
-            } else if let Some(lit) = fold_library_value(module, func, args, fold, cache) {
+            if let Some(folded) = fold_call(module, func, args, fold, cfg, cache, stats) {
+                *e = folded;
+            } else if let Some(folded) = fold_library_value(module, func, args, fold, cache) {
                 stats.evaluated += 1;
-                *e = Expr::Const(lit);
+                *e = folded;
             }
         }
         Expr::MethodCall { obj, method, args } => {
             eval_expr(module, obj, fold, cfg, cache, stats);
             eval_values(module, args, fold, cfg, cache, stats, None);
-            if let Some(lit) = fold_library_method_value(module, obj, method, args, fold, cache) {
+            if let Some(folded) = fold_library_method_value(module, obj, method, args, fold, cache) {
                 stats.evaluated += 1;
-                *e = Expr::Const(lit);
+                *e = folded;
             }
         }
         Expr::Index(a, b) => {
@@ -437,18 +446,18 @@ fn eval_expr(
         Expr::Unary { operand, .. } => eval_expr(module, operand, fold, cfg, cache, stats),
         Expr::Truncate(inner) => {
             if let Expr::Call { func, args } = inner.as_mut() {
-                if let Some(lit) = fold_call(module, func, args, fold, cfg, cache, stats) {
-                    *e = Expr::Const(lit);
-                } else if let Some(lit) = fold_library_first(module, func, args, fold, cache) {
+                if let Some(folded) = fold_call(module, func, args, fold, cfg, cache, stats) {
+                    *e = folded;
+                } else if let Some(folded) = fold_library_first(module, func, args, fold, cache) {
                     stats.evaluated += 1;
-                    *e = Expr::Const(lit);
+                    *e = folded;
                 }
             } else if let Expr::MethodCall { obj, method, args } = inner.as_mut() {
                 eval_expr(module, obj, fold, cfg, cache, stats);
                 eval_values(module, args, fold, cfg, cache, stats, None);
-                if let Some(lit) = fold_library_method_first(module, obj, method, args, fold, cache) {
+                if let Some(folded) = fold_library_method_first(module, obj, method, args, fold, cache) {
                     stats.evaluated += 1;
-                    *e = Expr::Const(lit);
+                    *e = folded;
                 }
             } else {
                 eval_expr(module, inner, fold, cfg, cache, stats);
@@ -497,7 +506,7 @@ fn eval_expr(
                 // returns, so the replacement stays at the end.
                 stats.evaluated += 1;
                 entries.pop();
-                entries.extend(lits.into_iter().map(|l| TableEntry::Value(Expr::Const(l))));
+                entries.extend(lits.into_iter().map(TableEntry::Value));
             }
         }
         Expr::IfExpr { cond, then_body, else_body } => {
@@ -522,9 +531,9 @@ fn fold_call_values(
     args: &mut Vec<Expr>,
     fold: &Fold<'_>,
     cfg: &baka_codegen::CodegenConfig,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
-) -> Option<Vec<Literal>> {
+) -> Option<Folded> {
     // `factory(args)(payload)`: the callee is itself a call. Both argument
     // lists are folded to constants, then the factory runs and the returned
     // closure runs in the same sandbox. A failed proof falls through to the
@@ -609,7 +618,7 @@ fn fold_call_values(
                 Some(evaluated.values)
             })
         };
-        if cache.len() < MAX_EVALUATIONS {
+        if cache.len() < MAX_EVALUATIONS && v.as_ref().is_none_or(|values| cacheable(values)) {
             cache.insert(key, v.clone());
         }
         v
@@ -628,9 +637,9 @@ fn fold_call(
     args: &mut Vec<Expr>,
     fold: &Fold<'_>,
     cfg: &baka_codegen::CodegenConfig,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
-) -> Option<Literal> {
+) -> Option<Expr> {
     let values = fold_call_values(module, func, args, fold, cfg, cache, stats)?;
     // The call is an operand, condition or index key here, so only its first
     // value is observed. Multi-value contexts go through eval_values, which
@@ -648,7 +657,7 @@ fn eval_values(
     values: &mut Vec<Expr>,
     fold: &Fold<'_>,
     cfg: &baka_codegen::CodegenConfig,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
     targets: Option<usize>,
 ) {
@@ -677,10 +686,10 @@ fn eval_values(
         }
         _ => {}
     }
-    if let Some(lits) = expansion {
+    if let Some(folded) = expansion {
         stats.evaluated += 1;
         values.pop();
-        values.extend(lits.into_iter().map(Expr::Const));
+        values.extend(folded);
     } else if !is_call {
         if let Some(last) = values.last_mut() {
             eval_expr(module, last, fold, cfg, cache, stats);
@@ -700,7 +709,7 @@ fn eval_table_entry(
     entry: &mut TableEntry,
     fold: &Fold<'_>,
     cfg: &baka_codegen::CodegenConfig,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
 ) {
     match entry {
@@ -743,8 +752,8 @@ fn fold_library_values(
     func: &Expr,
     args: &[Expr],
     fold: &Fold<'_>,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
-) -> Option<Vec<Literal>> {
+    cache: &mut FoldCache,
+) -> Option<Folded> {
     if !fold.libs.pristine {
         return None;
     }
@@ -758,8 +767,8 @@ fn fold_library_method(
     method: &[u8],
     args: &[Expr],
     fold: &Fold<'_>,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
-) -> Option<Vec<Literal>> {
+    cache: &mut FoldCache,
+) -> Option<Folded> {
     if !fold.libs.pristine || fold.metatables_reachable {
         return None;
     }
@@ -790,8 +799,8 @@ fn fold_library_path(
     path: &[String],
     args: &[Expr],
     fold: &Fold<'_>,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
-) -> Option<Vec<Literal>> {
+    cache: &mut FoldCache,
+) -> Option<Folded> {
     if !LibraryKnowledge::call_is_foldable(path) {
         return None;
     }
@@ -845,7 +854,7 @@ fn fold_library_path(
         }
         let result = (|| {
             let returns = baka_runtime::call_library_function(path, values, fold.libs.luau)?;
-            literal_returns(&returns)
+            literal_folded(&returns)
         })();
         if cache.len() < MAX_EVALUATIONS {
             cache.insert(key, result.clone());
@@ -855,7 +864,7 @@ fn fold_library_path(
         let returns = baka_runtime::call_library_function_with_callbacks(
             module, path, values, &callbacks,
         )?;
-        literal_returns(&returns)
+        literal_folded(&returns)
     }
 }
 
@@ -868,6 +877,12 @@ fn literal_returns(returns: &[Value]) -> Option<Vec<Literal>> {
         out.push(primitive_literal(v)?);
     }
     Some(out)
+}
+
+/// Library members only ever return primitives. Keeping the conversion in one
+/// place makes that proof explicit and lets the common cache hold expressions.
+fn literal_folded(returns: &[Value]) -> Option<Folded> {
+    literal_returns(returns).map(|lits| lits.into_iter().map(Expr::Const).collect())
 }
 
 /// A closure accepted as a callback by a pure library function. It must have
@@ -928,7 +943,7 @@ fn library_cache_key(path: &[String], args: &[ArgValue]) -> String {
 /// A call observed in a single-value context: parenthesised, an operator
 /// operand, a condition or a non-final argument. Exactly one value must come
 /// out, otherwise the call is left untouched.
-fn fold_library_value(module: &Module, func: &Expr, args: &[Expr], fold: &Fold<'_>, cache: &mut BTreeMap<String, Option<Vec<Literal>>>) -> Option<Literal> {
+fn fold_library_value(module: &Module, func: &Expr, args: &[Expr], fold: &Fold<'_>, cache: &mut FoldCache) -> Option<Expr> {
     let mut lits = fold_library_values(module, func, args, fold, cache)?;
     if lits.is_empty() {
         return None;
@@ -942,8 +957,8 @@ fn fold_library_method_value(
     method: &[u8],
     args: &[Expr],
     fold: &Fold<'_>,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
-) -> Option<Literal> {
+    cache: &mut FoldCache,
+) -> Option<Expr> {
     let mut lits = fold_library_method(module, obj, method, args, fold, cache)?;
     if lits.is_empty() {
         return None;
@@ -953,7 +968,7 @@ fn fold_library_method_value(
 
 /// A truncated call keeps only its first return, exactly like Lua's
 /// parenthesised call, so a multi-return member is foldable here.
-fn fold_library_first(module: &Module, func: &Expr, args: &[Expr], fold: &Fold<'_>, cache: &mut BTreeMap<String, Option<Vec<Literal>>>) -> Option<Literal> {
+fn fold_library_first(module: &Module, func: &Expr, args: &[Expr], fold: &Fold<'_>, cache: &mut FoldCache) -> Option<Expr> {
     let mut lits = fold_library_values(module, func, args, fold, cache)?;
     if lits.is_empty() {
         return None;
@@ -967,8 +982,8 @@ fn fold_library_method_first(
     method: &[u8],
     args: &[Expr],
     fold: &Fold<'_>,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
-) -> Option<Literal> {
+    cache: &mut FoldCache,
+) -> Option<Expr> {
     let mut lits = fold_library_method(module, obj, method, args, fold, cache)?;
     if lits.is_empty() {
         return None;
@@ -1032,8 +1047,8 @@ fn push_arg_key(key: &mut String, a: &ArgValue) {
     }
 }
 
-fn returned_cache_key(fid: FuncId, outer: &[ArgValue], inner: &[ArgValue]) -> String {
-    let mut key = format!("r{fid}");
+fn returned_cache_key(fid: FuncId, tables: bool, outer: &[ArgValue], inner: &[ArgValue]) -> String {
+    let mut key = format!("r{}{fid}", if tables { 't' } else { 'p' });
     for a in outer {
         push_arg_key(&mut key, a);
     }
@@ -1117,6 +1132,58 @@ fn arg_value(a: &ArgValue) -> Option<Value> {
     }
 }
 
+/// Build a compile-time argument and record its table identity. A returned
+/// table that is (or contains) this argument is caller-visible state; a
+/// constructor would give it a different identity, so it must be refused.
+fn seeded_arg_value(a: &ArgValue, seen: &mut BTreeSet<usize>) -> Option<Value> {
+    let value = arg_value(a)?;
+    if let Value::Table(table) = &value {
+        seen.insert(Rc::as_ptr(table) as usize);
+    }
+    Some(value)
+}
+
+/// Whether a table returned by a call can be rebuilt without changing
+/// identity. A helper's own captures are not part of this caller's capture
+/// list; one of them could be the returned table, so a call through a helper
+/// stays primitive-only.
+fn tables_materialisable(captures: &[Capture]) -> bool {
+    !captures
+        .iter()
+        .any(|capture| matches!(capture, Capture::Helper(..)))
+}
+
+/// Materialise a completed call's return values. Every returned value shares
+/// one identity set and one byte budget, so a table shared between two returns
+/// or a cycle inside one table is refused in addition to a table that aliases
+/// a seeded argument or capture.
+fn materialise_returns(
+    result: &baka_runtime::ExecResult,
+    seen: &mut BTreeSet<usize>,
+) -> Option<Folded> {
+    if result.status != baka_runtime::RunStatus::Completed || result.returns.is_empty() {
+        return None;
+    }
+    let mut bytes = 0usize;
+    let mut out = Vec::with_capacity(result.returns.len());
+    for value in &result.returns {
+        out.push(crate::region::value_expr(value, seen, &mut bytes)?);
+    }
+    Some(out)
+}
+
+/// Primitive-only result for a call whose table identity cannot be proven.
+fn literal_values(result: &baka_runtime::ExecResult) -> Option<Folded> {
+    all_literals(result).map(|values| values.into_iter().map(Expr::Const).collect())
+}
+
+/// Only primitive results are memoised. A table constructor can be large, and
+/// the cache has room for many entries; a repeated table decode is re-evaluated
+/// instead of being kept alive for the rest of the round.
+fn cacheable(values: &[Expr]) -> bool {
+    values.iter().all(|value| matches!(value, Expr::Const(_)))
+}
+
 fn evaluate(
     module: &Module,
     fid: FuncId,
@@ -1125,14 +1192,27 @@ fn evaluate(
     _cfg: &baka_codegen::CodegenConfig,
     watch: Option<VarId>,
 ) -> Option<Evaluated> {
-    let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
+    // Every table handed to the call is caller-visible. Its pointer is seeded
+    // so a returned table that is or contains one of them is refused instead
+    // of being rebuilt as a distinct table.
+    let mut seen = BTreeSet::new();
+    let values: Vec<Value> = args
+        .iter()
+        .map(|arg| seeded_arg_value(arg, &mut seen))
+        .collect::<Option<Vec<_>>>()?;
     let mut captured: Vec<(VarId, Value)> = Vec::new();
     let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
     let mut helpers: Vec<(VarId, FuncId)> = Vec::new();
     for capture in captures {
         match capture {
             Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
-            Capture::Table(v, pairs) => captured.push((*v, table_value(pairs)?)),
+            Capture::Table(v, pairs) => {
+                let value = table_value(pairs)?;
+                if let Value::Table(table) = &value {
+                    seen.insert(Rc::as_ptr(table) as usize);
+                }
+                captured.push((*v, value));
+            }
             Capture::Library(v, path) => libraries.push((*v, path.clone())),
             Capture::Helper(v, fid) => helpers.push((*v, *fid)),
         }
@@ -1154,7 +1234,12 @@ fn evaluate(
         &helpers,
         &config,
     );
-    all_literals(&result).map(|values| Evaluated {
+    let values = if tables_materialisable(captures) {
+        materialise_returns(&result, &mut seen)?
+    } else {
+        literal_values(&result)?
+    };
+    Some(Evaluated {
         values,
         monotone: result.watched_monotone,
     })
@@ -1237,16 +1322,30 @@ fn evaluate_returned(
     captures: &[Capture],
     outer: &[ArgValue],
     inner: &[ArgValue],
-) -> Option<Vec<Literal>> {
-    let outer_values: Vec<Value> = outer.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
-    let inner_values: Vec<Value> = inner.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
+    tables: bool,
+) -> Option<Folded> {
+    let mut seen = BTreeSet::new();
+    let outer_values: Vec<Value> = outer
+        .iter()
+        .map(|arg| seeded_arg_value(arg, &mut seen))
+        .collect::<Option<Vec<_>>>()?;
+    let inner_values: Vec<Value> = inner
+        .iter()
+        .map(|arg| seeded_arg_value(arg, &mut seen))
+        .collect::<Option<Vec<_>>>()?;
     let mut captured: Vec<(VarId, Value)> = Vec::new();
     let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
     let mut helpers: Vec<(VarId, FuncId)> = Vec::new();
     for capture in captures {
         match capture {
             Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
-            Capture::Table(v, pairs) => captured.push((*v, table_value(pairs)?)),
+            Capture::Table(v, pairs) => {
+                let value = table_value(pairs)?;
+                if let Value::Table(table) = &value {
+                    seen.insert(Rc::as_ptr(table) as usize);
+                }
+                captured.push((*v, value));
+            }
             Capture::Library(v, path) => libraries.push((*v, path.clone())),
             Capture::Helper(v, fid) => helpers.push((*v, *fid)),
         }
@@ -1268,7 +1367,11 @@ fn evaluate_returned(
         inner_values,
         &config,
     );
-    all_literals(&result)
+    if tables && tables_materialisable(captures) {
+        materialise_returns(&result, &mut seen)
+    } else {
+        literal_values(&result)
+    }
 }
 
 /// Fold `factory(args)(payload)` when the factory is a certified candidate
@@ -1280,9 +1383,9 @@ fn fold_returned_call(
     inner_args: &[Expr],
     outer_args: &[Expr],
     fold: &Fold<'_>,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
-) -> Option<Vec<Literal>> {
+) -> Option<Folded> {
     let (fid, captures) = match inner_func {
         Expr::Var(v) => match fold.candidates.get(&CallKey::Var(*v)) {
             Some(Candidate { kind: CandidateKind::Closure { fid, captures }, .. }) => {
@@ -1302,7 +1405,10 @@ fn fold_returned_call(
     // returns a literal or a library member is not called here.
     sole_returned_closure(module.function(fid))?;
     let (outer, inner) = constant_factory_arguments(inner_args, outer_args)?;
-    fold_returned_values(module, fid, captures, &outer, &inner, cache, stats)
+    // The factory runs once in the original expression and the closure runs
+    // once, so a table the closure returns was created exactly once too and a
+    // constructor preserves its identity.
+    fold_returned_values(module, fid, captures, &outer, &inner, true, cache, stats)
 }
 
 /// Fold a call through a local bound to a certified factory call.
@@ -1314,16 +1420,20 @@ fn fold_produced_call(
     produced: &Produced,
     args: &[Expr],
     _fold: &Fold<'_>,
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
-) -> Option<Vec<Literal>> {
+) -> Option<Folded> {
     let (outer, inner) = constant_factory_arguments(&produced.factory_args, args)?;
+    // The closure lives past the factory call, so a table it returns may be
+    // the same table on every call. Rebuilding it per call site would change
+    // identity, so a stored factory result stays primitive-only.
     fold_returned_values(
         module,
         produced.factory,
         &produced.captures,
         &outer,
         &inner,
+        false,
         cache,
         stats,
     )
@@ -1361,19 +1471,22 @@ fn fold_returned_values(
     captures: &[Capture],
     outer: &[ArgValue],
     inner: &[ArgValue],
-    cache: &mut BTreeMap<String, Option<Vec<Literal>>>,
+    tables: bool,
+    cache: &mut FoldCache,
     stats: &mut EvalStats,
-) -> Option<Vec<Literal>> {
-    let key = returned_cache_key(fid, outer, inner);
+) -> Option<Folded> {
+    let key = returned_cache_key(fid, tables, outer, inner);
     let result = if let Some(hit) = cache.get(&key) {
         hit.clone()
     } else {
         let value = if cache.len() >= MAX_EVALUATIONS {
             None
         } else {
-            evaluate_returned(module, fid, captures, outer, inner)
+            evaluate_returned(module, fid, captures, outer, inner, tables)
         };
-        if cache.len() < MAX_EVALUATIONS {
+        if cache.len() < MAX_EVALUATIONS
+            && value.as_ref().is_none_or(|values| cacheable(values))
+        {
             cache.insert(key, value.clone());
         }
         value
@@ -1647,7 +1760,7 @@ fn evaluate_chunk(
             baka_runtime::call_chunk_with_globals(text, values, &globals, &runtime_config())?
         }
     };
-    all_literals(&result).map(|values| Evaluated {
+    literal_values(&result).map(|values| Evaluated {
         values,
         monotone: BTreeSet::new(),
     })

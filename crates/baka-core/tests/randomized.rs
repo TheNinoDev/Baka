@@ -228,6 +228,59 @@ fn build_buffer_payload(rng: &mut Rng, variant: usize) -> Program {
     }
 }
 
+/// A decoder that returns a fresh literal table. The call site reads one or
+/// more entries, so rebuilding the table result is what exposes the payload.
+/// The variants cover a flat array, a nested table, a table filled by a numeric
+/// loop, string keys and a table returned beside a scalar.
+fn build_table_result_family(rng: &mut Rng, variant: usize) -> Program {
+    let n = rng.range(1, 60);
+    let add = rng.range(1, 40);
+    let mut source = String::new();
+    source.push_str("local function dec(n)\n");
+    let expected = match variant {
+        0 => {
+            source.push_str(&format!("  return {{ n, n + {add} }}\nend\n"));
+            source.push_str(&format!("local t = dec({n})\nreturn t[1] + t[2]\n"));
+            n + n + add
+        }
+        1 => {
+            source.push_str(&format!("  return {{ n, {{ n + {add} }} }}\nend\n"));
+            source.push_str(&format!("local t = dec({n})\nreturn t[1] + t[2][1]\n"));
+            n + n + add
+        }
+        2 => {
+            source.push_str("  local out = {}\n");
+            source.push_str(&format!(
+                "  for i = 1, 3 do out[i] = n + i + {add} end\n"
+            ));
+            source.push_str("  return out\nend\n");
+            source.push_str(&format!("local t = dec({n})\nreturn t[1] + t[3]\n"));
+            n + 1 + add + n + 3 + add
+        }
+        3 => {
+            let key = format!("k{}", word(rng));
+            source.push_str(&format!(
+                "  return {{ first = n, {key} = n + {add} }}\nend\n"
+            ));
+            source.push_str(&format!(
+                "local t = dec({n})\nreturn t.first + t.{key}\n"
+            ));
+            n + n + add
+        }
+        _ => {
+            source.push_str(&format!("  return {{ n }}, n + {add}\nend\n"));
+            source.push_str(&format!(
+                "local t, m = dec({n})\nreturn t[1] + m\n"
+            ));
+            n + n + add
+        }
+    };
+    Program {
+        source,
+        expected: expected.to_string(),
+    }
+}
+
 /// Dispatchers whose state is a string, a boolean, or a table cell tested by
 /// the loop condition itself. These shapes appear in real flattened scripts
 /// and exercise the generalized state machine recovery.
@@ -1527,6 +1580,59 @@ fn randomized_buffer_payloads_round_trip() {
             report.code
         );
 
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_table_result_decoders_round_trip() {
+    // Isolate the call evaluator: whole-program and closed-region evaluation
+    // would execute the entire sample and hide whether the table result was
+    // rebuilt at the call site.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(24) {
+        let seed = 0x7A3C_1B95_D2E4_8F60u64
+            .wrapping_mul(case + 1)
+            .rotate_left(19)
+            ^ 0x0BAD_C0DE_1234;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_table_result_family(&mut rng, case as usize % 5);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("dec("),
+            "seed {seed}: the table-returning decoder was not evaluated\n--- output ---\n{}",
+            report.code
+        );
         let after = run(&report.code);
         assert_eq!(
             after, program.expected,
