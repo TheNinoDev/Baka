@@ -29,6 +29,12 @@ semantic versioning once the engine leaves 0.x.
 - **Trailing multi-return handler field**: a dispatch table whose final
   positional entry is a call or a vararg is refused, because the expansion can
   overwrite explicit handler keys after the modelled list position.
+- **Luau shortest-number ties**: `tostring` and `print` rounded an exact
+  halfway decimal away from zero, so
+  `vector.magnitude(vector.create(4, -1, -7))` printed
+  `8.124038696289063` where Luau prints `8.124038696289062`. The shortest
+  digits now come from Ryu, which breaks the tie toward the even decimal like
+  Luau's Schubfach port, and the Luau differential suite covers the case.
 
 ## [0.12.1] - 2026-12-05
 

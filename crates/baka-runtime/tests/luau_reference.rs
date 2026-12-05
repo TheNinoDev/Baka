@@ -114,6 +114,12 @@ const CASES: &[(&str, &str)] = &[
          print(0.1 + 0.2, 0.1 + 0.2 == 0.3)",
     ),
     (
+        "number ties",
+        "print(8.1240386962890625, tostring(8.1240386962890625))\n\
+         print(vector.magnitude(vector.create(4, -1, -7)))\n\
+         print(0.1 + 0.2, 1 / 3)",
+    ),
+    (
         "arithmetic",
         "print(7 + 3, 7 - 3, 7 * 3, 7 / 2, 7 // 2, 7 % 3, 2^10)\n\
          print(-7 // 2, -7 % 3, 7 % -3, -7 % -3)\n\

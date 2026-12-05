@@ -1116,10 +1116,16 @@ fn luau_finite_number(value: f64) -> String {
 }
 
 /// Shortest decimal digits of a finite positive double and the power of ten
-/// that scales them into the value. Rust's `Display` already emits the
-/// shortest representation that round-trips, so only the layout is ours.
+/// that scales them into the value.
+///
+/// The digits come from Ryu, which picks the closest shortest decimal and
+/// breaks an exact tie toward the even digit, exactly like Luau's Schubfach
+/// port. Rust's own `Display` prints the same digits except at an exact tie,
+/// where it rounds away from zero: `8.1240386962890625` is
+/// `8.124038696289062` in Luau and Ryu but `8.124038696289063` in `Display`.
 fn shortest_digits(value: f64) -> (String, i32) {
-    let text = format!("{value}");
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(value);
     let (mantissa, exponent) = match text.find(['e', 'E']) {
         Some(at) => (&text[..at], text[at + 1..].parse::<i32>().unwrap_or(0)),
         None => (text.as_str(), 0),
