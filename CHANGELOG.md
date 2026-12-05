@@ -3,12 +3,7 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [0.10.0] - 2026-12-05
-
-This release turns more of a flattened program's data into readable source: a
-pure decoder may return a table, a recovered dispatcher arm may read the state
-it was reached with, and a copied handler may loop with `continue` or jump with
-a local `goto`.
+## [Unreleased]
 
 ### Added
 
@@ -20,6 +15,16 @@ a local `goto`.
   so every effect still runs in the iteration position the original update ran
   in, and only the loop is removed. A helper that captures the dispatcher
   state, returns a computed state or returns conditionally still keeps the loop.
+
+## [0.10.0] - 2026-12-05
+
+This release turns more of a flattened program's data into readable source: a
+pure decoder may return a table, a recovered dispatcher arm may read the state
+it was reached with, and a copied handler may loop with `continue` or jump with
+a local `goto`.
+
+### Added
+
 - **Table results from pure decoders**: a certified pure closure or immediate
   factory call whose result is a fully literal table is rebuilt as a table
   constructor, so a decoder that returns a lookup table now folds through the
