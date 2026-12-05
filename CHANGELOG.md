@@ -5,6 +5,16 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Returned fresh table arguments**: a pure call that returns the literal
+  table it was handed, or a table containing it, is now replayed from the
+  table's final contents. The argument is an inline constructor with no other
+  name at the call site, and a proven callee cannot retain it (global writes,
+  captured-table writes and escaping closures are refused), so the rebuilt
+  table has the same observable value. A captured table keeps its identity
+  guard: rebuilding one would duplicate an object the caller can still read.
+
 ## [0.11.0] - 2026-12-05
 
 This release recovers dispatchers that advance through a closure doing real

@@ -1132,17 +1132,6 @@ fn arg_value(a: &ArgValue) -> Option<Value> {
     }
 }
 
-/// Build a compile-time argument and record its table identity. A returned
-/// table that is (or contains) this argument is caller-visible state; a
-/// constructor would give it a different identity, so it must be refused.
-fn seeded_arg_value(a: &ArgValue, seen: &mut BTreeSet<usize>) -> Option<Value> {
-    let value = arg_value(a)?;
-    if let Value::Table(table) = &value {
-        seen.insert(Rc::as_ptr(table) as usize);
-    }
-    Some(value)
-}
-
 /// Whether a table returned by a call can be rebuilt without changing
 /// identity. A helper's own captures are not part of this caller's capture
 /// list; one of them could be the returned table, so a call through a helper
@@ -1192,14 +1181,15 @@ fn evaluate(
     _cfg: &baka_codegen::CodegenConfig,
     watch: Option<VarId>,
 ) -> Option<Evaluated> {
-    // Every table handed to the call is caller-visible. Its pointer is seeded
-    // so a returned table that is or contains one of them is refused instead
-    // of being rebuilt as a distinct table.
+    // A captured table is caller-visible: the original program can still read
+    // it through the captured name, so a result that is or contains it must
+    // not be rebuilt as a distinct table. A literal-table argument is not:
+    // only a fresh inline constructor reaches this point, the callee cannot
+    // retain it (global writes, captured-table writes and escaping closures
+    // are refused), and the call site has no other name for it, so its final
+    // contents are the whole observable value.
     let mut seen = BTreeSet::new();
-    let values: Vec<Value> = args
-        .iter()
-        .map(|arg| seeded_arg_value(arg, &mut seen))
-        .collect::<Option<Vec<_>>>()?;
+    let values: Vec<Value> = args.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
     let mut captured: Vec<(VarId, Value)> = Vec::new();
     let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
     let mut helpers: Vec<(VarId, FuncId)> = Vec::new();

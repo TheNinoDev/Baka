@@ -4468,8 +4468,11 @@ fn refuses_table_arguments_that_are_not_fully_literal() {
 }
 
 #[test]
-fn refuses_to_fold_a_call_that_returns_the_argument_table() {
-    let (code, _) = check_passes(
+fn folds_a_call_that_returns_its_fresh_literal_argument() {
+    // The argument is an inline constructor: the call site holds no other name
+    // for it and the callee cannot retain it, so replaying its final contents
+    // is identity-safe even though it is returned.
+    let (code, sig) = check_passes(
         r#"local function keep(t)
              local n = #t
              return t, n
@@ -4477,7 +4480,19 @@ fn refuses_to_fold_a_call_that_returns_the_argument_table() {
            local t = keep({1, 2})
            return #t"#,
     );
-    assert!(code.contains("keep("), "{code}");
+    assert_eq!(sig, "Completed|[2]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("keep("), "the returned argument was not replayed: {code}");
+}
+
+#[test]
+fn folds_a_returned_table_that_contains_the_fresh_argument() {
+    let (code, sig) = check_passes(
+        r#"local function wrap(t) return { t } end
+           local t = wrap({1})[1]
+           return t[1]"#,
+    );
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("wrap("), "the nested argument was not replayed: {code}");
 }
 
 #[test]
