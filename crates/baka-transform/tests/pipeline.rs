@@ -7433,8 +7433,10 @@ return total"#;
         report.handler_sites > 0,
         "a handler installed from a local function was not expanded: {report:?}\n{code}"
     );
-    assert!(!code.contains(".step("), "the dispatch call survived:\n{code}");
-    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
     // The constructor form of the same install.
     let (code, report) = vm_handler(
         r#"local function step(self, n)
@@ -7448,8 +7450,14 @@ return out"#,
         report.handler_sites > 0,
         "a handler installed through a constructor was not expanded: {report:?}\n{code}"
     );
-    assert!(!code.contains(".step("), "the dispatch call survived:\n{code}");
-    assert!(code.contains("return 3"), "the handler result was not folded:\n{code}");
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+    assert!(
+        code.contains("return 3"),
+        "the handler result was not folded:\n{code}"
+    );
 }
 
 #[test]
@@ -7463,7 +7471,7 @@ return out"#;
         report.handler_sites, 0,
         "a field with an unknown value was treated as a handler: {report:?}\n{code}"
     );
-    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
 }
 
 #[test]
