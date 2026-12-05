@@ -355,7 +355,10 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             let direct = variant == 2;
             // Variant 4 reads the state through a per-iteration snapshot
             // local, which the unflatten pass substitutes with the branch key.
+            // The accumulated state stays separate because `payload` holds a
+            // mutable borrow of `expected_acc` until the loop ends.
             let snapshot = variant == 4;
+            let mut snapshot_acc = 0i64;
             source.push_str("local state = { 1 }\nlocal acc = 0\nlocal text = \"\"\n");
             if direct || snapshot {
                 source.push_str("while state[1] ~= 0 do\n");
@@ -375,7 +378,7 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
                 payload(&mut source, rng, "    ");
                 if snapshot {
                     // The handler observes the dispatch state as a value.
-                    expected_acc += *state as i64;
+                    snapshot_acc += *state as i64;
                     source.push_str("    acc = acc + s\n");
                 }
                 let next = states.get(index + 1).copied().unwrap_or(0);
@@ -386,6 +389,7 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             } else {
                 source.push_str("end\nuntil state[1] == 0\n");
             }
+            expected_acc += snapshot_acc;
         }
     }
 
