@@ -9,14 +9,14 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.12.1)
+## Current state (v0.13.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
 | Lua 5.1-5.4 + Luau parsing | DONE | `baka-parser` tests, union grammar |
 | Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
-| Constant propagation and folding | DONE | pipeline tests, nested literal table paths and dense-array lengths, `arith` benchmark |
+| Constant propagation and folding | DONE | pipeline tests, nested literal table paths and dense-array lengths, nested construction-prefix merges, `arith` benchmark |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results, stored factory table identity probe, protected `pcall` folds, fresh library table constructors with literal and constructor arguments, nested literal table arguments, deterministic `tostring`/`string.format` folds |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent folds and table construction from a literal seed, named or inline |
 | Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction; jumps, live values and neutral locals are proven; `region` benchmark |
@@ -34,7 +34,7 @@ fixed.
 | Dynamic loader evidence | DONE | a bounded probe at the end of reconstruction executes the original and reports runtime-built chunks as `dynamic` evidence without changing the verified output |
 | Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
-| Reference-runtime differential fidelity | DONE | 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases, optional in CI |
+| Reference-runtime differential fidelity | DONE | Lua: 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases. Luau: curated cases and the randomized family against the pinned 0.749 release, both run in CI (the reference binary is optional and the step warns when it cannot be fetched) |
 | Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
 | Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
 | CLI | DONE | 8 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
@@ -163,6 +163,31 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.13.0 capability release
+
+- A constructor may hold another constructor: a nested literal read such as
+  `vm.code[1]`, the length of a dense nested array and a missing nested key
+  fold while the binding never escapes. A write or a read that hands a nested
+  table out taints the first-level cell it can reach, so its siblings keep
+  folding, while passing or returning the binding by value disables the root.
+- A table declared empty and filled immediately merges a straight-line prefix of
+  literal-key stores of literal-only values into its constructor, at any nested
+  path whose intermediate cells are constructors written in place. A path
+  through a missing or non-table cell, a key that collides with a positional
+  field and a store of nil keep the store where it is.
+- A dispatch table may key its handlers by any literal: positional constructor
+  entries take the consecutive integer keys Lua assigns them, `ops[1] = ...`
+  stores directly after the declaration are collected, and a plain
+  `ops[1](vm)` call is expanded without binding the table as a receiver.
+- A plain handler call with a foreign first argument cancels the handler's self
+  proof, and a dispatch table whose final positional entry is a call or a vararg
+  is refused.
+- The sandbox assigns constructor fields in the dialect's order: PUC Lua buffers
+  list fields and flushes a batch of at most 50 before the following field,
+  Luau assigns in source order, and a keyed nil field removes the key.
+- The Luau differential suite runs in CI against the pinned 0.749 release, and
+  the shortest-decimal tie it found is fixed with Ryu's even-digit rounding.
 
 ### v0.12.1 patch release
 

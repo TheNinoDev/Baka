@@ -3,7 +3,18 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.13.0] - 2026-12-06
+
+This release makes the table model recursive and the handler table complete.
+A constructor may hold another constructor, so a nested literal path, its dense
+array length and a table filled through a nested construction store fold while
+the binding never escapes. A dispatch table may be keyed by any literal,
+including the integer keys of its positional entries, and a plain
+`ops[1](vm)` call expands like a method dispatch without binding a receiver.
+The sandbox now follows the dialect's own constructor field order, so PUC Lua's
+buffered list fields and Luau's source order both verify. The Luau differential
+suite runs in CI for the first time; its first finding, an exact
+shortest-decimal tie in `tostring` and `print`, is fixed.
 
 ### Added
 
@@ -1906,7 +1917,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.13.0
 [0.12.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.12.1
 [0.12.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.12.0
 [0.11.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.11.0
