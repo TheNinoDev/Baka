@@ -7354,6 +7354,37 @@ return ptr({})"#;
 }
 
 #[test]
+fn folds_a_decoder_called_with_a_nested_literal_table() {
+    // A nested constructor becomes its own fresh table per evaluation, exactly
+    // as the call site creates it, so it cannot share identity with user state.
+    let src = r#"local function decode(cfg)
+  return cfg.parts[1] + cfg.parts[2]
+end
+return decode({ parts = { 19, 23 } })"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("decode("),
+        "the nested-table decoder survived: {code}"
+    );
+    assert_eq!(sig, "Completed|[42]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_nested_literal_table_with_a_hole() {
+    // A hole is observable through `#` even when the decoder reads only a
+    // defined index, so the constructor is not modelled.
+    let src = r#"local function decode(t)
+  return t.parts[1]
+end
+return decode({ parts = { 19, nil, 23 } })"#;
+    let (code, _sig) = check_evalcalls(src);
+    assert!(
+        code.contains("decode("),
+        "a holed nested table was folded: {code}"
+    );
+}
+
+#[test]
 fn folds_a_successful_xpcall_with_an_inert_handler() {
     // A successful protected call never runs the message handler, and a
     // closure literal is inert to evaluate, so the pair collapses to `true`
