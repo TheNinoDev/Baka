@@ -4485,6 +4485,36 @@ fn folds_a_call_that_returns_its_fresh_literal_argument() {
 }
 
 #[test]
+fn folds_a_table_result_through_a_helper_capture() {
+    // A helper's own captured tables are part of the candidate's capture list
+    // and are seeded in the identity set, so a fresh table built through the
+    // helper can be materialised without guessing.
+    let (code, sig) = check_passes(
+        r#"local function one() return 1 end
+           local function make() return { one() } end
+           local t = make()
+           return t[1]"#,
+    );
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("make("), "helper-built table was not replayed: {code}");
+}
+
+#[test]
+fn refuses_a_helper_table_result_that_aliases_a_captured_table() {
+    // `make` returns the very object `shared` names. Rebuilding it would
+    // make the equality below false, so the fold must leave the calls in
+    // place.
+    let (code, sig) = check_passes(
+        r#"local shared = { 7 }
+           local function get() return shared end
+           local function make() return get() end
+           local t = make()
+           return t == shared, t[1]"#,
+    );
+    assert_eq!(sig, "Completed|[true, 7]|[]", "wrong result: {sig}\n{code}");
+}
+
+#[test]
 fn folds_a_returned_table_that_contains_the_fresh_argument() {
     let (code, sig) = check_passes(
         r#"local function wrap(t) return { t } end

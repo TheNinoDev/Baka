@@ -1132,20 +1132,10 @@ fn arg_value(a: &ArgValue) -> Option<Value> {
     }
 }
 
-/// Whether a table returned by a call can be rebuilt without changing
-/// identity. A helper's own captures are not part of this caller's capture
-/// list; one of them could be the returned table, so a call through a helper
-/// stays primitive-only.
-fn tables_materialisable(captures: &[Capture]) -> bool {
-    !captures
-        .iter()
-        .any(|capture| matches!(capture, Capture::Helper(..)))
-}
-
 /// Materialise a completed call's return values. Every returned value shares
 /// one identity set and one byte budget, so a table shared between two returns
 /// or a cycle inside one table is refused in addition to a table that aliases
-/// a seeded argument or capture.
+/// a captured table.
 fn materialise_returns(
     result: &baka_runtime::ExecResult,
     seen: &mut BTreeSet<usize>,
@@ -1224,11 +1214,7 @@ fn evaluate(
         &helpers,
         &config,
     );
-    let values = if tables_materialisable(captures) {
-        materialise_returns(&result, &mut seen)?
-    } else {
-        literal_values(&result)?
-    };
+    let values = materialise_returns(&result, &mut seen)?;
     Some(Evaluated {
         values,
         monotone: result.watched_monotone,
@@ -1315,14 +1301,8 @@ fn evaluate_returned(
     tables: bool,
 ) -> Option<Folded> {
     let mut seen = BTreeSet::new();
-    let outer_values: Vec<Value> = outer
-        .iter()
-        .map(|arg| seeded_arg_value(arg, &mut seen))
-        .collect::<Option<Vec<_>>>()?;
-    let inner_values: Vec<Value> = inner
-        .iter()
-        .map(|arg| seeded_arg_value(arg, &mut seen))
-        .collect::<Option<Vec<_>>>()?;
+    let outer_values: Vec<Value> = outer.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
+    let inner_values: Vec<Value> = inner.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
     let mut captured: Vec<(VarId, Value)> = Vec::new();
     let mut libraries: Vec<(VarId, Vec<String>)> = Vec::new();
     let mut helpers: Vec<(VarId, FuncId)> = Vec::new();
@@ -1357,7 +1337,7 @@ fn evaluate_returned(
         inner_values,
         &config,
     );
-    if tables && tables_materialisable(captures) {
+    if tables {
         materialise_returns(&result, &mut seen)
     } else {
         literal_values(&result)
