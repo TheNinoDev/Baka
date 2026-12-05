@@ -28,6 +28,18 @@ semantic versioning once the engine leaves 0.x.
   table, and a plain call at a direct return site is copied verbatim because
   the self-based return-arity proof does not describe it.
 
+### Fixed
+
+- **A plain handler call cancels the self proof**: a call such as
+  `vm.step(other, state)` passes an arbitrary first argument, so the handler
+  can run against another table. The call used to be ignored while a different
+  `vm:step(state)` site proved the handler's self, after which the rewritten
+  body picked `vm.advance` even though it ran with `other`; such a call now
+  cancels the proof and the body stays verbatim.
+- **Trailing multi-return handler field**: a dispatch table whose final
+  positional entry is a call or a vararg is refused, because the expansion can
+  overwrite explicit handler keys after the modelled list position.
+
 ## [0.12.1] - 2026-12-05
 
 This patch pins the addresses the fetcher validated, applies the request's step

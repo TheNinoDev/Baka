@@ -9278,6 +9278,54 @@ return out"#;
 }
 
 #[test]
+fn cancels_the_self_proof_when_a_plain_call_passes_another_receiver() {
+    // The same handler is reached by a provable self call and by a plain call
+    // whose first argument is another table. Rewriting the body for `vm`
+    // would make the nested `self:advance` pick `vm.advance` for the second
+    // call too, so the plain call has to cancel the proof.
+    let src = r#"local vm = {
+  base = 0,
+  step = function(self, n) return self:advance(n) end,
+  advance = function(self, n) return self.base + n end,
+}
+local other = { base = 100, advance = function(self, n) return -1 end }
+local a = vm:step(1)
+local b = 1 + vm.step(other, 1)
+return a, b"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the provable self call was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains("vm.step(other, 1)") || code.contains(".step(other, 1)"),
+        "the surviving plain call was rewritten:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_trailing_multi_return_call() {
+    // The trailing `factory()` expands to two values, so it overwrites the
+    // explicit `[3]` field at run time. Modelling the entry as the single
+    // key 2 would expand `ops[3]()` to the wrong closure.
+    let src = r#"local function explicit() return "explicit" end
+local function h2() return "h2" end
+local function h3() return "h3" end
+local function factory() return h2, h3 end
+local ops = { explicit, [3] = explicit, factory() }
+return ops[3]()"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a table with a trailing multi-return call was modelled: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains("ops[3]()"),
+        "the refused dispatch call did not survive:\n{code}"
+    );
+}
+
+#[test]
 fn expands_a_handler_table_built_by_assignment() {
     let src = r#"local vm = {}
 function vm:step(n)
