@@ -7,6 +7,13 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Nested closures in dispatch handlers**: a handler body that creates a
+  closure is now copied. The closure's own frame is cloned into the call site,
+  so its parameters and locals are fresh, a reference to a handler local
+  follows the copied local, and an enclosing binding is kept only when the call
+  site can name the same variable. A closure that captures the receiver
+  refuses the handler, because the copy would let the caller observe the table
+  through a value the self scan cannot follow.
 - **Protected calls of certified decoders**: `pcall(f, args...)` folds to
   `true` followed by every return of `f` when `f` is a certified pure closure
   and the protected call completes. A raising call keeps its `false, message`

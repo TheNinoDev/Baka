@@ -33,8 +33,13 @@
 //!     visible at the call site, including a parameter or root-block local of
 //!     an enclosing function that the call-site function does not itself use;
 //!     a copied body keeps the original VarId, and the printed name must
-//!     resolve to that binding and not to a same-named local. A nested
-//!     closure or a goto/label refuses the handler, except that a `continue`
+//!     resolve to that binding and not to a same-named local. A closure
+//!     created by the body is copied with its own frame: its locals are
+//!     cloned, a reference to a handler local follows the copy, and an
+//!     enclosing binding must be visible at the call site. A closure that
+//!     captures the receiver refuses the handler, because the copy would let
+//!     the caller observe the table through a value the self scan cannot
+//!     follow. A goto/label refuses the handler, except that a `continue`
 //!     is always allowed (it binds to a loop inside the body) and a goto/label
 //!     is allowed when the body has exactly one return as its last root
 //!     statement: then every target lies inside the body and cannot bypass the
@@ -112,6 +117,9 @@ const MAX_INLINED_STATEMENTS: usize = 16_384;
 /// Bound the nested expansion of handler-to-handler calls. A real dispatch
 /// chain is short; the bound also keeps a mutual pair from growing without end.
 const MAX_INLINE_DEPTH: u32 = 16;
+/// Bound the nested closures a copied handler may clone. A handler whose body
+/// nests closures deeper than this keeps its dispatch call.
+const MAX_CLONED_CLOSURE_DEPTH: u32 = 8;
 /// Upper bound for the return-arity inference. A handler that can return more
 /// values than this keeps its dispatch call.
 const MAX_RETURN_ARITY: usize = 16;
@@ -1498,32 +1506,18 @@ fn scan_handler_expr(
         Expr::Const(_) => {}
         Expr::Global(name) => {
             scan.globals.insert(name.clone());
-            if matches!(
-                name.as_str(),
-                "debug"
-                    | "getfenv"
-                    | "setfenv"
-                    | "coroutine"
-                    | "load"
-                    | "loadstring"
-                    | "loadfile"
-                    | "dofile"
-            ) {
+            if forbidden_handler_global(name) {
                 scan.forbidden = true;
             }
         }
         Expr::Vararg => scan.uses_vararg = true,
         Expr::Closure(fid) => {
-            scan.forbidden = true;
-            if let Some(p0) = p0 {
-                if module
-                    .functions
-                    .get(*fid as usize)
-                    .is_some_and(|f| f.upvalues.contains(&p0))
-                {
-                    scan.direct_self_unsafe = true;
-                }
-            }
+            // A nested closure is copied by cloning its own frame into the
+            // call site. It may not capture the receiver: the copy would hand
+            // the caller a closure over a table the self scan cannot follow.
+            // Its globals and introspection calls join this summary because
+            // the copy moves the closure into the caller's environment.
+            scan_nested_closure(module, *fid, p0, scan, 0);
         }
         Expr::Index(obj, key) => {
             if is_self(obj, p0) {
@@ -1574,18 +1568,10 @@ fn scan_handler_expr(
                     }
                 }
             }
-            if matches!(func.as_ref(), Expr::Global(name) if name == "error") {
-                let bad = match args.get(1) {
-                    None => false,
-                    Some(Expr::Const(Literal::Int(level))) if (0..=1).contains(level) => false,
-                    Some(Expr::Const(Literal::Num(level))) if *level == 0.0 || *level == 1.0 => {
-                        false
-                    }
-                    _ => true,
-                };
-                if bad {
-                    scan.error_position = true;
-                }
+            if matches!(func.as_ref(), Expr::Global(name) if name == "error")
+                && unsafe_error_level(args)
+            {
+                scan.error_position = true;
             }
             if !dispatch {
                 scan_handler_expr(module, func, p0, table, scan);
@@ -1652,6 +1638,108 @@ fn scan_handler_expr(
             }
         }
     }
+}
+
+/// Globals that a copied handler must not call: they inspect or change the
+/// stack, the environment or code the proof never saw. A nested closure moves
+/// with the copy, so the same names are refused there too.
+fn forbidden_handler_global(name: &str) -> bool {
+    matches!(
+        name,
+        "debug"
+            | "getfenv"
+            | "setfenv"
+            | "coroutine"
+            | "load"
+            | "loadstring"
+            | "loadfile"
+            | "dofile"
+    )
+}
+
+/// An `error` call whose level is not a literal 0 or 1 reports a stack position
+/// that changes when the body is copied, so such a body is never inlined. A
+/// dynamic level could name any frame, including one the copy removes.
+fn unsafe_error_level(args: &[Expr]) -> bool {
+    match args.get(1) {
+        None => false,
+        Some(Expr::Const(Literal::Int(level))) => !(0..=1).contains(level),
+        Some(Expr::Const(Literal::Num(level))) => *level != 0.0 && *level != 1.0,
+        _ => true,
+    }
+}
+
+/// Fold the cost and effects of a closure created inside a handler into the
+/// handler summary. The closure body is a separate function, so `walk` does not
+/// enter it; its globals and forbidden calls are still observable after the
+/// copy, so they are collected here. A global assignment is a target, not an
+/// expression, so the block scan collects it explicitly: the same caller local
+/// would otherwise capture the write after the copy without the shadow check
+/// seeing the name.
+fn scan_nested_closure(
+    module: &Module,
+    fid: FuncId,
+    p0: Option<VarId>,
+    scan: &mut Scan,
+    depth: u32,
+) {
+    if depth > MAX_CLONED_CLOSURE_DEPTH {
+        scan.forbidden = true;
+        return;
+    }
+    let Some(function) = module.functions.get(fid as usize) else {
+        scan.forbidden = true;
+        return;
+    };
+    // To capture the receiver from beyond the handler, every intermediate
+    // closure must carry it as an upvalue, so the direct check covers the
+    // whole subtree.
+    if let Some(p0) = p0 {
+        if function.upvalues.contains(&p0) {
+            scan.direct_self_unsafe = true;
+        }
+    }
+    walk::each_block(&function.body, &mut |block| {
+        scan.statements = scan.statements.saturating_add(block.stmts.len());
+        for st in &block.stmts {
+            match &st.kind {
+                StmtKind::TypeAlias { .. } => scan.forbidden = true,
+                // The shadow check works on names, so a global the closure
+                // writes must be in the set just like a global it reads.
+                StmtKind::Assign { targets, .. } => {
+                    for target in targets {
+                        if let Place::Global(name) = target {
+                            scan.globals.insert(name.clone());
+                            if forbidden_handler_global(name) {
+                                scan.forbidden = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    if scan.statements > MAX_HANDLER_STATEMENTS {
+        scan.forbidden = true;
+    }
+    walk::each_block_expr(&function.body, &mut |e| match e {
+        Expr::Global(name) => {
+            scan.globals.insert(name.clone());
+            if forbidden_handler_global(name) {
+                scan.forbidden = true;
+            }
+        }
+        Expr::Call { func, args } => {
+            if matches!(func.as_ref(), Expr::Global(name) if name == "error")
+                && unsafe_error_level(args)
+            {
+                scan.error_position = true;
+            }
+        }
+        Expr::Closure(child) => scan_nested_closure(module, *child, p0, &mut *scan, depth + 1),
+        _ => {}
+    });
 }
 
 fn self_safe_fixed_point(
@@ -2744,6 +2832,28 @@ fn inline_site(
     if missing {
         return None;
     }
+    // A closure created by the copied body must move with it: its own locals
+    // are cloned and its captures are remapped, or the printed closure would
+    // name a handler frame that no longer exists. `keep` is every binding the
+    // call site can resolve: the handler's upvalues plus all visible locals.
+    let mut keep = upvalues.clone();
+    keep.extend(scope.vars.iter().copied());
+    let mut closure_failed = false;
+    for st in &mut body.stmts {
+        walk::each_stmt_expr_mut(st, &mut |e| {
+            let Expr::Closure(old) = e else {
+                return;
+            };
+            let old_closure = *old;
+            match clone_closure(module, fid, old_closure, &map, &keep, scope, 0) {
+                Some(next) => *e = Expr::Closure(next),
+                None => closure_failed = true,
+            }
+        });
+    }
+    if closure_failed {
+        return None;
+    }
     // The handler body still refers to its parameters through the mapped
     // VarIds, but `...` was not part of the map. Substitute the arguments this
     // site passes after the fixed parameters; doing it after the map pass
@@ -2997,6 +3107,170 @@ fn fix_decls(block: &mut Block, map: &BTreeMap<VarId, VarId>, upvalues: &BTreeSe
         }
     }
     true
+}
+
+/// Clone a closure created inside a copied handler into the call site.
+///
+/// The handler body is copied statement by statement, so every variable it
+/// declares is cloned into the caller. A closure created by that body would
+/// otherwise still name the handler frame's variables, which no longer exist.
+/// Each closure subtree is therefore rebuilt: its own variables become fresh,
+/// a reference to a handler local follows `map`, and an enclosing binding stays
+/// only when the call site can see the same variable. A capture that the call
+/// site cannot resolve refuses the whole site, never the closure alone.
+///
+/// A failure rolls the module back to the checkpoint: a half-cloned function
+/// would be an orphan no output refers to, but it must not survive into later
+/// passes either.
+fn clone_closure(
+    module: &mut Module,
+    owner: FuncId,
+    old: FuncId,
+    map: &BTreeMap<VarId, VarId>,
+    keep: &BTreeSet<VarId>,
+    scope: &Scope,
+    depth: u32,
+) -> Option<FuncId> {
+    let checkpoint_vars = module.vars.len();
+    let checkpoint_funcs = module.functions.len();
+    match try_clone_closure(module, owner, old, map, keep, scope, depth) {
+        Some(fid) => Some(fid),
+        None => {
+            module.vars.truncate(checkpoint_vars);
+            module.functions.truncate(checkpoint_funcs);
+            None
+        }
+    }
+}
+
+fn try_clone_closure(
+    module: &mut Module,
+    owner: FuncId,
+    old: FuncId,
+    map: &BTreeMap<VarId, VarId>,
+    keep: &BTreeSet<VarId>,
+    scope: &Scope,
+    depth: u32,
+) -> Option<FuncId> {
+    if depth > MAX_CLONED_CLOSURE_DEPTH {
+        return None;
+    }
+    let (params, vararg, body, span, origin, name, return_type, vararg_ty) = {
+        let source = module.functions.get(old as usize)?;
+        (
+            source.params.clone(),
+            source.vararg,
+            source.body.clone(),
+            source.span,
+            source.origin,
+            source.name.clone(),
+            source.return_type.clone(),
+            source.vararg_ty.clone(),
+        )
+    };
+    let new_fid = u32::try_from(module.functions.len()).ok()?;
+    // Every variable owned by the old closure is replaced by a fresh one in
+    // the clone. Parameters and locals are both included; an unused id is
+    // harmless because nothing in the printed output names it.
+    let owned: Vec<(
+        VarId,
+        String,
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        Span,
+    )> = module
+        .vars
+        .iter()
+        .filter(|var| var.func == old)
+        .map(|var| {
+            (
+                var.id,
+                var.name.clone(),
+                var.is_param,
+                var.synthetic,
+                var.ty.clone(),
+                var.hint.clone(),
+                var.decl_span,
+            )
+        })
+        .collect();
+    let mut own: BTreeMap<VarId, VarId> = BTreeMap::new();
+    for (var, name, is_param, synthetic, ty, hint, decl_span) in owned {
+        let next = push_var(module, new_fid, name, is_param, synthetic, ty, decl_span)?;
+        module.vars[next as usize].hint = hint;
+        own.insert(var, next);
+    }
+    let new_params: Vec<VarId> = params
+        .iter()
+        .map(|param| own.get(param).copied())
+        .collect::<Option<Vec<_>>>()?;
+    module.functions.push(Function {
+        id: new_fid,
+        name,
+        params: new_params,
+        vararg,
+        body: Block::default(),
+        parent: Some(owner),
+        upvalues: Vec::new(),
+        span,
+        origin,
+        return_type,
+        vararg_ty,
+    });
+    let mut combined = map.clone();
+    for (var, next) in &own {
+        combined.insert(*var, *next);
+    }
+    let mut body = body;
+    if !fix_decls(&mut body, &combined, keep) {
+        return None;
+    }
+    let mut missing = false;
+    for st in &mut body.stmts {
+        walk::each_stmt_expr_mut(st, &mut |e| {
+            if let Expr::Var(var) = e {
+                if let Some(next) = combined.get(var) {
+                    *e = Expr::Var(*next);
+                } else if !keep.contains(var) {
+                    missing = true;
+                } else if module.var(*var).name == "_ENV" && scope.env != Some(*var) {
+                    missing = true;
+                }
+            }
+        });
+    }
+    if missing {
+        return None;
+    }
+    let mut failed = false;
+    for st in &mut body.stmts {
+        walk::each_stmt_expr_mut(st, &mut |e| {
+            let Expr::Closure(child) = e else {
+                return;
+            };
+            let old_child = *child;
+            match clone_closure(
+                module,
+                new_fid,
+                old_child,
+                &combined,
+                keep,
+                scope,
+                depth + 1,
+            ) {
+                Some(next) => *e = Expr::Closure(next),
+                None => failed = true,
+            }
+        });
+    }
+    if failed {
+        return None;
+    }
+    module.functions[new_fid as usize].body = body;
+    recompute_upvalues(module, new_fid);
+    Some(new_fid)
 }
 
 fn block_has_loop(block: &Block) -> bool {

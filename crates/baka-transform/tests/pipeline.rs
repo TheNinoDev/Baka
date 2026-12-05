@@ -9074,6 +9074,223 @@ return out"#,
 }
 
 #[test]
+fn expands_a_handler_that_creates_a_nested_closure() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local double = function(x) return x * 2 end
+    return double(n)
+  end,
+}
+return vm:step(21)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a handler with a nested closure was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_whose_nested_closure_writes_a_captured_local() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local acc = n
+    local add = function(x)
+      acc = acc + x
+      return acc
+    end
+    add(1)
+    return add(2)
+  end,
+}
+return vm:step(10)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a handler whose closure writes a capture was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_whose_closure_nests_another_closure() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local outer = function(x)
+      local inner = function(y) return x + y end
+      return inner(5)
+    end
+    return outer(n)
+  end,
+}
+return vm:step(7)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a closure nested twice was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_handler_whose_nested_closure_captures_the_receiver() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local read = function() return self and n end
+    return read()
+  end,
+}
+return vm:step(5)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a closure that captures the receiver was copied: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without the self proof:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_whose_closure_reads_a_visible_upvalue() {
+    let src = r#"local offset = 10
+local vm = {
+  step = function(self, n)
+    local add = function(x) return x + offset end
+    return add(n)
+  end,
+}
+return vm:step(5)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a closure capture of a visible upvalue was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_handler_that_returns_a_nested_closure() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return function() return n * 2 end
+  end,
+}
+local f = vm:step(21)
+return f()"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a handler returning a closure was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_handler_whose_closure_writes_a_shadowed_global() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local write = function()
+      state = n
+    end
+    write()
+    return n
+  end,
+}
+local state = 0
+return vm:step(4)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a closure global write shadowed by a caller local was copied: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without the shadow proof:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_handler_whose_closure_uses_a_shifted_error_level() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    local fail = function()
+      error("boom", 2)
+    end
+    fail()
+    return n
+  end,
+}
+return vm:step(1)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a closure with a shifted error level was copied: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without the error proof:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_handler_whose_closure_writes_a_handler_field() {
+    let src = r#"local vm = {}
+vm.step = function(self, n)
+  local mutate = function()
+    vm.step = nil
+  end
+  mutate()
+  return n
+end
+return vm:step(3)"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a handler whose closure rewrites the dispatch table was expanded: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":step("),
+        "the dispatch call was removed without the table identity proof:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_luau_handler_with_an_if_expression() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return if n > 0 then n else 0
+  end,
+}
+return vm:step(3)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a Luau if-expression inside a handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_handler_field_installed_from_an_unknown_value() {
     let src = r#"local step = nil
 local vm = { step = step }
