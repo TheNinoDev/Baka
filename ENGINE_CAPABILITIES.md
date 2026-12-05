@@ -197,7 +197,10 @@ Closures proven independent of program state are executed in the sandbox against
 literal arguments and their result is inlined: a primitive becomes a literal and
 a fresh literal table is rebuilt as a constructor. A run that renders an object
 as text aborts instead of producing an address, so an evaluated result never
-depends on object identity, not even through the length of the rendered text.
+depends on object identity, not even through the length of the rendered text. A
+certified call may therefore use `tostring` and `string.format`: primitive
+conversion is deterministic, while pointer text from `%p`, a host-spelled NaN
+or an object rendering refuses the result.
 Both named helpers and immediately invoked function expressions are evaluated,
 and an argument may be
 a table constructor whose keys and values are all literals. A returned table is

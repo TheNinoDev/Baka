@@ -29,8 +29,8 @@ use std::rc::Rc;
 
 pub(crate) const ALLOWED_GLOBALS: &[&str] = &[
     "string", "table", "math", "bit32", "utf8", "buffer", "vector", "bit", "select", "type",
-    "tonumber", "ipairs", "rawget", "rawset", "rawequal", "rawlen", "getmetatable", "setmetatable",
-    "assert", "pcall", "unpack",
+    "tonumber", "tostring", "ipairs", "rawget", "rawset", "rawequal", "rawlen", "getmetatable",
+    "setmetatable", "assert", "pcall", "unpack",
 ];
 
 /// Globals that abort the running program instead of reading host state.
@@ -43,11 +43,18 @@ pub(crate) const ALLOWED_GLOBALS: &[&str] = &[
 /// indexable library, so `local e = error` must not become a library alias.
 pub(crate) const ABORT_GLOBALS: &[&str] = &["error"];
 
-/// Globals whose results depend on time, randomness, iteration order or the
-/// execution environment and therefore must not be folded.
+/// Calls whose results depend on time, randomness, iteration order or the
+/// host environment and therefore must not be folded.
+///
+/// `tostring` and `string.format` are deliberately absent: every compile-time
+/// evaluation runs with `RuntimeConfig::stable_strings`, a default object
+/// rendering aborts instead of producing an address, and a run that recorded a
+/// simulated value (pointer text from `%p`, a host-spelled NaN) is refused by
+/// the result materialiser. Only the resulting certificate decides, not the
+/// name of the call.
 const BANNED_CALLS: &[&str] = &[
     "math.random", "math.randomseed", "os.time", "os.clock", "os.date", "print", "warn",
-    "tostring", "string.format", "string.dump", "pairs", "next", "collectgarbage", "_VERSION",
+    "string.dump", "pairs", "next", "collectgarbage", "_VERSION",
 ];
 
 const MAX_EVALUATIONS: usize = 512;
@@ -1255,7 +1262,10 @@ fn materialise_returns(
     result: &baka_runtime::ExecResult,
     seen: &mut BTreeSet<usize>,
 ) -> Option<Folded> {
-    if result.status != baka_runtime::RunStatus::Completed || result.returns.is_empty() {
+    if result.status != baka_runtime::RunStatus::Completed
+        || result.returns.is_empty()
+        || !result.simulated.is_empty()
+    {
         return None;
     }
     let mut bytes = 0usize;
@@ -2085,7 +2095,10 @@ fn runtime_config() -> baka_runtime::RuntimeConfig {
 /// makes the whole result unfoldable: a later value could be observed by a
 /// multi-value context.
 fn all_literals(result: &baka_runtime::ExecResult) -> Option<Vec<Literal>> {
-    if result.status != baka_runtime::RunStatus::Completed || result.returns.is_empty() {
+    if result.status != baka_runtime::RunStatus::Completed
+        || result.returns.is_empty()
+        || !result.simulated.is_empty()
+    {
         return None;
     }
     let mut out = Vec::with_capacity(result.returns.len());
@@ -3074,19 +3087,15 @@ pub(crate) fn has_banned_call(
     block: &Block,
     aliases: &BTreeMap<VarId, Vec<String>>,
 ) -> bool {
-    has_banned_call_with(block, aliases, false, false)
+    has_banned_call_with(block, aliases, false)
 }
 
 /// The allow_print flag is used by whole-program replay, where a direct print
 /// call is a captured observation rather than a reason to refuse the program.
-/// The allow_stable_strings flag is used by passes that execute the program
-/// with `RuntimeConfig::stable_strings`, which turns a completed run into a
-/// proof that every string conversion saw a primitive value.
 pub(crate) fn has_banned_call_with(
     block: &Block,
     aliases: &BTreeMap<VarId, Vec<String>>,
     allow_print: bool,
-    allow_stable_strings: bool,
 ) -> bool {
     let mut banned = false;
     baka_analysis::walk::each_block_expr(block, &mut |e| {
@@ -3109,12 +3118,6 @@ pub(crate) fn has_banned_call_with(
                 },
             };
             let lower = name.to_ascii_lowercase();
-            if allow_stable_strings && matches!(lower.as_str(), "tostring" | "string.format") {
-                // Strings are still deterministic: the execution certificate
-                // refuses every object rendering. `%q` refuses non-primitives
-                // and `%p` is unsupported, so format is covered as well.
-                return;
-            }
             if !(allow_print && lower == "print")
                 && BANNED_CALLS.iter().any(|b| *b == lower)
             {

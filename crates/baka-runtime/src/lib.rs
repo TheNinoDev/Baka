@@ -298,6 +298,7 @@ pub fn call_library_function(path: &[String], args: Vec<Value>, luau: bool) -> O
         trace: TraceLevel::Off,
         roblox: false,
         capture_output: false,
+        stable_strings: true,
         ..Default::default()
     };
     let mut interp = Interp::new(&module, "", config);
@@ -372,6 +373,7 @@ pub fn call_library_function_with_callbacks(
         trace: TraceLevel::Off,
         roblox: false,
         capture_output: false,
+        stable_strings: true,
         ..Default::default()
     };
     let mut interp = Interp::new(module, "", config);

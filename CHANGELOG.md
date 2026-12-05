@@ -22,6 +22,12 @@ semantic versioning once the engine leaves 0.x.
   member allocates a new table, so a primitive argument cannot make it share
   identity and the constructor recreates exactly what the original call would;
   a table argument keeps the call because the result embeds it by identity.
+- **Deterministic text conversion in decoders**: a certified closure may now
+  call `tostring` and `string.format`. Every compile-time run uses the strict
+  text rule, so a default object rendering aborts instead of producing an
+  address, and a result whose run recorded a simulated value (pointer text from
+  `%p`, a host-spelled NaN) is refused. Primitive conversions, including a
+  formatted hex decoder, now fold; an object rendering keeps the call.
 
 ### Fixed
 
