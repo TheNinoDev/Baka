@@ -602,7 +602,7 @@ a local variable whose only write is a closure literal, so a table filled from
 named functions (`local function step(...) ... end; vm.step = step`) is
 recognised too; a parameter, a second write or a non-closure value leaves the
 field unknown. Every handler field must stay the same closure, and a
-handler is copied only when it has no nested closure and no goto or label,
+handler is copied only when it has no goto or label,
 except that a `continue` is always allowed (it binds to a loop inside the body,
 so it cannot skip the tail return) and a goto or label is allowed when the body
 has exactly one return as its last root statement and every copied label is
@@ -612,6 +612,10 @@ site, including a parameter or root-block local of an enclosing function that
 the call-site function does not itself use (and, for an `_ENV` upvalue, when it
 is the innermost visible environment binding), never assigns `self`, never lets `self` escape, and calls only
 handlers of the same table that are themselves proven not to leak `self`. A
+closure created by the handler body is copied with its own frame: its own
+variables are cloned, a reference to a handler local follows the copy, and an
+enclosing binding must be visible at the call site; a closure that captures the
+receiver refuses the handler. A
 handler body may contain loops: every `return` writes an internal result flag,
 and a check after each copied loop leaves the enclosing loops, so an early
 return from a nested loop ends the body exactly where the original function
@@ -623,10 +627,14 @@ copied handler that removes the last use of a binding cannot leave a dead
 table marked as captured. A copied body is rewritten again with its new self
 binding, so a
 handler-to-handler chain is followed; a depth bound and the global site budget
-stop a mutual pair and leave the call that reaches the bound as written. A
-`return vm:step(...)` site is replaced only when every path through the
-handler returns the same number of values, inferred across handler-to-handler
-calls; otherwise the call stays. A vararg handler is copied when the call site
+stop a mutual pair and leave the call that reaches the bound as written. At a direct
+`return vm:step(...)` site every return of the handler is distributed to the
+caller: when every path returns the same number of values, inferred across
+handler-to-handler calls, the returns are folded into one result list;
+otherwise the body is copied verbatim, because each copied return then returns
+from the caller exactly as the call did after the handler returned, including a
+fall-through that yields no values. A truncated `(vm:step(...))` site still
+requires one proven value. A vararg handler is copied when the call site
 supplies a fixed number of extra arguments: each is bound to a temporary and
 replaces `...`, with Lua's expansion rule, so a trailing `...` expands and any
 other position keeps the first value. Parameter and self locals keep their source
@@ -640,8 +648,9 @@ returned, passed to a call or used as an unknown method receiver, when it is
 captured in a module that uses environment or debug introspection or indexes
 `_G` or `_ENV`, and when any
 handler can change a handler field or let `self` escape. A handler is not
-copied when it has a nested closure, or a goto/label outside the
-one-tail-return shape, references an
+copied when a closure it creates captures the receiver or a binding the call
+site cannot resolve, when a goto/label lies outside the one-tail-return shape,
+when it references an
 upvalue that is not visible at the call site, reads an `_ENV` binding other
 than the innermost visible one, uses a free global while a lexical `_ENV` is
 visible at the call site, uses an unknown self method, calls a handler with a
@@ -652,9 +661,9 @@ needs a provably standard `setmetatable` and an untouched environment. The
 summary exposes the handler body; it does not decode an instruction set or lift
 the VM, which stays the planned `vm-lifting` capability. A vararg handler is
 also kept at a call site whose trailing argument expands to a variable number
-of values and at a return site whose arity depends on `...`, and a vararg
-handler without a named first parameter is never copied because the receiver
-arrives through `...` and the self-safety scan cannot follow it.
+of values, and a vararg handler without a named first parameter is never
+copied because the receiver arrives through `...` and the self-safety scan
+cannot follow it.
 
 ### VM instruction lifting - planned
 
