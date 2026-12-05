@@ -13,7 +13,7 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 18.6 MiB (BAKA-dev.exe, 18.9 MiB) |
+| Binary | BAKA.exe, 18.6 MiB (19,548,672 bytes, CI run 47484068085) |
 
 Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
 developer binary (the only one that ships `bench`), runs five repetitions and
@@ -78,31 +78,31 @@ and a regression test. Never upgrade a row because the report says `verified`.
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 9.58 ms | 9.32 ms | 10.18 ms | 2,002 | 1.20 MB/s | verified |
-| functions | 33.52 ms | 33.18 ms | 38.66 ms | 602 | 0.39 MB/s | verified |
-| decoder | 29.11 ms | 28.56 ms | 38.99 ms | 124 | 0.07 MB/s | verified |
-| dispatcher | 4.61 ms | 4.56 ms | 4.87 ms | 149 | 0.64 MB/s | verified |
-| mixed | 8.73 ms | 8.54 ms | 9.01 ms | 1,002 | 0.69 MB/s | verified |
-| closed | 9.81 ms | 9.53 ms | 9.99 ms | 2,403 | 0.01 MB/s | verified |
-| region | 4.24 ms | 4.13 ms | 5.24 ms | 3 | 0.03 MB/s | verified |
+| arith | 9.47 ms | 9.38 ms | 9.57 ms | 2,002 | 1.22 MB/s | verified |
+| functions | 33.12 ms | 33.04 ms | 35.94 ms | 602 | 0.40 MB/s | verified |
+| decoder | 29.44 ms | 28.89 ms | 33.77 ms | 124 | 0.07 MB/s | verified |
+| dispatcher | 4.78 ms | 4.68 ms | 5.93 ms | 149 | 0.61 MB/s | verified |
+| mixed | 8.85 ms | 8.54 ms | 9.01 ms | 1,002 | 0.68 MB/s | verified |
+| closed | 11.20 ms | 10.39 ms | 11.35 ms | 2,403 | 0.01 MB/s | verified |
+| region | 4.14 ms | 4.07 ms | 4.19 ms | 3 | 0.03 MB/s | verified |
 
-Aggregate: 35,836 bytes in 99.60 ms, 0.36 MB/s per full pipeline pass including
+Aggregate: 35,836 bytes in 101.00 ms, 0.35 MB/s per full pipeline pass including
 verification. Every workload verified. The `closed` workload is bound by the
 unroller and constant propagation rather than whole-program execution, while
 `region` remains verification-bound: the sandbox runs the original loop and
 the literal output for every profile.
 
-## Stage breakdown (run 47467256505, 5 runs)
+## Stage breakdown (run 47485274011, 5 runs)
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.31 | 0.04 | 2.91 | 0.02 | 3.91 | 8.81 |
-| functions | 1.33 | 0.09 | 15.82 | 3.24 | 11.40 | 32.89 |
-| decoder | 0.17 | 0.01 | 15.96 | 0.06 | 22.32 | 38.71 |
-| dispatcher | 0.17 | 0.02 | 0.58 | 0.02 | 3.43 | 4.36 |
-| mixed | 0.41 | 0.03 | 3.86 | 0.06 | 3.68 | 8.28 |
-| closed | 0.03 | 0.00 | 5.59 | 0.04 | 3.61 | 9.34 |
-| region | 0.03 | 0.01 | 0.62 | 0.02 | 3.25 | 4.01 |
+| arith | 1.27 | 0.04 | 3.23 | 0.02 | 3.80 | 8.96 |
+| functions | 1.00 | 0.05 | 15.81 | 3.05 | 12.83 | 33.40 |
+| decoder | 0.14 | 0.01 | 7.02 | 0.04 | 21.74 | 29.10 |
+| dispatcher | 0.16 | 0.02 | 0.59 | 0.03 | 3.41 | 4.41 |
+| mixed | 0.38 | 0.03 | 4.07 | 0.05 | 3.71 | 8.50 |
+| closed | 0.03 | 0.00 | 6.20 | 0.02 | 3.88 | 10.20 |
+| region | 0.03 | 0.00 | 0.56 | 0.02 | 3.28 | 3.98 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -113,6 +113,7 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-05 | v0.10.0 release commit: table results from pure decoders, dispatcher state reads, handler `continue` and `goto`, and the randomized snapshot state-read family; no benchmark workload enters these proofs | run 47485274011 on 2c06dda: 5-run medians sum to 101.00 ms with every workload verified (arith 9.47, functions 33.12, decoder 29.44, dispatcher 4.78, mixed 8.85, closed 11.20, region 4.14). Within 1.4% of run 47467256505 (99.60 ms) on the v0.9.0 line; the increase is concentrated in `closed` (+1.39 ms), a workload that never enters the changed passes, while `functions` and `arith` got faster, so the spread is runner variance and no speed claim is made |
 | 2026-12-05 | v0.9.0 release commit: order-independent table construction, its closed-region replay, handler fields installed from a local function and the randomized construction family; no benchmark workload enters the new proof | run 47467256505 on d337eb5: 5-run medians sum to 99.60 ms with every workload verified (arith 9.58, functions 33.52, decoder 29.11, dispatcher 4.61, mixed 8.73, closed 9.81, region 4.24). Within 0.1% of run 47417730918 (99.70 ms) on the v0.7.0 release line; `functions` is 0.5 ms slower and `closed` 1.5 ms faster than the v0.8.0 line; no workload exercises the construction proof and both workloads predate it, so the spread is runner variance and no speed claim is made |
 | 2026-12-05 | v0.8.0 release commit: assignment-built and captured handler tables, vararg and explicit-self expansion, upvalue refresh and wrapper-free straight-line copy; no benchmark workload enters the handler pass | run 47449648039 on 7b6f1ff: 5-run medians sum to 100.95 ms with every workload verified (arith 9.72, functions 32.98, decoder 29.23, dispatcher 4.61, mixed 8.96, closed 11.36, region 4.09). Within 1.3% of run 47417730918 (99.70 ms) on the v0.7.0 release line; the difference is concentrated in `closed` and `mixed`, which never enter the handler pass, so the spread is runner variance and no speed claim is made |
 | 2026-12-04 | v0.7.0 release commit: handler upvalue support, arity fixes, `_ENV` guard, upvalue-write and randomized dispatch tests | run 47417730918 on 0169b73: 5-run medians sum to 99.70 ms with every workload verified (arith 9.71, functions 32.83, decoder 29.22, dispatcher 4.48, mixed 8.50, closed 10.88, region 4.07). Within 0.5% of run 47396447673 (99.16 ms) on the same code line, so the added tests and guards did not change the measured cost. The 59.40 ms run 47387504965 was a faster runner: two later runs of the same line agree with each other, not with it, and no cross-runner speed claim is made |
@@ -155,15 +156,15 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 The randomized suite generates semantics-preserving obfuscation from a seed and
 requires: verified status, decoder removed, dispatcher removed, and identical
-observable output. The default suite runs 309 cases in parallel inside
-`cargo test`; the current capability claim is additionally stress-verified with
-`BAKA_FUZZ_CASES=10000` for every one of the nine families, one family per
-process, where the whole sweep passed on 2026-12-01 (the 5,000-case sweep peaked
-at 829 MB for the largest family). Current default result: 309/309 cases across
-nine families -
-dispatcher (default break, break branch, do-wrapped, snapshot table state, direct
-table state, string/boolean states, goto loops, guard dispatchers, nested guards,
-handler tables), bounded while bytecode interpreters (including extended pure
-bodies), repeat/until counters, ordered ipairs arrays, long library-driven payload
-builders, gsub function callbacks, payload, buffer, dead-table and
+observable output. The default suite runs 495 cases in parallel inside
+`cargo test`, spread over 17 families. The capability claim was stress-verified
+with `BAKA_FUZZ_CASES=10000` per family, one family per process, for the families
+that existed on 2026-12-01; the 5,000-case sweep peaked at 829 MB for the largest
+family. Current default result: 495/495 cases across 17 families -
+dispatcher (default break, break branch, do-wrapped, snapshot table state,
+per-iteration snapshot state reads, direct table state, string/boolean states,
+goto loops, guard dispatchers, nested guards, handler tables), pure and effectful
+transition helpers, bounded while bytecode interpreters (including extended pure
+bodies), repeat/until counters, ordered ipairs arrays, long library-driven
+payload builders, gsub function callbacks, payload, buffer, dead-table and
 literal-library-table shapes. The suite is part of `cargo test`.
