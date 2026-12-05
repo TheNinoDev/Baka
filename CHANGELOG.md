@@ -55,6 +55,12 @@ semantic versioning once the engine leaves 0.x.
   dialects; such a constructor is no longer modelled or merged, and a store of
   `nil` is not merged because a constructor field holding nil is dropped while
   the store clears the key.
+- **Luau shortest-number ties**: `tostring` and `print` rounded an exact
+  halfway decimal away from zero, so
+  `vector.magnitude(vector.create(4, -1, -7))` printed
+  `8.124038696289063` where Luau prints `8.124038696289062`. The shortest
+  digits now come from Ryu, which breaks the tie toward the even decimal like
+  Luau's Schubfach port, and the Luau differential suite covers the case.
 
 ## [0.12.1] - 2026-12-05
 

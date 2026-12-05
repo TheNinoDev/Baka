@@ -3693,6 +3693,27 @@ fn trace_names_the_nil_read_that_a_failed_index_came_from() {
 }
 
 #[test]
+fn luau_prints_an_exact_shortest_decimal_tie_toward_even() {
+    // 8.1240386962890625 sits exactly halfway between the two 16-digit
+    // decimals. Luau's Schubfach prints the even one; Rust's Display rounds the
+    // tie away from zero, which used to leak into tostring and print.
+    assert_eq!(
+        luau_returns("return tostring(8.1240386962890625)")[0].as_str(),
+        Some("8.124038696289062")
+    );
+    // The f32 magnitude of (4, -1, -7) is exactly that value, so the vector
+    // library exposes the same tie.
+    assert_eq!(
+        luau_returns("return tostring(vector.magnitude(vector.create(4, -1, -7)))")[0].as_str(),
+        Some("8.124038696289062")
+    );
+    // A non-tie value keeps the shortest form.
+    assert_eq!(
+        luau_returns("return tostring(0.1 + 0.2)")[0].as_str(),
+        Some("0.30000000000000004")
+    );
+}
+
 fn constructors_assign_fields_in_the_dialect_order() {
     // Verified against Lua 5.4.5 and Luau 0.749. PUC Lua buffers the list
     // fields and flushes a batch after the keyed field that follows, so a list
