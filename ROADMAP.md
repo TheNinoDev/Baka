@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.12.0)
+## Current state (v0.12.1)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -163,6 +163,21 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.12.1 patch release
+
+- The fetch client pins the addresses it validated for every hop, so the HTTP
+  library cannot resolve the host a second time and a DNS-rebinding window
+  between the check and the dial is closed.
+- The request's `max_steps` now bounds whole-program evaluation, every
+  closed-region probe and the verification profiles, not only `run`.
+- A copied handler body that already ends in a `return` no longer gains a second
+  one, and a folded block that always exits keeps its wrapper unless it ends
+  the enclosing block. Both shapes produced invalid Lua when dead-code removal
+  was disabled.
+- The randomized suite gained a mixed Lua/Luau family: labels and `goto`
+  coexist with type annotations, compound assignment, `continue`,
+  if-expressions and interpolated strings in one closed chunk.
 
 ### v0.12.0 capability release
 
