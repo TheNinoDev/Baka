@@ -473,8 +473,9 @@ comparison and `and`/`or` are folded by the exact evaluator), a copy of another
 proven-constant cell, a cell of a fresh literal transition map such as
 `state = next[state]` (a missing key yields `nil`, which ends a truthiness
 loop), a shared update kept after the branch chain, a default `else` arm that
-stores a literal next state, or a call to a pure closure that matches its only
-parameter against literal states and returns a literal state. The helper itself may be a second
+stores a next state (evaluated against the state the trace reaches it with), or
+a call to a pure closure that matches its only parameter against literal states
+and returns a literal state. The helper itself may be a second
 literal dispatcher: a `while true` branch chain that returns a literal, a loop
 that rewrites its parameter through a literal branch chain until a literal exit
 test holds and then returns that parameter, or the same loop reading a fresh
@@ -485,7 +486,9 @@ stores a literal next state is traced as the last handler. A dispatch table of
 single-use closures is linearised in place; a handler may end by assigning the
 state or by returning the next state, optionally computed from its state
 argument, and redundant nested guards on a proven state are resolved into their
-enclosing branch.
+enclosing branch. A handler body or default arm may read the state as a value
+or a table key; every read is replaced with the literal state the trace reached
+that arm with.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -496,9 +499,9 @@ table that is captured, mutated or observed outside the consumed update is
 refused, as are non-provable conditional updates, jumps and data-dependent
 dispatch. A transition helper with upvalues, extra parameters, a non-literal
 comparison or a computed return is preserved, as is a helper loop that contains
-a missing branch or map key, a cycle or a non-literal exit test, a default arm
-whose update reads the incoming state, and a handler closure that is also
-called outside the dispatcher. A handler table that mixes
+a missing branch or map key, a cycle or a non-literal exit test, an update that
+does not fold for the state the trace reaches, and a handler closure that is
+also called outside the dispatcher. A handler table that mixes
 state-assignment and return-form handlers is preserved.
 
 ### Pure standard-library call folding - partial
