@@ -1721,8 +1721,8 @@ mod tests {
                     TableEntry::Value(Expr::Const(Literal::Int(3))),
                     TableEntry::Indexed { key, value },
                 ] => {
-                    assert!(matches!(key.as_ref(), Expr::Const(Literal::Int(5))));
-                    assert!(matches!(value.as_ref(), Expr::Const(Literal::Int(5))));
+                    assert!(matches!(key, Expr::Const(Literal::Int(5))));
+                    assert!(matches!(value, Expr::Const(Literal::Int(5))));
                 }
                 other => panic!("unexpected entries: {other:?}"),
             },
