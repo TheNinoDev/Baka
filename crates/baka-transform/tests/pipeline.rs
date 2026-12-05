@@ -829,6 +829,82 @@ return out, s"#;
 }
 
 #[test]
+fn unflattens_a_cell_dispatcher_through_an_effectful_transition_helper() {
+    let src = r#"local state = { 1 }
+local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  elseif s == 2 then
+    out = out .. tag
+    return 0
+  end
+  return 0
+end
+while state[1] ~= 0 do
+  local s = state[1]
+  if s == 1 then out = out .. "1"
+  elseif s == 2 then out = out .. "2" end
+  state[1] = step(state[1], "x")
+end
+return out, state[1]"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    assert_eq!(code.matches("= step(").count(), 2, "helper calls lost: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""1x2x", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_direct_cell_dispatcher_through_an_effectful_helper() {
+    let src = r#"local state = { 1 }
+local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  end
+  out = out .. "b"
+  return 0
+end
+while state[1] ~= 0 do
+  if state[1] == 1 then out = out .. "1"
+  elseif state[1] == 2 then out = out .. "2" end
+  state[1] = step(state[1])
+end
+return out, state[1]"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""1a2b", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_a_cell_dispatcher_whose_helper_reads_the_cell_in_another_argument() {
+    let src = r#"local state = { 1 }
+local out = ""
+local function step(s, extra)
+  if s == 1 then
+    out = out .. tostring(extra)
+    return 2
+  end
+  return 0
+end
+while state[1] ~= 0 do
+  if state[1] == 1 then out = out .. "1"
+  elseif state[1] == 2 then out = out .. "2" end
+  state[1] = step(state[1], state[1])
+end
+return out, state[1]"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a cell-reading argument was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was removed: {code}");
+}
+
+#[test]
 fn keeps_a_dispatcher_whose_helper_returns_a_computed_state() {
     let src = r#"local function step(s)
   if s == 1 then return s - 1 end

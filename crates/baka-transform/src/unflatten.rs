@@ -535,6 +535,44 @@ fn effect_update(
     Some((Expr::Call { func: func.clone(), args }, next))
 }
 
+/// Recognise `cell = helper(cell)` for a collected effect helper and return
+/// the call rewritten with the literal state plus the literal state it returns.
+/// The helper's first parameter is the one matched against states; every other
+/// argument is kept verbatim, so its evaluation order and effects stay exactly
+/// as they were. An argument that still reads the state cell or its snapshot is
+/// refused, because the preserved call now runs outside the loop.
+fn cell_effect_update(
+    expr: &Expr,
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    state: &State,
+    effect_fns: &EffectFns,
+) -> Option<(Expr, State)> {
+    let Expr::Call { func, args } = expr else {
+        return None;
+    };
+    let Expr::Var(helper) = func.as_ref() else {
+        return None;
+    };
+    let info = effect_fns.get(helper)?;
+    let first = args.first()?;
+    let reads_state = cell_expr(first) == Some((cell.table, cell.key.clone()))
+        || matches!(first, Expr::Var(v) if Some(*v) == snapshot);
+    if !reads_state {
+        return None;
+    }
+    for arg in &args[1..] {
+        let probe = Statement::new(StmtKind::Expr(arg.clone()), Span::default());
+        if stmt_reads_cell(&probe, cell, snapshot) {
+            return None;
+        }
+    }
+    let next = info.apply(state);
+    let mut args = args.clone();
+    args[0] = Expr::Const(state.literal());
+    Some((Expr::Call { func: func.clone(), args }, next))
+}
+
 /// Evaluate a next-state expression at trace time. A pure expression is
 /// evaluated statically; an effect-helper call is emitted as the original
 /// assignment (with a literal argument) so its work still runs, and the trace
@@ -1168,7 +1206,15 @@ fn unflatten_block(
             if replacement.is_none() && matches!(shape, Shape::WhileTrue) {
                 if let Some((cell, snapshot, initial)) = cell_candidate(body, &pending_cells, captured) {
                     if let Some((seq, recovered, final_state)) =
-                        trace_cell(body, &cell, snapshot, &initial, &pending_cells, &shape)
+                        trace_cell(
+                            body,
+                            &cell,
+                            snapshot,
+                            &initial,
+                            &pending_cells,
+                            &shape,
+                            effect_fns,
+                        )
                     {
                         stats.dispatchers += 1;
                         stats.blocks_recovered += recovered;
@@ -1189,7 +1235,15 @@ fn unflatten_block(
                 if let Some((cell, snapshot, initial)) = cell_candidate(body, &pending_cells, captured) {
                     if cell == exit_cell {
                         if let Some((seq, recovered, final_state)) =
-                            trace_cell(body, &cell, snapshot, &initial, &pending_cells, &shape)
+                            trace_cell(
+                                body,
+                                &cell,
+                                snapshot,
+                                &initial,
+                                &pending_cells,
+                                &shape,
+                                effect_fns,
+                            )
                         {
                             stats.dispatchers += 1;
                             stats.blocks_recovered += recovered;
@@ -2468,17 +2522,31 @@ fn final_var_store(pc: VarId, state: &State, span: Span) -> Statement {
     )
 }
 
-fn final_cell_store(cell: &Cell, state: &State, span: Span) -> Statement {
+fn effect_cell_store(cell: &Cell, call: Expr) -> Statement {
+    Statement::new(
+        StmtKind::Assign {
+            targets: vec![cell_place(cell)],
+            values: vec![call],
+        },
+        Span::default(),
+    )
+}
+
+fn cell_place(cell: &Cell) -> Place {
     let key = match &cell.key {
         CellKey::Int(n) => Literal::Int(*n),
         CellKey::Str(s) => Literal::Str(s.clone()),
     };
+    Place::Index {
+        obj: Expr::Var(cell.table),
+        key: Expr::Const(key),
+    }
+}
+
+fn final_cell_store(cell: &Cell, state: &State, span: Span) -> Statement {
     Statement::new(
         StmtKind::Assign {
-            targets: vec![Place::Index {
-                obj: Expr::Var(cell.table),
-                key: Expr::Const(key),
-            }],
+            targets: vec![cell_place(cell)],
             values: vec![Expr::Const(state.literal())],
         },
         span,
@@ -2881,6 +2949,7 @@ fn trace_cell(
     initial: &State,
     _pending: &BTreeMap<Cell, State>,
     shape: &Shape,
+    effect_fns: &EffectFns,
 ) -> Option<(Vec<Statement>, u64, State)> {
     // A snapshot local is the first statement; direct dispatchers test the
     // cell expression itself, and the candidate names the table in that case.
@@ -2976,13 +3045,20 @@ fn trace_cell(
             if targets.len() != 1 || values.len() != 1 || !place_writes_cell(&targets[0], cell) {
                 return None;
             }
-            let step = next_cell_state(&values[0], cell, snapshot, &key)?;
+            let step = match next_cell_state(&values[0], cell, snapshot, &key) {
+                Some(step) => Next::Jump(step),
+                None => {
+                    let (call, next) =
+                        cell_effect_update(&values[0], cell, snapshot, &key, effect_fns)?;
+                    Next::Effect { call, next }
+                }
+            };
             let index = seq.len() - 1;
             seq.remove(index);
             if let Some(residual) = residual {
                 seq.insert(index, residual);
             }
-            next = Some(Next::Jump(step));
+            next = Some(step);
         }
         // The branch state is its key, so substitute the known value now and
         // then refuse any remaining use of the state table or snapshot. A
@@ -3038,13 +3114,22 @@ fn trace_cell(
                     continue;
                 }
                 Next::Deferred(expr) => {
-                    state = next_cell_state(expr, cell, snapshot, &state)?;
+                    state = match next_cell_state(expr, cell, snapshot, &state) {
+                        Some(next) => next,
+                        None => {
+                            let (call, next) =
+                                cell_effect_update(expr, cell, snapshot, &state, effect_fns)?;
+                            out.push(effect_cell_store(cell, call));
+                            next
+                        }
+                    };
                     if count > 1024 {
                         return None;
                     }
                     continue;
                 }
-                // Effect helpers are only recognised for a scalar dispatcher.
+                // The fallback only defers an update; a call is resolved in the
+                // main trace where its block has already been emitted.
                 Next::Effect { .. } => return None,
                 Next::Stop | Next::Return => break,
             }
@@ -3056,8 +3141,24 @@ fn trace_cell(
         }
         match next {
             Next::Jump(next) => state = next.clone(),
-            Next::Deferred(expr) => state = next_cell_state(expr, cell, snapshot, &state)?,
-            Next::Effect { .. } => return None,
+            Next::Deferred(expr) => {
+                state = match next_cell_state(expr, cell, snapshot, &state) {
+                    Some(next) => next,
+                    None => {
+                        let (call, next) =
+                            cell_effect_update(expr, cell, snapshot, &state, effect_fns)?;
+                        out.push(effect_cell_store(cell, call));
+                        next
+                    }
+                };
+            }
+            Next::Effect { call, next } => {
+                // The helper's work must still run in the position the original
+                // update ran it; only the cell's intermediate values are
+                // dropped, and the call receives the literal state.
+                out.push(effect_cell_store(cell, call.clone()));
+                state = next.clone();
+            }
             Next::Stop | Next::Return => break,
         }
     }
