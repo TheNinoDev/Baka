@@ -3,7 +3,12 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.10.0] - 2026-12-05
+
+This release turns more of a flattened program's data into readable source: a
+pure decoder may return a table, a recovered dispatcher arm may read the state
+it was reached with, and a copied handler may loop with `continue` or jump with
+a local `goto`.
 
 ### Added
 
@@ -24,9 +29,7 @@ semantic versioning once the engine leaves 0.x.
 - **Handlers that use `continue`**: a handler whose body loops with a
   `continue` is now copied to its dispatch site. A `continue` binds to a loop
   inside the handler body, so it cannot skip the tail return and the
-  return-arity proof stays exact. A `goto` or a label still refuses the
-  handler, because a jump can bypass the credited return or collide with a
-  caller label after copying.
+  return-arity proof stays exact.
 - **Handlers with a local goto loop**: a handler whose body has exactly one
   return as its last root statement may now use `goto` and labels. Every jump
   target then lies inside the body, so it cannot bypass the return, and each
@@ -1635,7 +1638,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.10.0
 [0.9.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.9.0
 [0.8.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.8.0
 [0.7.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.7.0

@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.9.0)
+## Current state (v0.10.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -23,8 +23,8 @@ fixed.
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
-| Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
-| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites, tables filled by consecutive function-sugar stores, captured tables in modules without environment/debug introspection or `_G`/`_ENV` indexing, handler fields installed from a single-definition local function, and handler upvalues that name an enclosing local the call-site closure does not capture |
+| Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, state reads inside recovered arms, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
+| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites, tables filled by consecutive function-sugar stores, captured tables in modules without environment/debug introspection or `_G`/`_ENV` indexing, handler fields installed from a single-definition local function, a `continue` inside a handler loop, `goto`/labels in a handler with one tail return, and handler upvalues that name an enclosing local the call-site closure does not capture |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 512 for pure local bodies, final counter preserved |
@@ -160,6 +160,20 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.10.0 capability release
+
+- A certified pure closure or immediate factory call whose result is a fully
+  literal, fresh table is rebuilt as a table constructor, so a decoder that
+  returns a lookup table folds through the reads that follow it; shared,
+  holed, cyclic and metatable-bearing results stay in place.
+- A recovered dispatcher arm may read the dispatched state as a value or a
+  table key. Each read is replaced with the literal state the trace reached
+  that arm with, and a default arm's trailing update is evaluated against that
+  state.
+- A copied handler may use `continue`, which binds to a loop inside the body,
+  and `goto` or labels when the body has exactly one return as its last root
+  statement; copied labels are renamed with a module-fresh name.
 
 ### v0.9.0 capability release
 
