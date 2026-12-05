@@ -780,8 +780,14 @@ fn deobfuscate_impl(
     cancel_check!(started, "analysis");
 
     // -- 5. transforms -------------------------------------------------------
+    // The whole-program probe is the one pass that can execute the entire
+    // chunk, so it gets the request's sandbox budget instead of the transform
+    // default. Verification uses the same limit, which keeps a deep fold
+    // verifiable instead of inconclusive.
+    let mut transform_config = options.transform.clone();
+    transform_config.whole_program_steps = options.max_steps;
     let t = Instant::now();
-    let transform = baka_transform::transform(&mut module, &options.transform);
+    let transform = baka_transform::transform(&mut module, &transform_config);
     timings.transform_ms = t.elapsed().as_secs_f64() * 1000.0;
     report.transform = TransformSummary::from(transform);
     progress(&Progress {

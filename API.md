@@ -184,7 +184,7 @@ CLI.
 | `closed_region` | bool | true | fold every deterministic region of an impure chunk into literal locals |
 | `fallback_on_mismatch` | bool | true | return the reprint on mismatch |
 | `compare_profiles` | int | 5 | 1-16 |
-| `max_steps` | int | 5000000 | 1000-500000000 |
+| `max_steps` | int | 5000000 | 1000-500000000; bounds each sandbox run, including the closed-program evaluation and every verification profile |
 | `dynamic` | bool | true | probe `load`/`loadstring` in the sandbox when a loader survives and return the captured chunks as evidence |
 | `trace` | string | `off` | `off`, `summary` or `full`; `/run` only |
 | `trace_cap` | int | 20000 | 64-2000000 trace events kept |

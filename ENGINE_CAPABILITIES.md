@@ -301,8 +301,12 @@ IO or randomness are left intact.
 
 A main chunk proven closed and pure is executed once in the sandbox and replaced
 by the values it returns and by literal `print` calls for the output it
-produced. Purity covers literal `load` sources, helper closures, deterministic
-library calls and literal-bound inputs. Output replay is exact for the
+produced. The single run is bounded by the request's sandbox step budget: the
+default is 5,000,000 steps and `max_steps` (`--max-steps` on the CLI) raises
+it for a heavier closed program. Verification profiles use the same limit, so a
+deep fold is checked under the same allowance instead of failing as
+inconclusive. Purity covers literal `load` sources, helper closures,
+deterministic library calls and literal-bound inputs. Output replay is exact for the
 deterministic sandbox observation: each captured line becomes one literal
 `print`, and the return values follow it. A returned table is rebuilt as a
 constructor when its contents are literal and its geometry is exact, including
@@ -1116,7 +1120,7 @@ BAKA does not:
 | differential profiles | 5 |
 | sandbox steps per run | 5,000,000 |
 | compile-time evaluation steps | 2,000,000 per call |
-| whole-program evaluation steps | 2,000,000 per run |
+| whole-program evaluation steps | the request budget, 5,000,000 by default |
 | loaded chunks per run | 64 |
 | unrolled iterations per loop | 16 |
 | loaded chunk nesting | bounded by the 64-chunk budget and stack depth |

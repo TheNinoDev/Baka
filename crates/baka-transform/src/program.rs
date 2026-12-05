@@ -12,6 +12,9 @@
 //! Everything else is left untouched. The pass is not a symbolic proof; it is
 //! a witness obtained from the same deterministic sandbox the verifier uses,
 //! and the normal differential verification still has to confirm the result.
+//! The single run is bounded by the caller's step budget, so a full engine
+//! request can raise it to evaluate a heavier closed program while a
+//! structural-only transform keeps the conservative default.
 
 use crate::evalcalls::{
     has_banned_call_with, module_mutates_library, ABORT_GLOBALS, ALLOWED_GLOBALS,
@@ -20,7 +23,6 @@ use crate::library::LibraryKnowledge;
 use baka_ir::*;
 use baka_runtime::{RunStatus, RuntimeConfig, TraceLevel};
 
-const MAX_STEPS: u64 = 2_000_000;
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
 /// Whole-program replay refuses more output than this. The runtime also stops
 /// recording at the line limit, so reaching it is treated as truncation.
@@ -32,7 +34,7 @@ pub struct ProgramStats {
     pub programs: u64,
 }
 
-pub fn run(module: &mut Module) -> ProgramStats {
+pub fn run(module: &mut Module, max_steps: u64) -> ProgramStats {
     let mut stats = ProgramStats::default();
     // A recognised `pairs` reduction is order-independent either because an
     // integer accumulator certifies its fold or because every iteration of a
@@ -92,7 +94,7 @@ pub fn run(module: &mut Module) -> ProgramStats {
         return stats;
     }
     let config = RuntimeConfig {
-        max_steps: MAX_STEPS,
+        max_steps: max_steps.max(1),
         trace: TraceLevel::Off,
         capture_output: true,
         print_limit: MAX_OUTPUT_LINES,
