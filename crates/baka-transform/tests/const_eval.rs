@@ -528,6 +528,76 @@ fn materializes_several_construction_stores_in_order() {
 }
 
 #[test]
+fn materializes_nested_construction_stores() {
+    // A VM that fills a nested vector after declaring its state table is a
+    // common shape. The stores are consecutive and literal-only, so they can
+    // live inside the constructor and the immutable model folds every read.
+    let mut module = lower(
+        r#"local vm = {} vm.code = {} vm.code[1] = 10 vm.code[2] = 20 vm.state = { pc = 1 } vm.state.pc = 2 return vm.code[1] + vm.code[2] + vm.state.pc"#,
+    );
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("vm"),
+        "a nested construction store did not fold: {folded}"
+    );
+    assert!(
+        folded.contains("10") && folded.contains("20") && folded.contains("2"),
+        "a folded read lost its value: {folded}"
+    );
+}
+
+#[test]
+fn materializes_a_deep_construction_path() {
+    let mut module = lower(r#"local t = {} t.a = {} t.a.b = {} t.a.b.c = 7 return t.a.b.c"#);
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        !folded.contains("t.a"),
+        "a three-level construction store did not fold: {folded}"
+    );
+    assert!(folded.contains("return 7"), "{folded}");
+}
+
+#[test]
+fn refuses_a_nested_store_through_a_missing_table() {
+    // The original indexes nil here. Inventing the table inside the
+    // constructor would turn a runtime error into a value, so the store stays.
+    let mut module = lower("local t = {} t.a.b = 1 return t.a.b");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a.b = 1"),
+        "a store through a missing table was merged: {folded}"
+    );
+}
+
+#[test]
+fn stops_nested_materialization_at_a_colliding_key() {
+    // Appending [1] would collide with the positional field in a
+    // dialect-dependent order. The first store still merges; the colliding
+    // one stays where it is.
+    let mut module = lower("local t = {} t.a = { 1 } t.a[1] = 9 return t.a[1]");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a[1] = 9"),
+        "a colliding nested store was merged: {folded}"
+    );
+}
+
+#[test]
+fn stops_nested_materialization_at_a_non_table_cell() {
+    let mut module = lower("local t = {} t.a = 1 t.a.b = 2 return t.a.b");
+    tables::run(&mut module);
+    let folded = code(&module);
+    assert!(
+        folded.contains("t.a.b = 2"),
+        "a store below a literal cell was merged: {folded}"
+    );
+}
+
+#[test]
 fn stops_materializing_at_an_intervening_statement() {
     let mut module = lower("local t = {} local n = 1 t.a = 1 return t.a");
     tables::run(&mut module);

@@ -428,11 +428,16 @@ fn literal_only(value: &Expr) -> bool {
     })
 }
 
-/// The field a construction store appends, when it is a single literal-key
-/// assignment of a literal-only value to `root`. A nil value is refused: the
-/// store clears the key, while a constructor field with nil stores nothing, so
-/// the merged form could keep an earlier value the store removed.
-fn merged_entry(stmt: &Statement, root: VarId) -> Option<TableEntry> {
+/// The field a construction store appends, together with the literal-key path
+/// from `root` to the constructor it extends.
+///
+/// `root.a = v` yields the empty path and the field `a = v`; `root.a.b = v`
+/// yields the path `["a"]` and the field `b = v`. Every step must be a literal
+/// key, because a computed step could name a different table at run time. A
+/// nil value is refused: the store clears the key, while a constructor field
+/// with nil stores nothing, so the merged form could keep an earlier value the
+/// store removed.
+fn merged_entry(stmt: &Statement, root: VarId) -> Option<(Vec<Expr>, TableEntry)> {
     let StmtKind::Assign { targets, values } = &stmt.kind else {
         return None;
     };
@@ -442,19 +447,91 @@ fn merged_entry(stmt: &Statement, root: VarId) -> Option<TableEntry> {
     let Place::Index { obj, key } = &targets[0] else {
         return None;
     };
-    if obj.as_var() != Some(root) {
+    let mut cursor = Expr::Index(Box::new(obj.clone()), Box::new(key.clone()));
+    // Keys are collected leaf first, so the walk backs out through the chain.
+    let mut keys: Vec<Expr> = Vec::new();
+    let owner = loop {
+        let Expr::Index(obj, key) = cursor else {
+            return None;
+        };
+        normalize_key(&key.as_literal()?)?;
+        keys.push((*key).clone());
+        match *obj {
+            Expr::Var(var) => break var,
+            parent @ Expr::Index(..) => cursor = parent,
+            _ => return None,
+        }
+    };
+    if owner != root {
         return None;
     }
-    let key_lit = key.as_literal()?;
-    normalize_key(&key_lit)?;
+    keys.reverse();
+    let key = keys.pop()?;
     let value = &values[0];
     if !literal_only(value) || matches!(value.as_literal(), Some(Literal::Nil)) {
         return None;
     }
-    Some(TableEntry::Indexed {
-        key: key.clone(),
-        value: value.clone(),
-    })
+    Some((
+        keys,
+        TableEntry::Indexed {
+            key,
+            value: value.clone(),
+        },
+    ))
+}
+
+/// The position of `key` among a constructor's fields, using the same key
+/// assignment as the static model: positional fields count from 1 and a keyed
+/// field carries its normalized literal key.
+fn entry_index(entries: &[TableEntry], key: &Key) -> Option<usize> {
+    let mut next = 1i64;
+    for (index, entry) in entries.iter().enumerate() {
+        let field = match entry {
+            TableEntry::Value(_) => {
+                let field = Key::Int(next);
+                next = next.checked_add(1)?;
+                field
+            }
+            TableEntry::Named { name, .. } => Key::Str(name.clone()),
+            TableEntry::Indexed { key, .. } => normalize_key(&key.as_literal()?)?,
+        };
+        if field == *key {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn entry_value_mut(entry: &mut TableEntry) -> &mut Expr {
+    match entry {
+        TableEntry::Value(value)
+        | TableEntry::Named { value, .. }
+        | TableEntry::Indexed { value, .. } => value,
+    }
+}
+
+/// Append `entry` to the constructor a store path names. Every intermediate
+/// cell must already be a constructor written in place: a missing or
+/// non-constructor cell would raise on the index at run time, and the merged
+/// source must not invent a table the original never built.
+fn append_entry(entries: &mut Vec<TableEntry>, path: &[Expr], entry: TableEntry) -> bool {
+    let Some((step, rest)) = path.split_first() else {
+        entries.push(entry);
+        return true;
+    };
+    let Some(key) = step
+        .as_literal()
+        .and_then(|literal| normalize_key(&literal))
+    else {
+        return false;
+    };
+    let Some(index) = entry_index(entries, &key) else {
+        return false;
+    };
+    let Some(inner) = table_entries_mut(entry_value_mut(&mut entries[index])) else {
+        return false;
+    };
+    append_entry(inner, rest, entry)
 }
 
 fn table_entries_mut(e: &mut Expr) -> Option<&mut Vec<TableEntry>> {
@@ -470,22 +547,25 @@ fn table_entries_mut(e: &mut Expr) -> Option<&mut Vec<TableEntry>> {
 /// ~~~lua
 /// local vm = {}
 /// vm.code = { 1, 2, 3 }
+/// vm.code[4] = 4
 /// ~~~
 ///
 /// becomes
 ///
 /// ~~~lua
-/// local vm = { code = { 1, 2, 3 } }
+/// local vm = { code = { 1, 2, 3, [4] = 4 } }
 /// ~~~
 ///
 /// so the immutable model can fold the later reads instead of refusing the
 /// binding at the first store. A store moves only when it directly follows the
 /// declaration (or another moved store) in the same block, targets a literal
-/// key of that binding, and its value is a literal or a constructor of
-/// literals. No statement between the declaration and the store may read the
-/// binding, and a literal-only value has no side effect, so moving it can
-/// change nothing. A store that does not qualify stops the run; later stores
-/// stay where they are.
+/// key path of that binding, and its value is a literal or a constructor of
+/// literals. Every intermediate cell on the path must already be a constructor
+/// written in place, because the store would otherwise index nil. No statement
+/// between the declaration and the store may read the binding, and a
+/// literal-only value has no side effect, so moving it can change nothing. A
+/// store that does not qualify stops the run; later stores stay where they
+/// are.
 fn materialize_constructors(block: &mut Block) -> u64 {
     let mut merged = 0u64;
     for stmt in &mut block.stmts {
@@ -526,41 +606,39 @@ fn materialize_constructors(block: &mut Block) -> u64 {
             index += 1;
             continue;
         };
-        let mut entries = Vec::new();
-        while let Some(entry) = block
-            .stmts
-            .get(index + 1 + entries.len())
-            .and_then(|stmt| merged_entry(stmt, root))
-        {
-            entries.push(entry);
-        }
-        if entries.is_empty() {
-            index += 1;
-            continue;
-        }
-        // The merge is an AST rewrite, not just a model: the appended keyed
-        // field must keep the constructor's dialect-independent meaning. A
-        // colliding key or a nested constructor the model cannot represent
-        // would make the rewritten source behave differently, so stay put.
-        let merged_shape = match &block.stmts[index].kind {
-            StmtKind::Local { values, .. } => table_entries(&values[0]).map(|original| {
-                let mut probe = original.clone();
-                probe.extend(entries.iter().cloned());
-                probe
-            }),
+        let declared = match &block.stmts[index].kind {
+            StmtKind::Local { values, .. } => table_entries(&values[0]).cloned(),
             _ => None,
         };
-        if !merged_shape.is_some_and(|probe| table_node(&probe, 0).is_some()) {
+        let Some(mut probe) = declared else {
+            index += 1;
+            continue;
+        };
+        // The merge is an AST rewrite, not just a model: every appended keyed
+        // field must keep the constructor's dialect-independent meaning. A
+        // colliding key or a shape the model cannot represent would make the
+        // rewritten source behave differently, so the run stops before it.
+        let mut moved: Vec<(Vec<Expr>, TableEntry)> = Vec::new();
+        while let Some((path, entry)) = block
+            .stmts
+            .get(index + 1 + moved.len())
+            .and_then(|stmt| merged_entry(stmt, root))
+        {
+            if !append_entry(&mut probe, &path, entry.clone()) || table_node(&probe, 0).is_none() {
+                break;
+            }
+            moved.push((path, entry));
+        }
+        if moved.is_empty() {
             index += 1;
             continue;
         }
-        let count = entries.len();
+        let count = moved.len();
         let appended = match &mut block.stmts[index].kind {
             StmtKind::Local { values, .. } => match table_entries_mut(&mut values[0]) {
-                Some(target) => {
-                    target.extend(entries);
-                    true
-                }
+                Some(target) => moved
+                    .iter()
+                    .all(|(path, entry)| append_entry(target, path, entry.clone())),
                 None => false,
             },
             _ => false,

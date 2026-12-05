@@ -5453,6 +5453,21 @@ fn keeps_an_unused_local_with_a_failing_bitwise_not() {
 }
 
 #[test]
+fn folds_a_nested_construction_store_into_the_constructor() {
+    // A state table filled through a nested vector is folded by the structural
+    // passes alone; whole-program evaluation is disabled here, so this proves
+    // the construction merge and the nested model, not the sandbox.
+    let (code, _) = check_passes(
+        r#"local vm = {}
+           vm.code = {}
+           vm.code[1] = 7
+           vm.code[2] = 35
+           return vm.code[1] + vm.code[2]"#,
+    );
+    assert!(!code.contains("vm"), "the nested construction survived: {code}");
+}
+
+#[test]
 fn folds_a_literal_table_read_by_a_called_callback() {
     // The callback has a single definition and is called once, so it inlines
     // into straight-line code and the literal cell folds. A table that really
