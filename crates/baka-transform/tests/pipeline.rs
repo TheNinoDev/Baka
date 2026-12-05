@@ -716,9 +716,43 @@ return acc, t[1]"#;
 }
 
 #[test]
-fn refuses_a_default_arm_update_that_reads_the_incoming_state() {
-    // The arm is reached from an unknown state, so a self-referential update
-    // cannot be turned into a fixed next state. The loop must survive.
+fn unflattens_a_cell_default_arm_that_reads_the_incoming_state() {
+    // The default arm both observes the cell and derives its next value from
+    // it; the trace knows the state the arm is reached with.
+    let src = r#"local t = { 1 }
+local out = ""
+while t[1] ~= 9 do
+  if t[1] == 1 then out = out .. "a" t[1] = 2
+  elseif t[1] == 2 then out = out .. "b" t[1] = 4
+  else out = out .. tostring(t[1]) t[1] = t[1] + 5 end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("\"ab4\""), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_snapshot_handler_that_reads_the_snapshot() {
+    // Each handler uses the per-iteration snapshot as a table key; the trace
+    // replaces it with the known branch state.
+    let src = r#"local state = { 1 }
+local out = {}
+while state[1] ~= 0 do
+  local s = state[1]
+  if s == 1 then out[s] = "a" state[1] = 2
+  elseif s == 2 then out[s] = "b" state[1] = 0 end
+end
+return out[1], out[2]"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("\"a\"") && sig.contains("\"b\""), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_default_arm_update_that_reads_the_incoming_state() {
+    // The arm is reached from a traced state, so `s + 1` is evaluated for
+    // that exact value and the loop can be linearised.
     let src = r#"local s = 0
 repeat
   if s == 0 then s = 1
@@ -726,12 +760,44 @@ repeat
   else s = s + 1 end
 until s >= 3
 return s"#;
-    let mut module = lower(src);
-    let report = isolated(&mut module);
-    assert_eq!(report.unflattened_dispatchers, 0, "{report:?}");
-    let cfg = baka_codegen::CodegenConfig::default();
-    let code = baka_codegen::generate(&module, &cfg).code;
-    assert!(code.contains("repeat"), "refused loop was rewritten:\n{code}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("repeat"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("3"), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_default_arm_that_indexes_a_table_with_the_state() {
+    // Both the arm's effect and its next-state update read the incoming
+    // state; the trace substitutes the value it reached the arm with, so the
+    // lookup and the arithmetic fold to constants.
+    let src = r#"local names = { [4] = "d", [9] = "z" }
+local s = 1
+local out = ""
+while s ~= 9 do
+  if s == 1 then out = out .. "a" s = 2
+  elseif s == 2 then out = out .. "b" s = 4
+  else out = out .. names[s] s = s + 5 end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("\"abd\""), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_handler_that_reads_the_branch_state() {
+    // The state is a table key inside the handler. Replacing it with the
+    // literal branch state is exact because no recovered block writes it.
+    let src = r#"local s = 1
+local out = {}
+while s ~= 0 do
+  if s == 1 then out[s] = "a" s = 2
+  elseif s == 2 then out[s] = "b" s = 0 end
+end
+return out[1], out[2]"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("\"a\"") && sig.contains("\"b\""), "wrong result: {sig}");
 }
 
 #[test]
@@ -897,7 +963,9 @@ return out"#;
 }
 
 #[test]
-fn refuses_a_table_dispatcher_that_observes_its_cell() {
+fn unflattens_a_table_dispatcher_that_observes_its_cell() {
+    // The handler reads the state through the per-iteration snapshot; the
+    // trace replaces it with the branch key.
     let src = r#"local pc = { 1 }
 local out = ""
 while true do
@@ -910,9 +978,32 @@ while true do
   end
 end
 return out"#;
-    let (code, _sig) = check_passes(src);
-    assert!(code.contains("while true"), "observed state cell was removed:\n{code}");
-    assert!(code.contains("pc[1] = "), "state update was removed:\n{code}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while true"), "dispatcher survived:\n{code}");
+    assert!(sig.contains("\"a\""), "wrong result: {sig}");
+}
+
+#[test]
+fn refuses_a_cell_handler_that_hands_out_the_state_table() {
+    // The recovered block no longer advances the cell, so handing the table
+    // out would expose the stale initial value. The loop must survive.
+    let src = r#"local pc = { 1 }
+local seen
+local out = ""
+while true do
+  local s = pc[1]
+  if s == 1 then
+    out = out .. "a"
+    seen = pc
+    pc[1] = 0
+  else
+    break
+  end
+end
+return out, seen[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("while true"), "escaped state table was removed:\n{code}");
+    assert!(sig.contains("\"a\"") && sig.contains("0"), "wrong result: {sig}");
 }
 
 #[test]
