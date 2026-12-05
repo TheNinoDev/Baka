@@ -89,6 +89,7 @@ fn build(rng: &mut Rng, shape: usize) -> Program {
     ));
     // Shapes 3 and 4 keep the dispatcher state in a fresh literal table; shape
     // 4 tests it directly in the conditions, shape 3 through a snapshot local.
+    // Shape 5 reads the scalar state inside every handler.
     let table_state = shape == 3 || shape == 4;
     let direct_cell = shape == 4;
     if table_state {
@@ -124,6 +125,11 @@ fn build(rng: &mut Rng, shape: usize) -> Program {
             "  {keyword} {state_read} == {state} then\n    acc = acc + {}\n",
             obf_int(rng, add)
         ));
+        if shape == 5 {
+            // The handler observes the dispatch state as a value.
+            expected_acc += *state as i64;
+            source.push_str("    acc = acc + state\n");
+        }
         if rng.below(2) == 0 {
             let w = word(rng);
             source.push_str(&format!(
@@ -1432,7 +1438,7 @@ fn randomized_obfuscation_round_trips() {
             ^ 0xBA5E_5EED;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let program = build(&mut rng, case as usize % 5);
+        let program = build(&mut rng, case as usize % 6);
 
         let before = run(&program.source);
         assert_eq!(
