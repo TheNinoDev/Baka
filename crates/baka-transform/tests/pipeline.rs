@@ -7227,6 +7227,35 @@ return ok, value, note"#;
 }
 
 #[test]
+fn folds_a_successful_xpcall_with_an_inert_handler() {
+    // A successful protected call never runs the message handler, and a
+    // closure literal is inert to evaluate, so the pair collapses to `true`
+    // plus the decoder's returns.
+    let src = r#"local function decode(n) return n + 1 end
+local ok, value = xpcall(decode, function(err) return err end, 41)
+return ok, value"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("xpcall("),
+        "a successful xpcall was not folded: {code}"
+    );
+    assert_eq!(sig, "Completed|[true, 42]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_an_xpcall_whose_handler_is_not_inert() {
+    // `make_handler()` could observe or change state, so the protected call
+    // stays even though the handler would not run on success.
+    let src = r#"local function decode(n) return n + 1 end
+local function make_handler() return function(err) return err end end
+local ok, value = xpcall(decode, make_handler(), 41)
+return ok, value"#;
+    let (code, sig) = check_evalcalls(src);
+    assert_eq!(sig, "Completed|[true, 42]|[]", "wrong value: {sig}\n{code}");
+    assert!(code.contains("xpcall("), "a non-inert handler was elided: {code}");
+}
+
+#[test]
 fn refuses_a_failing_pcall_of_a_pure_decoder() {
     // The failing pair carries error text; leaving the call in place keeps the
     // original message and the protected error path untouched.

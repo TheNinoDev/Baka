@@ -10,10 +10,12 @@ semantic versioning once the engine leaves 0.x.
 - **Protected calls of certified decoders**: `pcall(f, args...)` folds to
   `true` followed by every return of `f` when `f` is a certified pure closure
   and the protected call completes. A raising call keeps its `false, message`
-  pair in place instead of guessing error text, and replacing the global
-  `pcall` or `xpcall` disables compile-time call evaluation exactly like
-  replacing `setmetatable` or `load`; the prefix evaluator already executed a
-  callback passed to `pcall`, so the pristine rule closes that path too.
+  pair in place instead of guessing error text. `xpcall` folds the same way
+  when its message handler is an inert closure, variable or literal, because a
+  successful call never runs it. Replacing the global `pcall` or `xpcall`
+  disables compile-time call evaluation exactly like replacing `setmetatable`
+  or `load`; the prefix evaluator already executed a callback passed to
+  `pcall`, so the pristine rule closes that path too.
 
 ### Fixed
 

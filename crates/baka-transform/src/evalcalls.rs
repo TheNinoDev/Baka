@@ -657,12 +657,26 @@ fn fold_pcall(
     stats: &mut EvalStats,
 ) -> Option<Folded> {
     let path = fold.libs.path_of(func)?;
-    if path.len() != 1 || path[0] != "pcall" {
-        return None;
-    }
+    let has_handler = match path.as_slice() {
+        [only] if only.as_str() == "pcall" => false,
+        [only] if only.as_str() == "xpcall" => true,
+        _ => return None,
+    };
     let (callee, rest) = args.split_first()?;
+    // `xpcall` evaluates its message handler before the protected call, and a
+    // successful call never runs it. Only an inert value may be elided;
+    // indexing, a call or an operator could have an observable effect.
+    let inner = if has_handler {
+        let handler = rest.first()?;
+        if !matches!(handler, Expr::Closure(_) | Expr::Var(_) | Expr::Const(_)) {
+            return None;
+        }
+        &rest[1..]
+    } else {
+        rest
+    };
     let mut inner_func = callee.clone();
-    let mut inner_args = rest.to_vec();
+    let mut inner_args = inner.to_vec();
     let values = fold_call_values(module, &mut inner_func, &mut inner_args, fold, cfg, cache, stats)?;
     let mut out = Vec::with_capacity(values.len() + 1);
     out.push(Expr::Const(Literal::Bool(true)));
