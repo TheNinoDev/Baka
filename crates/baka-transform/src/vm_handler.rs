@@ -2639,6 +2639,12 @@ fn inline_site(
         }
     }
     let upvalues: BTreeSet<VarId> = handler.upvalues.iter().copied().collect();
+    // A direct return site can always copy the handler body verbatim, even
+    // when no uniform arity is proven: every `return` in the copy then returns
+    // from the caller, which is exactly what the caller did after the handler
+    // returned. The proven-arity path stays because it rewrites the returns
+    // into one result list, which makes the copied body easier to fold.
+    let mut splice_return = false;
     let arity = match &site.sink {
         Sink::Local(vars) | Sink::Assign(vars) => {
             if site.truncated {
@@ -2659,7 +2665,10 @@ fn inline_site(
                 // every path.
                 match ctx.return_arity.get(&site.handler).copied().flatten() {
                     Some(n) if (1..=MAX_RETURN_ARITY).contains(&n) => n,
-                    _ => return None,
+                    _ => {
+                        splice_return = true;
+                        0
+                    }
                 }
             }
         }
@@ -2686,7 +2695,7 @@ fn inline_site(
         .len()
         .saturating_add(site.args.len())
         .saturating_add(nparams)
-        .saturating_add(arity)
+        .saturating_add(if splice_return { 0 } else { arity })
         .saturating_add(6);
     if budget.statements.saturating_add(estimate) > MAX_INLINED_STATEMENTS {
         return None;
@@ -2875,29 +2884,37 @@ fn inline_site(
     // straight-line handler readable. Otherwise only a body with a loop needs
     // a return flag: without one the rewritten `break` already leaves the
     // once-only wrapper.
-    let flat = flat_tail_return(&body);
+    let flat = if splice_return {
+        None
+    } else {
+        flat_tail_return(&body)
+    };
     let flat_body = flat.is_some();
-    let returned = if !flat_body && block_has_loop(&body) {
+    let returned = if !splice_return && !flat_body && block_has_loop(&body) {
         Some(fresh_var(module, names, fid, "returned", span)?)
     } else {
         None
     };
-    let body = match flat {
-        Some(values) => {
-            let mut body = body;
-            body.stmts.pop();
-            if !values.is_empty() {
-                body.stmts.push(Statement::new(
-                    StmtKind::Assign {
-                        targets: results.iter().map(|var| Place::Var(*var)).collect(),
-                        values,
-                    },
-                    span,
-                ));
+    let body = if splice_return {
+        body
+    } else {
+        match flat {
+            Some(values) => {
+                let mut body = body;
+                body.stmts.pop();
+                if !values.is_empty() {
+                    body.stmts.push(Statement::new(
+                        StmtKind::Assign {
+                            targets: results.iter().map(|var| Place::Var(*var)).collect(),
+                            values,
+                        },
+                        span,
+                    ));
+                }
+                body
             }
-            body
+            None => rewrite_returns(body, &results, returned),
         }
-        None => rewrite_returns(body, &results, returned),
     };
 
     // A copied handler may call another handler of the same table. Rewrite the
@@ -2918,6 +2935,22 @@ fn inline_site(
         depth.saturating_add(1),
         budget,
     );
+    if splice_return {
+        // The copied returns already return from the caller. A fall-through
+        // copy yields no values, exactly like a handler that falls off its
+        // end, so a bare return closes the path. The `do` block confines the
+        // copied declarations to this statement. When every copy path already
+        // returns, dead-code removes the trailing statement.
+        let mut inner = Vec::with_capacity(prelude.len() + body.stmts.len() + 1);
+        inner.extend(prelude);
+        inner.extend(body.stmts);
+        inner.push(Statement::new(StmtKind::Return { values: Vec::new() }, span));
+        let mut out = Vec::with_capacity(1);
+        out.push(Statement::new(StmtKind::Do(Block::new(inner)), span));
+        budget.sites += 1;
+        budget.statements = budget.statements.saturating_add(estimate);
+        return Some((out, nested_sites.saturating_add(1)));
+    }
     let mut inner = Vec::with_capacity(prelude.len() + 2);
     if let Some(returned) = returned {
         inner.push(Statement::new(

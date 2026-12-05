@@ -627,10 +627,14 @@ copied handler that removes the last use of a binding cannot leave a dead
 table marked as captured. A copied body is rewritten again with its new self
 binding, so a
 handler-to-handler chain is followed; a depth bound and the global site budget
-stop a mutual pair and leave the call that reaches the bound as written. A
-`return vm:step(...)` site is replaced only when every path through the
-handler returns the same number of values, inferred across handler-to-handler
-calls; otherwise the call stays. A vararg handler is copied when the call site
+stop a mutual pair and leave the call that reaches the bound as written. At a direct
+`return vm:step(...)` site every return of the handler is distributed to the
+caller: when every path returns the same number of values, inferred across
+handler-to-handler calls, the returns are folded into one result list;
+otherwise the body is copied verbatim, because each copied return then returns
+from the caller exactly as the call did after the handler returned, including a
+fall-through that yields no values. A truncated `(vm:step(...))` site still
+requires one proven value. A vararg handler is copied when the call site
 supplies a fixed number of extra arguments: each is bound to a temporary and
 replaces `...`, with Lua's expansion rule, so a trailing `...` expands and any
 other position keeps the first value. Parameter and self locals keep their source
@@ -657,9 +661,9 @@ needs a provably standard `setmetatable` and an untouched environment. The
 summary exposes the handler body; it does not decode an instruction set or lift
 the VM, which stays the planned `vm-lifting` capability. A vararg handler is
 also kept at a call site whose trailing argument expands to a variable number
-of values and at a return site whose arity depends on `...`, and a vararg
-handler without a named first parameter is never copied because the receiver
-arrives through `...` and the self-safety scan cannot follow it.
+of values, and a vararg handler without a named first parameter is never
+copied because the receiver arrives through `...` and the self-safety scan
+cannot follow it.
 
 ### VM instruction lifting - planned
 

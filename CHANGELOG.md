@@ -14,6 +14,13 @@ semantic versioning once the engine leaves 0.x.
   site can name the same variable. A closure that captures the receiver
   refuses the handler, because the copy would let the caller observe the table
   through a value the self scan cannot follow.
+- **Return sites with a non-uniform arity**: a handler called directly by
+  `return vm:step(...)` no longer needs one proven return count. When the
+  paths disagree, the body is copied verbatim, so every copied `return`
+  returns from the caller exactly as the call did after the handler returned;
+  a fall-through returns no values. This reaches a handler whose tail is a
+  call to one of the closures it creates, which the uniform-arity analysis
+  cannot size.
 - **Protected calls of certified decoders**: `pcall(f, args...)` folds to
   `true` followed by every return of `f` when `f` is a certified pure closure
   and the protected call completes. A raising call keeps its `false, message`

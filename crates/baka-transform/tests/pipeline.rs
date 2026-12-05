@@ -8288,7 +8288,7 @@ return vm:step(1)"#;
 }
 
 #[test]
-fn keeps_a_return_site_with_a_return_list_beyond_the_arity_bound() {
+fn expands_a_return_site_with_a_return_list_beyond_the_arity_bound() {
     let args = (1..=17).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     let src = format!(
         r#"local vm = {{
@@ -8302,18 +8302,18 @@ fn keeps_a_return_site_with_a_return_list_beyond_the_arity_bound() {
 return vm:step(0)"#
     );
     let (code, report) = vm_handler(&src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "an oversized return path was folded into a short arity: {report:?}\n{code}"
+    assert!(
+        report.handler_sites > 0,
+        "an oversized return path was not copied verbatim: {report:?}\n{code}"
     );
     assert!(
-        code.contains(":step("),
-        "the dispatch call was removed without an arity proof:\n{code}"
+        !code.contains(":step("),
+        "the dispatch call survived although every return can be copied:\n{code}"
     );
 }
 
 #[test]
-fn keeps_a_return_site_when_the_handler_arity_is_ambiguous() {
+fn expands_a_return_site_when_the_handler_arity_is_ambiguous() {
     let src = r#"local vm = {
   step = function(self, n)
     if n == 0 then
@@ -8324,14 +8324,14 @@ fn keeps_a_return_site_when_the_handler_arity_is_ambiguous() {
 }
 return vm:step(0)"#;
     let (code, report) = vm_handler(src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "an ambiguous return arity was expanded: {report:?}
+    assert!(
+        report.handler_sites > 0,
+        "an ambiguous return arity was not copied verbatim: {report:?}
 {code}"
     );
     assert!(
-        code.contains(":step("),
-        "the dispatch call was removed without an arity proof:
+        !code.contains(":step("),
+        "the dispatch call survived although every return can be copied:
 {code}"
     );
 }
@@ -8356,7 +8356,7 @@ return (vm:step())"#;
 }
 
 #[test]
-fn keeps_a_return_site_behind_a_handler_chain_longer_than_the_old_bound() {
+fn expands_a_return_site_behind_a_handler_chain_longer_than_the_old_bound() {
     let mut src = String::from(
         "local vm = {\n  step = function(self, n)\n    if n then return 1 end\n    return self:h2()\n  end,\n",
     );
@@ -8368,18 +8368,18 @@ fn keeps_a_return_site_behind_a_handler_chain_longer_than_the_old_bound() {
     }
     src.push_str("  h66 = function(self) return 2, 3 end,\n}\nreturn vm:step(false)");
     let (code, report) = vm_handler(&src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "a non-converged arity was trusted: {report:?}\n{code}"
+    assert!(
+        report.handler_sites > 0,
+        "the outer return site of the chain was not copied: {report:?}\n{code}"
     );
     assert!(
-        code.contains(":step("),
-        "the dispatch call was removed without a converged arity proof:\n{code}"
+        !code.contains(":step("),
+        "the dispatch call survived although its body can be copied verbatim:\n{code}"
     );
 }
 
 #[test]
-fn keeps_a_return_site_when_a_trailing_method_call_has_unknown_arity() {
+fn expands_a_return_site_when_a_trailing_method_call_has_unknown_arity() {
     let src = r#"local vm = {
   step = function(self, n)
     if n == 0 then
@@ -8390,18 +8390,18 @@ fn keeps_a_return_site_when_a_trailing_method_call_has_unknown_arity() {
 }
 return vm:step(0)"#;
     let (code, report) = vm_handler(src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "an unknown method arity was folded into one value: {report:?}\n{code}"
+    assert!(
+        report.handler_sites > 0,
+        "a return site with an unknown method arity was not copied: {report:?}\n{code}"
     );
     assert!(
-        code.contains(":step("),
-        "the dispatch call was removed without an arity proof:\n{code}"
+        !code.contains(":step("),
+        "the dispatch call survived although its body can be copied verbatim:\n{code}"
     );
 }
 
 #[test]
-fn keeps_a_return_site_when_a_trailing_call_has_unknown_arity() {
+fn expands_a_return_site_when_a_trailing_call_has_unknown_arity() {
     let src = r#"local vm = {
   step = function(self, n)
     if n == 0 then
@@ -8412,13 +8412,13 @@ fn keeps_a_return_site_when_a_trailing_call_has_unknown_arity() {
 }
 return vm:step(0)"#;
     let (code, report) = vm_handler(src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "an unknown call arity was folded into one value: {report:?}\n{code}"
+    assert!(
+        report.handler_sites > 0,
+        "a return site with an unknown call arity was not copied: {report:?}\n{code}"
     );
     assert!(
-        code.contains(":step("),
-        "the dispatch call was removed without an arity proof:\n{code}"
+        !code.contains(":step("),
+        "the dispatch call survived although its body can be copied verbatim:\n{code}"
     );
 }
 
@@ -8935,7 +8935,7 @@ return out"##;
 }
 
 #[test]
-fn refuses_a_vararg_handler_at_a_return_site() {
+fn expands_a_vararg_handler_at_a_fixed_return_site() {
     let src = r#"local vm = {
   step = function(self, ...)
     return ...
@@ -8943,11 +8943,14 @@ fn refuses_a_vararg_handler_at_a_return_site() {
 }
 return vm:step(7)"#;
     let (code, report) = vm_handler(src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "a vararg handler with an unproven return arity was expanded: {report:?}\n{code}"
+    assert!(
+        report.handler_sites > 0,
+        "a vararg handler at a return site was not copied: {report:?}\n{code}"
     );
-    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived although its arguments are a fixed list:\n{code}"
+    );
 }
 
 #[test]
@@ -9213,8 +9216,9 @@ fn keeps_a_handler_whose_closure_writes_a_shadowed_global() {
     return n
   end,
 }
-local state = 0
-return vm:step(4)"#;
+local state = {}
+local r = vm:step(4)
+return r, state"#;
     let (code, report) = vm_handler(src);
     assert_eq!(
         report.handler_sites, 0,
