@@ -22,6 +22,15 @@ semantic versioning once the engine leaves 0.x.
   member allocates a new table, so a primitive argument cannot make it share
   identity and the constructor recreates exactly what the original call would;
   a table argument keeps the call because the result embeds it by identity.
+- **Inline literal iterator subjects**: an order-independent `pairs` fold or
+  table build may iterate a literal constructor written directly at the loop
+  (`for k, v in pairs({ a = 1, b = 2 }) do`). The constructor is evaluated once
+  by the loop header and cannot escape or receive a metatable, so the existing
+  order-independence proof applies unchanged. Only a constructor whose fields
+  are literals or nested literal constructors is accepted, because the
+  neutralising purity probe clears the whole iterator expression and an
+  embedded call such as `math.random()` would otherwise be hidden and baked
+  into the output.
 - **Nested literal table arguments**: a certified decoder or loaded chunk may
   now receive a table constructor whose values are themselves constructors.
   Every nested constructor is materialised as its own fresh table per
