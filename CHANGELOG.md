@@ -16,6 +16,12 @@ semantic versioning once the engine leaves 0.x.
   disables compile-time call evaluation exactly like replacing `setmetatable`
   or `load`; the prefix evaluator already executed a callback passed to
   `pcall`, so the pristine rule closes that path too.
+- **Fresh library tables**: `table.pack`, Luau `table.create` and
+  `string.split` are executed at compile time when every argument is a
+  primitive literal, and their result is rebuilt as a constructor. Such a
+  member allocates a new table, so a primitive argument cannot make it share
+  identity and the constructor recreates exactly what the original call would;
+  a table argument keeps the call because the result embeds it by identity.
 
 ### Fixed
 

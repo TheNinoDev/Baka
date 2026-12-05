@@ -6550,6 +6550,50 @@ fn folds_a_vararg_helper_that_builds_a_table() {
 }
 
 #[test]
+fn folds_a_fresh_table_from_table_pack() {
+    // `table.pack` allocates a new table and every argument is a primitive, so
+    // the constructor recreates the same value on every evaluation.
+    let (code, sig) = check_passes(
+        r#"local p = table.pack("a", 2, true)
+           return p.n, p[1], p[3]"#,
+    );
+    assert!(
+        !code.contains("table.pack"),
+        "a fresh table result survived:\n{code}"
+    );
+    assert_eq!(sig, "Completed|[3, \"a\", true]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn folds_a_literal_string_split() {
+    let (code, sig) = check_passes(
+        r#"local parts = string.split("a,b,c", ",")
+           return parts[1], parts[3], #parts"#,
+    );
+    assert!(
+        !code.contains("string.split"),
+        "a fresh split result survived:\n{code}"
+    );
+    assert_eq!(sig, "Completed|[\"a\", \"c\", 3]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_fresh_table_that_contains_a_table_argument() {
+    // The result embeds the argument table by identity. Inlining its contents
+    // would turn a shared table into a private copy, so the call stays.
+    let (code, sig) = check_passes(
+        r#"local shared = { 1, 2 }
+           local p = table.pack(shared)
+           return p[1][2]"#,
+    );
+    assert!(
+        code.contains("table.pack"),
+        "a table argument was embedded by value:\n{code}"
+    );
+    assert_eq!(sig, "Completed|[2]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
 fn refuses_to_fold_a_vararg_helper_with_runtime_arguments() {
     let (code, _sig) = check_passes(
         r##"local function count(...)

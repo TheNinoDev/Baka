@@ -909,7 +909,7 @@ fn fold_library_path(
         }
         let result = (|| {
             let returns = baka_runtime::call_library_function(path, values, fold.libs.luau)?;
-            literal_folded(&returns)
+            fold_library_returns(path, &parsed, &returns)
         })();
         if cache.len() < MAX_EVALUATIONS {
             cache.insert(key, result.clone());
@@ -919,8 +919,38 @@ fn fold_library_path(
         let returns = baka_runtime::call_library_function_with_callbacks(
             module, path, values, &callbacks,
         )?;
-        literal_folded(&returns)
+        fold_library_returns(path, &parsed, &returns)
     }
+}
+
+/// Convert the returns of a pristine library call. A primitive is always a
+/// portable literal. A member that allocates a fresh table may also be
+/// replayed as a constructor, but only when every argument is a primitive:
+/// then the result graph holds no caller-visible identity, and the constructor
+/// recreates exactly what the next evaluation of the original call would.
+fn fold_library_returns(
+    path: &[String],
+    args: &[ArgValue],
+    returns: &[Value],
+) -> Option<Folded> {
+    if let Some(folded) = literal_folded(returns) {
+        return Some(folded);
+    }
+    if !LibraryKnowledge::returns_fresh_table(path)
+        || !args.iter().all(|arg| matches!(arg, ArgValue::Lit(_)))
+    {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut bytes = 0usize;
+    let mut out = Vec::with_capacity(returns.len());
+    for value in returns {
+        out.push(crate::region::value_expr(value, &mut seen, &mut bytes)?);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
 }
 
 fn literal_returns(returns: &[Value]) -> Option<Vec<Literal>> {

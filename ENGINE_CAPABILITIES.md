@@ -198,14 +198,18 @@ literal arguments and their result is inlined: a primitive becomes a literal and
 a fresh literal table is rebuilt as a constructor. A run that renders an object
 as text aborts instead of producing an address, so an evaluated result never
 depends on object identity, not even through the length of the rendered text.
-Both named helpers and
-immediately invoked function expressions are evaluated, and an argument may be
+Both named helpers and immediately invoked function expressions are evaluated,
+and an argument may be
 a table constructor whose keys and values are all literals. A returned table is
 only rebuilt when its identity is provably its own: a table that is a captured
 or argument table, is shared between two returned values, contains a metatable,
 a hole or a cycle, or comes from a call through a helper is left in place. A
-helper that returns several values is folded when the call site observes only
-the first (a parenthesised call, a non-final value or a non-final call
+pristine library member that allocates a fresh table on every call
+(`table.pack`, Luau `table.create` and `string.split`) is executed when every
+argument is a primitive literal and its result is rebuilt as a constructor; a
+table argument keeps the call because the result would embed that table by
+identity. A helper that returns several values is folded when the call site
+observes only the first (a parenthesised call, a non-final value or a non-final call
 argument), and a trailing call in a local, assignment, return, argument or final
 table-field list is expanded into all its materialised values. A vararg helper
 is evaluated when the call site supplies only literal arguments, because the
