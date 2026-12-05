@@ -288,8 +288,9 @@ fn build_table_result_family(rng: &mut Rng, variant: usize) -> Program {
 }
 
 /// Dispatchers whose state is a string, a boolean, or a table cell tested by
-/// the loop condition itself. These shapes appear in real flattened scripts
-/// and exercise the generalized state machine recovery.
+/// the loop condition itself or through a snapshot local. These shapes appear
+/// in real flattened scripts and exercise the generalized state machine
+/// recovery, including a handler that reads the dispatch state.
 fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
     let shift = 1 + rng.below(4) as u8;
     let count = 2 + rng.below(4) as usize;
@@ -346,26 +347,41 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
         }
         _ => {
             // A fresh literal table holds the state; the loop condition reads
-            // the cell directly (or the repeat condition does).
+            // the cell directly, its snapshot local, or the repeat condition.
             let mut states: Vec<usize> = (1..=count).collect();
             rng.shuffle(&mut states);
             let entry = states.iter().position(|s| *s == 1).expect("state 1");
             states.swap(0, entry);
             let direct = variant == 2;
+            // Variant 4 reads the state through a per-iteration snapshot
+            // local, which the unflatten pass substitutes with the branch key.
+            let snapshot = variant == 4;
             source.push_str("local state = { 1 }\nlocal acc = 0\nlocal text = \"\"\n");
-            if direct {
+            if direct || snapshot {
                 source.push_str("while state[1] ~= 0 do\n");
+                if snapshot {
+                    source.push_str("  local s = state[1]\n");
+                }
             } else {
                 source.push_str("repeat\n");
             }
             for (index, state) in states.iter().enumerate() {
                 let keyword = if index == 0 { "if" } else { "elseif" };
-                source.push_str(&format!("  {keyword} state[1] == {state} then\n"));
+                if snapshot {
+                    source.push_str(&format!("  {keyword} s == {state} then\n"));
+                } else {
+                    source.push_str(&format!("  {keyword} state[1] == {state} then\n"));
+                }
                 payload(&mut source, rng, "    ");
+                if snapshot {
+                    // The handler observes the dispatch state as a value.
+                    expected_acc += *state as i64;
+                    source.push_str("    acc = acc + s\n");
+                }
                 let next = states.get(index + 1).copied().unwrap_or(0);
                 source.push_str(&format!("    state[1] = {next}\n"));
             }
-            if direct {
+            if direct || snapshot {
                 source.push_str("end\nend\n");
             } else {
                 source.push_str("end\nuntil state[1] == 0\n");
@@ -1661,7 +1677,7 @@ fn randomized_state_families_round_trip() {
             ^ 0x5EED_1234;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let program = build_state_family(&mut rng, case as usize % 4);
+        let program = build_state_family(&mut rng, case as usize % 5);
 
         let before = run(&program.source);
         assert_eq!(
