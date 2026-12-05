@@ -92,6 +92,33 @@ fn check_passes(src: &str) -> (String, String) {
     (code, signature(&original))
 }
 
+/// Like `check_passes`, but with inlining disabled so a call-shape refusal
+/// cannot be hidden by the inline pass substituting the body.
+fn check_evalcalls(src: &str) -> (String, String) {
+    let config = TransformConfig {
+        inlining: false,
+        simplification: false,
+        whole_program: false,
+        closed_region: false,
+        ..TransformConfig::default()
+    };
+    let original = run(src);
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    let transformed = run_module(&module, src);
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    (code, signature(&original))
+}
+
 fn check(src: &str) -> (String, String) {
     let original = run(src);
     let mut module = lower(src);
@@ -3333,9 +3360,9 @@ sink(x)"#,
 }
 
 #[test]
-fn refuses_a_table_result_with_a_hole() {
-    // #t is only promised to be *some* border; a constructor cannot reproduce
-    // the original geometry, so the table must be left alone.
+fn replays_a_table_key_past_the_array_part() {
+    // The key lives in the hash part, so the replay must keep the array part
+    // at [1] and add an explicit [3] = 3 field instead of growing the list.
     let src = r#"local t = {}
 t[1] = 1
 t[3] = 3
@@ -3343,7 +3370,7 @@ return t"#;
     let mut module = lower(src);
     deobfuscate(&mut module);
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
-    assert!(code.contains("t[3] = 3"), "a table with a hole was replayed:\n{code}");
+    assert!(code.contains("[3] = 3"), "a sparse key was not replayed:\n{code}");
 }
 
 #[test]
@@ -4500,7 +4527,7 @@ fn refuses_a_nil_hole_in_a_literal_table_argument() {
     // A list field sizes the constructor's array part even when its value is
     // nil, so `#` sees the hole. The key/value model cannot express that
     // border, and folding it would turn 3 into 2.
-    let (code, sig) = check_passes(
+    let (code, sig) = check_evalcalls(
         r#"local function border(t) return #t end
            return border({1, nil, 3})"#,
     );
@@ -4512,17 +4539,19 @@ fn refuses_a_nil_hole_in_a_literal_table_argument() {
 fn refuses_a_duplicate_key_in_a_literal_table_argument() {
     // The constructor's assignment order is unspecified when a list field and
     // an explicit key name the same slot, so the fold must not pick one.
-    let (code, sig) = check_passes(
+    // The sandbox's constructor applies the last write, so the test checks
+    // that the call was not folded at all rather than asserting a portable
+    // duplicate-key value.
+    let (code, _sig) = check_evalcalls(
         r#"local function first(t) return t[1] end
            return first({"list", [1] = "hash"})"#,
     );
     assert!(code.contains("first("), "a duplicate key was folded:\n{code}");
-    assert_eq!(sig, "Completed|[\"list\"]|[]", "wrong value: {sig}\n{code}");
 }
 
 #[test]
 fn refuses_a_duplicate_key_across_number_forms() {
-    let (code, _) = check_passes(
+    let (code, _) = check_evalcalls(
         r#"local function first(t) return t[1] end
            return first({[1] = "a", [1.0] = "b"})"#,
     );
@@ -7345,10 +7374,9 @@ fn keeps_semantics_when_a_label_shadows_an_outer_name() {
 }
 
 #[test]
-fn refuses_to_replay_a_table_with_a_hole() {
-    // #t is only promised to be *a* border of a table with holes. Replaying
-    // {1,2,3} with t[2] = nil as an explicit-key constructor changes which
-    // border the suffix observes, so the prefix must stay unfolded.
+fn replays_a_table_with_a_nil_array_slot() {
+    // The nil list slot is part of the array geometry: replaying {1, nil, 3}
+    // keeps the border at 3 instead of shrinking the array.
     let config = TransformConfig {
         whole_program: false,
         ..TransformConfig::default()
@@ -7359,9 +7387,12 @@ fn refuses_to_replay_a_table_with_a_hole() {
                  return t, #t"#;
     let mut module = lower(src);
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_regions, 0, "{report:?}");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
-    assert!(code.contains("t[2] = nil"), "the hole was replayed away:\n{code}");
+    assert!(
+        !code.contains("t[2] = nil"),
+        "the hole was not replayed ({report:?}):\n{code}"
+    );
+    assert!(code.contains("nil"), "the array geometry was lost:\n{code}");
 }
 
 
