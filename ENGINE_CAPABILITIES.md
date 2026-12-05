@@ -564,8 +564,9 @@ a local variable whose only write is a closure literal, so a table filled from
 named functions (`local function step(...) ... end; vm.step = step`) is
 recognised too; a parameter, a second write or a non-closure value leaves the
 field unknown. Every handler field must stay the same closure, and a
-handler is copied only when it has no nested closure, goto or continue,
-references an upvalue only when the same binding is visible at the call
+handler is copied only when it has no nested closure and no goto or label (a
+`continue` binds to a loop inside the body, so it cannot skip the tail
+return), references an upvalue only when the same binding is visible at the call
 site, including a parameter or root-block local of an enclosing function that
 the call-site function does not itself use (and, for an `_ENV` upvalue, when it
 is the innermost visible environment binding), never assigns `self`, never lets `self` escape, and calls only
@@ -598,7 +599,7 @@ returned, passed to a call or used as an unknown method receiver, when it is
 captured in a module that uses environment or debug introspection or indexes
 `_G` or `_ENV`, and when any
 handler can change a handler field or let `self` escape. A handler is not
-copied when it has a nested closure, goto or continue, references an
+copied when it has a nested closure or a goto/label, references an
 upvalue that is not visible at the call site, reads an `_ENV` binding other
 than the innermost visible one, uses a free global while a lexical `_ENV` is
 visible at the call site, uses an unknown self method, calls a handler with a

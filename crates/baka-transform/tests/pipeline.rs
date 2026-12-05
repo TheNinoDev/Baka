@@ -7521,6 +7521,32 @@ return vm:step(7)"#;
 }
 
 #[test]
+fn copies_a_handler_continue_inside_its_own_loop() {
+    // `continue` belongs to the handler's loop; it cannot skip the tail
+    // return, so the handler can be copied like any other loop body.
+    let src = r#"local vm = {
+  step = function(self, n)
+    local total = 0
+    for i = 1, n do
+      if i == 3 then continue end
+      total = total + i
+    end
+    return total
+  end,
+}
+return vm:step(5)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the continue handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
 fn expands_a_last_argument_and_missing_parameters() {
     let src = r#"local function pair()
   return 4, 5

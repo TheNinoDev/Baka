@@ -21,6 +21,12 @@ semantic versioning once the engine leaves 0.x.
   and a default arm's trailing update (`else state = state + 1 end`) is
   evaluated against that state instead of refusing the loop. A state written
   elsewhere, captured by a closure, or observed after the loop still refuses.
+- **Handlers that use `continue`**: a handler whose body loops with a
+  `continue` is now copied to its dispatch site. A `continue` binds to a loop
+  inside the handler body, so it cannot skip the tail return and the
+  return-arity proof stays exact. A `goto` or a label still refuses the
+  handler, because a jump can bypass the credited return or collide with a
+  caller label after copying.
 
 ## [0.9.0] - 2026-12-05
 

@@ -34,7 +34,9 @@
 //!     an enclosing function that the call-site function does not itself use;
 //!     a copied body keeps the original VarId, and the printed name must
 //!     resolve to that binding and not to a same-named local. A nested
-//!     closure, goto or continue refuses the handler.
+//!     closure or a goto/label refuses the handler. A `continue` is allowed:
+//!     it binds to a loop inside the handler body, so it cannot skip the tail
+//!     return and the return-arity proof stays exact.
 //!     It never assigns its self parameter and never lets self escape:
 //!     a bare read, an unknown method call, a handler field read, a dynamic
 //!     self index and any write to a handler field are refused. Calls to
@@ -1446,8 +1448,13 @@ fn scan_handler_block(
                 }
             }
             StmtKind::Break => {}
-            StmtKind::Continue
-            | StmtKind::Goto(_)
+            // A `continue` is bound to a loop inside the handler body. It
+            // cannot skip the single tail return, and block_always_returns
+            // never credits a return inside a loop, so the arity proof stays
+            // exact. Goto and labels stay refused: a jump can bypass the
+            // credited return or collide with a caller label after copying.
+            StmtKind::Continue => {}
+            StmtKind::Goto(_)
             | StmtKind::Label(_)
             | StmtKind::TypeAlias { .. } => scan.forbidden = true,
         }
