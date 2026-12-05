@@ -430,8 +430,9 @@ fn stmt_exits(st: &Statement) -> bool {
 
 pub fn simplify_block(b: &mut Block, stats: &mut SimplifyStats) {
     stats.visits += 1;
-    let mut out: Vec<Statement> = Vec::with_capacity(b.stmts.len());
-    for mut st in b.stmts.drain(..) {
+    let total = b.stmts.len();
+    let mut out: Vec<Statement> = Vec::with_capacity(total);
+    for (index, mut st) in b.stmts.drain(..).enumerate() {
         simplify_stmt(&mut st, stats);
         // A fully folded if is lowered to the block that always runs.
         let mut folded_if: Option<Block> = None;
@@ -455,8 +456,13 @@ pub fn simplify_block(b: &mut Block, stats: &mut SimplifyStats) {
             // A block that never falls through cannot leak a local binding to
             // the enclosing scope, so its wrapper is removable. This is what
             // turns a folded `if true then ... end` into its body instead of
-            // an ever deeper tower of `do` blocks.
-            if block_exits(&inner) && !block_has_jump_name(&inner) {
+            // an ever deeper tower of `do` blocks. The wrapper may only be
+            // removed when the block is the last statement of the enclosing
+            // block: a copied `return` followed by another statement is
+            // invalid Lua, and a copied `break` would bind to a different
+            // loop. Unreachable statements after it belong to dead-code
+            // removal, which may be disabled.
+            if block_exits(&inner) && !block_has_jump_name(&inner) && index + 1 == total {
                 stats.statements += 1;
                 out.extend(inner.stmts);
                 continue;
@@ -766,6 +772,54 @@ mod tests {
             }]);
         }
         block
+    }
+
+    #[test]
+    fn an_exiting_block_is_not_spliced_before_another_statement() {
+        // A folded `if true then return end` becomes `do return end`. Moving
+        // that return out of its block while a statement still follows would
+        // both make the following statement unreachable and produce source
+        // that does not parse, because a return must end its block.
+        let span = Span::new(0, 0);
+        let mut block = Block::new(vec![
+            Statement::new(
+                StmtKind::Do(Block::new(vec![Statement::new(
+                    StmtKind::Return { values: Vec::new() },
+                    span,
+                )])),
+                span,
+            ),
+            Statement::new(StmtKind::Expr(Expr::Const(Literal::Nil)), span),
+        ]);
+        let mut stats = SimplifyStats::default();
+        stats.libs = LibraryKnowledge::pristine_only();
+        simplify_block(&mut block, &mut stats);
+        assert!(
+            matches!(block.stmts[0].kind, StmtKind::Do(_)),
+            "an exiting block before another statement lost its wrapper: {block:?}"
+        );
+        assert_eq!(block.stmts.len(), 2, "a statement was dropped: {block:?}");
+    }
+
+    #[test]
+    fn an_exiting_block_at_the_end_is_spliced() {
+        let span = Span::new(0, 0);
+        let mut block = Block::new(vec![
+            Statement::new(
+                StmtKind::Do(Block::new(vec![Statement::new(
+                    StmtKind::Return { values: Vec::new() },
+                    span,
+                )])),
+                span,
+            ),
+        ]);
+        let mut stats = SimplifyStats::default();
+        stats.libs = LibraryKnowledge::pristine_only();
+        simplify_block(&mut block, &mut stats);
+        assert!(
+            matches!(block.stmts[0].kind, StmtKind::Return { .. }),
+            "a trailing exiting block kept its wrapper: {block:?}"
+        );
     }
 
     #[test]
