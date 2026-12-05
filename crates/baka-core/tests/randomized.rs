@@ -771,6 +771,9 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
                 let next = if i + 1 == count { 0 } else { i + 2 };
                 let marker = char::from(b'a' + i as u8);
                 markers.push(marker);
+                // Separate ifs, not an else-if chain: the dispatcher is still
+                // flat because each arm returns and the state parameter is
+                // never written.
                 source.push_str(&format!(
                     "  if s == {} then trace = trace .. \"{marker}\" return {next} end\n",
                     i + 1

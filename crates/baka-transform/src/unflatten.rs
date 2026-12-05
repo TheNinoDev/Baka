@@ -349,8 +349,9 @@ impl EffectFn {
 
 type EffectFns = BTreeMap<VarId, EffectFn>;
 
-/// Collect single-definition local closures that map their only parameter to a
-/// literal return while running arbitrary work on the way.
+/// Collect single-definition local closures that map their first parameter to
+/// a literal return while running arbitrary work on the way. Any further
+/// parameters are bound exactly as before because the call is kept.
 fn collect_effect_fns(module: &Module, captured: &BTreeSet<VarId>) -> EffectFns {
     let defs = crate::library::collect_definitions(module);
     let mut out = BTreeMap::new();
@@ -364,7 +365,7 @@ fn collect_effect_fns(module: &Module, captured: &BTreeSet<VarId>) -> EffectFns 
         let Some(function) = module.functions.get(*fid as usize) else {
             continue;
         };
-        if function.params.len() != 1 || function.vararg {
+        if function.params.is_empty() || function.vararg {
             continue;
         }
         let param = function.params[0];
@@ -376,75 +377,98 @@ fn collect_effect_fns(module: &Module, captured: &BTreeSet<VarId>) -> EffectFns 
     out
 }
 
-/// Read an effect helper body. The returned state must come from a flat chain
-/// of literal comparisons of the parameter, optionally ending in a literal
-/// tail return; all other statements are effects that the copied call keeps.
+/// Read an effect helper body. The returned state must come from literal
+/// comparisons of the first parameter, written either as one if/elseif chain
+/// or as consecutive if statements; everything else is an effect that the
+/// copied call keeps. A later if is only reached when every earlier one falls
+/// through, so a chain written without `elseif` maps identically.
 fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
     let mut rules = BTreeMap::new();
     let mut fallback = None;
     let mut index = 0;
-    if let Some(StmtKind::If { branches, else_block }) = body.stmts.first().map(|s| &s.kind) {
-        for (cond, arm) in branches {
-            let key = state_comparison(cond, param)?;
+    while let Some(StmtKind::If { branches, else_block }) =
+        body.stmts.get(index).map(|s| &s.kind)
+    {
+        if branches.is_empty() {
+            break;
+        }
+        let keys: Vec<Option<State>> = branches
+            .iter()
+            .map(|(cond, _)| state_comparison(cond, param))
+            .collect();
+        if keys.iter().all(Option::is_none) {
+            // No branch tests the state, so this if belongs to the fallback
+            // path; the tail check below decides whether it is usable.
+            break;
+        }
+        // A mixed if is refused: a non-state condition could shadow a state
+        // arm depending on a value the trace cannot see.
+        let mut parsed = Vec::with_capacity(branches.len());
+        for ((_, arm), key) in branches.iter().zip(&keys) {
+            let key = key.clone()?;
             let next = effect_arm(arm, param)?;
+            parsed.push((key, next));
+        }
+        for (key, next) in parsed {
             if rules.insert(key, next).is_some() {
                 // Two arms would make the effective return depend on the
                 // order the source happened to use.
                 return None;
             }
         }
-        if let Some(arm) = else_block {
-            match arm.stmts.last().map(|last| &last.kind) {
-                // A returning else makes the tail unreachable, so the else
-                // literal is the whole fallback. A dead tail may be anything
-                // and must not affect the mapping.
-                Some(StmtKind::Return { values }) => {
-                    fallback = Some(effect_return_state(values)?);
-                    for effect in &arm.stmts[..arm.stmts.len() - 1] {
-                        if stmt_unsafe_for_unflatten(effect, param) {
-                            return None;
-                        }
-                    }
-                }
-                // A non-returning else falls through to the tail exactly like
-                // a missing else; its effects are kept and the tail decides
-                // the fallback.
-                _ => {
-                    for effect in &arm.stmts {
-                        if stmt_unsafe_for_unflatten(effect, param) {
-                            return None;
-                        }
-                    }
+        index += 1;
+        let Some(arm) = else_block.as_ref() else {
+            continue;
+        };
+        let Some(last) = arm.stmts.last() else {
+            // An empty else falls through to the following statements.
+            continue;
+        };
+        if let StmtKind::Return { values } = &last.kind {
+            let value = effect_return_state(values)?;
+            for effect in &arm.stmts[..arm.stmts.len() - 1] {
+                if stmt_unsafe_for_unflatten(effect, param) {
+                    return None;
                 }
             }
+            // Every path returns, so the rest of the body is unreachable and
+            // cannot change the mapping.
+            fallback = Some(value);
+            return if rules.is_empty() {
+                None
+            } else {
+                Some(EffectFn { rules, fallback })
+            };
         }
-        index = 1;
-    }
-    // Everything after the dispatch chain can only run when no branch matched.
-    // The chain's fallback is therefore the returning else literal, or the
-    // tail's literal when the else falls through. A tail that falls off the
-    // end returns nil, which is the `None` fallback. A tail return of anything
-    // but a literal would make the mapping depend on a value the trace cannot
-    // see, so the helper is refused.
-    if fallback.is_none() {
-        let tail = &body.stmts[index..];
-        for (position, effect) in tail.iter().enumerate() {
-            if position + 1 == tail.len() {
-                break;
-            }
+        // A non-returning else falls through to the following statements; its
+        // effects are kept and a later arm or the tail decides the fallback.
+        for effect in &arm.stmts {
             if stmt_unsafe_for_unflatten(effect, param) {
                 return None;
             }
         }
-        match tail.last().map(|last| &last.kind) {
-            None => {}
-            Some(StmtKind::Return { values }) => {
-                fallback = Some(effect_return_state(values)?);
-            }
-            Some(_) => {
-                if stmt_unsafe_for_unflatten(tail.last()?, param) {
-                    return None;
-                }
+    }
+    // Everything after the dispatch chain can only run when no branch matched.
+    // A tail that falls off the end returns nil, which is the `None`
+    // fallback. A tail return of anything but a literal would make the mapping
+    // depend on a value the trace cannot see, so the helper is refused.
+    let tail = &body.stmts[index..];
+    for (position, effect) in tail.iter().enumerate() {
+        if position + 1 == tail.len() {
+            break;
+        }
+        if stmt_unsafe_for_unflatten(effect, param) {
+            return None;
+        }
+    }
+    match tail.last().map(|last| &last.kind) {
+        None => {}
+        Some(StmtKind::Return { values }) => {
+            fallback = Some(effect_return_state(values)?);
+        }
+        Some(_) => {
+            if stmt_unsafe_for_unflatten(tail.last()?, param) {
+                return None;
             }
         }
     }
@@ -498,15 +522,17 @@ fn effect_update(
         return None;
     };
     let info = effect_fns.get(helper)?;
-    if args.len() != 1 || !matches!(&args[0], Expr::Var(v) if *v == pc) {
+    if args.is_empty() || !matches!(&args[0], Expr::Var(v) if *v == pc) {
         return None;
     }
     let next = info.apply(state);
-    let call = Expr::Call {
-        func: func.clone(),
-        args: vec![Expr::Const(state.literal())],
-    };
-    Some((call, next))
+    // Only the state argument becomes a literal. Every other argument is kept
+    // verbatim, so its evaluation order and side effects stay exactly as they
+    // were; the helper's literal mapping cannot depend on them because the
+    // dispatch chain compares the state parameter alone.
+    let mut args = args.clone();
+    args[0] = Expr::Const(state.literal());
+    Some((Expr::Call { func: func.clone(), args }, next))
 }
 
 /// Evaluate a next-state expression at trace time. A pure expression is
