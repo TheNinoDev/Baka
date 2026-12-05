@@ -130,6 +130,22 @@ impl LibraryKnowledge {
         )
     }
 
+    /// Whether a standard-library member allocates a new table on every call.
+    ///
+    /// Rebuilding such a result as a constructor preserves its identity only
+    /// when every argument is a primitive literal. A table argument would
+    /// appear in the result by identity, and inlining its contents would
+    /// replace that alias with a copy.
+    pub fn returns_fresh_table(path: &[String]) -> bool {
+        if path.len() != 2 {
+            return false;
+        }
+        matches!(
+            (path[0].as_str(), path[1].as_str()),
+            ("table", "pack" | "create") | ("string", "split")
+        )
+    }
+
     /// Whether a standard-library call only reads its arguments.
     ///
     /// Passing a proven literal table to such a call cannot change the table,
