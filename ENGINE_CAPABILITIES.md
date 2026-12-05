@@ -203,7 +203,8 @@ conversion is deterministic, while pointer text from `%p`, a host-spelled NaN
 or an object rendering refuses the result.
 Both named helpers and immediately invoked function expressions are evaluated,
 and an argument may be
-a table constructor whose keys and values are all literals. A returned table is
+a table constructor whose keys are literals and whose values are literals or
+nested constructors. A returned table is
 only rebuilt when its identity is provably its own: a table that is a captured
 or argument table, is shared between two returned values, contains a metatable,
 a hole or a cycle, or comes from a call through a helper is left in place. A

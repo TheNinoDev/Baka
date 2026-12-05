@@ -22,6 +22,11 @@ semantic versioning once the engine leaves 0.x.
   member allocates a new table, so a primitive argument cannot make it share
   identity and the constructor recreates exactly what the original call would;
   a table argument keeps the call because the result embeds it by identity.
+- **Nested literal table arguments**: a certified decoder or loaded chunk may
+  now receive a table constructor whose values are themselves constructors.
+  Every nested constructor is materialised as its own fresh table per
+  evaluation, so it cannot share identity with caller state; a `nil` list value
+  or a duplicate key still refuses the constructor.
 - **Deterministic text conversion in decoders**: a certified closure may now
   call `tostring` and `string.format`. Every compile-time run uses the strict
   text rule, so a default object rendering aborts instead of producing an

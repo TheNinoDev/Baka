@@ -81,7 +81,16 @@ enum CallKey {
 #[derive(Clone)]
 enum ArgValue {
     Lit(Literal),
-    Table(Vec<(Literal, Literal)>),
+    Table(Vec<(Literal, ConstValue)>),
+}
+
+/// A value inside a fully literal table constructor. A nested constructor is
+/// materialised as its own fresh table per evaluation, exactly as the call
+/// site creates it, so nesting cannot share identity with user state.
+#[derive(Clone)]
+enum ConstValue {
+    Lit(Literal),
+    Table(Vec<(Literal, ConstValue)>),
 }
 
 #[derive(Clone)]
@@ -793,12 +802,17 @@ fn constant_table_argument(
     if let Some(lit) = e.as_literal() {
         return Some(ArgValue::Lit(lit));
     }
-    if let Some(pairs) = literal_pairs(e) {
+    if let Some(pairs) = literal_table(e) {
         return Some(ArgValue::Table(pairs));
     }
     if let Expr::Var(v) = e {
         if let Some(pairs) = tables.get(v) {
-            return Some(ArgValue::Table(pairs.clone()));
+            return Some(ArgValue::Table(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), ConstValue::Lit(v.clone())))
+                    .collect(),
+            ));
         }
     }
     None
@@ -1020,12 +1034,7 @@ fn library_cache_key(path: &[String], args: &[ArgValue]) -> String {
             ArgValue::Lit(l) => key.push_str(&l.key_bits()),
             ArgValue::Table(pairs) => {
                 key.push('t');
-                for (k, v) in pairs {
-                    key.push('<');
-                    key.push_str(&k.key_bits());
-                    key.push('=');
-                    key.push_str(&v.key_bits());
-                }
+                push_table_key(&mut key, pairs);
             }
         }
     }
@@ -1131,10 +1140,32 @@ fn push_arg_key(key: &mut String, a: &ArgValue) {
             for (k, v) in pairs {
                 key.push_str(&k.key_bits());
                 key.push(':');
-                key.push_str(&v.key_bits());
+                push_const_key(key, v);
                 key.push(',');
             }
             key.push('}');
+        }
+    }
+}
+
+fn push_table_key(key: &mut String, pairs: &[(Literal, ConstValue)]) {
+    key.push('{');
+    for (k, v) in pairs {
+        key.push('<');
+        key.push_str(&k.key_bits());
+        key.push('=');
+        push_const_key(key, v);
+        key.push('>');
+    }
+    key.push('}');
+}
+
+fn push_const_key(key: &mut String, v: &ConstValue) {
+    match v {
+        ConstValue::Lit(l) => key.push_str(&l.key_bits()),
+        ConstValue::Table(pairs) => {
+            key.push('t');
+            push_table_key(key, pairs);
         }
     }
 }
@@ -1163,7 +1194,21 @@ fn returned_cache_key(
 fn arg_size(a: &ArgValue) -> usize {
     match a {
         ArgValue::Lit(l) => literal_size(l),
-        ArgValue::Table(pairs) => 32 + pairs.iter().map(|(k, v)| literal_size(k) + literal_size(v) + 16).sum::<usize>(),
+        ArgValue::Table(pairs) => table_size(pairs),
+    }
+}
+
+fn table_size(pairs: &[(Literal, ConstValue)]) -> usize {
+    32 + pairs
+        .iter()
+        .map(|(k, v)| literal_size(k) + const_size(v) + 16)
+        .sum::<usize>()
+}
+
+fn const_size(v: &ConstValue) -> usize {
+    match v {
+        ConstValue::Lit(l) => literal_size(l),
+        ConstValue::Table(pairs) => table_size(pairs),
     }
 }
 
@@ -1175,18 +1220,20 @@ fn literal_size(l: &Literal) -> usize {
 }
 
 /// Turn an expression into a compile-time argument. Only primitives and fully
-/// literal table constructors qualify; anything with an observable evaluation
-/// or identity is refused.
+/// literal table constructors qualify, and a constructor value may itself be
+/// another constructor; anything with an observable evaluation or identity is
+/// refused.
 fn constant_argument(e: &Expr) -> Option<ArgValue> {
     if let Some(l) = e.as_literal() {
         return Some(ArgValue::Lit(l));
     }
-    Some(ArgValue::Table(literal_pairs(e)?))
+    Some(ArgValue::Table(literal_table(e)?))
 }
 
 /// Flatten a fully literal table constructor into key/value pairs, applying
-/// Lua's implicit array-part numbering. Anything with an observable evaluation
-/// or identity is refused.
+/// Lua's implicit array-part numbering. A value may be a nested constructor,
+/// which is materialised as its own fresh table per evaluation; anything with
+/// an observable evaluation or identity is refused.
 ///
 /// Two shapes are refused on top of that. A `nil` list value (`{1, nil, 3}`)
 /// sizes the constructor's array part, so `#` observes the hole even though no
@@ -1195,15 +1242,15 @@ fn constant_argument(e: &Expr) -> Option<ArgValue> {
 /// `{ [1] = "a", [1.0] = "b" }`) leaves the final value to the constructor's
 /// assignment order, which the manual leaves unspecified; the pair list would
 /// have to invent an order, so it is refused instead.
-fn literal_pairs(e: &Expr) -> Option<Vec<(Literal, Literal)>> {
+fn literal_table(e: &Expr) -> Option<Vec<(Literal, ConstValue)>> {
     let entries = match e {
         Expr::Table(entries) => entries,
         _ => return None,
     };
-    let mut pairs = Vec::with_capacity(entries.len());
+    let mut pairs: Vec<(Literal, ConstValue)> = Vec::with_capacity(entries.len());
     let mut seen: BTreeSet<LuaKey> = BTreeSet::new();
     let mut index = 0i64;
-    let mut record = |key: Literal, value: Literal, pairs: &mut Vec<(Literal, Literal)>| {
+    let mut record = |key: Literal, value: ConstValue, pairs: &mut Vec<(Literal, ConstValue)>| {
         let lookup = LuaKey::from_value(&literal_value(&key))?;
         if !seen.insert(lookup) {
             return None;
@@ -1214,30 +1261,75 @@ fn literal_pairs(e: &Expr) -> Option<Vec<(Literal, Literal)>> {
     for entry in entries {
         match entry {
             TableEntry::Value(v) => {
-                let value = v.as_literal()?;
-                if matches!(value, Literal::Nil) {
+                let value = const_value(v)?;
+                if matches!(value, ConstValue::Lit(Literal::Nil)) {
                     return None;
                 }
                 index += 1;
                 record(Literal::Int(index), value, &mut pairs)?;
             }
             TableEntry::Named { name, value } => {
-                record(Literal::Str(name.clone()), value.as_literal()?, &mut pairs)?;
+                record(Literal::Str(name.clone()), const_value(value)?, &mut pairs)?;
             }
             TableEntry::Indexed { key, value } => {
                 let key = key.as_literal()?;
                 if matches!(key, Literal::Nil) {
                     return None;
                 }
-                record(key, value.as_literal()?, &mut pairs)?;
+                record(key, const_value(value)?, &mut pairs)?;
             }
         }
     }
     Some(pairs)
 }
 
-/// Build the runtime value for a fully literal table.
-fn table_value(pairs: &[(Literal, Literal)]) -> Option<Value> {
+/// A table value is a literal or a nested literal constructor, recursively.
+/// Every other expression has an observable evaluation or identity.
+fn const_value(e: &Expr) -> Option<ConstValue> {
+    if let Some(l) = e.as_literal() {
+        return Some(ConstValue::Lit(l));
+    }
+    Some(ConstValue::Table(literal_table(e)?))
+}
+
+/// The flat form of a literal table, used where a table is passed to a
+/// capture or an environment that only accepts primitive fields.
+/// The flat form of a literal table constructor, used where only primitive
+/// fields are accepted.
+fn literal_pairs(e: &Expr) -> Option<Vec<(Literal, Literal)>> {
+    flat_pairs(&literal_table(e)?)
+}
+
+fn flat_pairs(pairs: &[(Literal, ConstValue)]) -> Option<Vec<(Literal, Literal)>> {
+    pairs
+        .iter()
+        .map(|(key, value)| match value {
+            ConstValue::Lit(lit) => Some((key.clone(), lit.clone())),
+            ConstValue::Table(_) => None,
+        })
+        .collect()
+}
+
+/// Build the runtime value for a fully literal table, recursively creating a
+/// fresh table for every nested constructor.
+fn table_value(pairs: &[(Literal, ConstValue)]) -> Option<Value> {
+    let mut table = Table::new();
+    for (k, v) in pairs {
+        let key = LuaKey::from_value(&literal_value(k))?;
+        table.set(key, const_value_to_runtime(v)?);
+    }
+    Some(Value::Table(Rc::new(RefCell::new(table))))
+}
+
+fn const_value_to_runtime(v: &ConstValue) -> Option<Value> {
+    match v {
+        ConstValue::Lit(l) => Some(literal_value(l)),
+        ConstValue::Table(pairs) => table_value(pairs),
+    }
+}
+
+/// Build the runtime value for a captured flat literal table.
+fn flat_table_value(pairs: &[(Literal, Literal)]) -> Option<Value> {
     let mut table = Table::new();
     for (k, v) in pairs {
         let key = LuaKey::from_value(&literal_value(k))?;
@@ -1312,7 +1404,7 @@ fn evaluate(
         match capture {
             Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
             Capture::Table(v, pairs) => {
-                let value = table_value(pairs)?;
+                let value = flat_table_value(pairs)?;
                 if let Value::Table(table) = &value {
                     seen.insert(Rc::as_ptr(table) as usize);
                 }
@@ -1453,7 +1545,7 @@ fn evaluate_returned(
         match capture {
             Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
             Capture::Table(v, pairs) => {
-                let value = table_value(pairs)?;
+                let value = flat_table_value(pairs)?;
                 if let Value::Table(table) = &value {
                     seen.insert(Rc::as_ptr(table) as usize);
                 }
@@ -3254,7 +3346,10 @@ fn load_candidates(
                     Some(ArgValue::Table(pairs))
                         if pairs.iter().all(|(key, _)| !matches!(key, Literal::Nil)) =>
                     {
-                        Some(pairs)
+                        match flat_pairs(&pairs) {
+                            Some(flat) => Some(flat),
+                            None => continue,
+                        }
                     }
                     _ => continue,
                 },
