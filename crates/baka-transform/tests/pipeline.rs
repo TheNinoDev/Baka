@@ -2377,8 +2377,12 @@ return out.a .. out.b"#,
 
 #[test]
 fn folds_a_generalized_iteration_table_build() {
+    // The strict pragma selects Luau; a bare table in a generic-for is also
+    // valid Lua syntax, where the table would be called as the iterator
+    // function and the loop would raise instead of iterating.
     let (code, _sig) = check(
-        r#"local source = { a = 1, b = 2 }
+        r#"--!strict
+local source = { a = 1, b = 2 }
 local out = {}
 for k, v in source do
   out[k] = v + 1
