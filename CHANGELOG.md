@@ -31,6 +31,17 @@ semantic versioning once the engine leaves 0.x.
   neutralising purity probe clears the whole iterator expression and an
   embedded call such as `math.random()` would otherwise be hidden and baked
   into the output.
+- **Constructor arguments for fresh library tables**: a pristine
+  `table.pack`, `table.create` or `string.split` call may now receive a literal
+  table constructor written at the call site. The fold removes the call and
+  with it the only reference to that table, so rebuilding its contents as a
+  nested constructor cannot alias caller state; a named table argument still
+  keeps the call, and a table the result stores twice is refused because one
+  shared object cannot become two. The fold cache key now includes the
+  argument's provenance, so a detached-constructor result is never reused for
+  a named table with the same contents. The table pass no longer materialises
+  a named table into a library member that retains it, so `table.pack(shared)`
+  keeps the caller's object even when the call itself stays.
 - **Nested literal table arguments**: a certified decoder or loaded chunk may
   now receive a table constructor whose values are themselves constructors.
   Every nested constructor is materialised as its own fresh table per

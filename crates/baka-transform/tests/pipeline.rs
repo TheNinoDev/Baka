@@ -6632,6 +6632,75 @@ fn folds_a_literal_string_split() {
 }
 
 #[test]
+fn folds_a_fresh_table_that_contains_a_literal_constructor() {
+    // The argument is a constructor written at the call site. The fold removes
+    // the call, so no caller can alias the embedded table; its contents are
+    // rebuilt as a nested constructor.
+    let (code, sig) = check_passes(
+        r#"local p = table.pack({ 1, 2 })
+           return p[1][2], p.n"#,
+    );
+    assert!(
+        !code.contains("table.pack"),
+        "a fresh table with a constructor argument survived:\n{code}"
+    );
+    assert_eq!(sig, "Completed|[2, 1]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn keeps_the_identity_of_a_named_table_that_a_library_call_retains() {
+    // A member that may store its argument inside the result is not a pure
+    // read. Replacing the named table with its contents would give the result
+    // a copy, so the comparison below would turn false.
+    let (code, sig) = check_passes(
+        r#"local shared = { 1, 2 }
+           local p = table.pack(shared)
+           return p[1] == shared, p[1][2]"#,
+    );
+    assert!(
+        code.contains("table.pack"),
+        "a retaining call was rewritten over a named table:\n{code}"
+    );
+    assert_eq!(
+        sig, "Completed|[true, 2]|[]",
+        "wrong value: {sig}\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_fresh_table_that_stores_the_argument_twice() {
+    // `table.create` writes the same table into every slot. Copying it would
+    // turn one shared object into two independent constructors.
+    let (code, sig) = check_passes(
+        r#"local p = table.create(2, {})
+           return p[1] == p[2]"#,
+    );
+    assert!(
+        code.contains("table.create"),
+        "a twice-stored table argument was copied:\n{code}"
+    );
+    assert_eq!(sig, "Completed|[true]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn does_not_reuse_a_fresh_constructor_fold_for_a_named_table() {
+    // Both calls carry the same contents, so a cache key that ignores the
+    // argument's provenance would serve the detached constructor fold for the
+    // named table too and break the identity check.
+    let (code, sig) = check_passes(
+        r#"local p = table.pack({ 7 })
+           local shared = { 7 }
+           local q = table.pack(shared)
+           return p[1][1], q[1] == shared"#,
+    );
+    assert!(
+        code.contains("table.pack"),
+        "a named table argument was served from the constructor cache:\n{code}"
+    );
+    assert_eq!(sig, "Completed|[7, true]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
 fn refuses_a_fresh_table_that_contains_a_table_argument() {
     // The result embeds the argument table by identity. Inlining its contents
     // would turn a shared table into a private copy, so the call stays.
