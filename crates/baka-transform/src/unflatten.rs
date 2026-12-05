@@ -341,8 +341,8 @@ impl EffectFn {
     fn apply(&self, state: &State) -> State {
         self.rules
             .get(state)
-            .copied()
-            .or(self.fallback)
+            .cloned()
+            .or_else(|| self.fallback.clone())
             .unwrap_or(State::Nil)
     }
 }
@@ -399,7 +399,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
                 // literal is the whole fallback. A dead tail may be anything
                 // and must not affect the mapping.
                 Some(StmtKind::Return { values }) => {
-                    fallback = Some(literal_return_values(values)?);
+                    fallback = Some(effect_return_state(values)?);
                     for effect in &arm.stmts[..arm.stmts.len() - 1] {
                         if stmt_unsafe_for_unflatten(effect, param) {
                             return None;
@@ -439,7 +439,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
         match tail.last().map(|last| &last.kind) {
             None => {}
             Some(StmtKind::Return { values }) => {
-                fallback = Some(literal_return_values(values)?);
+                fallback = Some(effect_return_state(values)?);
             }
             Some(_) => {
                 if stmt_unsafe_for_unflatten(tail.last()?, param) {
@@ -454,6 +454,18 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
     Some(EffectFn { rules, fallback })
 }
 
+/// The state an effect helper returns. The call is always kept, so only the
+/// first return expression has to be a literal: the remaining expressions still
+/// run inside the preserved call, and the single assignment target at the call
+/// site truncates them exactly as before.
+fn effect_return_state(values: &[Expr]) -> Option<State> {
+    match values.first() {
+        None => Some(State::Nil),
+        Some(Expr::Const(lit)) => state_of_literal(lit.clone()),
+        Some(_) => None,
+    }
+}
+
 /// The literal a branch of an effect helper returns. Every nested return is
 /// refused, because a conditional return would make the mapping depend on
 /// mutable state the trace cannot see.
@@ -462,7 +474,7 @@ fn effect_arm(arm: &Block, param: VarId) -> Option<State> {
     let StmtKind::Return { values } = &last.kind else {
         return None;
     };
-    let next = literal_return_values(values)?;
+    let next = effect_return_state(values)?;
     for effect in &arm.stmts[..arm.stmts.len() - 1] {
         if stmt_unsafe_for_unflatten(effect, param) {
             return None;

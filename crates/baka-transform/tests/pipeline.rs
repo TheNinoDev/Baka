@@ -751,6 +751,31 @@ return out, hits, s"#;
 }
 
 #[test]
+fn unflattens_a_dispatcher_through_a_multi_return_effect_helper() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2, "unused"
+  elseif s == 2 then
+    out = out .. "b"
+    return 0, out
+  end
+  return 0, nil
+end
+local s = 1
+while s ~= 0 do
+  s = step(s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""ab", 0"#), "wrong result: {sig}");
+}
+
+#[test]
 fn keeps_a_dispatcher_whose_helper_returns_a_computed_state() {
     let src = r#"local function step(s)
   if s == 1 then return s - 1 end
