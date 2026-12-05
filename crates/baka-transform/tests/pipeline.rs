@@ -8393,7 +8393,10 @@ return vm:step(4)"#;
     );
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     // Lowering reparses the output; a duplicated top-level return fails here.
-    let reprinted = lower(&code);
+    let reprinted = match parse(&code) {
+        Ok(chunk) => baka_ir::lower_chunk(&chunk).expect("lower printed output"),
+        Err(error) => panic!("printed output does not parse: {error}\n{code}"),
+    };
     let printed = run_module(&reprinted, &code);
     assert_eq!(
         signature(&run(src)),
