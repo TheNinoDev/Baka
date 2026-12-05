@@ -7547,6 +7547,92 @@ return vm:step(5)"#;
 }
 
 #[test]
+fn copies_a_goto_loop_handler_with_a_single_tail_return() {
+    // Every target lies inside the body and the only return is the last root
+    // statement, so no jump can bypass it. The copied labels are renamed.
+    let src = r#"local vm = {
+  step = function(self, n)
+    local i = 0
+    local total = 0
+    ::top::
+    i = i + 1
+    if i > n then goto done end
+    if i ~= 3 then total = total + i end
+    goto top
+    ::done::
+    return total
+  end,
+}
+return vm:step(5)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the goto handler was not expanded: {report:?}
+{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:
+{code}"
+    );
+}
+
+#[test]
+fn renames_copied_labels_that_collide_with_caller_labels() {
+    // The caller defines the same label name. An unrenamed copy would either
+    // be a duplicate label or let the caller jump into the copied block.
+    let src = r#"local vm = {
+  step = function(self, n)
+    local i = 0
+    ::top::
+    i = i + 1
+    if i < n then goto top end
+    return i
+  end,
+}
+local out = 0
+::top::
+out = vm:step(3)
+return out"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the goto handler was not expanded: {report:?}
+{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived:
+{code}"
+    );
+}
+
+#[test]
+fn refuses_a_goto_handler_with_two_returns() {
+    // A jump could reach either return, so the arity proof does not apply and
+    // the body keeps its dispatch call.
+    let src = r#"local vm = {
+  step = function(self, n)
+    local i = 0
+    ::top::
+    i = i + 1
+    if i >= n then
+      if i == 2 then return -1 end
+      return i
+    end
+    goto top
+  end,
+}
+return vm:step(5)"#;
+    let (code, _report) = vm_handler(src);
+    assert!(
+        code.contains(":step("),
+        "a goto handler with two returns was copied:
+{code}"
+    );
+}
+
+#[test]
 fn expands_a_last_argument_and_missing_parameters() {
     let src = r#"local function pair()
   return 4, 5
