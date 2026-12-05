@@ -292,6 +292,36 @@ fn a_pure_loaded_chunk_still_folds() {
 }
 
 #[test]
+fn the_whole_program_probe_honours_the_step_budget() {
+    // The loop is longer than the 512-iteration unrolling budget, so only the
+    // whole-program probe can fold it. A budget below the run keeps the loop;
+    // raising the budget folds the same chunk.
+    let src = "local total = 0\nlocal i = 0\nwhile i < 600 do\n  i = i + 1\n  total = total + i\nend\nreturn total";
+    let mut module = lower(src);
+    let mut config = TransformConfig::default();
+    config.whole_program_steps = 100;
+    let report = baka_transform::transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_programs, 0,
+        "a budget under the run still folded the program: {report:?}"
+    );
+    assert!(
+        code(&module).contains("while"),
+        "the loop disappeared below its step budget: {}",
+        code(&module)
+    );
+
+    let mut module = lower(src);
+    config.whole_program_steps = 2_000_000;
+    let report = baka_transform::transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_programs, 1,
+        "the raised budget did not fold the program: {report:?}"
+    );
+    assert!(code(&module).contains("180300"), "{}", code(&module));
+}
+
+#[test]
 fn implicit_env_rebinding_is_not_whole_program_folded() {
     // `_ENV = _ENV` keeps the real global table, so `x = 1` below writes a
     // global. Replaying the return value alone would erase that write.

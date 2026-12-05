@@ -8082,7 +8082,7 @@ local z = game
 ::done::
 return x, z"#,
     );
-    let stats = baka_transform::region::run(&mut module, true);
+    let stats = baka_transform::region::run(&mut module, true, 2_000_000);
     assert_eq!(stats.regions, 0, "a cross-boundary goto was folded");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("goto done"), "{code}");
@@ -8096,10 +8096,37 @@ fn refuses_a_suffix_goto_into_a_replaced_prefix_label() {
 local z = game
 goto top"#,
     );
-    let stats = baka_transform::region::run(&mut module, true);
+    let stats = baka_transform::region::run(&mut module, true, 2_000_000);
     assert_eq!(stats.regions, 0, "a suffix goto was left dangling");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("::top::"), "{code}");
+}
+
+#[test]
+fn closed_region_probe_honours_the_step_budget() {
+    // The host read keeps whole-program evaluation out, so only a closed-region
+    // probe can fold the loop. 600 iterations exceed a 100-step budget by far
+    // and fit well inside the default probe budget.
+    let src = r#"local host = io.read()
+local total = 0
+local i = 0
+while i < 600 do
+  i = i + 1
+  total = total + i
+end
+return total, host"#;
+
+    let mut module = lower(src);
+    let stats = baka_transform::region::run(&mut module, true, 100);
+    assert_eq!(stats.regions, 0, "a 100-step probe still folded the region");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("while"), "the loop disappeared below its budget:\n{code}");
+
+    let mut module = lower(src);
+    let stats = baka_transform::region::run(&mut module, true, 2_000_000);
+    assert_eq!(stats.regions, 1, "the default probe budget did not fold the region");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("180300"), "{code}");
 }
 
 #[test]

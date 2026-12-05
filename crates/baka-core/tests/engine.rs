@@ -55,6 +55,30 @@ fn folds_a_chunk_that_defines_an_uncalled_helper() {
 }
 
 #[test]
+fn the_sandbox_step_budget_reaches_closed_program_evaluation() {
+    // 600 iterations stay above the 512-iteration unrolling budget. A tiny
+    // max_steps keeps the loop; the default budget folds it, because the
+    // whole-program probe and verification share the request limit.
+    let src = "local total = 0\nlocal i = 0\nwhile i < 600 do\n  i = i + 1\n  total = total + i\nend\nreturn total";
+    let small = EngineOptions { max_steps: 100, ..opts() };
+    let report = deobfuscate(src, &small);
+    assert_eq!(
+        report.transform.evaluated_programs, 0,
+        "a 100-step budget still folded the program: {:#?}",
+        report.diagnostics
+    );
+    assert!(report.code.contains("while"), "{}", report.code);
+
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.transform.evaluated_programs, 1,
+        "the default step budget did not fold the program: {:#?}",
+        report.diagnostics
+    );
+    assert!(report.code.contains("180300"), "{}", report.code);
+}
+
+#[test]
 fn reports_parse_errors_without_output() {
     let report = deobfuscate("local x = )\nreturn x", &opts());
     assert_eq!(report.status, Status::Error);

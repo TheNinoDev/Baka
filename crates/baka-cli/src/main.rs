@@ -123,9 +123,6 @@ struct RunArgs {
     /// Maximum number of trace events kept.
     #[arg(long, default_value_t = 20_000, value_name = "N")]
     trace_cap: usize,
-    /// Maximum interpreted steps before the sandbox stops.
-    #[arg(long, value_name = "N")]
-    max_steps: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -238,6 +235,10 @@ struct EngineArgs {
     /// Skip pre-transform analysis.
     #[arg(long, help_heading = "Rewrite")]
     no_analysis: bool,
+    /// Maximum interpreted steps per sandbox run, including the closed-program
+    /// evaluation and every differential verification profile.
+    #[arg(long, value_name = "N", help_heading = "Verification")]
+    max_steps: Option<u64>,
     /// Maximum fixpoint rounds.
     #[arg(long, default_value_t = 16, help_heading = "Rewrite")]
     max_rounds: u32,
@@ -265,6 +266,9 @@ impl EngineArgs {
             analysis: !self.no_analysis,
             ..EngineOptions::default()
         };
+        if let Some(steps) = self.max_steps {
+            options.max_steps = steps.clamp(1_000, 500_000_000);
+        }
         options.transform.max_rounds = self.max_rounds.clamp(1, 64);
         options.transform.whole_program = !self.no_whole_program;
         options.transform.closed_region = !self.no_region;
@@ -1112,9 +1116,6 @@ fn run_script(args: RunArgs) -> u8 {
     if let Some(level) = args.trace {
         options.trace = level.into();
         options.trace_cap = args.trace_cap.clamp(64, 2_000_000);
-    }
-    if let Some(steps) = args.max_steps {
-        options.max_steps = steps.clamp(1_000, 500_000_000);
     }
     match baka_core::run_sandboxed(&source, &options) {
         Ok(report) => {
