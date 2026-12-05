@@ -213,7 +213,8 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
         if config.table_constants {
             let s = tables::run(module);
             report.folded_table_reads += s.folded_reads;
-            record(&mut report, &mut phase, "table_constants", s.folded_reads);
+            let changes = s.folded_reads + s.materialized;
+            record(&mut report, &mut phase, "table_constants", changes);
         }
         if config.unroll {
             let s = unroll::run(module);

@@ -706,6 +706,12 @@ fn handler_entries(
     {
         return None;
     }
+    // A keyed integer field that also names a positional field stores a
+    // dialect-dependent value: Lua flushes the list after the keyed field and
+    // Luau keeps source order. The dispatch map is not fixed then.
+    if crate::tables::list_key_collision(entries) {
+        return None;
+    }
     let mut fields: BTreeMap<Key, Option<FuncId>> = BTreeMap::new();
     let mut next = 1i64;
     for entry in entries {

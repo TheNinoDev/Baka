@@ -137,7 +137,27 @@ folds every read at a literal key. Keys whose value is not a literal stay
 unknown instead of being assumed nil, a key that was never written folds to
 nil, and a single-definition alias (`local u = t`) is followed. A trailing
 positional call refuses the model because it can expand to an unknown number of
-fields.
+fields. A keyed integer field that names a positional field refuses the model
+too: PUC Lua flushes the list field after the keyed field while Luau keeps
+source order, so `{ 10, [1] = 20 }` is 10 in Lua and 20 in Luau.
+
+A value that is itself a constructor is modelled recursively, so a nested path
+such as `vm.code[1]` folds and `#vm.code` yields the exact border of a dense
+array. A store through a nested chain, or a read that hands a nested table out,
+taints the first-level cell it can reach; that cell and everything below it
+stop folding while its siblings keep folding. Passing, returning or storing the
+binding by value taints the whole root. A nested constructor deeper than 24
+levels, a hole or an unknown array cell refuses the affected read, and a
+constructor with a non-literal key stays unknown rather than being guessed.
+
+A table declared empty and filled immediately is folded like an inline literal:
+a store that directly follows the declaration (or another moved store) in the
+same block, targets a literal key of that binding, and carries a literal or a
+constructor of literals is merged into the constructor. No statement between
+the declaration and the store can read the binding and a literal-only value has
+no side effect, so moving it is unobservable. A computed key, a call value, a
+store that would collide with a positional key or a store of nil stops the run;
+the remaining stores stay in place and the reads they may affect stay unfolded.
 
 Limit: values that depend on unspecified table iteration order are never folded.
 
@@ -879,6 +899,12 @@ dialect: Lua rejects a fractional position and a `table.remove` outside
 `[0, size+1]`, while Luau truncates the position, stores an out-of-range
 `table.insert` directly and returns no values from an out-of-range
 `table.remove`.
+
+A table constructor assigns its fields in the reference order. Luau stores every
+field in source order, while PUC Lua buffers the list fields and flushes a batch
+of at most 50 just before the field that follows it, so
+`{ 10, [1] = 20 }` keeps the keyed 20 in Luau and the list 10 in Lua, and a
+keyed `nil` field removes the key instead of being ignored.
 
 Limit: resource limits and unsupported host APIs are reported explicitly as
 budget, timeout or unsupported statuses. Error text raised by a library function
