@@ -322,15 +322,11 @@ fn pure_module(module: &Module, depth: u32, outer: bool) -> bool {
                         load_globals += 1;
                     } else if !ALLOWED_GLOBALS.contains(&g.as_str())
                         && !ABORT_GLOBALS.contains(&g.as_str())
-                        // String conversion is deterministic for primitives.
-                        // The certificate run refuses any object rendering, so
-                        // allowing the name cannot hide an address string.
-                        && g != "tostring"
-                        && g != "print"
-                    {
                         // Direct print is an observation that whole-program
                         // replay reproduces exactly; every other global must
                         // be in the deterministic library set.
+                        && g != "print"
+                    {
                         ok = false;
                     }
                 }
@@ -357,7 +353,7 @@ fn pure_module(module: &Module, depth: u32, outer: bool) -> bool {
                 _ => {}
             }
         });
-        if !ok || has_banned_call_with(&function.body, &libs.aliases, true, true) {
+        if !ok || has_banned_call_with(&function.body, &libs.aliases, true) {
             return false;
         }
         if load_globals != load_calls {

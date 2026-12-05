@@ -7291,6 +7291,69 @@ return decode(1)"#;
 }
 
 #[test]
+fn folds_a_decoder_that_formats_hex() {
+    // `string.format` is a pure function on primitives. The run observes the
+    // stable-text certificate, so allowing the call cannot hide an address.
+    let src = r#"local function hex(n)
+  local out = {}
+  for i = 3, 0, -1 do
+    out[#out + 1] = string.format("%02x", (n >> (i * 8)) & 255)
+  end
+  return table.concat(out)
+end
+return hex(0x41424344)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("hex(0x41424344"),
+        "the formatted decoder survived: {code}"
+    );
+    assert_eq!(sig, "Completed|[\"41424344\"]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn folds_tostring_of_a_primitive() {
+    let src = r#"local function show(n)
+  return tostring(n)
+end
+return show(42)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(!code.contains("show(42"), "the tostring helper survived: {code}");
+    assert_eq!(sig, "Completed|[\"42\"]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_length_taken_from_an_object_rendering() {
+    // The rendering aborts, so the closure has no value to return. A number
+    // derived from an address would otherwise be folded as portable data.
+    let src = r#"local function size(n)
+  return #tostring({})
+end
+return size(1)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        code.contains("size(1)"),
+        "an object-rendering length was folded: {code}"
+    );
+    assert!(sig.starts_with("Completed|["), "unexpected result: {sig}");
+}
+
+#[test]
+fn refuses_the_pointer_text_of_a_table() {
+    // `%p` records a simulation note; the materialiser refuses the run even
+    // though the text is only observed through its length.
+    let src = r#"local function ptr(t)
+  return #("%p"):format(t)
+end
+return ptr({})"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        code.contains("ptr({})"),
+        "pointer text was folded: {code}"
+    );
+    assert!(sig.starts_with("Completed|["), "unexpected result: {sig}");
+}
+
+#[test]
 fn folds_a_successful_xpcall_with_an_inert_handler() {
     // A successful protected call never runs the message handler, and a
     // closure literal is inert to evaluate, so the pair collapses to `true`
