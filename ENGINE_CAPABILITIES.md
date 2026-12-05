@@ -589,10 +589,18 @@ A call such as `vm:step(state)` whose method is a closure field of a literal
 dispatch table is replaced by a copy of the handler body, with `self` bound
 through a named local, every argument evaluated once in order into fresh
 temporaries, every missing parameter bound to nil and every return adjusted to
-the call site. A plain call that reads such a handler field and passes the same
-stable table as its explicit first argument, `vm.step(vm, state)`, is the same
-dispatch and is expanded the same way; a first argument that is not that table
-is refused. A local table must have a single definition and is never assigned,
+the call site. A handler key may be a name, a literal integer or any other
+literal key, including the consecutive integer keys Lua assigns to positional
+constructor entries, so an opcode vector such as `ops[op](vm)` is expanded once
+unrolling has made the key literal; `ops[1] = function(vm) ... end` stores
+immediately after the declaration are collected too. A plain call that reads
+such a handler key and passes the same stable table as its explicit first
+argument, `vm.step(vm, state)`, is the same dispatch and is expanded the same
+way; a first argument that is not that table is refused. A plain call that
+reads the key without passing the table, `ops[1](vm)`, binds every parameter
+from the first explicit argument instead of binding the receiver, and copies a
+direct return site verbatim because the self-based arity proof does not apply
+to that call. A local table must have a single definition and is never assigned,
 returned, passed to a call or stored in another table; it may be captured by a
 closure only when the module uses no environment or debug introspection and
 never indexes `_G` or `_ENV`, because `_G.debug`, `_ENV.debug`,
@@ -648,9 +656,10 @@ names, and a handler global whose
 name is shadowed by a caller local refuses the site, so errors and global reads
 stay identical.
 
-Limit: the whole table is refused when a handler field is read as a value,
-written by name or through a computed key, when the table is assigned,
-returned, passed to a call or used as an unknown method receiver, when it is
+Limit: the whole table is refused when a handler key is read as a value,
+written through a handler key, or selected by a computed key, when the table is
+assigned, returned, passed to a call or used as an unknown method receiver,
+when it is
 captured in a module that uses environment or debug introspection or indexes
 `_G` or `_ENV`, and when any
 handler can change a handler field or let `self` escape. A handler is not
