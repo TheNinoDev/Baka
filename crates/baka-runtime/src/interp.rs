@@ -1005,20 +1005,24 @@ impl<'a> Interp<'a> {
     }
 
     /// Invoke a factory that returns exactly one closure, then call that
-    /// closure twice with the same arguments in one sandbox.
+    /// closure twice in one sandbox.
     ///
-    /// The second call is an identity probe. A certified reusable closure does
-    /// not keep state between calls, so a table reachable from both result
-    /// lists is persistent (a captured or factory-created constant table) and
-    /// rebuilding it as a fresh constructor would change identity. The probe
-    /// is best-effort: `None` means the second call failed, and the caller
-    /// must not rebuild tables from the first result.
+    /// The calls carry separate argument lists because an inline table
+    /// constructor is a fresh object each time the call site runs. Passing the
+    /// same table to both calls would make a returned argument table look like
+    /// persistent state. The second call is an identity probe: a certified
+    /// reusable closure keeps no state between calls, so a table reachable from
+    /// both result lists is persistent (a captured or factory-created constant
+    /// table) and rebuilding it as a fresh constructor would change identity.
+    /// The probe is best-effort: `None` means the second call failed, and the
+    /// caller must not rebuild tables from the first result.
     pub fn run_function_call_returned_twice_with_env(
         &mut self,
         fid: FuncId,
         args: Vec<Value>,
         env: Rc<Frame>,
         inner_args: Vec<Value>,
+        second_inner_args: Vec<Value>,
     ) -> (ExecResult, Option<Vec<Value>>) {
         let started = Instant::now();
         let func = Value::Function(Rc::new(LuaFunction {
@@ -1041,8 +1045,8 @@ impl<'a> Interp<'a> {
                     ))
                 }
             };
-            let first = self.call_value(&callee, inner_args.clone())?;
-            second = self.call_value(&callee, inner_args).ok();
+            let first = self.call_value(&callee, inner_args)?;
+            second = self.call_value(&callee, second_inner_args).ok();
             Ok(first)
         })();
         if result.is_ok() {

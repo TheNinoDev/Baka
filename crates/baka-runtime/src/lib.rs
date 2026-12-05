@@ -210,12 +210,14 @@ pub struct ClosureProbe {
 }
 
 /// Invoke a lowered function that returns exactly one closure, then call that
-/// closure twice with the same arguments in one sandbox.
+/// closure twice in one sandbox with separately materialised arguments.
 ///
 /// This is the stored-closure form of
 /// [`call_module_function_returning_closure_with_captures`]: the transform has
 /// proved the closure reusable, and the second call lets it compare table
-/// identity across calls before rebuilding a returned table.
+/// identity across calls before rebuilding a returned table. A literal table
+/// argument is built twice, exactly as two evaluations of the call site would,
+/// so a returned argument table is not mistaken for persistent state.
 pub fn call_module_function_returning_closure_twice_with_captures(
     module: &baka_ir::Module,
     fid: baka_ir::FuncId,
@@ -224,12 +226,18 @@ pub fn call_module_function_returning_closure_twice_with_captures(
     libraries: &[(baka_ir::VarId, Vec<String>)],
     helpers: &[(baka_ir::VarId, baka_ir::FuncId)],
     inner_args: Vec<Value>,
+    second_inner_args: Vec<Value>,
     config: &RuntimeConfig,
 ) -> ClosureProbe {
     let mut interp = Interp::new(module, "", config.clone());
     let env = captured_root_env(&mut interp, module, captures, libraries, helpers);
-    let (first, second) =
-        interp.run_function_call_returned_twice_with_env(fid, args, env, inner_args);
+    let (first, second) = interp.run_function_call_returned_twice_with_env(
+        fid,
+        args,
+        env,
+        inner_args,
+        second_inner_args,
+    );
     ClosureProbe { first, second }
 }
 

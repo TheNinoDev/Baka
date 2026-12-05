@@ -1799,6 +1799,22 @@ return t[1]"#;
 }
 
 #[test]
+fn folds_a_stored_factory_call_that_returns_its_fresh_argument_table() {
+    // The call site evaluates `{ 1 }` once. The probe evaluates it twice, so
+    // the two calls receive distinct tables and the returned argument is
+    // rebuilt as the fresh constructor the real call site creates.
+    let src = r#"local function make()
+  return function(t) return t end
+end
+local g = make()
+local t = g({ 1 })
+return t[1], t == nil"#;
+    let (code, sig) = check_eval_only(src);
+    assert!(!code.contains("g("), "a returned argument table was not replayed: {code}");
+    assert_eq!(sig, "Completed|[1, false]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
 fn refuses_a_stored_factory_table_shared_between_calls() {
     // The closure returns the same factory-local table every call. The second
     // call sees the same pointer, so a constructor would make `a == b` false.

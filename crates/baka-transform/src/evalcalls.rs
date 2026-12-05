@@ -1366,6 +1366,10 @@ fn evaluate_returned(
         );
         return materialise_returns(&result, &mut seen);
     }
+    // The probe call observes a fresh copy of every inline table argument,
+    // exactly as a second evaluation of the call site would.
+    let second_inner_values: Vec<Value> =
+        inner.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
     let probe = baka_runtime::call_module_function_returning_closure_twice_with_captures(
         module,
         fid,
@@ -1374,6 +1378,7 @@ fn evaluate_returned(
         &libraries,
         &helpers,
         inner_values,
+        second_inner_values,
         &config,
     );
     let Some(second) = probe.second.as_ref() else {

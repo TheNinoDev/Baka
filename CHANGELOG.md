@@ -12,7 +12,10 @@ semantic versioning once the engine leaves 0.x.
   same arguments; when no table is reachable from both results, every table in
   the first result was created by that call, so a constructor preserves its
   identity. A table shared between the calls (a captured or factory-created
-  constant, also nested inside a fresh wrapper) keeps the original call.
+  constant, also nested inside a fresh wrapper) keeps the original call. A
+  literal table argument is materialised again for the probe call, exactly as
+  a second evaluation of the call site would, so a closure that returns its
+  argument table is rebuilt as a fresh constructor.
 - **Reusable closures are re-proved deterministic**: the body of a returned
   closure is a separate function, so the factory's purity scan never saw it.
   Every function of the closure's subtree is now checked for banned calls
