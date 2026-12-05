@@ -533,7 +533,13 @@ handlers of the same table that are themselves proven not to leak `self`. A
 handler body may contain loops: every `return` writes an internal result flag,
 and a check after each copied loop leaves the enclosing loops, so an early
 return from a nested loop ends the body exactly where the original function
-ended. A copied body is rewritten again with its new self binding, so a
+ended. A handler whose body has exactly one return at its last root statement
+is copied without the once-only wrapper and result flag, because no branch can
+leave the body early. Every round rebuilds each function's upvalue list from
+the bindings its rewritten body still names, in first-reference order, so a
+copied handler that removes the last use of a binding cannot leave a dead
+table marked as captured. A copied body is rewritten again with its new self
+binding, so a
 handler-to-handler chain is followed; a depth bound and the global site budget
 stop a mutual pair and leave the call that reaches the bound as written. A
 `return vm:step(...)` site is replaced only when every path through the
