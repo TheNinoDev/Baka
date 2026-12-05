@@ -1543,35 +1543,31 @@ pub(crate) fn key_literal(key: &LuaKey) -> Option<Literal> {
     }
 }
 
-/// Split a live table into the dense list part and the remaining keyed part.
+/// Split a live table into its array part and the remaining keyed part.
 ///
-/// A table with a hole has an *unspecified* length: the manual promises a
-/// border, not a particular one, and a constructor cannot reproduce the
-/// original border. The same applies to an integer key beyond a hole. Both are
-/// refused rather than replayed with different geometry.
+/// The array part is replayed slot by slot, including nil holes, because a
+/// list field sizes the array even when its value is nil: `{1, nil, 3}` has
+/// border 3, and dropping the hole would replay a table with a different
+/// length. A positive integer key in the hash part is replayed as an explicit
+/// `[k] = v` field, which rebuilds the same array/hash split as the live
+/// table. A key that falls inside the array part cannot be expressed without
+/// duplicating a list field, so such a table (which the runtime never builds)
+/// is refused.
 fn table_slots(table: &Table) -> Option<(Vec<&Value>, Vec<(&LuaKey, &Value)>)> {
     // A metatable changes indexing and a readonly table rejects writes. Both
     // are observable properties a constructor cannot reproduce.
     if table.metatable.is_some() || table.readonly {
         return None;
     }
-    let mut list = Vec::with_capacity(table.array.len());
-    for value in &table.array {
-        if value.is_nil() {
-            return None;
-        }
-        list.push(value);
-    }
-    let dense = list.len() as i64;
+    let list: Vec<&Value> = table.array.iter().collect();
+    let size = list.len() as i64;
     let mut rest = Vec::new();
     for (key, value) in &table.hash {
         if value.is_nil() {
             continue;
         }
-        // A positive integer key past the dense prefix leaves a hole at
-        // dense + 1, so the length becomes a border instead of a value.
         if let LuaKey::Int(k) = key {
-            if *k >= 1 && *k > dense {
+            if *k >= 1 && *k <= size {
                 return None;
             }
         }
@@ -1689,23 +1685,49 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_a_hole_is_not_replayed() {
+    fn a_table_with_a_hole_replays_its_exact_geometry() {
         let mut table = dense();
         table.set(LuaKey::Int(2), Value::Nil);
-        // #t is only guaranteed to be some border; the replay cannot promise
-        // the same one, so the live table must be refused.
+        // The nil list field still sizes the array part, so `#t` stays 3.
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
-        assert!(value_expr(&table_value(table), &mut seen, &mut bytes).is_none());
+        let expr = value_expr(&table_value(table), &mut seen, &mut bytes)
+            .expect("a holed table is replayable");
+        match expr {
+            Expr::Table(entries) => {
+                assert_eq!(entries.len(), 3);
+                assert!(matches!(entries[0], TableEntry::Value(Expr::Const(Literal::Int(1)))));
+                assert!(matches!(entries[1], TableEntry::Value(Expr::Const(Literal::Nil))));
+                assert!(matches!(entries[2], TableEntry::Value(Expr::Const(Literal::Int(3)))));
+            }
+            other => panic!("expected a table constructor, got {other:?}"),
+        }
     }
 
     #[test]
-    fn an_integer_key_past_the_dense_prefix_is_refused() {
+    fn an_integer_key_past_the_array_part_replays_as_a_key() {
         let mut table = dense();
         table.set(LuaKey::Int(5), Value::Int(5));
+        // The array stays [1, 2, 3] and the key stays in the hash part, so
+        // `#t` is still 2 while `t[5]` is 5.
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
-        assert!(value_expr(&table_value(table), &mut seen, &mut bytes).is_none());
+        let expr = value_expr(&table_value(table), &mut seen, &mut bytes).expect("sparse key");
+        match expr {
+            Expr::Table(entries) => match entries.as_slice() {
+                [
+                    TableEntry::Value(Expr::Const(Literal::Int(1))),
+                    TableEntry::Value(Expr::Const(Literal::Int(2))),
+                    TableEntry::Value(Expr::Const(Literal::Int(3))),
+                    TableEntry::Indexed { key, value },
+                ] => {
+                    assert!(matches!(key, Expr::Const(Literal::Int(5))));
+                    assert!(matches!(value, Expr::Const(Literal::Int(5))));
+                }
+                other => panic!("unexpected entries: {other:?}"),
+            },
+            other => panic!("expected a table constructor, got {other:?}"),
+        }
     }
 
     #[test]
