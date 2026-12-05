@@ -1265,7 +1265,7 @@ return getmetatable(t) ~= nil, t[1]"#;
 }
 
 #[test]
-fn refuses_a_cyclic_table_result() {
+fn refuses_a_cyclic_table_from_a_decoder() {
     let src = r#"local function loop()
   local t = {}
   t[1] = t
