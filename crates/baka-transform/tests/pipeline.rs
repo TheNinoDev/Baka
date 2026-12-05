@@ -694,16 +694,75 @@ return out, s"#;
 }
 
 #[test]
-fn keeps_a_dispatcher_whose_helper_returns_a_computed_state() {
-    let src = r#"local function step(s)
-  if s == 1 then return 2 end
-  return s - 1
+fn uses_an_effect_helper_else_arm_instead_of_its_dead_tail() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  else
+    out = out .. "z"
+    return 0
+  end
+  return missing_global
 end
 local s = 1
+local hits = 0
 while s ~= 0 do
+  if s == 1 then hits = hits + 1
+  elseif s == 2 then hits = hits + 10 end
   s = step(s)
 end
-return s"#;
+return out, hits, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""az""#), "wrong text: {sig}");
+    assert!(sig.contains("11"), "wrong hits: {sig}");
+    assert!(sig.contains(r#""az", 11, 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn uses_an_effect_helper_else_that_falls_through_to_its_tail() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  else
+    out = out .. "e"
+  end
+  return 0
+end
+local s = 1
+local hits = 0
+while s ~= 0 do
+  if s == 1 then hits = hits + 1
+  elseif s == 2 then hits = hits + 10 end
+  s = step(s)
+end
+return out, hits, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""ae", 11, 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_a_dispatcher_whose_helper_returns_a_computed_state() {
+    let src = r#"local function step(s)
+  if s == 1 then return s - 1 end
+  return 0
+end
+local s = 1
+local acc = 0
+while s ~= 0 do
+  if s == 1 then acc = acc + 10 end
+  s = step(s)
+end
+return acc, s"#;
     let (code, dispatchers) = unflatten_only(src);
     assert_eq!(dispatchers, 0, "unsafe helper was accepted: {code}");
     assert!(code.contains("while"), "dispatcher was unflattened: {code}");
@@ -743,10 +802,12 @@ local function step(s)
   return 0
 end
 local s = 1
+local acc = 0
 while s ~= 0 do
+  if s == 1 then acc = acc + 10 end
   s = step(s)
 end
-return s"#;
+return acc, s"#;
     let (code, dispatchers) = unflatten_only(src);
     assert_eq!(dispatchers, 0, "conditional helper was accepted: {code}");
     assert!(code.contains("while"), "dispatcher was unflattened: {code}");

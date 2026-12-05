@@ -394,16 +394,38 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
             }
         }
         if let Some(arm) = else_block {
-            fallback = Some(effect_arm(arm, param)?);
+            match arm.stmts.last().map(|last| &last.kind) {
+                // A returning else makes the tail unreachable, so the else
+                // literal is the whole fallback. A dead tail may be anything
+                // and must not affect the mapping.
+                Some(StmtKind::Return { values }) => {
+                    fallback = Some(literal_return_values(values)?);
+                    for effect in &arm.stmts[..arm.stmts.len() - 1] {
+                        if stmt_unsafe_for_unflatten(effect, param) {
+                            return None;
+                        }
+                    }
+                }
+                // A non-returning else falls through to the tail exactly like
+                // a missing else; its effects are kept and the tail decides
+                // the fallback.
+                _ => {
+                    for effect in &arm.stmts {
+                        if stmt_unsafe_for_unflatten(effect, param) {
+                            return None;
+                        }
+                    }
+                }
+            }
         }
         index = 1;
     }
-    // Everything after the dispatch chain can only run when no branch matched
-    // (an `else` arm makes it unreachable). The chain's fallback is therefore
-    // the else literal, or the tail's literal when there is no else. A tail
-    // that falls off the end returns nil, which is the `None` fallback. A tail
-    // return of anything but a literal would make the mapping depend on a
-    // value the trace cannot see, so the helper is refused.
+    // Everything after the dispatch chain can only run when no branch matched.
+    // The chain's fallback is therefore the returning else literal, or the
+    // tail's literal when the else falls through. A tail that falls off the
+    // end returns nil, which is the `None` fallback. A tail return of anything
+    // but a literal would make the mapping depend on a value the trace cannot
+    // see, so the helper is refused.
     if fallback.is_none() {
         let tail = &body.stmts[index..];
         for (position, effect) in tail.iter().enumerate() {
