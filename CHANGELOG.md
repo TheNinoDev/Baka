@@ -7,6 +7,18 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Returned fresh table arguments**: a pure call that returns the literal
+  table it was handed, or a table containing it, is now replayed from the
+  table's final contents. The argument is an inline constructor with no other
+  name at the call site, and a proven callee cannot retain it (global writes,
+  captured-table writes and escaping closures are refused), so the rebuilt
+  table has the same observable value. A captured table keeps its identity
+  guard: rebuilding one would duplicate an object the caller can still read.
+- **Table results through a helper capture**: a pure call that builds a table
+  by calling a captured helper is now materialised. The helper's own captured
+  tables are part of the candidate's capture list and stay in the identity
+  guard, so a result that aliases one is still refused; the blanket
+  helper-capture refusal was unnecessary.
 - **Literal table arguments the constructor cannot reproduce**: a nil list
   field (`{1, nil, 3}`) sizes the constructor's array part, so `#` observes the
   hole, but the key/value model used for compile-time calls stored only keys 1
