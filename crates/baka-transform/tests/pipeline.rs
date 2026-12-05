@@ -8676,9 +8676,12 @@ return out"#;
 }
 
 #[test]
-fn refuses_a_goto_handler_with_two_returns() {
-    // A jump could reach either return, so the arity proof does not apply and
-    // the body keeps its dispatch call.
+fn expands_a_rewritten_goto_handler_with_two_returns() {
+    // The unrolling pass rewrites the backward goto into a loop, so the
+    // handler no longer contains a jump and its two returns disagree about
+    // arity. The direct return site copies the body verbatim: every return
+    // then returns from the caller, which is what the call did after the
+    // handler returned.
     let src = r#"local vm = {
   step = function(self, n)
     local i = 0
@@ -8692,11 +8695,14 @@ fn refuses_a_goto_handler_with_two_returns() {
   end,
 }
 return vm:step(5)"#;
-    let (code, _report) = vm_handler(src);
+    let (code, report) = vm_handler(src);
     assert!(
-        code.contains(":step("),
-        "a goto handler with two returns was copied:
-{code}"
+        report.handler_sites > 0,
+        "the rewritten goto handler was not copied: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":step("),
+        "the dispatch call survived although every return can be copied:\n{code}"
     );
 }
 

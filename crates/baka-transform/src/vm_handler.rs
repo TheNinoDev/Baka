@@ -2825,9 +2825,11 @@ fn inline_site(
     }
 
     let mut body = handler.body.clone();
-    // This body passed the flat tail-return check, so every goto target lies
-    // inside it and cannot jump past the single return. Renaming every label
-    // keeps the copy from colliding with, or being entered from, the caller.
+    // A handler with jumps was summarized only with a single tail return, so
+    // every goto target lies inside the body and cannot leave it; a spliced
+    // body keeps its returns and jumps inside the copy just the same. Labels
+    // are function-scoped, so every one is renamed to keep the copy from
+    // colliding with, or being entered from, a caller label.
     if handler.has_jump {
         rename_jumps(&mut body, names);
     }
