@@ -287,6 +287,11 @@ fn is_mutator(path: &[String]) -> bool {
         .any(|m| m.iter().map(|s| s.to_string()).eq(path.iter().cloned()))
 }
 
+/// Whether a standard-library call at `path` can mutate one of its arguments.
+pub(crate) fn call_mutates(path: &[String]) -> bool {
+    is_mutator(path)
+}
+
 fn check_pristine(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
     let mut pristine = true;
     for f in &module.functions {

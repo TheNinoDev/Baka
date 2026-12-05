@@ -7,6 +7,19 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Stored closures with table results**: a stored factory closure that builds
+  a fresh table is now replayed. The sandbox calls the closure twice with the
+  same arguments; when no table is reachable from both results, every table in
+  the first result was created by that call, so a constructor preserves its
+  identity. A table shared between the calls (a captured or factory-created
+  constant, also nested inside a fresh wrapper) keeps the original call.
+- **Reusable closures are re-proved deterministic**: the body of a returned
+  closure is a separate function, so the factory's purity scan never saw it.
+  Every function of the closure's subtree is now checked for banned calls
+  (`os.time`, `print`, `math.random`, ...), unknown globals, global and library
+  writes, and table-mutating library calls (`table.insert`, `table.sort`,
+  ...). A closure that keeps state through `table.insert` could otherwise bake
+  the order in which the original calls ran.
 - **Returned fresh table arguments**: a pure call that returns the literal
   table it was handed, or a table containing it, is now replayed from the
   table's final contents. The argument is an inline constructor with no other

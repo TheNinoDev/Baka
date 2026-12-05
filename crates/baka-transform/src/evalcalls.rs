@@ -53,6 +53,12 @@ const BANNED_CALLS: &[&str] = &[
 const MAX_EVALUATIONS: usize = 512;
 const STEPS_PER_EVALUATION: u64 = 2_000_000;
 const MAX_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Largest table graph a stored-closure identity probe walks. Beyond this the
+/// replay is refused instead of spending quadratic time comparing results.
+const MAX_PROBE_TABLES: usize = 65_536;
+/// Deepest result graph the identity probe walks. The materialiser refuses
+/// anything deeper, so a deeper graph cannot be replayed anyway.
+const MAX_PROBE_DEPTH: u32 = 64;
 
 /// What a call expression refers to: a local variable whose single definition
 /// is a closure, or a closure expression called in place.
@@ -313,7 +319,7 @@ pub fn run(module: &mut Module) -> EvalStats {
         }
     }
     stats.candidates = candidates.len() as u64;
-    let produced = produced_closures(module, &candidates, &defs, &tables);
+    let produced = produced_closures(module, &candidates, &defs, &tables, &libraries);
     let cfg = baka_codegen::CodegenConfig::default();
     let mut cache: FoldCache = BTreeMap::new();
     let fold = Fold {
@@ -1047,8 +1053,17 @@ fn push_arg_key(key: &mut String, a: &ArgValue) {
     }
 }
 
-fn returned_cache_key(fid: FuncId, tables: bool, outer: &[ArgValue], inner: &[ArgValue]) -> String {
-    let mut key = format!("r{}{fid}", if tables { 't' } else { 'p' });
+fn returned_cache_key(
+    fid: FuncId,
+    mode: ReturnMode,
+    outer: &[ArgValue],
+    inner: &[ArgValue],
+) -> String {
+    let tag = match mode {
+        ReturnMode::Fresh => 'f',
+        ReturnMode::Probe => 'r',
+    };
+    let mut key = format!("r{tag}{fid}");
     for a in outer {
         push_arg_key(&mut key, a);
     }
@@ -1290,6 +1305,17 @@ fn collect_return_shapes(block: &Block, out: &mut Vec<Option<FuncId>>) {
     }
 }
 
+/// How a call's table result may be rebuilt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnMode {
+    /// The factory and the closure run once at this call site, so every table
+    /// they create is created exactly once and a constructor preserves it.
+    Fresh,
+    /// The closure is stored and runs at several call sites. A table result is
+    /// rebuilt only when a second call proves it is fresh.
+    Probe,
+}
+
 /// Run a proven factory and call the single closure it returns with literal
 /// arguments. Both stages share the sandbox that verifies the rewrite.
 fn evaluate_returned(
@@ -1298,7 +1324,7 @@ fn evaluate_returned(
     captures: &[Capture],
     outer: &[ArgValue],
     inner: &[ArgValue],
-    tables: bool,
+    mode: ReturnMode,
 ) -> Option<Folded> {
     let mut seen = BTreeSet::new();
     let outer_values: Vec<Value> = outer.iter().map(arg_value).collect::<Option<Vec<_>>>()?;
@@ -1327,7 +1353,20 @@ fn evaluate_returned(
         roblox: false,
         ..Default::default()
     };
-    let result = baka_runtime::call_module_function_returning_closure_with_captures(
+    if mode == ReturnMode::Fresh {
+        let result = baka_runtime::call_module_function_returning_closure_with_captures(
+            module,
+            fid,
+            outer_values,
+            &captured,
+            &libraries,
+            &helpers,
+            inner_values,
+            &config,
+        );
+        return materialise_returns(&result, &mut seen);
+    }
+    let probe = baka_runtime::call_module_function_returning_closure_twice_with_captures(
         module,
         fid,
         outer_values,
@@ -1337,11 +1376,86 @@ fn evaluate_returned(
         inner_values,
         &config,
     );
-    if tables {
-        materialise_returns(&result, &mut seen)
-    } else {
-        literal_values(&result)
+    let Some(second) = probe.second.as_ref() else {
+        // The probe exhausted the budget. Primitive values are still covered
+        // by the static reuse proof; a table is not rebuilt without the
+        // identity check.
+        return literal_values(&probe.first);
+    };
+    // A reusable closure is a function of its arguments, so both calls must
+    // observe the same primitive values. A difference means the certification
+    // missed nondeterminism somewhere and nothing may be folded.
+    if !same_observable_values(&probe.first.returns, second) {
+        return None;
     }
+    if let Some(values) = literal_values(&probe.first) {
+        return Some(values);
+    }
+    // No table may be reachable from both calls: a shared table survives
+    // between calls, so a constructor would give it a new identity.
+    let first_tables = table_pointers(&probe.first.returns)?;
+    let second_tables = table_pointers(second)?;
+    if !first_tables.is_disjoint(&second_tables) {
+        return None;
+    }
+    materialise_returns(&probe.first, &mut seen)
+}
+
+/// Compare two calls' return lists for the stored-closure reuse proof.
+///
+/// Tables are left to the identity probe that follows, so only non-table pairs
+/// must be equal here. A position that changes kind between calls is a
+/// nondeterministic result and fails.
+fn same_observable_values(first: &[Value], second: &[Value]) -> bool {
+    first.len() == second.len()
+        && first.iter().zip(second).all(|(a, b)| match (a, b) {
+            (Value::Table(_), Value::Table(_)) => true,
+            _ => a.raw_eq(b),
+        })
+}
+
+/// Every table reachable from a result list, by address.
+///
+/// A table that occurs in both of two calls is persistent state, because a
+/// certified reusable closure keeps no other state between calls. Cycles and
+/// repeated references terminate through the set. A graph larger than the
+/// probe bound refuses by returning `None`.
+fn table_pointers(values: &[Value]) -> Option<BTreeSet<usize>> {
+    fn walk(value: &Value, out: &mut BTreeSet<usize>, depth: u32) -> bool {
+        if depth >= MAX_PROBE_DEPTH {
+            return false;
+        }
+        let Value::Table(table) = value else {
+            return true;
+        };
+        let pointer = Rc::as_ptr(table) as usize;
+        if !out.insert(pointer) {
+            return true;
+        }
+        if out.len() > MAX_PROBE_TABLES {
+            return false;
+        }
+        let borrowed = table.borrow();
+        if borrowed.array.iter().any(|v| !walk(v, out, depth + 1)) {
+            return false;
+        }
+        if borrowed.hash.values().any(|v| !walk(v, out, depth + 1)) {
+            return false;
+        }
+        if let Some(metatable) = &borrowed.metatable {
+            if !walk(&Value::Table(metatable.clone()), out, depth + 1) {
+                return false;
+            }
+        }
+        true
+    }
+    let mut out = BTreeSet::new();
+    for value in values {
+        if !walk(value, &mut out, 0) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Fold `factory(args)(payload)` when the factory is a certified candidate
@@ -1378,7 +1492,7 @@ fn fold_returned_call(
     // The factory runs once in the original expression and the closure runs
     // once, so a table the closure returns was created exactly once too and a
     // constructor preserves its identity.
-    fold_returned_values(module, fid, captures, &outer, &inner, true, cache, stats)
+    fold_returned_values(module, fid, captures, &outer, &inner, ReturnMode::Fresh, cache, stats)
 }
 
 /// Fold a call through a local bound to a certified factory call.
@@ -1403,7 +1517,7 @@ fn fold_produced_call(
         &produced.captures,
         &outer,
         &inner,
-        false,
+        ReturnMode::Probe,
         cache,
         stats,
     )
@@ -1441,18 +1555,18 @@ fn fold_returned_values(
     captures: &[Capture],
     outer: &[ArgValue],
     inner: &[ArgValue],
-    tables: bool,
+    mode: ReturnMode,
     cache: &mut FoldCache,
     stats: &mut EvalStats,
 ) -> Option<Folded> {
-    let key = returned_cache_key(fid, tables, outer, inner);
+    let key = returned_cache_key(fid, mode, outer, inner);
     let result = if let Some(hit) = cache.get(&key) {
         hit.clone()
     } else {
         let value = if cache.len() >= MAX_EVALUATIONS {
             None
         } else {
-            evaluate_returned(module, fid, captures, outer, inner, tables)
+            evaluate_returned(module, fid, captures, outer, inner, mode)
         };
         if cache.len() < MAX_EVALUATIONS
             && value.as_ref().is_none_or(|values| cacheable(values))
@@ -1490,6 +1604,7 @@ fn produced_closures(
     candidates: &BTreeMap<CallKey, Candidate>,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    aliases: &BTreeMap<VarId, Vec<String>>,
 ) -> BTreeMap<VarId, Produced> {
     let mut out = BTreeMap::new();
     for (var, writes) in defs {
@@ -1515,7 +1630,7 @@ fn produced_closures(
             continue;
         }
         if !reusable_closure(
-            module, returned, *factory, args, captures, defs, tables, candidates,
+            module, returned, *factory, args, captures, defs, tables, candidates, aliases,
         ) {
             continue;
         }
@@ -1556,6 +1671,83 @@ fn capture_var(c: &Capture) -> VarId {
     }
 }
 
+/// Whether a block contains a call or a function reference the reuse proof
+/// cannot trust.
+///
+/// A reusable closure must keep no state between calls and must be
+/// deterministic. The assignment scan cannot see a call such as
+/// `table.insert(t, v)` or `rawset(t, k, v)`, and a method form such as
+/// `s:format("%p", t)` or `math:random()` reaches a banned function without a
+/// resolvable call expression. A function passed as a value (`pcall(rawset,
+/// t, k, v)`) has the same effect as calling it, and a dynamic library member
+/// (`string[op](...)`) could name any member, so every such reference refuses
+/// the proof.
+fn reusable_call_is_unsafe(block: &Block, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    let mut unsafe_call = false;
+    baka_analysis::walk::each_block_expr(block, &mut |e| {
+        if unsafe_call {
+            return;
+        }
+        // A bare reference to a mutator or a nondeterministic function is an
+        // escape even when this function is not the callee: it can be passed
+        // to `pcall`, stored in a table or returned. A direct call such as
+        // `table.insert(t, v)` is covered as well.
+        if crate::library::path_with(aliases, e).is_some_and(|path| {
+            crate::library::call_mutates(&path) || nondeterministic_path(&path)
+        }) {
+            unsafe_call = true;
+            return;
+        }
+        match e {
+            Expr::Call { func, .. } => {
+                // An unresolved index into a standard library is a dynamic
+                // member. A constant string key would have resolved above.
+                if let Expr::Index(obj, _) = func.as_ref() {
+                    if crate::library::path_with(aliases, obj)
+                        .is_some_and(|base| is_library_root(&base))
+                    {
+                        unsafe_call = true;
+                    }
+                }
+            }
+            Expr::MethodCall { obj, method, .. } => {
+                let name = String::from_utf8_lossy(method).to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "format" | "dump" | "random" | "randomseed" | "time" | "clock" | "date"
+                ) {
+                    unsafe_call = true;
+                    return;
+                }
+                if let Some(mut path) = crate::library::path_with(aliases, obj) {
+                    path.push(name);
+                    if crate::library::call_mutates(&path) || nondeterministic_path(&path) {
+                        unsafe_call = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+    unsafe_call
+}
+
+/// Whether a resolved library path names a function whose result is not a
+/// function of its arguments alone (time, randomness, iteration order or an
+/// address-dependent rendering).
+fn nondeterministic_path(path: &[String]) -> bool {
+    let name = path.join(".").to_ascii_lowercase();
+    BANNED_CALLS.iter().any(|b| *b == name) || name.starts_with("math.random") || name.starts_with("os.")
+}
+
+/// A path the standard library can resolve. `_G` is included because
+/// `_G.string` is the same table as `string`; deeper dynamic access is
+/// resolved by [`crate::library::path_with`] whenever the key is literal.
+fn is_library_root(path: &[String]) -> bool {
+    path.len() == 1
+        && (crate::library::ROOTS.contains(&path[0].as_str()) || path[0] == "_G")
+}
+
 /// Prove that a factory's returned closure can be called any number of times
 /// and always produce the same value for the same arguments.
 fn reusable_closure(
@@ -1567,6 +1759,7 @@ fn reusable_closure(
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
     candidates: &BTreeMap<CallKey, Candidate>,
+    aliases: &BTreeMap<VarId, Vec<String>>,
 ) -> bool {
     let mut subtree = BTreeSet::new();
     collect_subtree_functions(module, returned, &mut subtree);
@@ -1598,6 +1791,30 @@ fn reusable_closure(
     }
     for v in &written {
         if !subtree.contains(&module.var(*v).func) {
+            return false;
+        }
+    }
+    // The factory scan cannot see a returned closure's body, because every
+    // closure is a separate function. Re-prove determinism and purity on each
+    // function of the subtree: a banned call, an unknown global, a mutating
+    // library call or a global/library write would make reuse unsound.
+    let alias_vars: BTreeSet<VarId> = aliases.keys().copied().collect();
+    for f in &subtree {
+        let body = &module.function(*f).body;
+        if has_banned_call(body, aliases) || has_unsafe_write(body, &alias_vars) {
+            return false;
+        }
+        let mut bad_global = false;
+        baka_analysis::walk::each_block_expr(body, &mut |e| {
+            if let Expr::Global(name) = e {
+                if !ALLOWED_GLOBALS.contains(&name.as_str())
+                    && !ABORT_GLOBALS.contains(&name.as_str())
+                {
+                    bad_global = true;
+                }
+            }
+        });
+        if bad_global || reusable_call_is_unsafe(body, aliases) {
             return false;
         }
     }

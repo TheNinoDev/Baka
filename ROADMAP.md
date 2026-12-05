@@ -17,7 +17,7 @@ fixed.
 | Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
-| Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results |
+| Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results, stored factory table identity probe |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent table construction from a literal seed |
 | Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction; jumps, live values and neutral locals are proven; `region` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |

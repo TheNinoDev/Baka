@@ -197,6 +197,42 @@ pub fn call_module_function_returning_closure_with_captures(
     interp.run_function_call_returned_with_env(fid, args, env, inner_args)
 }
 
+/// A factory evaluation with an identity probe of the returned closure.
+///
+/// `first` is the first call's result, which a caller may materialise.
+/// `second` holds the second call's return values when that probe call
+/// completed. A table reachable from both lists is persistent across calls and
+/// must keep its identity; a failed probe refuses table materialisation.
+#[derive(Clone, Debug)]
+pub struct ClosureProbe {
+    pub first: ExecResult,
+    pub second: Option<Vec<Value>>,
+}
+
+/// Invoke a lowered function that returns exactly one closure, then call that
+/// closure twice with the same arguments in one sandbox.
+///
+/// This is the stored-closure form of
+/// [`call_module_function_returning_closure_with_captures`]: the transform has
+/// proved the closure reusable, and the second call lets it compare table
+/// identity across calls before rebuilding a returned table.
+pub fn call_module_function_returning_closure_twice_with_captures(
+    module: &baka_ir::Module,
+    fid: baka_ir::FuncId,
+    args: Vec<Value>,
+    captures: &[(baka_ir::VarId, Value)],
+    libraries: &[(baka_ir::VarId, Vec<String>)],
+    helpers: &[(baka_ir::VarId, baka_ir::FuncId)],
+    inner_args: Vec<Value>,
+    config: &RuntimeConfig,
+) -> ClosureProbe {
+    let mut interp = Interp::new(module, "", config.clone());
+    let env = captured_root_env(&mut interp, module, captures, libraries, helpers);
+    let (first, second) =
+        interp.run_function_call_returned_twice_with_env(fid, args, env, inner_args);
+    ClosureProbe { first, second }
+}
+
 fn captured_root_env(
     interp: &mut Interp,
     module: &baka_ir::Module,

@@ -1004,6 +1004,55 @@ impl<'a> Interp<'a> {
         self.conclude(started, result)
     }
 
+    /// Invoke a factory that returns exactly one closure, then call that
+    /// closure twice with the same arguments in one sandbox.
+    ///
+    /// The second call is an identity probe. A certified reusable closure does
+    /// not keep state between calls, so a table reachable from both result
+    /// lists is persistent (a captured or factory-created constant table) and
+    /// rebuilding it as a fresh constructor would change identity. The probe
+    /// is best-effort: `None` means the second call failed, and the caller
+    /// must not rebuild tables from the first result.
+    pub fn run_function_call_returned_twice_with_env(
+        &mut self,
+        fid: FuncId,
+        args: Vec<Value>,
+        env: Rc<Frame>,
+        inner_args: Vec<Value>,
+    ) -> (ExecResult, Option<Vec<Value>>) {
+        let started = Instant::now();
+        let func = Value::Function(Rc::new(LuaFunction {
+            id: self.next_func_id(),
+            func: fid,
+            env,
+            global_env: RefCell::new(None),
+            captures: RefCell::new(Vec::new()),
+            name: None,
+            chunk: None,
+        }));
+        let mut second = None;
+        let mut result = (|| {
+            let returns = self.call_value(&func, args)?;
+            let callee = match returns.as_slice() {
+                [Value::Function(f)] => Value::Function(f.clone()),
+                _ => {
+                    return Err(lua_err(
+                        "compile-time factory did not return exactly one closure",
+                    ))
+                }
+            };
+            let first = self.call_value(&callee, inner_args.clone())?;
+            second = self.call_value(&callee, inner_args).ok();
+            Ok(first)
+        })();
+        if result.is_ok() {
+            if let Err(e) = self.drain_tasks() {
+                result = Err(e);
+            }
+        }
+        (self.conclude(started, result), second)
+    }
+
     /// Run a function whose captured upvalues live in an explicit environment.
     /// Compile-time evaluation uses this to bind proven-constant captures.
     pub fn run_function_with_env(
