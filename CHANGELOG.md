@@ -5,17 +5,46 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-05
+
+This release recovers dispatchers that advance through a closure doing real
+work, and closes four ways a dispatcher trace could accept a state sequence the
+original loop never takes.
+
 ### Added
 
-- **Effectful transition helpers**: a dispatcher whose next state comes from a
-  closure that does real work is now recovered. The helper must map its first
-  parameter to a literal state through a flat comparison chain, but it may write
-  captured locals, call functions and contain nested control flow on the way.
-  The recovered sequence keeps the call with the literal state as its first
-  argument and passes every other argument through unchanged, so each effect
-  still runs in the iteration position the original update ran in and only the
-  loop is removed. A helper that captures the dispatcher state, returns a
-  computed state or returns conditionally still keeps the loop.
+- **Effectful transition helpers**: a dispatcher, scalar or table-cell, whose
+  next state comes from a closure that does real work is now recovered. The
+  helper must map its first parameter to a literal state through a flat
+  comparison chain, but it may write captured locals, call functions and
+  contain nested control flow on the way. The recovered sequence keeps the call
+  with the literal state as its first argument and passes every other argument
+  through unchanged, so each effect still runs in the iteration position the
+  original update ran in and only the loop is removed. A helper that captures
+  the dispatcher state, returns a computed state or returns conditionally still
+  keeps the loop.
+
+### Fixed
+
+- **Default arm before a trailing guard**: a dispatcher whose body ends with a
+  guard such as `if state == 0 then break end` runs its default arm before the
+  guard. An entry state with no matching branch no longer recovers as an empty
+  block.
+- **Repeat default arm on the first iteration**: an `until` condition is tested
+  after the body, so an already satisfied condition no longer skips the default
+  arm; only a loop without a default arm may end the first iteration at the
+  head.
+- **Initial cell store after a jump**: pending literal cell stores are cleared
+  by `goto`, labels, `break` and `continue`, exactly like scalar states, so a
+  store the original never executes cannot seed a table-cell trace.
+- **Cell store on a non-fresh table**: a literal store seeds a cell trace only
+  when the table came from a literal constructor that was never reassigned,
+  captured or handed to another call. A table from `setmetatable` or any other
+  call can be intercepted by `__newindex`, so its syntactic value is not the
+  raw cell value.
+- **Default arm update and shared update**: when the `else` arm stores a state
+  and a shared update follows the branch chain, both now run in order instead
+  of the shared update being skipped.
 
 ## [0.10.0] - 2026-12-05
 
@@ -1653,7 +1682,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.11.0
 [0.10.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.10.0
 [0.9.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.9.0
 [0.8.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.8.0

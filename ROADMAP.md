@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.10.0)
+## Current state (v0.11.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ fixed.
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
-| Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, state reads inside recovered arms, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
+| Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, state reads inside recovered arms, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, effectful transition helpers for scalar and cell dispatchers with preserved extra arguments, helper dispatchers |
 | VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites, tables filled by consecutive function-sugar stores, captured tables in modules without environment/debug introspection or `_G`/`_ENV` indexing, handler fields installed from a single-definition local function, a `continue` inside a handler loop, `goto`/labels in a handler with one tail return, and handler upvalues that name an enclosing local the call-site closure does not capture |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
@@ -160,6 +160,23 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.11.0 capability release
+
+- An effectful transition helper is a closure that maps its first parameter to
+  a literal state through a flat comparison chain but may write captured locals,
+  call functions and contain nested control flow. A scalar dispatcher or a
+  table-cell dispatcher now recovers through it: the call stays in the
+  iteration position of the original update, receives the literal state as its
+  first argument and passes every other argument unchanged. A helper captured
+  by the state, returning a computed state or returning conditionally keeps the
+  loop.
+- The dispatcher trace now refuses state sequences the original loop never
+  takes: a trailing guard runs after the default arm, a repeat condition is
+  tested after the body so the default arm still runs on the first iteration,
+  jumps and labels drop pending cell stores, a literal cell store is seeded
+  only by a fresh literal constructor that never escaped, and a default arm
+  update composes with the shared update after the branch chain.
 
 ### v0.10.0 capability release
 
