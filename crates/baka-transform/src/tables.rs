@@ -798,7 +798,7 @@ fn scan_block(block: &Block, group: &KnownTables, escapes: &mut Escapes) {
                         Place::Index { obj, key } => {
                             // Writing through the table, or through any value
                             // stored in it, taints the cell that was written.
-                            taint_write_target(obj, group, escapes);
+                            taint_write_target(obj, key, group, escapes);
                             scan_chain_keys(obj, group, escapes);
                             scan_expr(key, group, escapes);
                         }
