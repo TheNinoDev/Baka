@@ -16,7 +16,7 @@ fixed.
 | Lua 5.1-5.4 + Luau parsing | DONE | `baka-parser` tests, union grammar |
 | Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
-| Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
+| Constant propagation and folding | DONE | pipeline tests, nested literal table paths and dense-array lengths, `arith` benchmark |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results, stored factory table identity probe, protected `pcall` folds, fresh library table constructors with literal and constructor arguments, nested literal table arguments, deterministic `tostring`/`string.format` folds |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent folds and table construction from a literal seed, named or inline |
 | Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction; jumps, live values and neutral locals are proven; `region` benchmark |
@@ -500,6 +500,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-064 | A handler spliced verbatim at a return site appended a bare `return` after a copied top-level `return`, producing invalid Lua; dead-code removal hid it in the default pipeline | fixed: the closing return is emitted only when the copied body falls off its end, and a regression test reparses the output with DCE disabled |
 | F-065 | Simplifying a folded block that always exits spliced its statements into the enclosing block even when more statements followed, leaving a return in the middle of a block and unparsable source | fixed: an exiting block is unwrapped only when it is the last statement of its enclosing block, and the unreachable tail is left to dead-code removal |
 | F-062 | A handler table captured by a dispatch loop closure was refused outright, so a VM whose interpreter ran through a local function stayed unexpanded | fixed: a captured table is tracked when the module uses no environment or debug introspection and never indexes `_G` or `_ENV`; the reachable closure bodies are scanned like every other function, and a `debug`, `getfenv`, `setfenv`, `_G` or `_ENV` reference (including `_G.debug`, `_ENV.debug`, `_G.getfenv` and `_G.setfenv`) keeps the refusal because `debug.setupvalue` or `debug.upvaluejoin` could rebind the upvalue cell without a visible write |
+| F-066 | A nested table built by flow (`local vm = {}; vm.code = { ... }`) is not folded, so a VM that fills its code vector after declaring its state table keeps every later read | open (planned): the immutable pass now folds nested constructors written inline; the flow-sensitive pass still keeps a flat cell model, so a nested table assembled through flow stays opaque until the construction is expressed inline |
 
 ## How to use this file
 

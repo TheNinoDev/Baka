@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Nested literal table folding**: an immutable constructor may now hold
+  another constructor, so a nested literal path such as `vm.code[1]` and the
+  length of a dense nested array fold when every key is literal and the binding
+  never escapes. A write or a read that hands a nested table out taints the
+  first-level cell it can reach, so its siblings keep folding, while passing or
+  returning the binding by value still disables the whole root.
 - **Numeric and positional handler keys**: a dispatch table may now key its
   handlers by any literal, not only a name. Positional constructor entries take
   the consecutive integer keys Lua assigns them, so
