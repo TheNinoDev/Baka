@@ -302,9 +302,10 @@ distinct keys that no later iteration revisits. The inverse-map form
 `out[v] = k` is included when every value in the subject's literal constructor
 is a distinct primitive, so the subject values are distinct keys. The subject must not be modified by an index store, because a
 new duplicate value would make two iterations target the same output key.
-The filled table may be read or written by index afterwards and may be the final
-main-chunk return; passing it to a call, taking `#t`, storing it as a value or
-otherwise using it as a bare value refuses the proof.
+The filled table may be read or written by index afterwards and may appear
+directly in the final main-chunk return value list; passing it to a call,
+taking `#t`, storing it as a value or otherwise using it as a bare value
+refuses the proof.
 
 String conversion of a primitive is deterministic. `tostring` and
 `string.format` are therefore admitted during whole-program evaluation, but the
@@ -320,9 +321,10 @@ Limit: programs that mutate globals or libraries, read unknown globals, read
 main-chunk varargs, iterate a table directly outside a certified reduction,
 convert an object to text, return functions or threads, or produce address-like
 output are preserved. A construction loop is refused when its value calls or
-reads the filled table, the filled table is used as a bare value other than the
-final main-chunk return, an inverse-map subject value is not a distinct
-literal, or an inverse-map subject is modified through an index store. A table result is refused when it carries a metatable, has a hole or
+reads the filled table, the filled table is used as a bare value other than one
+direct value of the final main-chunk return, an inverse-map subject value is not
+a distinct literal, or an inverse-map subject is modified through an index
+store. A table result is refused when it carries a metatable, has a hole or
 an out-of-range integer key, contains a non-literal value, is shared between
 two results, or is cyclic. Errors, budget
 exhaustion and any simulated or unsupported call refuse the fold. Replay is also

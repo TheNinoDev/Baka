@@ -14,8 +14,8 @@ semantic versioning once the engine leaves 0.x.
   inverse map from a literal seed table folds even though its iteration order is
   unspecified. The inverse-map form `out[v] = k` requires the seed values to be
   distinct literals and the seed table to stay unmodified, and the filled table
-  may only be indexed or be the final main-chunk return, never handed out as
-  another bare value. Closed-region
+  may only be indexed or appear directly in the final main-chunk return value
+  list, never handed out as another bare value. Closed-region
   evaluation admits the same construction loops before a host boundary, so an
   impure chunk recovers a lookup or inverse map as well.
 - **Handlers installed from a local function**: a handler field whose value

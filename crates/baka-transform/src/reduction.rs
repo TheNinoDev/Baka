@@ -511,15 +511,20 @@ pub(crate) fn recognize_build(
     match uses.checked_sub(receivers)? {
         0 => {}
         1 => {
-            // The only permitted bare use is returning the table itself. A
-            // bare use anywhere else could observe the table object, its
-            // identity or a structural property that depends on insertion
-            // order.
+            // The only permitted bare use is one direct value of the final
+            // main-chunk return. Any earlier bare use could observe the table
+            // object, its identity or a structural property that depends on
+            // insertion order. Additional return values may still read the
+            // table by index; a second bare use (including a call argument or
+            // a length) would have raised the count above one.
             let last = root.stmts.last()?;
             let StmtKind::Return { values } = &last.kind else {
                 return None;
             };
-            if !matches!(values.as_slice(), [Expr::Var(v)] if *v == build.output) {
+            if !values
+                .iter()
+                .any(|value| matches!(value, Expr::Var(v) if *v == build.output))
+            {
                 return None;
             }
         }

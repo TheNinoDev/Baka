@@ -2427,6 +2427,26 @@ return out.a"#;
 }
 
 #[test]
+fn folds_a_build_that_is_returned_with_another_value() {
+    let (code, _sig) = check(
+        r#"local source = { a = 1, b = 2 }
+local out = {}
+for k, v in pairs(source) do
+  out[k] = v * 2
+end
+return out, out.a"#,
+    );
+    assert!(
+        !code.contains("pairs"),
+        "a build returned with an indexed value was not folded:\n{code}"
+    );
+    assert!(
+        code.contains("a = 2") && code.contains(", 2"),
+        "the returned table or its read was not replayed:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_an_inverse_map_over_a_mutated_subject() {
     let src = r#"local source = { x = "a", y = "b" }
 source.z = "a"
