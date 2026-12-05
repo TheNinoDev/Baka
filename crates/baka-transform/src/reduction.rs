@@ -679,7 +679,9 @@ fn recognize_build_shape(
 
 /// Count uses of `output` and how many of them are the receiver of an index.
 /// The difference is the number of bare uses, which the caller restricts to a
-/// final return.
+/// final return. A store target (`out[k] = v`) is an index receiver as well;
+/// the expression walker visits its receiver and key but not the target place,
+/// so those receivers are counted separately.
 fn output_uses(block: &Block, output: VarId) -> (usize, usize) {
     let mut uses = 0;
     let mut receivers = 0;
@@ -691,6 +693,19 @@ fn output_uses(block: &Block, output: VarId) -> (usize, usize) {
             }
         }
         _ => {}
+    });
+    baka_analysis::walk::each_block(block, &mut |inner| {
+        for statement in &inner.stmts {
+            if let StmtKind::Assign { targets, .. } = &statement.kind {
+                for target in targets {
+                    if let Place::Index { obj: Expr::Var(v), .. } = target {
+                        if *v == output {
+                            receivers += 1;
+                        }
+                    }
+                }
+            }
+        }
     });
     (uses, receivers)
 }
