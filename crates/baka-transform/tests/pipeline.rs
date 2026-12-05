@@ -6648,6 +6648,26 @@ fn folds_a_fresh_table_that_contains_a_literal_constructor() {
 }
 
 #[test]
+fn keeps_the_identity_of_a_named_table_that_a_library_call_retains() {
+    // A member that may store its argument inside the result is not a pure
+    // read. Replacing the named table with its contents would give the result
+    // a copy, so the comparison below would turn false.
+    let (code, sig) = check_passes(
+        r#"local shared = { 1, 2 }
+           local p = table.pack(shared)
+           return p[1] == shared, p[1][2]"#,
+    );
+    assert!(
+        code.contains("table.pack"),
+        "a retaining call was rewritten over a named table:\n{code}"
+    );
+    assert_eq!(
+        sig, "Completed|[true, 2]|[]",
+        "wrong value: {sig}\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_fresh_table_that_stores_the_argument_twice() {
     // `table.create` writes the same table into every slot. Copying it would
     // turn one shared object into two independent constructors.

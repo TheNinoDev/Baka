@@ -1617,7 +1617,16 @@ fn materialize_readonly_arguments(
     // A call whose member was replaced by the program may keep or mutate the
     // table and could observe the identity of the copy. Only the pristine,
     // deterministic member is a pure read of its arguments.
-    if !libs.pristine || !LibraryKnowledge::call_is_foldable(path) {
+    //
+    // A member that allocates a fresh table on every call is not a pure read:
+    // it may store the argument inside its result, so replacing a named table
+    // with a constructor would make the result hold a copy instead of the
+    // caller's object. That member only folds a constructor written at the call
+    // site, decided by the call evaluator on the original expression list.
+    if !libs.pristine
+        || !LibraryKnowledge::call_is_foldable(path)
+        || LibraryKnowledge::returns_fresh_table(path)
+    {
         return;
     }
     for arg in args.iter_mut() {

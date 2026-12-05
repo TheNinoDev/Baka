@@ -213,8 +213,10 @@ pristine library member that allocates a fresh table on every call
 argument is a primitive literal or a literal constructor written at the call
 site, and its result is rebuilt as a constructor. A named table argument keeps
 the call because the result would embed the caller's live object by identity;
-a constructor argument is detached once the call that created it is removed, so
-its contents can be rebuilt as a nested constructor. A table the result stores
+the table pass never replaces that named table with its contents for such a
+member, since the member may retain it. A constructor argument is detached once
+the call that created it is removed, so its contents can be rebuilt as a nested
+constructor. A table the result stores
 twice is still refused, because one shared object cannot become two. A helper that returns several values is folded when the call site
 observes only the first (a parenthesised call, a non-final value or a non-final call
 argument), and a trailing call in a local, assignment, return, argument or final
