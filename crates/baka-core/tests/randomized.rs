@@ -2416,7 +2416,7 @@ return tostring(acc)
             report.code
         );
         assert!(
-            report.handler_sites > 0,
+            report.transform.handler_sites > 0,
             "seed {seed} variant {variant}: no numeric dispatch was expanded\n{}",
             report.code
         );
