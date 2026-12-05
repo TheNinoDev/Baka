@@ -963,6 +963,98 @@ fn build_iteration_family(rng: &mut Rng, variant: usize) -> Program {
     Program { source, expected }
 }
 
+/// A decoder that fills a fresh table from a literal subject. Every variant is
+/// order-independent: the filled key is the subject key (or a distinct literal
+/// value in the inverse-map shape) and the stored value depends only on the
+/// entry, so the construction proof may replace the loop with its table.
+fn build_construction_family(rng: &mut Rng, variant: usize) -> Program {
+    let count = 2 + rng.below(4) as usize;
+    let mut pool: Vec<i64> = (0..40).collect();
+    rng.shuffle(&mut pool);
+    let values: Vec<i64> = pool.into_iter().take(count).collect();
+    let mut table = String::from("local source = {");
+    for (i, value) in values.iter().enumerate() {
+        table.push_str(&format!(" k{i} = {value},"));
+    }
+    table.push_str(" }\n");
+    let scale = rng.range(2, 5);
+    let bias = rng.range(0, 9);
+    let mut sum = String::new();
+    for i in 0..count {
+        if i > 0 {
+            sum.push_str(" + ");
+        }
+        sum.push_str(&format!("out.k{i}"));
+    }
+    let mut source = String::new();
+    let expected;
+    match variant {
+        0 => {
+            source.push_str(&format!(
+                "{table}local out = {{}}\nfor k, v in pairs(source) do\n  out[k] = v + 1\nend\nreturn {sum}\n"
+            ));
+            expected = values.iter().map(|v| v + 1).sum::<i64>().to_string();
+        }
+        1 => {
+            let mut access = String::new();
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    access.push_str(" .. ");
+                }
+                access.push_str(&format!("out[{value}]"));
+            }
+            source.push_str(&format!(
+                "{table}local out = {{}}\nfor k, v in pairs(source) do\n  out[v] = k\nend\nreturn {access}\n"
+            ));
+            expected = (0..count).map(|i| format!("k{i}")).collect::<Vec<_>>().join("");
+        }
+        2 => {
+            source.push_str(&format!(
+                "{table}local out = {{}}\ndo\n  for k, v in pairs(source) do\n    out[k] = v * {scale}\n  end\nend\nreturn {sum}\n"
+            ));
+            expected = values.iter().map(|v| v * scale).sum::<i64>().to_string();
+        }
+        3 => {
+            source.push_str(&format!(
+                "{table}local out = {{}}\nfor k, v in pairs(source) do\n  out[k] = v * {scale} + {bias}\nend\nlocal z = game\nreturn {sum}\n"
+            ));
+            expected = values.iter().map(|v| v * scale + bias).sum::<i64>().to_string();
+        }
+        4 => {
+            // The filled table is one direct value of the final return list,
+            // while the first return still reads it by index.
+            source.push_str(&format!(
+                "{table}local out = {{}}\nfor k, v in pairs(source) do\n  out[k] = v + 1\nend\nreturn {sum}, out\n"
+            ));
+            expected = values.iter().map(|v| v + 1).sum::<i64>().to_string();
+        }
+        5 => {
+            source.push_str(&format!(
+                "{table}local out = {{}}\nfor k, v in pairs(source) do\n  out[k] = v * {scale} - {bias}\nend\nreturn {sum}\n"
+            ));
+            expected = values.iter().map(|v| v * scale - bias).sum::<i64>().to_string();
+        }
+        _ => {
+            // Ordered ipairs over a literal array: whole-program evaluation may
+            // execute the loop because the iteration order is defined.
+            let array = values
+                .iter()
+                .map(|value| format!(" {value},"))
+                .collect::<String>();
+            source.push_str(&format!(
+                "local source = {{{array} }}\nlocal out = {{}}\nfor i, v in ipairs(source) do\n  out[i] = v * 2\nend\nreturn out[1] + out[2]\n"
+            ));
+            expected = values
+                .iter()
+                .take(2)
+                .map(|value| value * 2)
+                .sum::<i64>()
+                .to_string();
+        }
+    }
+    Program { source, expected }
+}
+
 /// A numeric loop whose induction cell is a field of a confined literal table.
 /// No other pass may unroll it, so the test proves the table-field counter
 /// analysis itself rather than whole-program or prefix evaluation.
@@ -2277,6 +2369,65 @@ fn randomized_table_field_loop_families_round_trip() {
         assert!(
             report.code.contains(&program.expected),
             "seed {seed} variant {variant}: the loop was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_construction_families_round_trip() {
+    // A fresh table filled from a literal subject is order-independent only
+    // under the construction proof. These shapes exercise whole-program and
+    // closed-region replay of a built table, including the inverse-map decoder
+    // and the multi-value final return.
+    let options = EngineOptions::default();
+    for case in 0..cases(42) {
+        let seed = 0x3C95_1F6A_E0B2_74D8u64
+            .wrapping_mul(case + 1)
+            .rotate_left(23)
+            ^ 0x6D2B_9E47;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 7;
+        let program = build_construction_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("pairs") && !report.code.contains("for "),
+            "seed {seed} variant {variant}: the construction loop survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&program.expected),
+            "seed {seed} variant {variant}: the built table was not folded to its value\n--- output ---\n{}",
             report.code
         );
 
