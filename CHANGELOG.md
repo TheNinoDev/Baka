@@ -5,6 +5,13 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Added
+
+- **Mixed-dialect randomized coverage**: a generated family now combines
+  Lua-only labels and `goto` with Luau type annotations, compound assignment,
+  `continue`, if-expressions and interpolated strings in one chunk. Every case
+  is closed, folded as one unit and verified against the sandbox result.
+
 ### Fixed
 
 - **Step budget across every probe**: the closed-program evaluation and each

@@ -1423,6 +1423,84 @@ fn dispatch_call_survives(code: &str) -> bool {
     })
 }
 
+/// A program that mixes Lua-only and Luau-only syntax in one chunk. The union
+/// grammar accepts the combination, and whole-program evaluation must fold it
+/// the same way it folds a single-dialect program. Variant 0 uses a type
+/// annotation, a goto loop, compound assignment and an interpolated
+/// if-expression; variant 1 uses continue; variant 2 folds an interpolated
+/// expression through a second loop.
+fn build_mixed_dialect_family(rng: &mut Rng, variant: usize) -> Program {
+    let count = 3 + rng.below(4) as usize;
+    let values: Vec<i64> = (0..count).map(|_| rng.range(0, 30)).collect();
+    let mut table = String::from("{ ");
+    for value in &values {
+        table.push_str(&format!("{value}, "));
+    }
+    table.push('}');
+    let even: i64 = values.iter().filter(|value| **value % 2 == 0).sum();
+    let mixed: i64 = values
+        .iter()
+        .map(|value| if value % 2 == 0 { *value } else { -1 })
+        .sum();
+    let total: i64 = values.iter().sum();
+    let bound = 2 + rng.below(2);
+
+    let (source, expected) = match variant {
+        0 => {
+            let source = format!(
+                "local values: {{number}} = {table}\n\
+                 local total: number = 0\n\
+                 for i = 1, #values do\n\
+                 \x20 local v = values[i]\n\
+                 \x20 if v % 2 == 0 then\n\
+                 \x20   total += v\n\
+                 \x20 else\n\
+                 \x20   total -= 1\n\
+                 \x20 end\n\
+                 end\n\
+                 local n = 0\n\
+                 ::again::\n\
+                 n += 1\n\
+                 if n < {bound} then goto again end\n\
+                 local label = if total > 0 then \x60pos:{{total}}\x60 elseif total < 0 then \x60neg:{{total}}\x60 else \x60zero\x60\n\
+                 return total, n, label\n"
+            );
+            (source, mixed)
+        }
+        1 => {
+            let source = format!(
+                "local values: {{number}} = {table}\n\
+                 local total: number = 0\n\
+                 for i = 1, #values do\n\
+                 \x20 local v = values[i]\n\
+                 \x20 if v % 2 ~= 0 then continue end\n\
+                 \x20 total += v\n\
+                 end\n\
+                 local label = if total > 0 then \x60pos:{{total}}\x60 else \x60nonpos\x60\n\
+                 return total, label\n"
+            );
+            (source, even)
+        }
+        _ => {
+            let n = 3;
+            let source = format!(
+                "local values: {{number}} = {table}\n\
+                 local total = 0\n\
+                 for i = 1, #values do\n\
+                 \x20 total += values[i]\n\
+                 end\n\
+                 local n = 0\n\
+                 while n < {n} do\n\
+                 \x20 n += 1\n\
+                 end\n\
+                 return total, \x60sum:{{total + n}}\x60\n"
+            );
+            (source, total)
+        }
+    };
+    Program { source, expected: expected.to_string() }
+}
+
 fn run(source: &str) -> String {
     let report = baka_core::run_sandboxed(source, &EngineOptions::default())
         .unwrap_or_else(|bag| panic!("sandbox rejected the program: {}\n{source}", bag.summary()));
@@ -2596,6 +2674,65 @@ fn randomized_construction_families_round_trip() {
         assert!(
             report.code.contains(&program.expected),
             "seed {seed} variant {variant}: the built table was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_mixed_dialect_round_trip() {
+    // The union grammar accepts Lua labels and goto next to Luau type
+    // annotations, compound assignment, continue, if-expressions and
+    // interpolated strings. A closed chunk must fold as one unit even when no
+    // single real dialect would accept every statement.
+    let options = EngineOptions::default();
+    for case in 0..cases(36) {
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul(case + 1)
+            .rotate_left(23)
+            ^ 0xA5A5_5A5A;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let variant = case as usize % 3;
+        let program = build_mixed_dialect_family(&mut rng, variant);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("for ") && !report.code.contains("goto") && !report.code.contains("::"),
+            "seed {seed} variant {variant}: a mixed-dialect statement survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&format!("return {}", program.expected)),
+            "seed {seed} variant {variant}: the chunk was not folded to its value\n--- output ---\n{}",
             report.code
         );
 

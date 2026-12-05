@@ -42,7 +42,7 @@ fixed.
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Self-update | DONE | fixed GitHub release channel, published SHA-256 required, atomic replace with rollback, cached checks, CLI and workspace flows |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
-| Randomized obfuscation regression suite | DONE | seventeen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables and explicit-self handler chains), default 495 cases, stress-verified at 10000 cases per family |
+| Randomized obfuscation regression suite | DONE | eighteen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables, explicit-self handler chains and mixed Lua/Luau syntax), default 531 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; lifting the instruction semantics to readable source is the planned `vm-lifting` capability in M3 |
@@ -61,13 +61,16 @@ fixed.
   match. Raising shapes require the same error kind and message.
 - The parser/printer grammar fuzzing is in place; metatables and varargs are
   covered by the randomized family generator, and the handler families exercise
-  captured upvalue reads and writes. The remaining extension is mixed Lua/Luau
-  syntax inside one generated program.
+  captured upvalue reads and writes. Mixed Lua/Luau syntax in one generated
+  chunk is covered below; the remaining extension is coroutine scheduling
+  inside one generated program.
 - The differential generator covers string pattern captures, `__index` chains
   and numeric edge cases (division and modulo by zero, shift counts at the
   integer limit, `math.tointeger` boundaries, signed zero and infinity).
-- Still open: mixed Lua/Luau syntax and coroutine scheduling in the generated
-  programs.
+- Mixed Lua/Luau syntax in one generated chunk is covered: labels and `goto`
+  coexist with type annotations, compound assignment, `continue`,
+  if-expressions and interpolated strings, and the closed chunk folds as one
+  unit. Still open: coroutine scheduling in the generated programs.
 - Track a per-capability score in `BENCHMARKS.md` so regressions are visible.
 
 ### M3 - VM instruction lifting (PLANNED)
