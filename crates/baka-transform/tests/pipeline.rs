@@ -2384,6 +2384,40 @@ fn folds_literal_table_reads() {
 }
 
 #[test]
+fn folds_nested_literal_table_reads_and_length() {
+    let src = "local vm = { code = { 10, 20, 30 } } return vm.code[1] + vm.code[3], #vm.code";
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("vm.code"), "nested reads survived:\n{code}");
+    assert!(sig.contains("40, 3"), "wrong values after folding: {sig}");
+}
+
+#[test]
+fn folds_a_table_built_by_a_construction_prefix() {
+    let src = "local vm = {} vm.code = { 10, 20, 30 } return vm.code[1] + vm.code[3], #vm.code";
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("vm.code"), "nested reads survived:\n{code}");
+    assert!(sig.contains("40, 3"), "wrong values after folding: {sig}");
+}
+
+#[test]
+fn keeps_a_write_that_follows_a_construction_prefix() {
+    let src = "local vm = {} vm.code = { 1, 2, 3 } vm.code[1] = 9 return vm.code[1], #vm.code";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9, 3"), "wrong values after the write: {sig}");
+}
+
+#[test]
+fn refuses_to_fold_a_nested_read_after_a_deep_write() {
+    let src = "local t = { a = { 1 } } t.a[1] = 5 return t.a[1]";
+    let (code, sig) = check_passes(src);
+    assert!(
+        code.contains("t.a[1]"),
+        "a nested read survived its write:\n{code}"
+    );
+    assert!(sig.contains("5"), "wrong runtime result: {sig}");
+}
+
+#[test]
 fn folds_missing_table_key_to_nil() {
     let src = "local t = {[1] = \"a\", [3] = \"c\"} return t[1] .. tostring(t[2]) .. t[3]";
     let (code, sig) = check(src);
@@ -5419,14 +5453,18 @@ fn keeps_an_unused_local_with_a_failing_bitwise_not() {
 }
 
 #[test]
-fn keeps_a_literal_table_that_is_read_by_a_callback() {
+fn folds_a_literal_table_read_by_a_called_callback() {
+    // The callback has a single definition and is called once, so it inlines
+    // into straight-line code and the literal cell folds. A table that really
+    // escapes (passed to `type`) is covered by the next test.
     let (code, _) = check_passes(
         r#"local out = {}
            out[1] = "H"
            local function get() return out[1] end
            return get()"#,
     );
-    assert!(code.contains("out"), "{code}");
+    assert!(!code.contains("out"), "the folded table survived: {code}");
+    assert!(code.contains("\"H\""), "the folded value is missing: {code}");
 }
 
 #[test]
@@ -6193,7 +6231,11 @@ return a == b, a[1] + b[2]"#,
     let report = transform(&mut module, &config);
     assert_eq!(report.evaluated_regions, 0, "aliased live tables were split: {report:?}");
     let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
-    assert!(out.contains("a[2] = 2"), "{out}");
+    // The direct store merges into the declaration, but the alias keeps the
+    // table live, so no region or read may be evaluated across it.
+    assert!(!out.contains("a[2] = 2"), "the direct store did not merge: {out}");
+    assert!(out.contains("[2] = 2"), "the merged field is missing: {out}");
+    assert!(out.contains("a == b"), "the alias comparison was folded: {out}");
 }
 
 #[test]
@@ -9240,6 +9282,25 @@ return out"#;
     assert!(
         !code.contains(".step("),
         "the dispatch call survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_keyed_list_collision() {
+    // `{ first, [1] = second }` selects first in PUC Lua and second in Luau,
+    // so the dispatch table does not name a fixed handler for key 1.
+    let src = r#"local function first() return 1 end
+local function second() return 2 end
+local ops = { first, [1] = second }
+return ops[1]()"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "a dialect-dependent handler table was expanded: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains("ops[1]()"),
+        "the refused dispatch call did not survive:\n{code}"
     );
 }
 

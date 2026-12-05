@@ -318,6 +318,17 @@ const CASES: &[(&str, &str)] = &[
          print(load(\"return ...\")(7, 8))",
     ),
     (
+        "constructor field order",
+        "local a = { 10, [1] = 20 }\n\
+         local b = { [1] = 20, 10 }\n\
+         local c = { 5, [1] = nil }\n\
+         local d = { nil, [1] = 5 }\n\
+         print(a[1], b[1], c[1], d[1])\n\
+         local e = { [1] = 5, [1] = nil }\n\
+         print(e[1])\n\
+         print(#({ 1, 2, 3, [1] = 9 }))",
+    ),
+    (
         "math",
         "print(math.abs(-4), math.max(1, 9, 3), math.min(1, 9, 3))\n\
          print(math.floor(-2.5), math.ceil(-2.5), math.fmod(-5, 3), -5 % 3)\n\

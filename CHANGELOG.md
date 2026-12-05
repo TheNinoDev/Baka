@@ -7,6 +7,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **Nested literal table folding**: an immutable constructor may now hold
+  another constructor, so a nested literal path such as `vm.code[1]` and the
+  length of a dense nested array fold when every key is literal and the binding
+  never escapes. A write or a read that hands a nested table out taints the
+  first-level cell it can reach, so its siblings keep folding, while passing or
+  returning the binding by value still disables the whole root. A table declared
+  empty and filled immediately (`local vm = {}; vm.code = { ... }`) is folded
+  like an inline literal: a straight-line prefix of literal-key stores of
+  literal-only values merges into the constructor, and a computed key, a call
+  value or an intervening statement stops the merge.
 - **Numeric and positional handler keys**: a dispatch table may now key its
   handlers by any literal, not only a name. Positional constructor entries take
   the consecutive integer keys Lua assigns them, so
@@ -29,6 +39,20 @@ semantic versioning once the engine leaves 0.x.
 - **Trailing multi-return handler field**: a dispatch table whose final
   positional entry is a call or a vararg is refused, because the expansion can
   overwrite explicit handler keys after the modelled list position.
+- **Constructor field order follows the dialect**: the sandbox stored a list
+  field and a colliding keyed field in source order, which matches Luau but not
+  PUC Lua. PUC Lua buffers list fields and flushes a batch of up to 50 just
+  before the field that follows, so `{ 10, [1] = 20 }` is 10 in Lua and 20 in
+  Luau. The runtime now reproduces each dialect's assignment order, and a keyed
+  `nil` field removes the key instead of being ignored, so verification no
+  longer accepts a rewrite the reference interpreter disproves.
+- **Dialect-dependent table fields stay unfolded**: the immutable table model
+  and the construction-prefix merge refused to distinguish a keyed field that
+  repeats a positional key. `{ 10, [1] = 20 }` and
+  `local t = { 1, 2 }; t[1] = 9` folded the wrong value for one of the two
+  dialects; such a constructor is no longer modelled or merged, and a store of
+  `nil` is not merged because a constructor field holding nil is dropped while
+  the store clears the key.
 
 ## [0.12.1] - 2026-12-05
 
