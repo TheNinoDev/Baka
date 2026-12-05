@@ -195,7 +195,10 @@ literal; `rawlen` requires the same clean dense array as `#t`.
 
 Closures proven independent of program state are executed in the sandbox against
 literal arguments and their result is inlined: a primitive becomes a literal and
-a fresh literal table is rebuilt as a constructor. Both named helpers and
+a fresh literal table is rebuilt as a constructor. A run that renders an object
+as text aborts instead of producing an address, so an evaluated result never
+depends on object identity, not even through the length of the rendered text.
+Both named helpers and
 immediately invoked function expressions are evaluated, and an argument may be
 a table constructor whose keys and values are all literals. A returned table is
 only rebuilt when its identity is provably its own: a table that is a captured

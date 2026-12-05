@@ -1287,6 +1287,13 @@ fn evaluate(
         trace: baka_runtime::TraceLevel::Off,
         capture_output: false,
         roblox: false,
+        // Every compile-time evaluation runs under the strict text rule: a
+        // default rendering of a table, function, buffer or other object
+        // aborts the run instead of yielding an address. The literal filter
+        // also rejects address-shaped text, but the runtime proof does not
+        // depend on the output spelling and also covers a value derived from
+        // the rendering, such as its length or a prefix.
+        stable_strings: true,
         watch: watch.into_iter().collect(),
         ..Default::default()
     };
@@ -1421,6 +1428,7 @@ fn evaluate_returned(
         trace: baka_runtime::TraceLevel::Off,
         capture_output: false,
         roblox: false,
+        stable_strings: true,
         ..Default::default()
     };
     if mode == ReturnMode::Fresh {
@@ -2038,6 +2046,7 @@ fn runtime_config() -> baka_runtime::RuntimeConfig {
         trace: baka_runtime::TraceLevel::Off,
         capture_output: false,
         roblox: false,
+        stable_strings: true,
         ..Default::default()
     }
 }

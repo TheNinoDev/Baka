@@ -7227,6 +7227,26 @@ return ok, value, note"#;
 }
 
 #[test]
+fn refuses_a_value_derived_from_an_object_rendering() {
+    // `string.format("%s", table)` renders an address. The length of that
+    // text is host state even though the string itself never appears in the
+    // result. The call reaches the sandbox through a local alias, so the
+    // name-based banned list cannot see it; the strict text rule refuses the
+    // rendering instead.
+    let src = r#"local function decode(n)
+  local fmt = string.format
+  return #fmt("%s", {})
+end
+return decode(1)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        code.contains("fmt("),
+        "a value derived from an object address was folded: {code}"
+    );
+    assert!(sig.starts_with("Completed|["), "unexpected result: {sig}");
+}
+
+#[test]
 fn folds_a_successful_xpcall_with_an_inert_handler() {
     // A successful protected call never runs the message handler, and a
     // closure literal is inert to evaluate, so the pair collapses to `true`

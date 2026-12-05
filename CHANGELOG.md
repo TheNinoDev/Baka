@@ -19,6 +19,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Object renderings never reach a fold**: compile-time evaluation of a
+  certified closure or a loaded chunk now runs with the strict text rule, so a
+  default table, function or buffer rendering aborts the sandbox instead of
+  producing an address. A closure that reaches `string.format` through a local
+  alias bypassed the name-based banned-call list, and `#string.format("%s", {})`
+  could fold the length of an identity-dependent address.
 - **Stored closures with table results**: a stored factory closure that builds
   a fresh table is now replayed. The sandbox calls the closure twice with the
   same arguments; when no table is reachable from both results, every table in
