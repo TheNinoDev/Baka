@@ -5453,14 +5453,18 @@ fn keeps_an_unused_local_with_a_failing_bitwise_not() {
 }
 
 #[test]
-fn keeps_a_literal_table_that_is_read_by_a_callback() {
+fn folds_a_literal_table_read_by_a_called_callback() {
+    // The callback has a single definition and is called once, so it inlines
+    // into straight-line code and the literal cell folds. A table that really
+    // escapes (passed to `type`) is covered by the next test.
     let (code, _) = check_passes(
         r#"local out = {}
            out[1] = "H"
            local function get() return out[1] end
            return get()"#,
     );
-    assert!(code.contains("out"), "{code}");
+    assert!(!code.contains("out"), "the folded table survived: {code}");
+    assert!(code.contains("\"H\""), "the folded value is missing: {code}");
 }
 
 #[test]
@@ -6227,7 +6231,11 @@ return a == b, a[1] + b[2]"#,
     let report = transform(&mut module, &config);
     assert_eq!(report.evaluated_regions, 0, "aliased live tables were split: {report:?}");
     let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
-    assert!(out.contains("a[2] = 2"), "{out}");
+    // The direct store merges into the declaration, but the alias keeps the
+    // table live, so no region or read may be evaluated across it.
+    assert!(!out.contains("a[2] = 2"), "the direct store did not merge: {out}");
+    assert!(out.contains("[2] = 2"), "the merged field is missing: {out}");
+    assert!(out.contains("a == b"), "the alias comparison was folded: {out}");
 }
 
 #[test]
