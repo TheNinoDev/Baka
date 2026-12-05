@@ -15,6 +15,12 @@ semantic versioning once the engine leaves 0.x.
   or contains a hole or a cycle is left in place. A stored factory result stays
   primitive-only, because the closure outlives the factory call and a table it
   returns may be the same object on every call.
+- **Handlers that use `continue`**: a handler whose body loops with a
+  `continue` is now copied to its dispatch site. A `continue` binds to a loop
+  inside the handler body, so it cannot skip the tail return and the
+  return-arity proof stays exact. A `goto` or a label still refuses the
+  handler, because a jump can bypass the credited return or collide with a
+  caller label after copying.
 
 ## [0.9.0] - 2026-12-05
 
