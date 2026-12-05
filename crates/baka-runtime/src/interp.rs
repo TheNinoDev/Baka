@@ -1790,9 +1790,28 @@ impl<'a> Interp<'a> {
     }
 
     fn eval_table(&mut self, entries: &'a [TableEntry]) -> LuaResult<Value> {
+        // Every field expression is evaluated in source order before any field
+        // is stored. The constructor's table is not reachable while it is being
+        // built, so moving the stores after the evaluations is unobservable,
+        // and it keeps error order exact.
+        enum Field {
+            List(Value),
+            Key(Value, Value),
+        }
+        fn write_list_field(table: &mut Table, index: usize, value: Value) {
+            if table.array.len() <= index {
+                table.array.resize(index + 1, Value::Nil);
+            }
+            table.array[index] = value;
+        }
+        fn flush_list_fields(table: &mut Table, pending: &mut Vec<(usize, Value)>) {
+            for (index, value) in pending.drain(..) {
+                write_list_field(table, index, value);
+            }
+        }
+        let mut fields: Vec<Field> = Vec::with_capacity(entries.len());
         // A list field is a positional entry; Lua sizes the array part to the
         // number of list fields, so a nil hole still counts toward the border.
-        let mut pending: Vec<(Value, Value, bool)> = Vec::with_capacity(entries.len());
         let mut array_index = 0i64;
         for (i, entry) in entries.iter().enumerate() {
             match entry {
@@ -1801,22 +1820,25 @@ impl<'a> Interp<'a> {
                     if is_last && matches!(e, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg) {
                         for v in self.eval_multi(e)? {
                             array_index += 1;
-                            pending.push((Value::Int(array_index), v, true));
+                            fields.push(Field::List(v));
                         }
                     } else {
                         let v = self.eval(e)?;
                         array_index += 1;
-                        pending.push((Value::Int(array_index), v, true));
+                        fields.push(Field::List(v));
                     }
                 }
                 TableEntry::Named { name, value } => {
                     let v = self.eval(value)?;
-                    pending.push((Value::Str(Rc::from(name.clone().into_boxed_slice())), v, false));
+                    fields.push(Field::Key(
+                        Value::Str(Rc::from(name.clone().into_boxed_slice())),
+                        v,
+                    ));
                 }
                 TableEntry::Indexed { key, value } => {
                     let k = self.eval(key)?;
                     let v = self.eval(value)?;
-                    pending.push((k, v, false));
+                    fields.push(Field::Key(k, v));
                 }
             }
         }
@@ -1826,30 +1848,44 @@ impl<'a> Interp<'a> {
         }
         let t = Rc::new(RefCell::new(Table::new()));
         t.borrow_mut().array.resize(array_index as usize, Value::Nil);
-        for (k, v, list) in pending {
-            if list {
-                if let Value::Int(i) = k {
-                    let idx = i as usize;
-                    if idx >= 1 && idx <= array_index as usize {
-                        if !v.is_nil() {
-                            t.borrow_mut().array[idx - 1] = v;
-                        }
-                        continue;
+        // The assignment order of a constructor is not the evaluation order.
+        // PUC Lua buffers list fields in batches of 50 and flushes a batch just
+        // before the field that follows it, so a keyed field can be overwritten
+        // by an earlier list field. Luau assigns in source order, so a keyed
+        // field after a list field wins. The sandbox must reproduce the dialect
+        // the verifier is checking, or it can accept a rewrite the reference
+        // interpreter disproves.
+        const LFIELDS_PER_FLUSH: usize = 50;
+        let mut pending: Vec<(usize, Value)> = Vec::new();
+        let mut next = 0usize;
+        for field in fields {
+            if !self.luau && pending.len() == LFIELDS_PER_FLUSH {
+                flush_list_fields(&mut t.borrow_mut(), &mut pending);
+            }
+            match field {
+                Field::List(v) => {
+                    if self.luau {
+                        write_list_field(&mut t.borrow_mut(), next, v);
+                    } else {
+                        pending.push((next, v));
                     }
+                    next += 1;
+                }
+                Field::Key(k, v) => {
+                    let key = match LuaKey::from_value(&k) {
+                        Some(key) => key,
+                        None => return Err(lua_err("table index is nil")),
+                    };
+                    if t.borrow().len_hint() >= self.config.max_table_entries {
+                        return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "table entry budget exceeded")));
+                    }
+                    // A nil keyed field removes the key, exactly like a
+                    // statement; a later list flush may store over it.
+                    t.borrow_mut().set(key, v);
                 }
             }
-            let key = match LuaKey::from_value(&k) {
-                Some(k) => k,
-                None => return Err(lua_err("table index is nil")),
-            };
-            if v.is_nil() {
-                continue;
-            }
-            if t.borrow().len_hint() >= self.config.max_table_entries {
-                return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "table entry budget exceeded")));
-            }
-            t.borrow_mut().set(key, v);
         }
+        flush_list_fields(&mut t.borrow_mut(), &mut pending);
         Ok(Value::Table(t))
     }
 

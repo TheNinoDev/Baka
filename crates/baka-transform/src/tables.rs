@@ -54,8 +54,10 @@
 //! table stays foldable only while no integer key of that cell is tainted,
 //! since only the array part can change its border.
 //!
-//! Duplicate keys are resolved in constructor order, matching Lua's
-//! last-field-wins rule.
+//! Duplicate keyed fields are resolved in constructor order. A keyed integer
+//! key that also names a positional field is refused instead: PUC Lua and Luau
+//! assign the two in a different order, so the final value depends on the
+//! dialect and a single model would fold the wrong one.
 
 use baka_ir::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -427,7 +429,9 @@ fn literal_only(value: &Expr) -> bool {
 }
 
 /// The field a construction store appends, when it is a single literal-key
-/// assignment of a literal-only value to `root`.
+/// assignment of a literal-only value to `root`. A nil value is refused: the
+/// store clears the key, while a constructor field with nil stores nothing, so
+/// the merged form could keep an earlier value the store removed.
 fn merged_entry(stmt: &Statement, root: VarId) -> Option<TableEntry> {
     let StmtKind::Assign { targets, values } = &stmt.kind else {
         return None;
@@ -444,7 +448,7 @@ fn merged_entry(stmt: &Statement, root: VarId) -> Option<TableEntry> {
     let key_lit = key.as_literal()?;
     normalize_key(&key_lit)?;
     let value = &values[0];
-    if !literal_only(value) {
+    if !literal_only(value) || matches!(value.as_literal(), Some(Literal::Nil)) {
         return None;
     }
     Some(TableEntry::Indexed {
@@ -534,6 +538,22 @@ fn materialize_constructors(block: &mut Block) -> u64 {
             index += 1;
             continue;
         }
+        // The merge is an AST rewrite, not just a model: the appended keyed
+        // field must keep the constructor's dialect-independent meaning. A
+        // colliding key or a nested constructor the model cannot represent
+        // would make the rewritten source behave differently, so stay put.
+        let merged_shape = match &block.stmts[index].kind {
+            StmtKind::Local { values, .. } => table_entries(&values[0]).map(|original| {
+                let mut probe = original.clone();
+                probe.extend(entries.iter().cloned());
+                probe
+            }),
+            _ => None,
+        };
+        if !merged_shape.is_some_and(|probe| table_node(&probe, 0).is_some()) {
+            index += 1;
+            continue;
+        }
         let count = entries.len();
         let appended = match &mut block.stmts[index].kind {
             StmtKind::Local { values, .. } => match table_entries_mut(&mut values[0]) {
@@ -596,9 +616,47 @@ pub(crate) fn table_entries(e: &Expr) -> Option<&Vec<TableEntry>> {
     }
 }
 
+/// Whether a keyed integer field names the same key as a positional field.
+///
+/// `{ 10, [1] = 20 }` stores 20 in Luau and 10 in PUC Lua, because Lua flushes
+/// the buffered list fields after the keyed field while Luau assigns in source
+/// order. A model cannot fold either value, so every consumer refuses such a
+/// constructor. Keyed fields that do not collide with the list are ordered the
+/// same way in both dialects and stay modelable.
+pub(crate) fn list_key_collision(entries: &[TableEntry]) -> bool {
+    let mut list = 0i64;
+    let mut keyed: Vec<i64> = Vec::new();
+    for entry in entries {
+        match entry {
+            TableEntry::Value(_) => list += 1,
+            TableEntry::Indexed { key, .. } => {
+                if let Some(Key::Int(index)) =
+                    key.as_literal().and_then(|lit| normalize_key(&lit))
+                {
+                    keyed.push(index);
+                }
+            }
+            TableEntry::Named { .. } => {}
+        }
+    }
+    // A trailing positional call expands to an unknown number of fields; the
+    // callers already refuse that shape before asking, but checking the static
+    // count alone would miss a collision past it.
+    if matches!(
+        entries.last(),
+        Some(TableEntry::Value(
+            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg
+        ))
+    ) {
+        return !keyed.is_empty() || list > 0;
+    }
+    keyed.into_iter().any(|index| index >= 1 && index <= list)
+}
+
 /// Model one constructor. `None` means the constructor cannot be modelled at
-/// all: a non-literal key could collide with any read, and a trailing
-/// positional call makes the array length unknown.
+/// all: a non-literal key could collide with any read, a trailing positional
+/// call makes the array length unknown, and a keyed key that collides with a
+/// positional field is stored in a dialect-dependent order.
 fn table_node(entries: &[TableEntry], depth: u8) -> Option<TableNode> {
     if depth > MAX_NESTING {
         return None;
@@ -610,6 +668,9 @@ fn table_node(entries: &[TableEntry], depth: u8) -> Option<TableNode> {
     if let Some(TableEntry::Value(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)) =
         entries.last()
     {
+        return None;
+    }
+    if list_key_collision(entries) {
         return None;
     }
     let mut out = BTreeMap::new();
@@ -672,6 +733,9 @@ pub(crate) fn partial_literal_table(entries: &[TableEntry]) -> Option<PartialTab
     if let Some(TableEntry::Value(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)) =
         entries.last()
     {
+        return None;
+    }
+    if list_key_collision(entries) {
         return None;
     }
     let mut out = BTreeMap::new();
