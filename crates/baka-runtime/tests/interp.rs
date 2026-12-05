@@ -3711,12 +3711,13 @@ return d[1], e[1], a[1], b[1], c[1]"#;
     assert_eq!(lua[3].as_i64(), Some(10), "lua b: {lua:?}");
     assert_eq!(lua[4].as_i64(), Some(30), "lua c: {lua:?}");
 
+    // Luau has one number type, so every returned number is a float.
     let luau = luau_returns(source);
     assert_eq!(luau[0], serde_json::Value::Null, "luau d: {luau:?}");
-    assert_eq!(luau[1].as_i64(), Some(5), "luau e: {luau:?}");
-    assert_eq!(luau[2].as_i64(), Some(20), "luau a: {luau:?}");
-    assert_eq!(luau[3].as_i64(), Some(10), "luau b: {luau:?}");
-    assert_eq!(luau[4].as_i64(), Some(30), "luau c: {luau:?}");
+    assert_eq!(luau[1].as_f64(), Some(5.0), "luau e: {luau:?}");
+    assert_eq!(luau[2].as_f64(), Some(20.0), "luau a: {luau:?}");
+    assert_eq!(luau[3].as_f64(), Some(10.0), "luau b: {luau:?}");
+    assert_eq!(luau[4].as_f64(), Some(30.0), "luau c: {luau:?}");
 
     // PUC Lua flushes a full batch of 50 list fields before the following
     // field, so the boundary sits between 49 and 50. Luau has no batch.
@@ -3726,8 +3727,8 @@ return d[1], e[1], a[1], b[1], c[1]"#;
     assert_eq!(lua_returns(&boundary(49))[0].as_i64(), Some(1));
     assert_eq!(lua_returns(&boundary(50))[0].as_i64(), Some(99));
     assert_eq!(lua_returns(&boundary(51))[0].as_i64(), Some(99));
-    assert_eq!(luau_returns(&boundary(49))[0].as_i64(), Some(99));
-    assert_eq!(luau_returns(&boundary(50))[0].as_i64(), Some(99));
+    assert_eq!(luau_returns(&boundary(49))[0].as_f64(), Some(99.0));
+    assert_eq!(luau_returns(&boundary(50))[0].as_f64(), Some(99.0));
 }
 
 #[test]
