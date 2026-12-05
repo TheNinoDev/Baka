@@ -2308,6 +2308,136 @@ fn randomized_explicit_self_handler_round_trip() {
 }
 
 #[test]
+fn randomized_numeric_handler_round_trip() {
+    // Numeric and positional handler keys are what is under test here, so the
+    // whole-program fold stays off and every dispatch call has to be copied by
+    // the handler pass.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    for case in 0..cases(18) {
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul(case + 1)
+            .rotate_left(7)
+            ^ 0x51ED_270B;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let add = rng.range(1, 50);
+        let mul = rng.range(2, 9);
+        let sub = rng.range(0, 20);
+        let expected = ((add * mul) - sub).to_string();
+        let handlers = format!(
+            "local acc = 0
+local ops = {{
+  function(vm)
+    acc = acc + {}
+    return acc
+  end,
+  [3] = function(vm)
+    acc = acc * {}
+    return acc
+  end,
+  [5] = function(vm)
+    acc = acc - {}
+    return acc
+  end,
+}}
+",
+            obf_int(&mut rng, add),
+            obf_int(&mut rng, mul),
+            obf_int(&mut rng, sub)
+        );
+        let variant = case as usize % 3;
+        let source = match variant {
+            0 => format!(
+                "{handlers}local x = ops[1]({{ pc = 1 }})
+local y = ops[3]({{ pc = 2 }})
+local z = ops[5]({{ pc = 3 }})
+return tostring(acc)
+"
+            ),
+            1 => format!(
+                "{handlers}local code = {{ 1, 3, 5 }}
+for pc = 1, 3 do
+  ops[code[pc]]({{ pc = pc }})
+end
+return tostring(acc)
+"
+            ),
+            _ => {
+                let mut stored = String::from("local acc = 0
+local ops = {}
+");
+                stored.push_str(&format!(
+                    "ops[1] = function(vm)
+  acc = acc + {}
+  return acc
+end
+ops[3] = function(vm)
+  acc = acc * {}
+  return acc
+end
+ops[5] = function(vm)
+  acc = acc - {}
+  return acc
+end
+",
+                    obf_int(&mut rng, add),
+                    obf_int(&mut rng, mul),
+                    obf_int(&mut rng, sub)
+                ));
+                stored.push_str(
+                    "local x = ops[1]({ pc = 1 })
+local y = ops[3]({ pc = 2 })
+local z = ops[5]({ pc = 3 })
+return tostring(acc)
+",
+                );
+                stored
+            }
+        };
+
+        let before = run(&source);
+        assert_eq!(
+            before, expected,
+            "seed {seed}: the generator itself produced the wrong value\n{source}"
+        );
+
+        let report = baka_core::deobfuscate(&source, &options);
+        assert!(
+            report.ok,
+            "seed {seed} variant {variant}: status {:?}, diagnostics: {}\n--- source ---\n{source}",
+            report.status,
+            report.diagnostics.summary()
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed} variant {variant}: the rewrite was not verified\n--- source ---\n{source}\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.transform.handler_sites > 0,
+            "seed {seed} variant {variant}: no numeric dispatch was expanded\n{}",
+            report.code
+        );
+        for dispatch in ["ops[1](", "ops[3](", "ops[5]("] {
+            assert!(
+                !report.code.contains(dispatch),
+                "seed {seed} variant {variant}: {dispatch} survived\n{}",
+                report.code
+            );
+        }
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, expected,
+            "seed {seed} variant {variant}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
 fn randomized_prefix_families_round_trip() {
     // Prefix folding is what is under test here, so the whole-program fold
     // stays off and the host read after the payload keeps the chunk open.

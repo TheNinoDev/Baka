@@ -8207,6 +8207,153 @@ return a, b"#;
 }
 
 #[test]
+fn expands_positional_handler_entries() {
+    let src = r#"local ops = {
+  function(vm)
+    vm.count = vm.count + 1
+    return vm.count
+  end,
+  function(vm)
+    vm.count = vm.count * 10
+    return vm.count
+  end,
+}
+local vm = { count = 1 }
+local first = ops[1](vm)
+local second = ops[2](vm)
+return first, second, vm.count"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the positional handlers were not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains("ops[1](") && !code.contains("ops[2]("),
+        "a positional dispatch survived:\n{code}"
+    );
+}
+
+#[test]
+fn numeric_handler_keys_mix_with_positional_entries() {
+    let src = r#"local ops = {
+  function(vm) return vm.n + 1 end,
+  marker = 100,
+  function(vm) return vm.n + 2 end,
+  [10] = function(vm) return vm.n + 10 end,
+  [20.0] = function(vm) return vm.n + 20 end,
+}
+local vm = { n = 5 }
+local a = ops[1](vm)
+local b = ops[2](vm)
+local c = ops[10](vm)
+local d = ops[20](vm)
+return a, b, c, d"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the numeric handlers were not expanded: {report:?}\n{code}"
+    );
+    for dispatch in ["ops[1](", "ops[2](", "ops[10](", "ops[20]("] {
+        assert!(
+            !code.contains(dispatch),
+            "the dispatch {dispatch} survived:\n{code}"
+        );
+    }
+}
+
+#[test]
+fn expands_positional_stores_into_a_declared_table() {
+    let src = r#"local ops = {}
+ops[1] = function(vm) return vm.n + 1 end
+ops[2] = function(vm) return vm.n + 2 end
+local vm = { n = 1 }
+local a = ops[1](vm)
+local b = ops[2](vm)
+return a, b"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the stored numeric handlers were not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains("ops[1](") && !code.contains("ops[2]("),
+        "a stored numeric dispatch survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_plain_return_site_with_a_numeric_key() {
+    let src = r#"local ops = {
+  [1] = function(vm) return vm.n * 2 end,
+}
+return ops[1]({ n = 21 })"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the plain return site was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains("ops[1]("),
+        "the plain dispatch survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_bracket_name_dispatch() {
+    let src = r#"local vm = {
+  step = function(self, n) return n + 1 end,
+}
+return vm["step"](vm, 4)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the explicit bracket dispatch was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains("[\"step\"]("),
+        "the bracket dispatch survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_plain_name_call_without_self() {
+    let src = r#"local vm = {
+  step = function(state) return state.n * 2 end,
+}
+return vm.step({ n = 21 })"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the plain name call was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains("vm.step("),
+        "the plain name dispatch survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_computed_numeric_handler_key() {
+    let src = r#"local ops = {
+  function(vm) return vm.n + 1 end,
+}
+local key = 1
+return ops[key]({ n = 1 })"#;
+    let mut module = lower(src);
+    let report = baka_transform::vm_handler::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(
+        report.sites, 0,
+        "a computed numeric key was matched ({} sites):\n{code}",
+        report.sites
+    );
+    assert!(
+        code.contains("ops[key]"),
+        "the computed dispatch disappeared:\n{code}"
+    );
+}
+
+#[test]
 fn expands_a_handler_through_an_anonymous_seed() {
     let src = r#"local out = setmetatable({
   init = function(self)
@@ -9072,21 +9219,28 @@ return out"#;
 }
 
 #[test]
-fn refuses_an_explicit_self_call_with_another_receiver() {
+fn expands_a_plain_call_with_another_receiver() {
+    // A plain t.f(o, ...) call passes every argument positionally, so the
+    // handler's first parameter is o, not the table. The copy has to bind o
+    // there; treating the call as an explicit-self spelling would have been
+    // unsound, but refusing it is not necessary either.
     let src = r#"local vm = {
   step = function(self, n)
-    return n
+    return self.base + n
   end,
 }
-local other = { x = 1 }
+local other = { base = 40 }
 local out = vm.step(other, 4)
 return out"#;
     let (code, report) = vm_handler(src);
-    assert_eq!(
-        report.handler_sites, 0,
-        "an explicit-self call with another receiver was expanded: {report:?}\n{code}"
+    assert!(
+        report.handler_sites > 0,
+        "the plain call with another receiver was not expanded: {report:?}\n{code}"
     );
-    assert!(code.contains(".step("), "the dispatch call was removed:\n{code}");
+    assert!(
+        !code.contains(".step("),
+        "the dispatch call survived:\n{code}"
+    );
 }
 
 #[test]

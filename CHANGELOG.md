@@ -3,6 +3,21 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Numeric and positional handler keys**: a dispatch table may now key its
+  handlers by any literal, not only a name. Positional constructor entries take
+  the consecutive integer keys Lua assigns them, so
+  `{ function(vm) ... end, function(vm) ... end }` is a dispatch vector, and
+  `ops[1] = function(vm) ... end` stores directly after an empty declaration
+  are collected. A plain `ops[1](vm)` call is expanded like a method dispatch,
+  except that every parameter is bound from the explicit argument list and the
+  table is not passed as the first argument. A computed key still refuses the
+  table, and a plain call at a direct return site is copied verbatim because
+  the self-based return-arity proof does not describe it.
+
 ## [0.12.1] - 2026-12-05
 
 This patch pins the addresses the fetcher validated, applies the request's step

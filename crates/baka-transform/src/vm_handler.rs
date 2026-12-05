@@ -1,11 +1,14 @@
 //! Summary expansion of VM handler closures.
 //!
 //! A VM protected by a dispatch table stores its handlers as closures in a
-//! literal table and calls them as methods (`vm:step(...)`). This pass copies
-//! the exact body of a handler to a dispatch site, so the interpreter loop
-//! reads as ordinary code instead of a table lookup. It never executes the
-//! handler or decodes an instruction set; it proves the call identity and
-//! preserves evaluation order, multiple returns, errors and locals.
+//! literal table and calls them through a literal key. The key may be a name
+//! (`vm:step(...)`), an integer or another literal key (`ops[op](vm)`), and
+//! positional constructor entries take the consecutive integer keys Lua
+//! assigns them. This pass copies the exact body of a handler to a dispatch
+//! site, so the interpreter loop reads as ordinary code instead of a table
+//! lookup. It never executes the handler or decodes an instruction set; it
+//! proves the call identity and preserves evaluation order, multiple returns,
+//! errors and locals.
 //!
 //! Preconditions, all proven on the MIR:
 //!
@@ -14,14 +17,14 @@
 //!     `setmetatable({...}, {}):method()` receiver; a reassigned `setmetatable`
 //!     or a changed environment refuses the `setmetatable` forms. A table
 //!     declared empty may instead take its handlers from the consecutive
-//!     `t.name = function(...) ... end` stores right after the declaration
+//!     `t.key = function(...) ... end` stores right after the declaration
 //!     (what `function t:name() end` lowers to), so no use can observe a
 //!     partially built table; a goto or label in the same function can jump
 //!     over those stores, so such a function is refused;
-//!   * every named handler field is a closure literal that is never replaced;
-//!     a read of a handler field as a value, a write to a handler name, a
-//!     dynamic key on the table or any other way for the table to escape
-//!     refuses it;
+//!   * every handler field, whether a name, an integer key or a positional
+//!     array entry, is a closure literal that is never replaced; a read of a
+//!     handler key as a value, a write to a handler key, a dynamic key on the
+//!     table or any other way for the table to escape refuses it;
 //!   * a local table receiver is a variable with a single definition and it is
 //!     never assigned, returned, passed to a call or stored in another table;
 //!     a captured table is tracked only when the module uses no environment
@@ -61,10 +64,14 @@
 //!   * a handler that calls `error` with a non-literal level other than 0 or 1
 //!     is not copied, because the copied call would report a different stack
 //!     position;
-//!   * a dispatch call may be a method call or a plain call that reads a
-//!     literal handler field and passes the same stable table as its explicit
-//!     first argument. Both forms bind the receiver once; a first argument that
-//!     is not that table refuses the site;
+//!   * a dispatch call may be a method call, a plain call that reads a literal
+//!     handler key and passes the same stable table as its explicit first
+//!     argument, or a plain `table[key](...)` call that passes only its own
+//!     arguments. The first two bind the receiver to the handler's first
+//!     parameter; the third does not and binds every parameter from the first
+//!     explicit argument. A plain call whose first argument is the same table
+//!     is the explicit-self spelling and binds the receiver; the table itself
+//!     is never read as a value;
 //!   * every explicit argument is evaluated once, left to right, into fresh
 //!     temporaries before the body; the last argument keeps its expansion,
 //!     every missing parameter is nil, and parameter locals keep their source
@@ -105,6 +112,7 @@
 //! the table unless it can let the table escape or change a handler field; the
 //! transform then keeps the original call.
 
+use crate::tables::{normalize_key, Key};
 use baka_analysis::walk;
 use baka_ir::*;
 use baka_parser::{Language, Span};
@@ -148,12 +156,14 @@ enum TableKey {
 }
 
 struct HandlerTable {
-    handlers: BTreeMap<Vec<u8>, FuncId>,
-    names: BTreeSet<Vec<u8>>,
+    handlers: BTreeMap<Key, FuncId>,
+    /// Every handler key. A read or write of one of these is a use of the
+    /// dispatch table itself, not of an ordinary field.
+    keys: BTreeSet<Key>,
     /// The exact stores that installed a handler into a table declared empty.
-    /// Their statement start, field name and closure identify the write that
+    /// Their statement start, field key and closure identify the write that
     /// initialises the table rather than a later read-as-value escape.
-    initializers: BTreeSet<(u32, Vec<u8>, FuncId)>,
+    initializers: BTreeSet<(u32, Key, FuncId)>,
 }
 
 struct Handler {
@@ -296,7 +306,14 @@ pub fn run(module: &mut Module) -> HandlerStats {
         allow_setmetatable,
         &mut tables,
     );
-    collect_assigned_tables(module, &defs, &aliases, &captured, allow_captured, &mut tables);
+    collect_assigned_tables(
+        module,
+        &defs,
+        &aliases,
+        &captured,
+        allow_captured,
+        &mut tables,
+    );
     if allow_setmetatable {
         collect_anonymous_tables(module, &reachable, &aliases, &mut tables);
     }
@@ -672,50 +689,58 @@ fn handler_value(aliases: &BTreeMap<VarId, FuncId>, value: &Expr) -> Option<Func
     }
 }
 
-/// Extract the named closure fields from a literal constructor. The final value
-/// for a key wins, exactly as the constructor executes. A computed key refuses
+/// Extract the closure fields from a literal constructor. The final value for
+/// a key wins, exactly as the constructor executes. Positional entries take
+/// the consecutive integer keys Lua assigns them, so both `{f, g}` and
+/// `{[1] = f, [2] = g}` yield the same dispatch table. A computed key refuses
 /// the table because it could shadow or replace a handler field.
 fn handler_entries(
     entries: &[TableEntry],
     aliases: &BTreeMap<VarId, FuncId>,
 ) -> Option<HandlerTable> {
-    let mut fields: BTreeMap<Vec<u8>, Option<FuncId>> = BTreeMap::new();
+    let mut fields: BTreeMap<Key, Option<FuncId>> = BTreeMap::new();
+    let mut next = 1i64;
     for entry in entries {
         let (key, value) = match entry {
-            TableEntry::Named { name, value } => (name.clone(), value),
-            TableEntry::Indexed {
-                key: Expr::Const(Literal::Str(name)),
-                value,
-            } => (name.clone(), value),
-            TableEntry::Indexed { key, .. } => {
-                if matches!(key, Expr::Const(_)) {
-                    continue;
+            TableEntry::Named { name, value } => (Key::Str(name.clone()), value),
+            TableEntry::Indexed { key, value } => {
+                match key.as_literal().and_then(|lit| normalize_key(&lit)) {
+                    Some(key) => (key, value),
+                    None => {
+                        if matches!(key, Expr::Const(_)) {
+                            // A nil or non-finite key raises while the constructor
+                            // runs, and an unmodelled literal cannot select a
+                            // handler, so the entry contributes nothing.
+                            continue;
+                        }
+                        return None;
+                    }
                 }
-                return None;
             }
-            TableEntry::Value(_) => continue,
+            TableEntry::Value(value) => {
+                let key = Key::Int(next);
+                next = next.checked_add(1)?;
+                (key, value)
+            }
         };
         fields.insert(key, handler_value(aliases, value));
     }
     let mut handlers = BTreeMap::new();
-    let mut names = BTreeSet::new();
-    for (name, handler) in fields {
+    let mut keys = BTreeSet::new();
+    for (key, handler) in fields {
         if let Some(fid) = handler {
-            names.insert(name.clone());
-            handlers.insert(name, fid);
+            keys.insert(key.clone());
+            handlers.insert(key, fid);
         }
     }
     Some(HandlerTable {
         handlers,
-        names,
+        keys,
         initializers: BTreeSet::new(),
     })
 }
 
-fn anon_table_key(
-    e: &Expr,
-    aliases: &BTreeMap<VarId, FuncId>,
-) -> Option<TableKey> {
+fn anon_table_key(e: &Expr, aliases: &BTreeMap<VarId, FuncId>) -> Option<TableKey> {
     let entries = setmetatable_constructor(e)?;
     let table = handler_entries(entries, aliases)?;
     let first = table.handlers.values().next().copied()?;
@@ -962,12 +987,13 @@ fn collect_local_tables(
 }
 
 /// A handler table built as `local t = {}` followed by consecutive
-/// `t.name = function(...) ... end` stores (the lowering of
-/// `function t:name() end`). The stores must be the first statements after
-/// the declaration, so no use can run against a partially built table. Any
-/// other write to a handler name, a computed-key write or a reassignment of
-/// the table drops the whole table in the escape scan; a goto or label in the
-/// same function can jump over the stores and is refused here.
+/// `t.key = function(...) ... end` stores (the lowering of
+/// `function t:name() end`), where the key is any literal. The stores must be
+/// the first statements after the declaration, so no use can run against a
+/// partially built table. Any other write to a handler key, a computed-key
+/// write or a reassignment of the table drops the whole table in the escape
+/// scan; a goto or label in the same function can jump over the stores and is
+/// refused here.
 fn collect_assigned_tables(
     module: &Module,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
@@ -1003,7 +1029,7 @@ fn collect_assigned_tables(
                     let Some(mut table) = handler_entries(entries, aliases) else {
                         continue;
                     };
-                    let mut seen: BTreeSet<Vec<u8>> = table.handlers.keys().cloned().collect();
+                    let mut seen: BTreeSet<Key> = table.handlers.keys().cloned().collect();
                     let mut added = 0usize;
                     for later in &block.stmts[index + 1..] {
                         let StmtKind::Assign { targets, values } = &later.kind else {
@@ -1019,21 +1045,19 @@ fn collect_assigned_tables(
                         };
                         if target != var {
                             break;
-                        }
-                        let Expr::Const(Literal::Str(name)) = key else {
+                        };
+                        let Some(key) = key.as_literal().and_then(|lit| normalize_key(&lit)) else {
                             break;
                         };
                         let Some(fid) = handler_value(aliases, value) else {
                             break;
                         };
-                        if !seen.insert(name.clone()) {
+                        if !seen.insert(key.clone()) {
                             break;
                         }
-                        table.handlers.insert(name.clone(), fid);
-                        table.names.insert(name.clone());
-                        table
-                            .initializers
-                            .insert((later.span.start, name.clone(), fid));
+                        table.handlers.insert(key.clone(), fid);
+                        table.keys.insert(key.clone());
+                        table.initializers.insert((later.span.start, key, fid));
                         added = added.saturating_add(1);
                     }
                     if added == 0 || table.handlers.is_empty() {
@@ -1154,21 +1178,21 @@ fn scan_stmt_uses(
                     }
                     Place::Index { obj, key } => {
                         if let Some((var, table)) = table_index(obj, tables) {
-                            match key {
-                                Expr::Const(Literal::Str(name)) if table.names.contains(name) => {
+                            match key.as_literal().and_then(|lit| normalize_key(&lit)) {
+                                Some(hkey) if table.keys.contains(&hkey) => {
                                     // The store that installs the handler itself
                                     // writes the same closure the table was
                                     // collected with, so it is not a read and
                                     // does not let the table escape. Any other
-                                    // write to a handler name does.
+                                    // write to a handler key does.
                                     let construction = values
                                         .get(slot)
                                         .and_then(|value| handler_value(aliases, value))
                                         .is_some_and(|fid| {
-                                            table.handlers.get(name).copied() == Some(fid)
+                                            table.handlers.get(&hkey).copied() == Some(fid)
                                                 && table.initializers.contains(&(
                                                     st.span.start,
-                                                    name.clone(),
+                                                    hkey.clone(),
                                                     fid,
                                                 ))
                                         });
@@ -1176,8 +1200,9 @@ fn scan_stmt_uses(
                                         escaped.insert(var);
                                     }
                                 }
-                                Expr::Const(_) => {}
-                                _ => {
+                                Some(_) => {}
+                                None if matches!(key, Expr::Const(_)) => {}
+                                None => {
                                     escaped.insert(var);
                                 }
                             }
@@ -1270,12 +1295,13 @@ fn scan_expr_uses(
         }
         Expr::Index(obj, key) => {
             if let Some((var, table)) = table_index(obj, tables) {
-                match key.as_ref() {
-                    Expr::Const(Literal::Str(name)) if table.names.contains(name) => {
+                match key.as_literal().and_then(|lit| normalize_key(&lit)) {
+                    Some(hkey) if table.keys.contains(&hkey) => {
                         escaped.insert(var);
                     }
-                    Expr::Const(_) => {}
-                    _ => {
+                    Some(_) => {}
+                    None if matches!(key.as_ref(), Expr::Const(_)) => {}
+                    None => {
                         escaped.insert(var);
                     }
                 }
@@ -1290,7 +1316,7 @@ fn scan_expr_uses(
                 // A known handler is ours and a safe handler cannot leak the
                 // table. An unknown method receives the table as self and may
                 // store it, which would allow a later handler field write.
-                if !table.names.contains(method) {
+                if !table.keys.contains(&Key::Str(method.clone())) {
                     escaped.insert(var);
                 }
             } else {
@@ -1301,14 +1327,15 @@ fn scan_expr_uses(
             }
         }
         Expr::Call { func, args } => {
-            // A plain call that passes the stable dispatch table as its first
-            // argument is the explicit spelling of a method dispatch. The
-            // field read is proven to be a handler and the table is not used
-            // as a value, so it does not escape.
-            if let Some((obj, method, rest, _)) = dispatch_call(e) {
-                if let Some((_, table)) = table_index(obj, tables) {
-                    if table.names.contains(method) {
-                        for arg in rest {
+            // A call that reads a proven handler field is a dispatch, whether
+            // it is a method call, the explicit `t.name(t, ...)` spelling or
+            // a plain `t[key](...)` call. The field read cannot fail and the
+            // callee is proven; the table itself is not used as a value here,
+            // so it does not escape.
+            if let Some(dispatch) = dispatch_call(e) {
+                if let Some((_, table)) = table_index(dispatch.receiver, tables) {
+                    if table.keys.contains(&dispatch.key) {
+                        for arg in dispatch.args {
                             scan_expr_uses(arg, tables, escaped);
                         }
                         return;
@@ -1417,14 +1444,13 @@ fn scan_handler_block(
                         }
                         Place::Index { obj, key } => {
                             if is_self(obj, p0) {
-                                match key {
-                                    Expr::Const(Literal::Str(name))
-                                        if table.names.contains(name) =>
-                                    {
+                                match key.as_literal().and_then(|lit| normalize_key(&lit)) {
+                                    Some(hkey) if table.keys.contains(&hkey) => {
                                         scan.direct_self_unsafe = true;
                                     }
-                                    Expr::Const(_) => {}
-                                    _ => scan.direct_self_unsafe = true,
+                                    Some(_) => {}
+                                    None if matches!(key, Expr::Const(_)) => {}
+                                    None => scan.direct_self_unsafe = true,
                                 }
                                 scan_handler_expr(module, key, p0, table, scan);
                             } else {
@@ -1529,15 +1555,16 @@ fn scan_handler_expr(
         }
         Expr::Index(obj, key) => {
             if is_self(obj, p0) {
-                match key.as_ref() {
-                    Expr::Const(Literal::Str(name)) if table.names.contains(name) => {
+                match key.as_literal().and_then(|lit| normalize_key(&lit)) {
+                    Some(hkey) if table.keys.contains(&hkey) => {
                         // Reading a handler closure as a value lets it be
                         // called with another self; its body then no longer
                         // provably runs against this table.
                         scan.direct_self_unsafe = true;
                     }
-                    Expr::Const(_) => {}
-                    _ => scan.direct_self_unsafe = true,
+                    Some(_) => {}
+                    None if matches!(key.as_ref(), Expr::Const(_)) => {}
+                    None => scan.direct_self_unsafe = true,
                 }
                 scan_handler_expr(module, key, p0, table, scan);
             } else {
@@ -1549,17 +1576,14 @@ fn scan_handler_expr(
             let mut dispatch = false;
             if let Expr::Index(obj, key) = func.as_ref() {
                 if is_self(obj, p0) {
-                    let name = match key.as_ref() {
-                        Expr::Const(Literal::Str(name)) => Some(name),
-                        _ => None,
-                    };
+                    let hkey = key.as_literal().and_then(|lit| normalize_key(&lit));
                     let passes_self = args.first().is_some_and(|arg| is_self(arg, p0));
-                    match name.and_then(|name| table.handlers.get(name)) {
+                    match hkey.and_then(|key| table.handlers.get(&key).copied()) {
                         Some(callee) if passes_self => {
                             // `self.step(self, ...)` is the explicit spelling
                             // of `self:step(...)`: the same handler, provably
                             // running against this table.
-                            scan.calls.insert(*callee);
+                            scan.calls.insert(callee);
                             dispatch = true;
                         }
                         Some(_) => {
@@ -1593,7 +1617,7 @@ fn scan_handler_expr(
         }
         Expr::MethodCall { obj, method, args } => {
             if is_self(obj, p0) {
-                match table.handlers.get(method) {
+                match table.handlers.get(&Key::Str(method.clone())) {
                     Some(callee) => {
                         scan.calls.insert(*callee);
                     }
@@ -1875,7 +1899,7 @@ fn return_expr_arities(
         Expr::MethodCall { obj, method, .. } if is_self(obj, p0) => {
             let arities = table
                 .handlers
-                .get(method)
+                .get(&Key::Str(method.clone()))
                 .and_then(|callee| possible.get(callee))?;
             if arities.iter().any(|n| *n > MAX_RETURN_ARITY) {
                 None
@@ -1891,15 +1915,13 @@ fn return_expr_arities(
             if !is_self(obj, p0) {
                 return None;
             }
-            let Expr::Const(Literal::Str(name)) = key.as_ref() else {
-                return None;
-            };
+            let hkey = key.as_literal().and_then(|lit| normalize_key(&lit))?;
             if !args.first().is_some_and(|arg| is_self(arg, p0)) {
                 return None;
             }
             let arities = table
                 .handlers
-                .get(name)
+                .get(&hkey)
                 .and_then(|callee| possible.get(callee))?;
             if arities.iter().any(|n| *n > MAX_RETURN_ARITY) {
                 None
@@ -2044,32 +2066,21 @@ fn prove_self_tables(
             let self_key = unique.get(&(fid as FuncId)).copied();
             walk::each_block_expr(&function.body, &mut |e| {
                 // A method call and the explicit `table.step(table, ...)`
-                // spelling carry the same receiver identity.
-                let (obj, method) = match e {
-                    Expr::MethodCall { obj, method, .. } => (obj.as_ref(), method),
-                    Expr::Call { func, args } => {
-                        let Expr::Index(obj, key) = func.as_ref() else {
-                            return;
-                        };
-                        let Expr::Const(Literal::Str(method)) = key.as_ref() else {
-                            return;
-                        };
-                        let (Some(var), Some(first)) =
-                            (obj.as_var(), args.first().and_then(|arg| arg.as_var()))
-                        else {
-                            return;
-                        };
-                        if var != first {
-                            return;
-                        }
-                        (obj.as_ref(), method)
-                    }
-                    _ => return,
-                };
-                let Some(key) = receiver_key(obj, p0, self_key, aliases, tables) else {
+                // spelling carry the same receiver identity. A plain
+                // `table[key](...)` call does not pass the table, so it
+                // proves nothing about the handler's self.
+                let Some(dispatch) = dispatch_call(e) else {
                     return;
                 };
-                let Some(handler) = tables.get(&key).and_then(|t| t.handlers.get(method)) else {
+                if !dispatch.self_arg {
+                    return;
+                }
+                let Some(key) = receiver_key(dispatch.receiver, p0, self_key, aliases, tables)
+                else {
+                    return;
+                };
+                let Some(handler) = tables.get(&key).and_then(|t| t.handlers.get(&dispatch.key))
+                else {
                     return;
                 };
                 if sets.entry(*handler).or_default().insert(key) {
@@ -2117,37 +2128,69 @@ struct Site {
     sink: Sink,
     span: Span,
     truncated: bool,
+    /// Whether the receiver is passed to the handler as its first argument
+    /// (method sugar or the explicit `t.name(t, ...)` spelling). A plain
+    /// `t[key](...)` call passes only its own arguments.
+    self_arg: bool,
 }
 
-/// Recognise a dispatch call: a method call `vm:step(...)`, or a plain call
-/// that reads a literal handler field and passes the same stable table as its
-/// explicit first argument (`vm.step(vm, ...)`). The explicit form is a common
-/// spelling of the same dispatch, and the table is proven stable, so the field
-/// read cannot raise or change and the receiver can be bound once.
-fn dispatch_call(e: &Expr) -> Option<(&Expr, &[u8], &[Expr], bool)> {
+/// One syntactic dispatch: the table expression, the literal handler key, the
+/// explicit arguments and whether the receiver is also the first argument.
+struct Dispatch<'a> {
+    receiver: &'a Expr,
+    key: Key,
+    args: &'a [Expr],
+    truncated: bool,
+    self_arg: bool,
+}
+
+/// Recognise a dispatch call: a method call `vm:step(...)`, a plain call that
+/// reads a literal handler field and passes the same stable table as its
+/// explicit first argument (`vm.step(vm, ...)`), or a plain `vm[op](...)`
+/// that passes only its own arguments. Every form binds the receiver once; a
+/// plain call does not bind it to the handler's first parameter.
+fn dispatch_call(e: &Expr) -> Option<Dispatch<'_>> {
     match e {
-        Expr::MethodCall { obj, method, args } => Some((obj, method, args, false)),
+        Expr::MethodCall { obj, method, args } => Some(Dispatch {
+            receiver: obj,
+            key: Key::Str(method.clone()),
+            args,
+            truncated: false,
+            self_arg: true,
+        }),
         Expr::Call { func, args } => {
             let Expr::Index(obj, key) = func.as_ref() else {
-                return None;
-            };
-            let Expr::Const(Literal::Str(method)) = key.as_ref() else {
                 return None;
             };
             let Expr::Var(receiver) = obj.as_ref() else {
                 return None;
             };
-            let Expr::Var(first) = args.first()? else {
-                return None;
-            };
-            if receiver != first {
-                return None;
+            let key = key.as_literal().and_then(|lit| normalize_key(&lit))?;
+            let explicit = args
+                .first()
+                .is_some_and(|arg| arg.as_var() == Some(*receiver));
+            if explicit {
+                Some(Dispatch {
+                    receiver: obj,
+                    key,
+                    args: &args[1..],
+                    truncated: false,
+                    self_arg: true,
+                })
+            } else {
+                Some(Dispatch {
+                    receiver: obj,
+                    key,
+                    args,
+                    truncated: false,
+                    self_arg: false,
+                })
             }
-            Some((obj.as_ref(), method.as_slice(), &args[1..], false))
         }
         Expr::Truncate(inner) => {
-            let (receiver, method, args, _) = dispatch_call(inner)?;
-            Some((receiver, method, args, true))
+            let mut dispatch = dispatch_call(inner)?;
+            dispatch.truncated = true;
+            Some(dispatch)
         }
         _ => None,
     }
@@ -2160,10 +2203,9 @@ fn match_site(
     depth: u32,
     scope: &Scope,
 ) -> Option<Site> {
-    let (receiver, method, args, truncated, sink) = match &st.kind {
+    let (dispatch, sink) = match &st.kind {
         StmtKind::Local { vars, values } if values.len() == 1 => {
-            let (obj, method, args, truncated) = dispatch_call(&values[0])?;
-            (obj, method, args, truncated, Sink::Local(vars.clone()))
+            (dispatch_call(&values[0])?, Sink::Local(vars.clone()))
         }
         StmtKind::Assign { targets, values } if values.len() == 1 => {
             let mut vars = Vec::with_capacity(targets.len());
@@ -2173,19 +2215,21 @@ fn match_site(
                 };
                 vars.push(*var);
             }
-            let (obj, method, args, truncated) = dispatch_call(&values[0])?;
-            (obj, method, args, truncated, Sink::Assign(vars))
+            (dispatch_call(&values[0])?, Sink::Assign(vars))
         }
-        StmtKind::Expr(e) => {
-            let (obj, method, args, truncated) = dispatch_call(e)?;
-            (obj, method, args, truncated, Sink::Discard)
-        }
+        StmtKind::Expr(e) => (dispatch_call(e)?, Sink::Discard),
         StmtKind::Return { values } if values.len() == 1 => {
-            let (obj, method, args, truncated) = dispatch_call(&values[0])?;
-            (obj, method, args, truncated, Sink::Return)
+            (dispatch_call(&values[0])?, Sink::Return)
         }
         _ => return None,
     };
+    let Dispatch {
+        receiver,
+        key: handler_key,
+        args,
+        truncated,
+        self_arg,
+    } = dispatch;
     // The copy is bounded by the depth limit. Once it is reached, a self call
     // stays as written; a local table call is still safe because its receiver
     // is a stable variable.
@@ -2208,7 +2252,7 @@ fn match_site(
     } else {
         return None;
     };
-    let handler = *ctx.tables.get(&key)?.handlers.get(method)?;
+    let handler = *ctx.tables.get(&key)?.handlers.get(&handler_key)?;
     let summary = ctx.summaries.get(&(key, handler))?;
     if !summary.inlinable {
         return None;
@@ -2232,6 +2276,7 @@ fn match_site(
         sink,
         span: st.span,
         truncated,
+        self_arg,
     })
 }
 
@@ -2667,6 +2712,14 @@ fn inline_site(
             // single-target assignment; the handler's own arity is irrelevant.
             if site.truncated {
                 1
+            } else if !site.self_arg {
+                // The arity proof follows calls through the handler's first
+                // parameter, which is the table only when the site passes it
+                // as self. A plain call gives that parameter an arbitrary
+                // value, so the proof does not describe this call. A verbatim
+                // copy is exact without any arity claim.
+                splice_return = true;
+                0
             } else {
                 // The replacement passes every handler return to the caller,
                 // so the handler must return the same number of values on
@@ -2681,7 +2734,10 @@ fn inline_site(
             }
         }
     };
-    let nparams = handler.params.len().saturating_sub(1);
+    // A self call binds the receiver to the first parameter; a plain call
+    // binds every parameter from the first explicit argument.
+    let self_offset = if site.self_arg { 1 } else { 0 };
+    let nparams = handler.params.len().saturating_sub(self_offset);
     // A vararg handler observes every value the call passes after its fixed
     // parameters. Every argument is bound to its own temporary, which is only
     // possible when the argument list has a fixed size: a trailing call or
@@ -2773,25 +2829,27 @@ fn inline_site(
     let mut map: BTreeMap<VarId, VarId> = BTreeMap::new();
     let mut bound_vars: Vec<VarId> = Vec::new();
     let mut nested_self: Option<(VarId, TableKey)> = None;
-    if let Some(self_param) = handler.params.first() {
-        let (name, ty) = {
-            let source = module.vars.get(*self_param as usize)?;
-            (source.name.clone(), source.ty.clone())
-        };
-        let binding = push_var(module, fid, name.clone(), false, false, ty, span)?;
-        prelude.push(Statement::new(
-            StmtKind::Local {
-                vars: vec![binding],
-                values: vec![receiver],
-            },
-            span,
-        ));
-        map.insert(*self_param, binding);
-        nested_self = Some((binding, site.key));
-        bound_vars.push(binding);
+    if site.self_arg {
+        if let Some(self_param) = handler.params.first() {
+            let (name, ty) = {
+                let source = module.vars.get(*self_param as usize)?;
+                (source.name.clone(), source.ty.clone())
+            };
+            let binding = push_var(module, fid, name.clone(), false, false, ty, span)?;
+            prelude.push(Statement::new(
+                StmtKind::Local {
+                    vars: vec![binding],
+                    values: vec![receiver],
+                },
+                span,
+            ));
+            map.insert(*self_param, binding);
+            nested_self = Some((binding, site.key));
+            bound_vars.push(binding);
+        }
     }
     for index in 0..nparams {
-        let param = handler.params[index + 1];
+        let param = handler.params[index + self_offset];
         let (name, ty) = {
             let source = module.vars.get(param as usize)?;
             (source.name.clone(), source.ty.clone())
@@ -2963,7 +3021,10 @@ fn inline_site(
         );
         inner.extend(body.stmts);
         if falls_through {
-            inner.push(Statement::new(StmtKind::Return { values: Vec::new() }, span));
+            inner.push(Statement::new(
+                StmtKind::Return { values: Vec::new() },
+                span,
+            ));
         }
         let mut out = Vec::with_capacity(1);
         out.push(Statement::new(StmtKind::Do(Block::new(inner)), span));
