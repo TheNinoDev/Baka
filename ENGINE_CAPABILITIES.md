@@ -300,8 +300,9 @@ other locals, arithmetic and index reads, with no call and no read of the
 filled table), the final mapping is the same in every order because the writes target
 distinct keys that no later iteration revisits. The inverse-map form
 `out[v] = k` is included when every value in the subject's literal constructor
-is a distinct primitive, so the subject values are distinct keys. The filled
-table may be read or written by index afterwards and may be the final
+is a distinct primitive, so the subject values are distinct keys. The subject must not be modified by an index store, because a
+new duplicate value would make two iterations target the same output key.
+The filled table may be read or written by index afterwards and may be the final
 main-chunk return; passing it to a call, taking `#t`, storing it as a value or
 otherwise using it as a bare value refuses the proof.
 
@@ -320,8 +321,8 @@ main-chunk varargs, iterate a table directly outside a certified reduction,
 convert an object to text, return functions or threads, or produce address-like
 output are preserved. A construction loop is refused when its value calls or
 reads the filled table, the filled table is used as a bare value other than the
-final main-chunk return, or an inverse-map subject value is not a distinct
-literal. A table result is refused when it carries a metatable, has a hole or
+final main-chunk return, an inverse-map subject value is not a distinct
+literal, or an inverse-map subject is modified through an index store. A table result is refused when it carries a metatable, has a hole or
 an out-of-range integer key, contains a non-literal value, is shared between
 two results, or is cyclic. Errors, budget
 exhaustion and any simulated or unsupported call refuse the fold. Replay is also
@@ -377,13 +378,20 @@ generalized iteration. In Lua the certificate is an `Int` final value; in Luau
 it is the monotone exact non-negative write history described above. Any write
 that is not an exact non-negative integer, any decrease and any later invalid
 value permanently invalidates that witness, so a float entry or another
-uncertified loop leaves the region intact.
+uncertified loop leaves the region intact. A construction loop that fills a
+fresh local table from a literal seed table runs under the same shape proof as
+whole-program evaluation, including the distinct-value inverse-map form: every
+iteration writes one distinct key from a value that depends only on the entry,
+so the final mapping is the same in every iteration order. The filled table may
+be read or written by index after the region, but a bare use other than the
+final main-chunk return refuses the fold.
 
 Limit: a region ends before the first statement that writes a global or a
 library, reads an unknown global, calls `setmetatable`/`getmetatable`,
 iterates with anything but `ipairs` (or a single-definition alias) over a
-compile-time array, `string.gmatch` over a provably string subject, or a
-certified order-independent table reduction over a confined local table, mutates
+compile-time array, `string.gmatch` over a provably string subject, a certified
+order-independent table reduction over a confined local table, or a certified
+construction loop over a fresh local table, mutates
 a table it did not create, reads varargs, passes a closure to an unknown
 function, leaves a closure or a shared table live, or jumps across the
 replacement boundary. A host read is neutral only when its result is discarded

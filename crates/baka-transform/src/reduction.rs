@@ -327,104 +327,6 @@ fn addend_ok(e: &Expr, accumulator: VarId) -> bool {
     }
 }
 
-/// Every recognised reduction in the main chunk, nested blocks included.
-/// Reductions inside helper functions are not collected; even when their own
-/// accumulation is order-independent, their frame is not watched and the
-/// certificate cannot be read.
-pub(crate) fn shapes(
-    module: &Module,
-    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
-) -> Vec<PairsReduction> {
-    let captured = captured(module);
-    let mut out = Vec::new();
-    shapes_block(
-        &module.functions[module.main as usize].body,
-        &captured,
-        defs,
-        &mut out,
-    );
-    out
-}
-
-fn shapes_block(
-    block: &Block,
-    captured: &BTreeSet<VarId>,
-    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
-    out: &mut Vec<PairsReduction>,
-) {
-    for statement in &block.stmts {
-        match &statement.kind {
-            StmtKind::GenericFor { exprs, body, .. } => {
-                if let Some(reduction) = recognize(exprs, body, captured, defs) {
-                    out.push(reduction);
-                }
-                shapes_block(body, captured, defs, out);
-            }
-            StmtKind::Do(inner) => shapes_block(inner, captured, defs, out),
-            StmtKind::If { branches, else_block } => {
-                for (_, inner) in branches {
-                    shapes_block(inner, captured, defs, out);
-                }
-                if let Some(inner) = else_block {
-                    shapes_block(inner, captured, defs, out);
-                }
-            }
-            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                shapes_block(body, captured, defs, out)
-            }
-            StmtKind::NumericFor { body, .. } => shapes_block(body, captured, defs, out),
-            _ => {}
-        }
-    }
-}
-
-/// Clear the iterator expression of every loop whose shape is recognised. The
-/// empty list is the internal marker [`crate::program::portable_generic_for`]
-/// accepts as already sanctioned; it cannot be produced by the parser. This is
-/// only applied to a probe clone used for the purity scan, never to the module
-/// that is executed.
-pub(crate) fn neutralize_all(
-    block: &mut Block,
-    captured: &BTreeSet<VarId>,
-    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
-) {
-    neutralize(block, None, captured, defs)
-}
-
-fn neutralize(
-    block: &mut Block,
-    sanctioned: Option<&BTreeSet<VarId>>,
-    captured: &BTreeSet<VarId>,
-    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
-) {
-    for statement in &mut block.stmts {
-        match &mut statement.kind {
-            StmtKind::GenericFor { exprs, body, .. } => {
-                if let Some(reduction) = recognize(exprs, body, captured, defs) {
-                    if sanctioned.map_or(true, |set| set.contains(&reduction.subject)) {
-                        exprs.clear();
-                    }
-                }
-                neutralize(body, sanctioned, captured, defs);
-            }
-            StmtKind::Do(inner) => neutralize(inner, sanctioned, captured, defs),
-            StmtKind::If { branches, else_block } => {
-                for (_, inner) in branches {
-                    neutralize(inner, sanctioned, captured, defs);
-                }
-                if let Some(inner) = else_block {
-                    neutralize(inner, sanctioned, captured, defs);
-                }
-            }
-            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                neutralize(body, sanctioned, captured, defs)
-            }
-            StmtKind::NumericFor { body, .. } => neutralize(body, sanctioned, captured, defs),
-            _ => {}
-        }
-    }
-}
-
 /// Subjects with at least one use that is not the object of an index.
 ///
 /// `block` must be a clone whose recognised iterator expressions were cleared
@@ -482,6 +384,10 @@ pub(crate) fn escaped_subjects(
 pub(crate) struct BuildReduction {
     pub subject: VarId,
     pub output: VarId,
+    /// The loop keys the output by the subject's value (the inverse-map form).
+    /// Distinct seed values are what make those writes touch distinct keys, so
+    /// this form also requires the subject to stay unmodified.
+    pub inverse: bool,
 }
 
 /// One loop shape the whole-program pass may execute without an iteration
@@ -583,7 +489,7 @@ fn program_shapes_block(
 /// Recognise a build loop and prove that the filled table never escapes as a
 /// bare value. `root` is the whole main chunk, because the table may be read
 /// after the loop.
-fn recognize_build(
+pub(crate) fn recognize_build(
     exprs: &[Expr],
     body: &Block,
     vars: &[VarId],
@@ -592,6 +498,15 @@ fn recognize_build(
     root: &Block,
 ) -> Option<BuildReduction> {
     let build = recognize_build_shape(exprs, body, vars, captured, defs)?;
+    // The inverse-map proof reads the subject's values from its constructor.
+    // An index store before the loop could add a duplicate value, making two
+    // iterations write the same output key in an order-dependent way. Only
+    // direct index stores can mutate a local table without making the subject
+    // escape first; any other use (a call, an alias, a capture) is already
+    // refused by the escape scan.
+    if build.inverse && index_written(root, build.subject) {
+        return None;
+    }
     let (uses, receivers) = output_uses(root, build.output);
     match uses.checked_sub(receivers)? {
         0 => {}
@@ -647,7 +562,8 @@ fn recognize_build_shape(
     // The first loop variable is the pair key. Keying by the value needs the
     // subject's values to be pairwise distinct; a literal constructor proves
     // that for the inverse-map idiom, anything else does not.
-    if position > 1 || (position == 1 && !distinct_entry_values(subject, defs)) {
+    let inverse = position == 1;
+    if position > 1 || (inverse && !distinct_entry_values(subject, defs)) {
         return None;
     }
     if output == subject || key_var == output {
@@ -674,7 +590,32 @@ fn recognize_build_shape(
     if !addend_ok(value, output) {
         return None;
     }
-    Some(BuildReduction { subject, output })
+    Some(BuildReduction {
+        subject,
+        output,
+        inverse,
+    })
+}
+
+/// Whether a block stores into an index of `var`. Only a direct store target is
+/// checked; aliasing the table for a store is a bare use and is refused by the
+/// escape scan before this proof.
+fn index_written(block: &Block, var: VarId) -> bool {
+    let mut written = false;
+    baka_analysis::walk::each_block(block, &mut |inner| {
+        for statement in &inner.stmts {
+            if let StmtKind::Assign { targets, .. } = &statement.kind {
+                for target in targets {
+                    if let Place::Index { obj: Expr::Var(v), .. } = target {
+                        if *v == var {
+                            written = true;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    written
 }
 
 /// Count uses of `output` and how many of them are the receiver of an index.

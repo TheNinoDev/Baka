@@ -343,7 +343,8 @@ Recovery highlights:
   the runtime integer type, and construction loops that fill a fresh table with
   one distinct key per entry.
 - **Closed-region evaluation** — every deterministic region of an impure chunk
-  folds into literal locals and replayed output.
+  folds into literal locals and replayed output, including order-independent
+  table folds and construction loops before a host boundary.
 - **Control flow** — literal dispatchers and state machines linearised,
   numeric/while/repeat loops unrolled, backward-goto loops traced, single-use
   helpers inlined.

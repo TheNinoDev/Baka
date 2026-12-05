@@ -216,7 +216,7 @@ fn fold_region(
     libs: &LibraryKnowledge,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     captured: &BTreeSet<VarId>,
-    sanctioned: &BTreeMap<VarId, BinOp>,
+    sanctioned: &SanctionedReductions,
     probes: &mut u32,
 ) -> Option<(usize, Vec<Statement>)> {
     let mut check = Check {
@@ -318,7 +318,7 @@ fn fold_region(
     // certificate: an integer accumulator, or a Luau sum whose every observed
     // value was an exact non-negative integer and never decreased.
     if !executed.iter().all(|accumulator| {
-        sanctioned.get(accumulator).is_some_and(|op| {
+        sanctioned.folds.get(accumulator).is_some_and(|op| {
             crate::reduction::certified_value(
                 result.watched.get(accumulator),
                 *op,
@@ -661,33 +661,51 @@ fn contains_closure(e: &Expr) -> bool {
     found
 }
 
-/// Accumulators of `pairs` reductions that are proven order-independent and may
-/// therefore execute inside a prefix probe.
+/// Order-independent loops that may execute inside a prefix probe.
 ///
 /// This mirrors the whole-program gate: the loop shape must be recognised, and
-/// the subject must have no use other than indexing over the whole module. The
-/// runtime certificate (an integer sum, or a monotone exact Luau sum) is still
-/// required after the probe, because only then is every addend known to be an
-/// exact integer.
+/// the subject must have no use other than indexing over the whole module. A
+/// fold still needs its runtime certificate (an integer result, or a monotone
+/// exact Luau sum) after the probe, because only then is every addend known to
+/// be an exact integer. A construction loop is certified by its shape alone.
+#[derive(Default)]
+struct SanctionedReductions {
+    folds: BTreeMap<VarId, BinOp>,
+    builds: BTreeSet<(VarId, VarId)>,
+}
+
 fn sanctioned_reductions(
     module: &Module,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     captured: &BTreeSet<VarId>,
-) -> BTreeMap<VarId, BinOp> {
-    let shapes = crate::reduction::shapes(module, defs);
+) -> SanctionedReductions {
+    let shapes = crate::reduction::program_shapes(module, defs);
     if shapes.is_empty() {
-        return BTreeMap::new();
+        return SanctionedReductions::default();
     }
-    let subjects: BTreeSet<VarId> = shapes.iter().map(|shape| shape.subject).collect();
+    let subjects: BTreeSet<VarId> = shapes
+        .iter()
+        .map(|shape| shape.reduction.subject())
+        .collect();
     let mut scan = module.clone();
     let main = scan.main as usize;
-    crate::reduction::neutralize_all(&mut scan.functions[main].body, captured, defs);
+    crate::reduction::neutralize_program_all(&mut scan.functions[main].body, captured, defs);
     let escaped = crate::reduction::escaped_subjects(&scan.functions[main].body, &subjects);
-    shapes
-        .iter()
-        .filter(|shape| !escaped.contains(&shape.subject))
-        .map(|shape| (shape.accumulator, shape.op))
-        .collect()
+    let mut out = SanctionedReductions::default();
+    for shape in shapes {
+        if escaped.contains(&shape.reduction.subject()) {
+            continue;
+        }
+        match shape.reduction {
+            crate::reduction::LoopReduction::Fold(fold) => {
+                out.folds.insert(fold.accumulator, fold.op);
+            }
+            crate::reduction::LoopReduction::Build(build) => {
+                out.builds.insert((build.subject, build.output));
+            }
+        }
+    }
+    out
 }
 
 struct Check<'a> {
@@ -697,8 +715,10 @@ struct Check<'a> {
     /// Locals captured by any closure in the module, used by the reduction
     /// shape proof.
     captured: &'a BTreeSet<VarId>,
-    /// Accumulators whose `pairs` reduction may execute in the probe.
-    sanctioned: &'a BTreeMap<VarId, BinOp>,
+    /// Order-independent loops whose `pairs` iteration may execute in the
+    /// probe: accumulator folds, certified at runtime, and construction
+    /// loops, certified by the shape proof.
+    sanctioned: &'a SanctionedReductions,
     /// Sanctioned accumulators that occur in the statements accepted so far.
     /// Each must have an `Int` value after the probe, or the prefix is refused.
     executed: BTreeSet<VarId>,
@@ -835,20 +855,41 @@ impl<'a> Check<'a> {
             StmtKind::GenericFor { vars, exprs, body } => {
                 // Iterating a table with pairs exposes an unspecified order.
                 // ipairs and string.gmatch define their order. A pairs loop
-                // whose fold is order-independent is the one exception, and
-                // only in the main chunk: a helper frame is not certified.
+                // is the one exception when its result is order-independent:
+                // an accumulator fold is certified by its runtime value and a
+                // construction loop by its shape. Both are only admitted in
+                // the main chunk, because a helper frame is not certified.
                 let reduction = if fn_depth == 0 {
                     crate::reduction::recognize(exprs, body, self.captured, self.defs)
-                        .filter(|reduction| self.sanctioned.contains_key(&reduction.accumulator))
+                        .filter(|reduction| self.sanctioned.folds.contains_key(&reduction.accumulator))
                 } else {
                     None
                 };
-                match reduction {
-                    Some(reduction) => {
+                let build = if fn_depth == 0 && reduction.is_none() {
+                    let root = &self.module.functions[self.module.main as usize].body;
+                    crate::reduction::recognize_build(
+                        exprs,
+                        body,
+                        vars,
+                        self.captured,
+                        self.defs,
+                        root,
+                    )
+                    .filter(|build| {
+                        self.sanctioned
+                            .builds
+                            .contains(&(build.subject, build.output))
+                    })
+                } else {
+                    None
+                };
+                match (reduction, build) {
+                    (Some(reduction), _) => {
                         self.executed.insert(reduction.accumulator);
                     }
-                    None if !self.generic_for_ok(exprs, scope, fn_depth) => return false,
-                    None => {}
+                    (None, Some(_)) => {}
+                    (None, None) if !self.generic_for_ok(exprs, scope, fn_depth) => return false,
+                    (None, None) => {}
                 }
                 let mut inner = scope.clone();
                 inner.extend(vars.iter().copied());

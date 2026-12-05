@@ -2423,6 +2423,23 @@ return out.a"#;
 }
 
 #[test]
+fn refuses_an_inverse_map_over_a_mutated_subject() {
+    let src = r#"local source = { x = "a", y = "b" }
+source.z = "a"
+local out = {}
+for k, v in pairs(source) do
+  out[v] = k
+end
+return out.a"#;
+    let code = deobfuscate_to_code(src);
+    assert!(
+        code.contains("pairs"),
+        "a mutated inverse-map subject was folded:
+{code}"
+    );
+}
+
+#[test]
 fn refuses_a_build_that_exposes_the_table() {
     let src = r#"local source = { [1] = "a", [2] = "b" }
 local out = {}
@@ -5381,6 +5398,94 @@ return total"#,
     );
     assert!(!code.contains("pairs"), "pairs loop survived:\n{code}");
     assert!(sig.contains("12"), "{sig}");
+}
+
+#[test]
+fn folds_a_table_build_in_a_closed_region() {
+    let (code, sig) = check_prefix(
+        r#"local source = { a = 1, b = 2 }
+local out = {}
+for k, v in pairs(source) do
+  out[k] = v * 2
+end
+local z = game
+return out"#,
+    );
+    assert!(!code.contains("pairs"), "pairs loop survived:\n{code}");
+    assert!(
+        code.contains("a = 2") && code.contains("b = 4"),
+        "the built table was not replayed:\n{code}"
+    );
+    assert!(sig.contains("a"), "{sig}");
+}
+
+#[test]
+fn folds_an_inverse_map_in_a_closed_region() {
+    let (code, sig) = check_prefix(
+        r#"local source = { x = "a", y = "b" }
+local out = {}
+for k, v in pairs(source) do
+  out[v] = k
+end
+local z = game
+return out.a .. out.b"#,
+    );
+    assert!(!code.contains("pairs"), "inverse-map loop survived:\n{code}");
+    assert!(
+        code.contains("a = \"x\"") && code.contains("b = \"y\""),
+        "the inverse map was not replayed:\n{code}"
+    );
+    assert!(sig.contains("xy"), "{sig}");
+}
+
+#[test]
+fn refuses_a_region_inverse_map_over_a_mutated_subject() {
+    let src = r#"local source = { x = "a", y = "b" }
+source.z = "a"
+local out = {}
+for k, v in pairs(source) do
+  out[v] = k
+end
+local z = game
+return out.a"#;
+    let mut module = lower(src);
+    transform(
+        &mut module,
+        &TransformConfig {
+            whole_program: false,
+            ..TransformConfig::default()
+        },
+    );
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(
+        code.contains("pairs"),
+        "a mutated inverse-map subject was folded by the region:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_region_build_that_exposes_the_table() {
+    let src = r#"local source = { a = 1, b = 2 }
+local out = {}
+for k, v in pairs(source) do
+  out[k] = v
+end
+local z = game
+print(#out)
+return out"#;
+    let mut module = lower(src);
+    transform(
+        &mut module,
+        &TransformConfig {
+            whole_program: false,
+            ..TransformConfig::default()
+        },
+    );
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(
+        code.contains("pairs"),
+        "a table build with an observable length was folded:\n{code}"
+    );
 }
 
 #[test]

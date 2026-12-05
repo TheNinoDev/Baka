@@ -287,7 +287,8 @@ Next:
   aliases and printed output are rebuilt as literals, so an inline decoder before
   a host dependency folds without whole-program purity. A handler table that only
   receives validated pure closures can be dispatched through, prefix-internal
-  goto/labels execute, and `assert(load(<literal>))` is unwrapped.
+  goto/labels execute, `assert(load(<literal>))` is unwrapped, and an
+  order-independent construction loop recovers its lookup or inverse map.
 - Real text loading: loaded chunks can define closures, globals and recursive
   functions, and can call closures from the host chunk.
 - Luau generalized iteration in the analysis runtime.
