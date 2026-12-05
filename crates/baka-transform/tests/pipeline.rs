@@ -92,8 +92,8 @@ fn check_passes(src: &str) -> (String, String) {
     (code, signature(&original))
 }
 
-/// Like `check_passes`, but with inlining disabled so a call-shape refusal
-/// cannot be hidden by the inline pass substituting the body.
+/// Like `check_passes`, but with inlining and simplification disabled so a
+/// call-shape refusal cannot be hidden by the structural passes.
 fn check_evalcalls(src: &str) -> (String, String) {
     let config = TransformConfig {
         inlining: false,
@@ -1782,10 +1782,10 @@ return t[2]"#;
 }
 
 #[test]
-fn keeps_a_stored_factory_table_result_primitive_only() {
-    // The stored closure outlives the factory call, so a table it returns may
-    // be the same object on every call; rebuilding it per call site could make
-    // two observations distinct.
+fn folds_a_fresh_stored_factory_table_result() {
+    // The stored closure builds a new table on every call. A second call in
+    // the sandbox proves no table survives between calls, so the first result
+    // can be rebuilt without changing identity.
     let src = r#"local function make(n)
   return function() return { n, n + 1 } end
 end
@@ -1793,8 +1793,58 @@ local g = make(4)
 local t = g()
 t[1] = 9
 return t[1]"#;
-    let (code, _sig) = check_passes(src);
-    assert!(code.contains("g("), "stored factory table was rebuilt: {code}");
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("g("), "a fresh stored table was not rebuilt: {code}");
+    assert_eq!(sig, "Completed|[9]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn folds_a_stored_factory_call_that_returns_its_fresh_argument_table() {
+    // The call site evaluates `{ 1 }` once. The probe evaluates it twice, so
+    // the two calls receive distinct tables and the returned argument is
+    // rebuilt as the fresh constructor the real call site creates.
+    let src = r#"local function make()
+  return function(t) return t end
+end
+local g = make()
+local t = g({ 1 })
+return t[1], t == nil"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(!code.contains("g("), "a returned argument table was not replayed: {code}");
+    assert_eq!(sig, "Completed|[1, false]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_stored_factory_table_shared_between_calls() {
+    // The closure returns the same factory-local table every call. The second
+    // call sees the same pointer, so a constructor would make `a == b` false.
+    let src = r#"local function make()
+  local shared = { 7 }
+  return function() return shared end
+end
+local g = make()
+local a, b = g(), g()
+return a == b, a[1]"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(code.contains("g("), "a shared stored table was rebuilt: {code}");
+    assert_eq!(sig, "Completed|[true, 7]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_stored_factory_table_that_shares_a_nested_table() {
+    // Each call builds a fresh outer table, but both wrap the same factory
+    // table. Rebuilding either result would duplicate the shared inner table,
+    // so the identity probe must look through the whole result graph.
+    let src = r#"local function make()
+  local shared = { 1 }
+  return function() return { shared } end
+end
+local g = make()
+local a, b = g(), g()
+return a == b, a[1] == b[1], a[1][1]"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(code.contains("g("), "a nested shared table was rebuilt: {code}");
+    assert_eq!(sig, "Completed|[false, true, 1]|[]", "wrong value: {sig}\n{code}");
 }
 
 #[test]
@@ -7098,6 +7148,79 @@ fn refuses_a_stateful_factory_closure_stored_in_a_local() {
         code.contains("n + 1"),
         "a counter closure stored in a local was folded:\n{code}"
     );
+}
+
+#[test]
+fn refuses_a_stored_factory_closure_that_mutates_state_through_the_library() {
+    // `table.insert` writes a factory table without an assignment target. The
+    // closure returns `#n`, so folding either call would bake the call order.
+    let src = r#"local function make()
+  local n = {}
+  return function()
+    table.insert(n, 1)
+    return #n
+  end
+end
+local g = make()
+return g(), g()"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        code.contains("table.insert"),
+        "a table-mutating closure was folded: {code}"
+    );
+    assert!(code.contains("g()"), "the produced calls were folded: {code}");
+    assert_eq!(sig, "Completed|[1, 2]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_stored_factory_closure_that_reads_a_host_global() {
+    let src = r#"local function make()
+  return function() return leaked end
+end
+local g = make()
+return g()"#;
+    let (code, _sig) = check_evalcalls(src);
+    assert!(
+        code.contains("g("),
+        "a closure reading a host global was folded: {code}"
+    );
+}
+
+#[test]
+fn folds_a_stored_factory_closure_that_calls_a_pure_library_member() {
+    // A constant library path in a reusable closure is pure: the reuse proof
+    // resolves `string.char`, so a stored decoder may build its result from
+    // library calls without blocking the fold. A dynamic member still
+    // refuses; only the resolved form is allowed.
+    let src = r#"local function make(seed)
+  return function(payload) return string.char(seed + payload) end
+end
+local g = make(64)
+return g(1), g(2)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("g("),
+        "a pure library call blocked the fold: {code}"
+    );
+    assert_eq!(sig, "Completed|[\"A\", \"B\"]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_stored_factory_closure_with_a_banned_call() {
+    let src = r#"local function make()
+  return function()
+    print("side")
+    return 7
+  end
+end
+local g = make()
+return g()"#;
+    let (code, _sig) = check_evalcalls(src);
+    assert!(
+        code.contains("print"),
+        "a closure with a banned call was folded: {code}"
+    );
+    assert!(code.contains("g("), "the produced call was folded: {code}");
 }
 
 #[test]

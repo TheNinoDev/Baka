@@ -221,10 +221,14 @@ writes a global is refused. A factory result stored in a local
 has one definition and every call supplies literal arguments. The closure must
 then be reusable: it writes no captured state and every value it captures is a
 primitive literal, a proven-constant table, a pristine library path or a
-certified helper, so calling it repeatedly cannot change the folded value. Such
-a stored factory result stays primitive-only: the closure outlives the factory
-call, so a table it returns may be the same object on every call and rebuilding
-it per call site would change identity.
+certified helper, so calling it repeatedly cannot change the folded value. A
+stored factory result runs the closure twice with separately materialised
+arguments in one sandbox and folds a table result only when no table is
+reachable from both calls, so every rebuilt table was created by that call. A
+literal table argument is built again for the probe call, so a returned
+argument table is rebuilt as the fresh constructor the call site evaluates,
+while a captured or factory-created table shared between the calls, also
+nested inside a fresh wrapper, keeps the original call.
 
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
