@@ -397,7 +397,9 @@ Primitives, tables whose contents are entirely literal and whose identity is not
 shared with another live local, and aliases of a pristine library path are
 supported. This recovers the common shape where an inline bytecode interpreter
 or decoder runs before or after the script touches `game`, `load` or another
-host dependency.
+host dependency. Each probe runs under the request's sandbox step budget, so
+raising `max_steps` lets a heavier region fold and the verification profiles
+check it under the same allowance.
 
 Deterministic array builders fold too: `table.insert`, `table.remove`,
 `table.move`, `rawset` and single-argument `table.sort` are executed when
@@ -1121,6 +1123,7 @@ BAKA does not:
 | sandbox steps per run | 5,000,000 |
 | compile-time evaluation steps | 2,000,000 per call |
 | whole-program evaluation steps | the request budget, 5,000,000 by default |
+| closed-region evaluation steps | the request budget, 5,000,000 by default per probe |
 | loaded chunks per run | 64 |
 | unrolled iterations per loop | 16 |
 | loaded chunk nesting | bounded by the 64-chunk budget and stack depth |

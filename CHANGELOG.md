@@ -3,6 +3,17 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Fixed
+
+- **Step budget across every probe**: the closed-program evaluation and each
+  closed-region probe now run under the request's `max_steps` instead of a
+  fixed two-million limit. Raising the budget lets a heavier closed interpreter
+  or region fold, and the verification profiles check the result under the same
+  allowance. `--max-steps` is accepted on every command that runs the engine,
+  not only `run`.
+
 ## [0.12.0] - 2026-12-05
 
 This release copies closures created inside dispatch handlers, distributes

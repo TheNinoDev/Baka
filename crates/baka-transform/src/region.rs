@@ -39,7 +39,6 @@ use baka_parser::BinOp;
 use baka_runtime::{LuaKey, RunStatus, RuntimeConfig, Table, TraceLevel, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_STEPS: u64 = 2_000_000;
 const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_LINES: usize = 512;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -48,8 +47,9 @@ const MAX_CLOSURE_DEPTH: u32 = 12;
 /// statement holds a value that cannot be rebuilt from a literal, but each try
 /// walks the remaining suffix.
 const MAX_REGION_ATTEMPTS: usize = 32;
-/// Sandbox executions per pass run. A probe is bounded by `MAX_STEPS`, so this
-/// caps the total work a single fixpoint round can spend on speculation.
+/// Sandbox executions per pass run. Each probe is bounded by the caller's
+/// step budget, so this caps the number of isolated runs a single fixpoint
+/// round can spend on speculation.
 const MAX_REGION_PROBES: u32 = 8;
 
 #[derive(Default)]
@@ -57,7 +57,7 @@ pub struct RegionStats {
     pub regions: u64,
 }
 
-pub fn run(module: &mut Module, allow: bool) -> RegionStats {
+pub fn run(module: &mut Module, allow: bool, max_steps: u64) -> RegionStats {
     let mut stats = RegionStats::default();
     if !allow {
         return stats;
@@ -122,6 +122,7 @@ pub fn run(module: &mut Module, allow: bool) -> RegionStats {
                 &defs,
                 &captured,
                 &sanctioned,
+                max_steps,
                 &mut probes,
             ) {
                 let mut body = Vec::with_capacity(start + replacement.len() + stmts.len() - end);
@@ -217,6 +218,7 @@ fn fold_region(
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     captured: &BTreeSet<VarId>,
     sanctioned: &SanctionedReductions,
+    max_steps: u64,
     probes: &mut u32,
 ) -> Option<(usize, Vec<Statement>)> {
     let mut check = Check {
@@ -291,7 +293,7 @@ fn fold_region(
     let mut probe = module.clone();
     probe.functions[probe.main as usize].body = Block::new(body);
     let config = RuntimeConfig {
-        max_steps: MAX_STEPS,
+        max_steps: max_steps.max(1),
         trace: TraceLevel::Off,
         capture_output: true,
         print_limit: MAX_OUTPUT_LINES,

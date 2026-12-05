@@ -124,10 +124,13 @@ pub struct TransformConfig {
     pub unroll: bool,
     /// Evaluate a fully closed, pure main chunk to its returned literals.
     pub whole_program: bool,
-    /// Step budget for the single whole-chunk evaluation run. A full engine
-    /// request overrides this with `EngineOptions::max_steps`, the request's
-    /// sandbox budget; the structural passes keep a conservative default.
+    /// Step budget for one whole-chunk evaluation run. A full engine request
+    /// overrides this with `EngineOptions::max_steps`, the request's sandbox
+    /// budget; the structural passes keep a conservative default.
     pub whole_program_steps: u64,
+    /// Step budget for one closed-region probe. A full engine request
+    /// overrides this with `EngineOptions::max_steps` for the same reason.
+    pub closed_region_steps: u64,
     /// Evaluate every closed, deterministic region of the main chunk and
     /// replace it by the literal values of the locals that outlive it.
     pub closed_region: bool,
@@ -151,6 +154,7 @@ impl Default for TransformConfig {
             whole_program: true,
             whole_program_steps: 2_000_000,
             closed_region: true,
+            closed_region_steps: 2_000_000,
             stop_on_fixpoint: true,
         }
     }
@@ -196,7 +200,7 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
         // pass that can execute a loop written directly in the main chunk, and
         // the passes then simplify the literal locals it leaves behind.
         if config.closed_region {
-            let s = region::run(module, region_allowed);
+            let s = region::run(module, region_allowed, config.closed_region_steps);
             report.evaluated_regions += s.regions;
             record(&mut report, &mut phase, "closed_region", s.regions);
         }
