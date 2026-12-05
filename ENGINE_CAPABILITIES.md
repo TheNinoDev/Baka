@@ -318,13 +318,16 @@ accumulator was a non-negative exact integer (at most 2^53) and the value never
 decreased. Under that witness every partial sum is exact, so the addition
 commutes in every order. Multiplication has no Luau certificate yet, because a
 different order can overflow the exact range at an intermediate step even when
-the observed order stayed inside it. The subject must have one constructor
-definition, must not be captured by a closure and must not escape to a call (so
-no helper can attach a metatable or a `__iter` metamethod), and the accumulator
-must have exactly the initializer and the loop update as writes. Every other
-iteration shape is refused.
+the observed order stayed inside it. The subject must be a fresh table: a local with
+one constructor definition or a literal constructor written directly at the
+loop, whose fields are literals or nested literal constructors. A named subject
+must not be captured by a closure and must not escape to a call (so no helper
+can attach a metatable or a `__iter` metamethod), and the accumulator must have
+exactly the initializer and the loop update as writes. Every other iteration
+shape is refused.
 
-A construction loop over a fresh local table is certified without a runtime
+A construction loop over a fresh table (a local with one constructor definition
+or a literal constructor written at the loop) is certified without a runtime
 value. When every iteration stores one key of a second fresh table and the
 stored value is a pure function of the entry (literals, the loop variables,
 other locals, arithmetic and index reads, with no call and no read of the

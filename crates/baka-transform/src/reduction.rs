@@ -15,7 +15,8 @@
 //!
 //! The same shape with `for k, v in t` (Luau generalized iteration) is
 //! recognised as well; the single non-call expression is still accepted only
-//! when the subject is a fresh literal table or a parameter bound to one.
+//! when the subject is a fresh literal table, a parameter bound to one, or a
+//! literal constructor written directly at the loop.
 //! The accumulator must be a local with exactly two writes (the integer
 //! initializer and the loop update), the update must be one associative and
 //! commutative integer operation (`+`, `*`, `&`, `|`, `~`), and the other
@@ -26,11 +27,14 @@
 //! values is folded in every order, and integer arithmetic modulo 2^64 is
 //! associative and commutative.
 //!
-//! The subject must be a fresh local table with a single constructor definition,
-//! no closure capture, and no escaping use: every remaining reference after the
-//! sanctioned loop is the object of an index. A table that is only indexed
-//! cannot be handed a metatable whose `__pairs`/`__index`/`__len` would redefine
-//! iteration or reads.
+//! A named subject must be a fresh local table with a single constructor
+//! definition, no closure capture, and no escaping use: every remaining
+//! reference after the sanctioned loop is the object of an index. A table that
+//! is only indexed cannot be handed a metatable whose `__pairs`/`__index`/
+//! `__len` would redefine iteration or reads. An inline subject has no name, so
+//! it can neither be captured nor reach a call; it only has to be literal,
+//! because the neutralising probe erases the whole iterator expression and
+//! would otherwise hide an embedded call.
 //!
 //! Everything else is refused: a reassigned accumulator, an addend that reads
 //! the accumulator, a non-integer initializer, calls inside the addend, a
@@ -42,10 +46,29 @@ use baka_parser::BinOp;
 use baka_runtime::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy)]
+pub(crate) enum Subject<'a> {
+    /// A named local that must be proven fresh by the caller.
+    Var(VarId),
+    /// A constructor written directly at the loop. It has no name, so it can
+    /// neither escape nor receive a metatable.
+    Fresh(&'a Expr),
+}
+
+impl Subject<'_> {
+    pub(crate) fn var(self) -> Option<VarId> {
+        match self {
+            Subject::Var(var) => Some(var),
+            Subject::Fresh(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PairsReduction {
     pub accumulator: VarId,
-    pub subject: VarId,
+    /// None when the loop iterates an inline constructor.
+    pub subject: Option<VarId>,
     pub op: BinOp,
 }
 
@@ -171,7 +194,7 @@ fn recognize_with(
         (other, Expr::Var(v)) if v == accumulator => other,
         _ => return None,
     };
-    if *accumulator == subject {
+    if subject.var() == Some(*accumulator) {
         return None;
     }
     // Exactly the integer initializer and the loop update. Any other write
@@ -189,10 +212,17 @@ fn recognize_with(
             if n.is_finite() && n.fract() == 0.0 => {}
         _ => return None,
     }
-    if !subject_ok(subject) {
-        return None;
+    match subject {
+        Subject::Var(var) => {
+            if !subject_ok(var) || captured.contains(&var) {
+                return None;
+            }
+        }
+        // An inline constructor has no name that could be captured, and the
+        // loop body cannot give it a metatable through a helper.
+        Subject::Fresh(_) => {}
     }
-    if captured.contains(accumulator) || captured.contains(&subject) {
+    if captured.contains(accumulator) {
         return None;
     }
     if !addend_ok(addend, *accumulator) {
@@ -200,7 +230,7 @@ fn recognize_with(
     }
     Some(PairsReduction {
         accumulator: *accumulator,
-        subject,
+        subject: subject.var(),
         op: *op,
     })
 }
@@ -280,18 +310,50 @@ pub(crate) fn helper_reduction(
 /// generalized loop; `recognize_with` still requires the subject to be a fresh
 /// literal table or a parameter whose caller passes one, so an iterator
 /// function kept in a variable can never satisfy the proof.
-fn iteration_subject(exprs: &[Expr]) -> Option<VarId> {
+fn iteration_subject(exprs: &[Expr]) -> Option<Subject<'_>> {
     match exprs {
         [Expr::Call { func, args }] => match (func.as_ref(), args.as_slice()) {
-            (Expr::Global(name), [Expr::Var(table)]) if name == "pairs" => Some(*table),
+            (Expr::Global(name), [table]) if name == "pairs" => iteration_value(table),
             _ => None,
         },
-        [Expr::Global(name), Expr::Var(table)] if name == "next" => Some(*table),
-        [Expr::Global(name), Expr::Var(table), Expr::Const(Literal::Nil)] if name == "next" => {
-            Some(*table)
+        [Expr::Global(name), table] if name == "next" => iteration_value(table),
+        [Expr::Global(name), table, Expr::Const(Literal::Nil)] if name == "next" => {
+            iteration_value(table)
         }
-        [Expr::Var(table)] => Some(*table),
+        [table] => iteration_value(table),
         _ => None,
+    }
+}
+
+/// A named table or a literal constructor written at the loop. Any other
+/// expression (a parameter, a call, a field) has no freshness proof here.
+fn iteration_value(e: &Expr) -> Option<Subject<'_>> {
+    match e {
+        Expr::Var(var) => Some(Subject::Var(*var)),
+        // The loop header evaluates the constructor exactly once. The
+        // neutralising probe clears the whole iterator expression, so an
+        // embedded call or global read would never reach the purity scan and
+        // could be folded into a constant. Only a constructor whose fields are
+        // literals (or further literal constructors) has no such expression.
+        Expr::Table(_) if literal_constructor(e) => Some(Subject::Fresh(e)),
+        _ => None,
+    }
+}
+
+/// Whether every field of a constructor is a literal or a nested constructor
+/// of literals. Named fields carry a literal key by construction.
+fn literal_constructor(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) => true,
+        Expr::Table(entries) => entries.iter().all(|entry| match entry {
+            TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                literal_constructor(value)
+            }
+            TableEntry::Indexed { key, value } => {
+                literal_constructor(key) && literal_constructor(value)
+            }
+        }),
+        _ => false,
     }
 }
 
@@ -382,7 +444,8 @@ pub(crate) fn escaped_subjects(
 /// order or the table identity.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildReduction {
-    pub subject: VarId,
+    /// None when the loop iterates an inline constructor.
+    pub subject: Option<VarId>,
     pub output: VarId,
     /// The loop keys the output by the subject's value (the inverse-map form).
     /// Distinct seed values are what make those writes touch distinct keys, so
@@ -399,7 +462,7 @@ pub(crate) enum LoopReduction {
 }
 
 impl LoopReduction {
-    pub(crate) fn subject(&self) -> VarId {
+    pub(crate) fn subject(&self) -> Option<VarId> {
         match self {
             LoopReduction::Fold(reduction) => reduction.subject,
             LoopReduction::Build(reduction) => reduction.subject,
@@ -408,7 +471,7 @@ impl LoopReduction {
 
     /// The pair that identifies this exact loop's effect: the watched
     /// accumulator for a fold, the filled table for a build.
-    pub(crate) fn key(&self) -> (VarId, VarId) {
+    pub(crate) fn key(&self) -> (Option<VarId>, VarId) {
         match self {
             LoopReduction::Fold(reduction) => (reduction.subject, reduction.accumulator),
             LoopReduction::Build(reduction) => (reduction.subject, reduction.output),
@@ -504,7 +567,7 @@ pub(crate) fn recognize_build(
     // direct index stores can mutate a local table without making the subject
     // escape first; any other use (a call, an alias, a capture) is already
     // refused by the escape scan.
-    if build.inverse && index_written(root, build.subject) {
+    if build.inverse && build.subject.is_some_and(|subject| index_written(root, subject)) {
         return None;
     }
     let (uses, receivers) = output_uses(root, build.output);
@@ -568,17 +631,22 @@ fn recognize_build_shape(
     // subject's values to be pairwise distinct; a literal constructor proves
     // that for the inverse-map idiom, anything else does not.
     let inverse = position == 1;
-    if position > 1 || (inverse && !distinct_entry_values(subject, defs)) {
+    if position > 1 || (inverse && !distinct_entry_values(&subject, defs)) {
         return None;
     }
-    if output == subject || key_var == output {
+    if subject.var() == Some(output) || key_var == output {
         return None;
     }
-    if !matches!(
-        defs.get(&subject).map(Vec::as_slice),
-        Some([Some(Expr::Table(_))])
-    ) {
-        return None;
+    if let Some(var) = subject.var() {
+        if !matches!(
+            defs.get(&var).map(Vec::as_slice),
+            Some([Some(Expr::Table(_))])
+        ) {
+            return None;
+        }
+        if captured.contains(&var) {
+            return None;
+        }
     }
     if !matches!(
         defs.get(&output).map(Vec::as_slice),
@@ -586,7 +654,7 @@ fn recognize_build_shape(
     ) {
         return None;
     }
-    if captured.contains(&subject) || captured.contains(&output) {
+    if captured.contains(&output) {
         return None;
     }
     // The stored value must be a pure function of this entry. Reading the
@@ -596,7 +664,7 @@ fn recognize_build_shape(
         return None;
     }
     Some(BuildReduction {
-        subject,
+        subject: subject.var(),
         output,
         inverse,
     })
@@ -660,11 +728,16 @@ fn output_uses(block: &Block, output: VarId) -> (usize, usize) {
 /// primitive. Two equal values would become the same output key, so the last
 /// iteration would win and the result would depend on the order.
 fn distinct_entry_values(
-    subject: VarId,
+    subject: &Subject<'_>,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
 ) -> bool {
-    let Some([Some(Expr::Table(entries))]) = defs.get(&subject).map(Vec::as_slice) else {
-        return false;
+    let entries = match subject {
+        Subject::Var(var) => match defs.get(var).map(Vec::as_slice) {
+            Some([Some(Expr::Table(entries))]) => entries,
+            _ => return false,
+        },
+        Subject::Fresh(Expr::Table(entries)) => entries,
+        Subject::Fresh(_) => return false,
     };
     let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
     for entry in entries {
@@ -735,7 +808,7 @@ pub(crate) fn neutralize_program_all(
 /// map. Used for the purity probe, so a refused loop still fails the scan.
 pub(crate) fn neutralize_program_sanctioned(
     block: &mut Block,
-    sanctioned: &BTreeMap<usize, (VarId, VarId)>,
+    sanctioned: &BTreeMap<usize, (Option<VarId>, VarId)>,
     captured: &BTreeSet<VarId>,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
 ) {
@@ -745,7 +818,7 @@ pub(crate) fn neutralize_program_sanctioned(
 
 fn neutralize_program(
     block: &mut Block,
-    sanctioned: Option<&BTreeMap<usize, (VarId, VarId)>>,
+    sanctioned: Option<&BTreeMap<usize, (Option<VarId>, VarId)>>,
     captured: &BTreeSet<VarId>,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
     index: &mut usize,

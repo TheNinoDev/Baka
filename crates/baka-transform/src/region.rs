@@ -671,7 +671,7 @@ fn contains_closure(e: &Expr) -> bool {
 #[derive(Default)]
 struct SanctionedReductions {
     folds: BTreeMap<VarId, BinOp>,
-    builds: BTreeSet<(VarId, VarId)>,
+    builds: BTreeSet<(Option<VarId>, VarId)>,
 }
 
 fn sanctioned_reductions(
@@ -685,7 +685,7 @@ fn sanctioned_reductions(
     }
     let subjects: BTreeSet<VarId> = shapes
         .iter()
-        .map(|shape| shape.reduction.subject())
+        .filter_map(|shape| shape.reduction.subject())
         .collect();
     let mut scan = module.clone();
     let main = scan.main as usize;
@@ -693,7 +693,11 @@ fn sanctioned_reductions(
     let escaped = crate::reduction::escaped_subjects(&scan.functions[main].body, &subjects);
     let mut out = SanctionedReductions::default();
     for shape in shapes {
-        if escaped.contains(&shape.reduction.subject()) {
+        if shape
+            .reduction
+            .subject()
+            .is_some_and(|subject| escaped.contains(&subject))
+        {
             continue;
         }
         match shape.reduction {

@@ -54,7 +54,7 @@ pub fn run(module: &mut Module) -> ProgramStats {
         // metatable by helper code.
         let subjects: std::collections::BTreeSet<VarId> = shapes
             .iter()
-            .map(|shape| shape.reduction.subject())
+            .filter_map(|shape| shape.reduction.subject())
             .collect();
         let mut scan = module.clone();
         let scan_main = scan.main as usize;
@@ -69,9 +69,12 @@ pub fn run(module: &mut Module) -> ProgramStats {
         );
         let reductions: Vec<_> = shapes
             .into_iter()
-            .filter(|shape| !escaped.contains(&shape.reduction.subject()))
+            .filter(|shape| match shape.reduction.subject() {
+                Some(subject) => !escaped.contains(&subject),
+                None => true,
+            })
             .collect();
-        let sanctioned: std::collections::BTreeMap<usize, (VarId, VarId)> = reductions
+        let sanctioned: std::collections::BTreeMap<usize, (Option<VarId>, VarId)> = reductions
             .iter()
             .map(|shape| (shape.index, shape.reduction.key()))
             .collect();

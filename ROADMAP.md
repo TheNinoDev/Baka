@@ -18,7 +18,7 @@ fixed.
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results, stored factory table identity probe, protected `pcall` folds, fresh library table constructors, nested literal table arguments, deterministic `tostring`/`string.format` folds |
-| Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent table construction from a literal seed |
+| Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent folds and table construction from a literal seed, named or inline |
 | Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction; jumps, live values and neutral locals are proven; `region` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
@@ -315,7 +315,8 @@ Next:
   folds a fresh local table into one integer accumulator with a commutative
   integer operation is proven order-independent and sanctioned, as is a loop
   that fills a fresh local table with one distinct key per entry, including the
-  inverse-map form when the seed values are distinct literals; every other
+  inverse-map form when the seed values are distinct literals. The subject may
+  also be a literal constructor written directly at the loop; every other
   direct iteration stays refused. String conversion of a primitive is folded
   under a certificate that aborts on any object rendering, so no address text is
   captured even indirectly.

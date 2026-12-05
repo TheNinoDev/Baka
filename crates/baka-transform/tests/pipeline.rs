@@ -3120,6 +3120,60 @@ return out"#,
 }
 
 #[test]
+fn folds_a_pairs_fold_over_an_inline_literal_constructor() {
+    let (code, sig) = check(
+        r#"local total = 0
+for k, v in pairs({ a = 1, b = 2, c = 3 }) do
+  total = total + v
+end
+return total"#,
+    );
+    assert_eq!(sig, "Completed|[6]|[]");
+    assert_eq!(
+        code.trim(),
+        "return 6",
+        "an inline-subject fold was not folded:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_pairs_build_over_an_inline_literal_constructor() {
+    let (code, _sig) = check(
+        r#"local out = {}
+for k, v in pairs({ 4, 5 }) do
+  out[k] = v * 2
+end
+return out"#,
+    );
+    assert!(
+        !code.contains("pairs"),
+        "an inline-subject build was not folded:\n{code}"
+    );
+    assert!(
+        code.contains('8') && code.contains("10"),
+        "the built table was not serialised:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_an_inline_constructor_subject_with_an_impure_field() {
+    // The neutralising probe clears the whole iterator expression, so a call
+    // inside an inline subject would never reach the purity scan. Only a
+    // literal-only constructor is accepted; otherwise a random draw could be
+    // baked into the output as a constant.
+    let src = r#"local total = 0
+for k, v in pairs({ math.random(1, 100) }) do
+  total = total + v
+end
+return total"#;
+    let (code, _sig) = check(src);
+    assert!(
+        code.contains("math.random"),
+        "a random draw was folded through an inline iterator subject:\n{code}"
+    );
+}
+
+#[test]
 fn folds_a_pairs_loop_that_builds_an_inverse_map() {
     let (code, _sig) = check(
         r#"local source = { x = "a", y = "b" }
