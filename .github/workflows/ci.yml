@@ -42,6 +42,25 @@ jobs:
             Write-Warning "reference Lua unavailable; runtime differential tests will skip: $_"
           }
 
+      - name: Reference Luau 0.749 (optional)
+        shell: pwsh
+        run: |
+          try {
+            $zip = Join-Path $env:RUNNER_TEMP "luau-0.749.zip"
+            Invoke-WebRequest -Uri "https://github.com/roblox/luau/releases/download/0.749/luau-windows.zip" -OutFile $zip
+            $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+            if ($hash -ne "69801E99955EB93A9CB01C74D6DEB6AB289F80D61FE53A46C2D09ABB75A17327") {
+              throw "unexpected archive hash $hash"
+            }
+            $dir = Join-Path $env:RUNNER_TEMP "luau-0.749"
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $luau = Get-ChildItem $dir -Recurse -Filter luau.exe | Select-Object -First 1
+            "BAKA_LUAU=$($luau.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            & $luau.FullName --help | Select-Object -First 1
+          } catch {
+            Write-Warning "reference Luau unavailable; Luau differential tests will skip: $_"
+          }
+
       - name: Test workspace
         run: cargo test --workspace --locked
 
