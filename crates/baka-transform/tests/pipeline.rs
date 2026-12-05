@@ -5436,8 +5436,8 @@ return out.a .. out.b"#,
     );
     assert!(!code.contains("pairs"), "inverse-map loop survived:\n{code}");
     assert!(
-        code.contains("a = \"x\"") && code.contains("b = \"y\""),
-        "the inverse map was not replayed:\n{code}"
+        code.contains("\"xy\""),
+        "the decoded result was not folded:\n{code}"
     );
     assert!(sig.contains("xy"), "{sig}");
 }
