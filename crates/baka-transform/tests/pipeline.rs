@@ -8363,6 +8363,48 @@ return vm:step(0)"#;
     );
 }
 
+
+/// A spliced body that already ends in a top-level return must not gain a
+/// second one. The return already leaves the caller, and Lua only allows a
+/// return as the final statement of a block. DCE normally deletes the appended
+/// statement, so the case is only visible with dead-code removal disabled.
+#[test]
+fn a_spliced_body_with_a_trailing_return_stays_parsable() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    if n > 0 then
+      return n
+    end
+    return
+  end,
+}
+return vm:step(4)"#;
+    let mut module = lower(src);
+    let config = TransformConfig {
+        whole_program: false,
+        closed_region: false,
+        dead_code: false,
+        ..TransformConfig::default()
+    };
+    let report = transform(&mut module, &config);
+    assert!(
+        report.handler_sites > 0,
+        "the non-uniform return site was not copied: {report:?}"
+    );
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    // Lowering reparses the output; a duplicated top-level return fails here.
+    let reprinted = match parse(&code) {
+        Ok(chunk) => baka_ir::lower_chunk(&chunk).expect("lower printed output"),
+        Err(error) => panic!("printed output does not parse: {error}\n{code}"),
+    };
+    let printed = run_module(&reprinted, &code);
+    assert_eq!(
+        signature(&run(src)),
+        signature(&printed),
+        "the printed splice changed behaviour:\n{code}"
+    );
+}
+
 #[test]
 fn expands_a_parenthesized_return_site_as_one_value() {
     let src = r#"local vm = {

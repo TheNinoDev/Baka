@@ -14,6 +14,18 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Return in the middle of a block**: a handler copied verbatim at a return
+  site already ends in a top-level `return` on some paths, and the splice
+  appended another bare `return`. Separately, simplifying a folded
+  `do return end` unwrapped the block even when statements followed it, which
+  moved the return ahead of them. Both shapes are unreachable code and invalid
+  Lua, because a return must be the last statement of its block. Dead-code
+  removal hid them in the default pipeline, but a library caller that disables
+  DCE received source that could not be parsed. The closing return is now
+  emitted only for a fall-through body, an exiting block is unwrapped only when
+  it ends its enclosing block, and a regression test reparses the output with
+  DCE off.
+
 - **Step budget across every probe**: the closed-program evaluation and each
   closed-region probe now run under the request's `max_steps` instead of a
   fixed two-million limit. Raising the budget lets a heavier closed interpreter
