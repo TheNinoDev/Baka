@@ -596,11 +596,16 @@ unrolling has made the key literal; `ops[1] = function(vm) ... end` stores
 immediately after the declaration are collected too. A plain call that reads
 such a handler key and passes the same stable table as its explicit first
 argument, `vm.step(vm, state)`, is the same dispatch and is expanded the same
-way; a first argument that is not that table is refused. A plain call that
-reads the key without passing the table, `ops[1](vm)`, binds every parameter
-from the first explicit argument instead of binding the receiver, and copies a
-direct return site verbatim because the self-based arity proof does not apply
-to that call. A local table must have a single definition and is never assigned,
+way. A plain call whose first argument is another expression, `vm.step(other,
+state)`, binds that expression as the handler's first parameter and copies the
+body verbatim, so a nested self call stays dynamic; the call also cancels the
+self proof, because a body rewritten against one table must never be reached
+with another. A plain call that reads the key without passing the table,
+`ops[1](vm)`, binds every parameter from the first explicit argument instead of
+binding the receiver, and copies a direct return site verbatim because the
+self-based arity proof does not apply to that call. A table whose final
+positional entry is a call or a vararg is refused, because its expansion can
+overwrite explicit keys after the modelled list position. A local table must have a single definition and is never assigned,
 returned, passed to a call or stored in another table; it may be captured by a
 closure only when the module uses no environment or debug introspection and
 never indexes `_G` or `_ENV`, because `_G.debug`, `_ENV.debug`,
