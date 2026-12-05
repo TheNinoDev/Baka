@@ -3,7 +3,11 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.12.1] - 2026-12-05
+
+This patch pins the addresses the fetcher validated, applies the request's step
+budget to every evaluation probe, keeps a copied handler's block well formed,
+and adds a mixed Lua/Luau randomized family.
 
 ### Added
 
@@ -1843,7 +1847,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.12.1
 [0.12.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.12.0
 [0.11.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.11.0
 [0.10.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.10.0
