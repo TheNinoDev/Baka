@@ -161,7 +161,10 @@ SHA-256 digest GitHub publishes for that asset, replaces the running executable
 and keeps the previous image as `BAKA.exe.old` until the next start. `--check` reports without
 installing, `--json` prints the check result, and `--yes` skips the prompt.
 Developer and AI builds refuse self-update because the normal archive lacks
-their extra commands or model.
+their extra commands or model. A build up to 0.6.0 requires a `.sha256` sidecar
+that later releases no longer publish; install the current release manually
+once, after which the updater verifies the digest GitHub publishes for the
+archive.
 
 Common examples:
 
