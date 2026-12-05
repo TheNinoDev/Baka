@@ -1905,6 +1905,20 @@ fn trace(
                             effect_fns,
                             &mut out,
                         )?;
+                        // A shared update after the branch chain also runs after
+                        // a default arm that stores its own next state: the last
+                        // store wins, so the trace continues from its result.
+                        if let Some((_, shared)) = shared_update {
+                            state = resolve_next(
+                                shared,
+                                pc,
+                                &state,
+                                trans.as_ref().map(|(table, cells)| (*table, *cells)),
+                                transition_fns,
+                                effect_fns,
+                                &mut out,
+                            )?;
+                        }
                         if guard && shape.exited(&state) {
                             break;
                         }

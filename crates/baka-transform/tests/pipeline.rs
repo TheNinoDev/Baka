@@ -844,9 +844,13 @@ local function step(s, tag)
 end
 while state[1] ~= 0 do
   local s = state[1]
-  if s == 1 then out = out .. "1"
-  elseif s == 2 then out = out .. "2" end
-  state[1] = step(state[1], "x")
+  if s == 1 then
+    out = out .. "1"
+    state[1] = step(state[1], "x")
+  elseif s == 2 then
+    out = out .. "2"
+    state[1] = step(state[1], "x")
+  end
 end
 return out, state[1]"#;
     let (code, dispatchers) = unflatten_only(src);
@@ -870,9 +874,13 @@ local function step(s)
   return 0
 end
 while state[1] ~= 0 do
-  if state[1] == 1 then out = out .. "1"
-  elseif state[1] == 2 then out = out .. "2" end
-  state[1] = step(state[1])
+  if state[1] == 1 then
+    out = out .. "1"
+    state[1] = step(state[1])
+  elseif state[1] == 2 then
+    out = out .. "2"
+    state[1] = step(state[1])
+  end
 end
 return out, state[1]"#;
     let (code, dispatchers) = unflatten_only(src);
@@ -894,14 +902,34 @@ local function step(s, extra)
   return 0
 end
 while state[1] ~= 0 do
-  if state[1] == 1 then out = out .. "1"
-  elseif state[1] == 2 then out = out .. "2" end
-  state[1] = step(state[1], state[1])
+  if state[1] == 1 then
+    out = out .. "1"
+    state[1] = step(state[1], state[1])
+  elseif state[1] == 2 then
+    out = out .. "2"
+    state[1] = step(state[1], state[1])
+  end
 end
 return out, state[1]"#;
     let (code, dispatchers) = unflatten_only(src);
     assert_eq!(dispatchers, 0, "a cell-reading argument was accepted: {code}");
     assert!(code.contains("while"), "dispatcher was removed: {code}");
+}
+
+#[test]
+fn evaluates_a_default_update_before_the_shared_update() {
+    let src = r#"local s = 1
+local out = ""
+while s ~= 19 do
+  if s == 1 then out = out .. "a"
+  else out = out .. "b" s = 13 end
+  s = s + 6
+end
+return s, out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:
+{code}");
+    assert!(sig.contains("19, \"ab\""), "wrong result: {sig}");
 }
 
 #[test]
