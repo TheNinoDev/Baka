@@ -38,6 +38,11 @@ const FOLDED_GLOBALS: &[&str] = &[
     "setmetatable",
     "load",
     "loadstring",
+    // The callback fold executes a closure exactly as `pcall` would, and the
+    // prefix evaluator treats a callback argument as synchronous. A program
+    // that replaces the global runs different code, so folding must stop.
+    "pcall",
+    "xpcall",
 ];
 
 /// Pure one-part globals: they read their arguments and have no side effects.

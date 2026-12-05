@@ -230,6 +230,12 @@ argument table is rebuilt as the fresh constructor the call site evaluates,
 while a captured or factory-created table shared between the calls, also
 nested inside a fresh wrapper, keeps the original call.
 
+A protected call `pcall(f, args...)` folds when `f` is one of these certified
+closures and the call completes: the result is `true` followed by every return
+of `f`. A raising call keeps its `false, message` pair, because the fold never
+reproduces error text. Replacing the global `pcall` or `xpcall` disables
+compile-time call evaluation, exactly like replacing `setmetatable` or `load`.
+
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
 library, and Luau `buffer` is supported the same way, so buffer-backed decoders

@@ -7206,6 +7206,41 @@ return g(1), g(2)"#;
 }
 
 #[test]
+fn folds_a_successful_pcall_of_a_pure_decoder() {
+    // `pcall` returns `true` followed by every return of the handler. A pure
+    // decoder cannot raise under the same literal arguments, so the protected
+    // call folds to those values; the `false, message` shape is never guessed.
+    let src = r#"local function decode(n)
+  return n * 2, "ok"
+end
+local ok, value, note = pcall(decode, 21)
+return ok, value, note"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(
+        !code.contains("pcall("),
+        "a successful pcall was not folded: {code}"
+    );
+    assert_eq!(
+        sig, "Completed|[true, 42, \"ok\"]|[]",
+        "wrong value: {sig}\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_failing_pcall_of_a_pure_decoder() {
+    // The failing pair carries error text; leaving the call in place keeps the
+    // original message and the protected error path untouched.
+    let src = r#"local function decode()
+  return nil + 1
+end
+local ok = pcall(decode)
+return ok"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(code.contains("pcall("), "a failing pcall was folded: {code}");
+    assert_eq!(sig, "Completed|[false]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
 fn refuses_a_stored_factory_closure_with_a_banned_call() {
     let src = r#"local function make()
   return function()
