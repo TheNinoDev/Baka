@@ -10,7 +10,9 @@
 //!   in the URL,
 //! * redirects are followed manually so each hop is re-validated,
 //! * hosts that resolve to loopback, private, link-local, multicast or
-//!   otherwise non-public addresses are rejected (SSRF protection),
+//!   otherwise non-public addresses are rejected (SSRF protection), and the
+//!   checked addresses are pinned for the connection so a DNS answer cannot
+//!   change to a blocked address between the check and the dial,
 //! * the body is capped before it is fully read,
 //! * the response is returned as text only when it really is UTF-8 (or a
 //!   documented single-byte fallback), never silently mangled.
@@ -22,7 +24,7 @@ use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 /// Limits applied to every fetch.
@@ -127,16 +129,10 @@ pub struct FetchedDocument {
 /// Blocking by design: call this from a worker thread, never from inside an
 /// asynchronous runtime.
 pub fn fetch(url: &str, config: &FetchConfig) -> Result<FetchedDocument, FetchError> {
-    let mut current = validate_url(url, config)?;
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .timeout(config.timeout)
-        .user_agent(config.user_agent.clone())
-        .build()
-        .map_err(|e| FetchError::Network { message: e.to_string() })?;
-
+    let (mut current, mut pinned) = validate_target(url, config)?;
     let mut redirects = Vec::new();
     loop {
+        let client = build_client(config, &current, pinned.as_deref())?;
         let response = request(&client, &current)?;
         let status = response.status();
         if status.is_redirection() {
@@ -152,7 +148,9 @@ pub fn fetch(url: &str, config: &FetchConfig) -> Result<FetchedDocument, FetchEr
                 })?;
             let next = current.join(location).map_err(|e| FetchError::InvalidUrl { message: e.to_string() })?;
             redirects.push(next.to_string());
-            current = validate_url(next.as_str(), config)?;
+            let (validated, next_pinned) = validate_target(next.as_str(), config)?;
+            current = validated;
+            pinned = next_pinned;
             continue;
         }
 
@@ -182,6 +180,26 @@ pub fn fetch(url: &str, config: &FetchConfig) -> Result<FetchedDocument, FetchEr
     }
 }
 
+/// Build the client for one hop. The validated host is pinned to the
+/// addresses that passed the private-range check, so the connection reuses the
+/// checked answer instead of resolving the name a second time.
+fn build_client(
+    config: &FetchConfig,
+    url: &Url,
+    pinned: Option<&[SocketAddr]>,
+) -> Result<Client, FetchError> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .timeout(config.timeout)
+        .user_agent(config.user_agent.clone());
+    if let (Some(addrs), Some(host)) = (pinned, url.host_str()) {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| FetchError::Network { message: e.to_string() })
+}
+
 fn request(client: &Client, url: &Url) -> Result<Response, FetchError> {
     client
         .get(url.clone())
@@ -204,6 +222,16 @@ fn describe_reqwest(e: &reqwest::Error) -> String {
 
 /// Reject anything that is not a plain public HTTP(S) resource.
 pub fn validate_url(raw: &str, config: &FetchConfig) -> Result<Url, FetchError> {
+    validate_target(raw, config).map(|(url, _)| url)
+}
+
+/// Validate one hop and return the addresses that passed the check. The caller
+/// pins them for the connection, so a second DNS answer cannot redirect the
+/// dial into a blocked network after validation.
+fn validate_target(
+    raw: &str,
+    config: &FetchConfig,
+) -> Result<(Url, Option<Vec<SocketAddr>>), FetchError> {
     if raw.len() > config.max_url_len {
         return Err(FetchError::InvalidUrl {
             message: format!("URL is longer than {} bytes", config.max_url_len),
@@ -226,15 +254,17 @@ pub fn validate_url(raw: &str, config: &FetchConfig) -> Result<Url, FetchError> 
     if host.eq_ignore_ascii_case("localhost") && !config.allow_private_hosts {
         return Err(FetchError::BlockedHost { host: host.to_string(), reason: "loopback host".into() });
     }
+    // An IP literal is dialled exactly as written, so there is nothing to pin.
+    let is_literal = host.starts_with('[') || host.parse::<IpAddr>().is_ok();
+    let mut pinned = Vec::new();
     if !config.allow_private_hosts {
         let port = url.port_or_known_default().unwrap_or(80);
-        let addresses: Vec<IpAddr> = (host, port)
+        let addresses: Vec<SocketAddr> = (host, port)
             .to_socket_addrs()
             .map_err(|e| FetchError::BlockedHost {
                 host: host.to_string(),
                 reason: format!("could not resolve the host: {e}"),
             })?
-            .map(|a| a.ip())
             .collect();
         if addresses.is_empty() {
             return Err(FetchError::BlockedHost {
@@ -242,13 +272,16 @@ pub fn validate_url(raw: &str, config: &FetchConfig) -> Result<Url, FetchError> 
                 reason: "the host did not resolve to any address".into(),
             });
         }
-        for ip in addresses {
-            if let Some(reason) = blocked_reason(ip) {
+        for addr in &addresses {
+            if let Some(reason) = blocked_reason(addr.ip()) {
                 return Err(FetchError::BlockedHost { host: host.to_string(), reason });
             }
         }
+        if !is_literal {
+            pinned = addresses;
+        }
     }
-    Ok(url)
+    Ok((url, if pinned.is_empty() { None } else { Some(pinned) }))
 }
 
 /// Non-public address classes that must never be reached by a fetch.
@@ -404,4 +437,50 @@ pub fn status_is_error(status: u16) -> bool {
 #[allow(dead_code)]
 fn _status_type_check(s: StatusCode) -> u16 {
     s.as_u16()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// A host that cannot resolve is still reachable through the pinned
+    /// address, which proves the connection reuses the checked answer instead
+    /// of asking DNS again (the DNS-rebinding window).
+    #[test]
+    fn a_pinned_host_bypasses_dns_rebinding() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let config = FetchConfig {
+            allow_private_hosts: true,
+            timeout: Duration::from_secs(5),
+            ..FetchConfig::default()
+        };
+        // .invalid is guaranteed never to resolve; only the pin can route it.
+        let url = Url::parse(&format!("http://baka-pinned.invalid:{}/x", addr.port()))
+            .expect("url");
+        let client = build_client(&config, &url, Some(&[addr])).expect("client");
+        let response = request(&client, &url).expect("pinned request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().expect("body"), "ok");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn the_private_host_guard_still_resolves_and_rejects() {
+        let config = FetchConfig::default();
+        let err = validate_url("http://127.0.0.1/x", &config).expect_err("must fail");
+        assert!(matches!(err, FetchError::BlockedHost { .. }));
+    }
 }
