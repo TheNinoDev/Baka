@@ -94,7 +94,7 @@ fn check_passes(src: &str) -> (String, String) {
 
 /// Like `check_passes`, but with inlining and simplification disabled so a
 /// call-shape refusal cannot be hidden by the structural passes.
-fn check_eval_only(src: &str) -> (String, String) {
+fn check_evalcalls(src: &str) -> (String, String) {
     let config = TransformConfig {
         inlining: false,
         simplification: false,
@@ -1809,7 +1809,7 @@ end
 local g = make()
 local t = g({ 1 })
 return t[1], t == nil"#;
-    let (code, sig) = check_eval_only(src);
+    let (code, sig) = check_evalcalls(src);
     assert!(!code.contains("g("), "a returned argument table was not replayed: {code}");
     assert_eq!(sig, "Completed|[1, false]|[]", "wrong value: {sig}\n{code}");
 }
@@ -1825,7 +1825,7 @@ end
 local g = make()
 local a, b = g(), g()
 return a == b, a[1]"#;
-    let (code, sig) = check_eval_only(src);
+    let (code, sig) = check_evalcalls(src);
     assert!(code.contains("g("), "a shared stored table was rebuilt: {code}");
     assert_eq!(sig, "Completed|[true, 7]|[]", "wrong value: {sig}\n{code}");
 }
@@ -1842,7 +1842,7 @@ end
 local g = make()
 local a, b = g(), g()
 return a == b, a[1] == b[1], a[1][1]"#;
-    let (code, sig) = check_eval_only(src);
+    let (code, sig) = check_evalcalls(src);
     assert!(code.contains("g("), "a nested shared table was rebuilt: {code}");
     assert_eq!(sig, "Completed|[false, true, 1]|[]", "wrong value: {sig}\n{code}");
 }
@@ -1855,6 +1855,34 @@ return t[1] + t[2][1]"#;
     let (code, sig) = check_passes(src);
     assert!(!code.contains("pair("), "nested table result survived: {code}");
     assert!(sig.contains("11"), "{sig}: {code}");
+}
+
+#[test]
+fn replays_a_decoded_table_with_a_nil_hole() {
+    // The array part keeps its size when a list value is nil, so `#t` must
+    // still be 3 after the table result is rebuilt as a constructor.
+    let src = r#"local function make() return { 1, nil, 3 } end
+local t = make()
+return #t"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong border: {sig}\n{code}");
+    assert!(!code.contains("make("), "holed table result survived: {code}");
+}
+
+#[test]
+fn replays_a_decoded_table_with_a_sparse_key() {
+    // The key belongs to the hash part, so the replay must keep the array at
+    // [1, 2] and add `[5] = 5` instead of growing the list part.
+    let src = r#"local function make()
+  local t = { 1, 2 }
+  t[5] = 5
+  return t
+end
+local t = make()
+return #t, t[5]"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[2, 5]|[]", "wrong geometry: {sig}\n{code}");
+    assert!(!code.contains("make("), "sparse table result survived: {code}");
 }
 
 #[test]
@@ -3382,9 +3410,9 @@ sink(x)"#,
 }
 
 #[test]
-fn refuses_a_table_result_with_a_hole() {
-    // #t is only promised to be *some* border; a constructor cannot reproduce
-    // the original geometry, so the table must be left alone.
+fn replays_a_table_key_past_the_array_part() {
+    // The key lives in the hash part, so the replay must keep the array part
+    // at [1] and add an explicit [3] = 3 field instead of growing the list.
     let src = r#"local t = {}
 t[1] = 1
 t[3] = 3
@@ -3392,7 +3420,7 @@ return t"#;
     let mut module = lower(src);
     deobfuscate(&mut module);
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
-    assert!(code.contains("t[3] = 3"), "a table with a hole was replayed:\n{code}");
+    assert!(code.contains("[3] = 3"), "a sparse key was not replayed:\n{code}");
 }
 
 #[test]
@@ -4542,6 +4570,42 @@ fn refuses_table_arguments_that_are_not_fully_literal() {
            return first({external_value, 2})"#,
     );
     assert!(code.contains("first("), "{code}");
+}
+
+#[test]
+fn refuses_a_nil_hole_in_a_literal_table_argument() {
+    // A list field sizes the constructor's array part even when its value is
+    // nil, so `#` sees the hole. The key/value model cannot express that
+    // border, and folding it would turn 3 into 2.
+    let (code, sig) = check_evalcalls(
+        r#"local function border(t) return #t end
+           return border({1, nil, 3})"#,
+    );
+    assert!(code.contains("border("), "the hole was folded away:\n{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "wrong border: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_duplicate_key_in_a_literal_table_argument() {
+    // The constructor's assignment order is unspecified when a list field and
+    // an explicit key name the same slot, so the fold must not pick one.
+    // The sandbox's constructor applies the last write, so the test checks
+    // that the call was not folded at all rather than asserting a portable
+    // duplicate-key value.
+    let (code, _sig) = check_evalcalls(
+        r#"local function first(t) return t[1] end
+           return first({"list", [1] = "hash"})"#,
+    );
+    assert!(code.contains("first("), "a duplicate key was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_duplicate_key_across_number_forms() {
+    let (code, _) = check_evalcalls(
+        r#"local function first(t) return t[1] end
+           return first({[1] = "a", [1.0] = "b"})"#,
+    );
+    assert!(code.contains("first("), "1 and 1.0 are the same key, not a fold:\n{code}");
 }
 
 #[test]
@@ -7099,7 +7163,7 @@ fn refuses_a_stored_factory_closure_that_mutates_state_through_the_library() {
 end
 local g = make()
 return g(), g()"#;
-    let (code, sig) = check_eval_only(src);
+    let (code, sig) = check_evalcalls(src);
     assert!(
         code.contains("table.insert"),
         "a table-mutating closure was folded: {code}"
@@ -7115,7 +7179,7 @@ fn refuses_a_stored_factory_closure_that_reads_a_host_global() {
 end
 local g = make()
 return g()"#;
-    let (code, _sig) = check_eval_only(src);
+    let (code, _sig) = check_evalcalls(src);
     assert!(
         code.contains("g("),
         "a closure reading a host global was folded: {code}"
@@ -7132,7 +7196,7 @@ fn refuses_a_stored_factory_closure_with_a_banned_call() {
 end
 local g = make()
 return g()"#;
-    let (code, _sig) = check_eval_only(src);
+    let (code, _sig) = check_evalcalls(src);
     assert!(
         code.contains("print"),
         "a closure with a banned call was folded: {code}"
@@ -7459,10 +7523,9 @@ fn keeps_semantics_when_a_label_shadows_an_outer_name() {
 }
 
 #[test]
-fn refuses_to_replay_a_table_with_a_hole() {
-    // #t is only promised to be *a* border of a table with holes. Replaying
-    // {1,2,3} with t[2] = nil as an explicit-key constructor changes which
-    // border the suffix observes, so the prefix must stay unfolded.
+fn replays_a_table_with_a_nil_array_slot() {
+    // The nil list slot is part of the array geometry: replaying {1, nil, 3}
+    // keeps the border at 3 instead of shrinking the array.
     let config = TransformConfig {
         whole_program: false,
         ..TransformConfig::default()
@@ -7473,9 +7536,12 @@ fn refuses_to_replay_a_table_with_a_hole() {
                  return t, #t"#;
     let mut module = lower(src);
     let report = transform(&mut module, &config);
-    assert_eq!(report.evaluated_regions, 0, "{report:?}");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
-    assert!(code.contains("t[2] = nil"), "the hole was replayed away:\n{code}");
+    assert!(
+        !code.contains("t[2] = nil"),
+        "the hole was not replayed ({report:?}):\n{code}"
+    );
+    assert!(code.contains("nil"), "the array geometry was lost:\n{code}");
 }
 
 
