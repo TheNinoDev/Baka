@@ -1498,7 +1498,7 @@ fn build_mixed_dialect_family(rng: &mut Rng, variant: usize) -> Program {
             (source, total)
         }
     };
-    Program { source, expected }
+    Program { source, expected: expected.to_string() }
 }
 
 fn run(source: &str) -> String {
