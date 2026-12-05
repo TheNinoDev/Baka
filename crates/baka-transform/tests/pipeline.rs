@@ -1072,6 +1072,112 @@ return acc, t[1]"#;
 }
 
 #[test]
+fn recovers_a_guard_dispatcher_that_enters_through_the_default_arm() {
+    // The trailing guard runs after the dispatch, so the entry state has to
+    // execute the else arm before the guard can end the loop.
+    let src = r#"local pc = 0
+local out = 0
+while true do
+  if pc == 1 then
+    pc = 0
+  else
+    out = out + 1
+    break
+  end
+  if pc == 0 then break end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}");
+}
+
+#[test]
+fn recovers_a_repeat_dispatcher_that_enters_through_the_default_arm() {
+    // The condition of a repeat loop is tested after the body, so the default
+    // arm must run on the first iteration even though `until pc == 0` holds.
+    let src = r#"local pc = 0
+local x = 0
+repeat
+  if pc == 1 then
+    pc = 0
+  else
+    x = x + 1
+    break
+  end
+until pc == 0
+return x"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("repeat"), "dispatcher survived:\n{code}");
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}");
+}
+
+#[test]
+fn refuses_a_cell_dispatcher_whose_initial_store_a_goto_skips() {
+    let src = r#"local t = { 1 }
+goto skip
+t[1] = 2
+::skip::
+local out = 0
+while true do
+  local s = t[1]
+  if s == 1 then
+    out = out + 10
+    t[1] = 0
+  else
+    break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    // The skipped store must not seed the trace. Another pass may legitimately
+    // remove the dead jump, so only the semantics are asserted here.
+    assert_eq!(sig, "Completed|[10]|[]", "wrong result: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_cell_dispatcher_on_a_table_with_a_newindex_metatable() {
+    // The syntactic store never reaches the raw cell because __newindex
+    // rewrites it, so the cell cannot seed the trace.
+    let src = r#"local t = setmetatable({}, {
+  __newindex = function(a, k, v) rawset(a, k, v + 100) end
+})
+t[1] = 1
+local out = 0
+while true do
+  local s = t[1]
+  if s == 1 then
+    out = out + 10
+    t[1] = 0
+  else
+    break
+  end
+end
+return out"#;
+    let (code, sig) = check_passes(src);
+    assert!(code.contains("while"), "dispatcher was recovered through __newindex:\n{code}");
+    assert_eq!(sig, "Completed|[0]|[]", "wrong result: {sig}");
+}
+
+#[test]
+fn applies_the_shared_update_after_a_default_arm_update() {
+    // The else arm stores a state and the shared update after the branch
+    // chain then runs on top of it; skipping it changes every later step.
+    let src = r#"local s = 3
+local out = ""
+while s < 100 do
+  if s == 5 then out = out .. "a"
+  elseif s == 6 then out = out .. "b"
+  else out = out .. "c" s = s + 1 end
+  s = s * 2
+end
+return s, out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(sig, "Completed|[158, \"ccccc\"]|[]", "wrong result: {sig}");
+}
+
+#[test]
 fn unflattens_a_cell_default_arm_that_reads_the_incoming_state() {
     // The default arm both observes the cell and derives its next value from
     // it; the trace knows the state the arm is reached with.

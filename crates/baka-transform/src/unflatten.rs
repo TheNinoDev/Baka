@@ -1043,6 +1043,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
         let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
         count_reads_block(&body, &mut reads);
         let none: BTreeMap<VarId, State> = BTreeMap::new();
+        let no_fresh: BTreeSet<VarId> = BTreeSet::new();
         unflatten_block(
             &mut body,
             &reads,
@@ -1050,6 +1051,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
             &captured_by,
             &none,
             &BTreeMap::new(),
+            &no_fresh,
             &handler_tables,
             &transition_fns,
             &effect_fns,
@@ -1067,6 +1069,7 @@ fn unflatten_block(
     captured_by: &BTreeMap<VarId, BTreeSet<FuncId>>,
     inherited: &BTreeMap<VarId, State>,
     inherited_cells: &BTreeMap<Cell, State>,
+    inherited_fresh: &BTreeSet<VarId>,
     handler_tables: &BTreeMap<VarId, HandlerTable>,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
@@ -1082,27 +1085,33 @@ fn unflatten_block(
     // not: their initialisations may be stale on the next iteration.
     let none: BTreeMap<VarId, State> = BTreeMap::new();
     let no_cells: BTreeMap<Cell, State> = BTreeMap::new();
+    let no_fresh: BTreeSet<VarId> = BTreeSet::new();
     let mut pending: BTreeMap<VarId, State> = inherited.clone();
     let mut pending_cells: BTreeMap<Cell, State> = inherited_cells.clone();
+    // Locals whose initializer is a literal table constructor. These are fresh
+    // objects that cannot carry a metatable, so a literal store into one of
+    // their cells is an ordinary raw write. The proof is dropped as soon as the
+    // local is reassigned, captured, or handed to anything the pass cannot see.
+    let mut fresh: BTreeSet<VarId> = inherited_fresh.clone();
     for mut st in b.stmts.drain(..) {
         // Recurse into nested blocks first.
         match &mut st.kind {
             StmtKind::Do(inner) => {
-                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, transition_fns, effect_fns, stats)
+                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats)
             }
             StmtKind::If { branches, else_block } => {
                 for (_, inner) in branches.iter_mut() {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, transition_fns, effect_fns, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats);
                 }
                 if let Some(inner) = else_block {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, handler_tables, transition_fns, effect_fns, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats);
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, handler_tables, transition_fns, effect_fns, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, effect_fns, stats)
             }
             StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, handler_tables, transition_fns, effect_fns, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, effect_fns, stats)
             }
             _ => {}
         }
@@ -1275,6 +1284,7 @@ fn unflatten_block(
         crate::constprop::assigned_vars_in_stmt(&st, &mut assigned);
         let mut written_tables: BTreeSet<VarId> = BTreeSet::new();
         assigned_table_roots(&st, &mut written_tables);
+        fresh.retain(|v| !assigned.contains(v));
         for v in assigned {
             pending.remove(&v);
         }
@@ -1287,6 +1297,7 @@ fn unflatten_block(
         let mut escaped: BTreeSet<VarId> = BTreeSet::new();
         stmt_value_vars(&st, &mut escaped);
         pending_cells.retain(|cell, _| !escaped.contains(&cell.table));
+        fresh.retain(|table| !escaped.contains(table));
         if let Some((pc, value)) = init_state(&st) {
             pending.insert(pc, value);
         }
@@ -1297,11 +1308,22 @@ fn unflatten_block(
                 }
             }
         }
+        // Track a table created by a local constructor as a fresh object. A
+        // constructor cannot attach a metatable, so a later literal store into
+        // one of its cells is a raw write. The local stops being fresh when it
+        // is reassigned or the table escapes, which the retains above cover.
+        if let StmtKind::Local { vars, values } = &st.kind {
+            if vars.len() == 1 && values.len() == 1 && matches!(values[0], Expr::Table(_)) {
+                fresh.insert(vars[0]);
+            }
+        }
         // A literal store into a proven state cell re-establishes a known
         // value, so two dispatchers can share one state table when the second
-        // one is reset with `pc[1] = 1`.
+        // one is reset with `pc[1] = 1`. The table must be a fresh literal
+        // constructor: a store through `__newindex` would not reach the raw
+        // cell, so the syntactic value would not be the state.
         if let Some((cell, value)) = init_cell_store(&st) {
-            if !captured.contains(&cell.table) {
+            if fresh.contains(&cell.table) && !captured.contains(&cell.table) {
                 pending_cells.insert(cell, value);
             }
         }
@@ -1312,6 +1334,7 @@ fn unflatten_block(
             StmtKind::Goto(_) | StmtKind::Label(_) | StmtKind::Break | StmtKind::Continue
         ) {
             pending.clear();
+            pending_cells.clear();
         }
         out.push(st);
     }
@@ -1832,17 +1855,16 @@ fn trace(
     if !shape.is_repeat() && !guard && shape.exited(&state) {
         return None;
     }
-    if guard {
-        // The first iteration dispatches before its trailing guard runs.
-        // Without a matching branch the iteration is empty and the guard
-        // decides whether the loop ends.
-        if !map.contains_key(&state) {
-            return if shape.exited(&state) {
-                Some((Vec::new(), 0, state))
-            } else {
-                None
-            };
-        }
+    if guard && !map.contains_key(&state) && fallback.is_none() && shared_update.is_none() {
+        // The dispatch has no arm for the entry state and no default, so the
+        // iteration has no effect and only the trailing guard decides whether
+        // the loop ends. A default arm is not covered here: it runs during the
+        // dispatch, before the guard, even when the guard would exit.
+        return if shape.exited(&state) {
+            Some((Vec::new(), 0, state))
+        } else {
+            None
+        };
     }
     let mut seen = BTreeSet::new();
     let mut out: Vec<Statement> = Vec::new();
@@ -1863,9 +1885,11 @@ fn trace(
         let (block, next) = match map.get(&state) {
             Some(pair) => pair,
             None => {
-                // A repeat condition is checked after the body; when it is
-                // already satisfied the fallback block never executes.
-                if shape.is_repeat() && shape.exited(&state) {
+                // A repeat condition is tested after the body. When it already
+                // holds on the first iteration, only a loop without a default
+                // arm can end here: a default arm still executes. Later
+                // iterations were stopped by the loop-head check above.
+                if fallback.is_none() && shared_update.is_none() && shape.exited(&state) {
                     break;
                 }
                 let (block, end) = fallback.as_ref()?;
@@ -3106,7 +3130,10 @@ fn trace_cell(
         }
         first = false;
         let Some((block, next)) = map.get(&state) else {
-            if shape.is_repeat() && shape.exited(&state) {
+            // The body of a repeat loop runs before its condition is tested, so
+            // a satisfied condition ends the first iteration only when there is
+            // no default arm; later iterations were stopped at the loop head.
+            if fallback.is_none() && shape.exited(&state) {
                 break;
             }
             let (block, end) = fallback.as_ref()?;
