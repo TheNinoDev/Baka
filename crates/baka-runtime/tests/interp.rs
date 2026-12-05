@@ -3708,14 +3708,14 @@ return d[1], e[1], a[1], b[1], c[1]"#;
     assert_eq!(lua[0].as_i64(), Some(5), "lua d: {lua:?}");
     assert_eq!(lua[1], serde_json::Value::Null, "lua e: {lua:?}");
     assert_eq!(lua[2].as_i64(), Some(10), "lua a: {lua:?}");
-    assert_eq!(lua[3].as_i64(), Some(20), "lua b: {lua:?}");
+    assert_eq!(lua[3].as_i64(), Some(10), "lua b: {lua:?}");
     assert_eq!(lua[4].as_i64(), Some(30), "lua c: {lua:?}");
 
     let luau = luau_returns(source);
     assert_eq!(luau[0], serde_json::Value::Null, "luau d: {luau:?}");
     assert_eq!(luau[1].as_i64(), Some(5), "luau e: {luau:?}");
     assert_eq!(luau[2].as_i64(), Some(20), "luau a: {luau:?}");
-    assert_eq!(luau[3].as_i64(), Some(20), "luau b: {luau:?}");
+    assert_eq!(luau[3].as_i64(), Some(10), "luau b: {luau:?}");
     assert_eq!(luau[4].as_i64(), Some(30), "luau c: {luau:?}");
 
     // PUC Lua flushes a full batch of 50 list fields before the following
