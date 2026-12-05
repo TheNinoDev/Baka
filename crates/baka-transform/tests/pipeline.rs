@@ -4468,6 +4468,40 @@ fn refuses_table_arguments_that_are_not_fully_literal() {
 }
 
 #[test]
+fn refuses_a_nil_hole_in_a_literal_table_argument() {
+    // A list field sizes the constructor's array part even when its value is
+    // nil, so `#` sees the hole. The key/value model cannot express that
+    // border, and folding it would turn 3 into 2.
+    let (code, sig) = check_passes(
+        r#"local function border(t) return #t end
+           return border({1, nil, 3})"#,
+    );
+    assert!(code.contains("border("), "the hole was folded away:\n{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "wrong border: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_duplicate_key_in_a_literal_table_argument() {
+    // The constructor's assignment order is unspecified when a list field and
+    // an explicit key name the same slot, so the fold must not pick one.
+    let (code, sig) = check_passes(
+        r#"local function first(t) return t[1] end
+           return first({"list", [1] = "hash"})"#,
+    );
+    assert!(code.contains("first("), "a duplicate key was folded:\n{code}");
+    assert_eq!(sig, "Completed|[\"list\"]|[]", "wrong value: {sig}\n{code}");
+}
+
+#[test]
+fn refuses_a_duplicate_key_across_number_forms() {
+    let (code, _) = check_passes(
+        r#"local function first(t) return t[1] end
+           return first({[1] = "a", [1.0] = "b"})"#,
+    );
+    assert!(code.contains("first("), "1 and 1.0 are the same key, not a fold:\n{code}");
+}
+
+#[test]
 fn refuses_to_fold_a_call_that_returns_the_argument_table() {
     let (code, _) = check_passes(
         r#"local function keep(t)

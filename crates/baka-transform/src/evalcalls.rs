@@ -1086,28 +1086,49 @@ fn constant_argument(e: &Expr) -> Option<ArgValue> {
 /// Flatten a fully literal table constructor into key/value pairs, applying
 /// Lua's implicit array-part numbering. Anything with an observable evaluation
 /// or identity is refused.
+///
+/// Two shapes are refused on top of that. A `nil` list value (`{1, nil, 3}`)
+/// sizes the constructor's array part, so `#` observes the hole even though no
+/// key is stored there; the key/value pairs cannot express that border, so the
+/// constructor is not modelled. A duplicate key (`{ "a", [1] = "b" }` or
+/// `{ [1] = "a", [1.0] = "b" }`) leaves the final value to the constructor's
+/// assignment order, which the manual leaves unspecified; the pair list would
+/// have to invent an order, so it is refused instead.
 fn literal_pairs(e: &Expr) -> Option<Vec<(Literal, Literal)>> {
     let entries = match e {
         Expr::Table(entries) => entries,
         _ => return None,
     };
     let mut pairs = Vec::with_capacity(entries.len());
+    let mut seen: BTreeSet<LuaKey> = BTreeSet::new();
     let mut index = 0i64;
+    let mut record = |key: Literal, value: Literal, pairs: &mut Vec<(Literal, Literal)>| {
+        let lookup = LuaKey::from_value(&literal_value(&key))?;
+        if !seen.insert(lookup) {
+            return None;
+        }
+        pairs.push((key, value));
+        Some(())
+    };
     for entry in entries {
         match entry {
             TableEntry::Value(v) => {
+                let value = v.as_literal()?;
+                if matches!(value, Literal::Nil) {
+                    return None;
+                }
                 index += 1;
-                pairs.push((Literal::Int(index), v.as_literal()?));
+                record(Literal::Int(index), value, &mut pairs)?;
             }
             TableEntry::Named { name, value } => {
-                pairs.push((Literal::Str(name.clone()), value.as_literal()?));
+                record(Literal::Str(name.clone()), value.as_literal()?, &mut pairs)?;
             }
             TableEntry::Indexed { key, value } => {
                 let key = key.as_literal()?;
                 if matches!(key, Literal::Nil) {
                     return None;
                 }
-                pairs.push((key, value.as_literal()?));
+                record(key, value.as_literal()?, &mut pairs)?;
             }
         }
     }
