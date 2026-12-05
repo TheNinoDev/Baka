@@ -3,6 +3,20 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Effectful transition helpers**: a dispatcher whose next state comes from a
+  closure that does real work is now recovered. The helper must map its first
+  parameter to a literal state through a flat comparison chain, but it may write
+  captured locals, call functions and contain nested control flow on the way.
+  The recovered sequence keeps the call with the literal state as its first
+  argument and passes every other argument through unchanged, so each effect
+  still runs in the iteration position the original update ran in and only the
+  loop is removed. A helper that captures the dispatcher state, returns a
+  computed state or returns conditionally still keeps the loop.
+
 ## [0.10.0] - 2026-12-05
 
 This release turns more of a flattened program's data into readable source: a

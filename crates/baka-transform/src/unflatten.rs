@@ -18,6 +18,11 @@
 //! order and emits the blocks in sequence, preserving the original statement
 //! order.
 //!
+//! A next state may also come from a call to a closure that performs work and
+//! returns a literal per state. The call is kept with the literal state as its
+//! argument, so its effects run in the iteration position the original update
+//! ran in, while the trace follows the literal the helper returns.
+//!
 //! The pass refuses a dispatcher when:
 //!   * the state variable or state table is captured by a closure,
 //!   * the state is read or written anywhere except the dispatch conditions
@@ -39,6 +44,10 @@ pub struct UnflattenStats {
 
 enum Next {
     Jump(State),
+    /// The next state comes from an effect helper: the call is kept (it is the
+    /// helper's work) but its argument is the literal state, and the trace
+    /// continues with the literal the helper returns.
+    Effect { call: Expr, next: State },
     /// Evaluate the update against the state the trace reached this block
     /// with. Only a default arm needs this: a branch's state is its key.
     Deferred(Expr),
@@ -313,6 +322,282 @@ fn collect_transition_fns(module: &Module, captured: &BTreeSet<VarId>) -> Transi
         out.insert(var, helper);
     }
     out
+}
+
+/// A state-updating helper whose body performs work before returning a literal
+/// next state. Unlike a [`TransitionFn`], the body may have arbitrary effects
+/// (captured writes, calls, nested control flow that does not return), so it is
+/// not evaluated statically. The recovered code keeps the call and relies only
+/// on the literal mapping for the trace: the call site receives the same state
+/// as a literal and every effect still runs in the position the original loop
+/// ran it in.
+///
+struct EffectFn {
+    rules: BTreeMap<State, State>,
+    fallback: Option<State>,
+}
+
+impl EffectFn {
+    fn apply(&self, state: &State) -> State {
+        self.rules
+            .get(state)
+            .cloned()
+            .or_else(|| self.fallback.clone())
+            .unwrap_or(State::Nil)
+    }
+}
+
+type EffectFns = BTreeMap<VarId, EffectFn>;
+
+/// Collect single-definition local closures that map their first parameter to
+/// a literal return while running arbitrary work on the way. Any further
+/// parameters are bound exactly as before because the call is kept.
+fn collect_effect_fns(module: &Module, captured: &BTreeSet<VarId>) -> EffectFns {
+    let defs = crate::library::collect_definitions(module);
+    let mut out = BTreeMap::new();
+    for (var, writes) in defs {
+        if writes.len() != 1 || captured.contains(&var) {
+            continue;
+        }
+        let Some(Some(Expr::Closure(fid))) = writes.first() else {
+            continue;
+        };
+        let Some(function) = module.functions.get(*fid as usize) else {
+            continue;
+        };
+        if function.params.is_empty() || function.vararg {
+            continue;
+        }
+        let param = function.params[0];
+        let Some(helper) = effect_body(&function.body, param) else {
+            continue;
+        };
+        out.insert(var, helper);
+    }
+    out
+}
+
+/// Read an effect helper body. The returned state must come from literal
+/// comparisons of the first parameter, written either as one if/elseif chain
+/// or as consecutive if statements; everything else is an effect that the
+/// copied call keeps. A later if is only reached when every earlier one falls
+/// through, so a chain written without `elseif` maps identically.
+fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
+    let mut rules = BTreeMap::new();
+    let mut fallback = None;
+    let mut index = 0;
+    while let Some(StmtKind::If { branches, else_block }) =
+        body.stmts.get(index).map(|s| &s.kind)
+    {
+        if branches.is_empty() {
+            break;
+        }
+        let keys: Vec<Option<State>> = branches
+            .iter()
+            .map(|(cond, _)| state_comparison(cond, param))
+            .collect();
+        if keys.iter().all(Option::is_none) {
+            // No branch tests the state, so this if belongs to the fallback
+            // path; the tail check below decides whether it is usable.
+            break;
+        }
+        // A mixed if is refused: a non-state condition could shadow a state
+        // arm depending on a value the trace cannot see.
+        let mut parsed = Vec::with_capacity(branches.len());
+        for ((_, arm), key) in branches.iter().zip(&keys) {
+            let key = key.clone()?;
+            let next = effect_arm(arm, param)?;
+            parsed.push((key, next));
+        }
+        for (key, next) in parsed {
+            if rules.insert(key, next).is_some() {
+                // Two arms would make the effective return depend on the
+                // order the source happened to use.
+                return None;
+            }
+        }
+        index += 1;
+        let Some(arm) = else_block.as_ref() else {
+            continue;
+        };
+        let Some(last) = arm.stmts.last() else {
+            // An empty else falls through to the following statements.
+            continue;
+        };
+        if let StmtKind::Return { values } = &last.kind {
+            let value = effect_return_state(values)?;
+            for effect in &arm.stmts[..arm.stmts.len() - 1] {
+                if stmt_unsafe_for_unflatten(effect, param) {
+                    return None;
+                }
+            }
+            // Every path returns, so the rest of the body is unreachable and
+            // cannot change the mapping.
+            fallback = Some(value);
+            return if rules.is_empty() {
+                None
+            } else {
+                Some(EffectFn { rules, fallback })
+            };
+        }
+        // A non-returning else falls through to the following statements; its
+        // effects are kept and a later arm or the tail decides the fallback.
+        for effect in &arm.stmts {
+            if stmt_unsafe_for_unflatten(effect, param) {
+                return None;
+            }
+        }
+    }
+    // Everything after the dispatch chain can only run when no branch matched.
+    // A tail that falls off the end returns nil, which is the `None`
+    // fallback. A tail return of anything but a literal would make the mapping
+    // depend on a value the trace cannot see, so the helper is refused.
+    let tail = &body.stmts[index..];
+    for (position, effect) in tail.iter().enumerate() {
+        if position + 1 == tail.len() {
+            break;
+        }
+        if stmt_unsafe_for_unflatten(effect, param) {
+            return None;
+        }
+    }
+    match tail.last().map(|last| &last.kind) {
+        None => {}
+        Some(StmtKind::Return { values }) => {
+            fallback = Some(effect_return_state(values)?);
+        }
+        Some(_) => {
+            if stmt_unsafe_for_unflatten(tail.last()?, param) {
+                return None;
+            }
+        }
+    }
+    if rules.is_empty() {
+        return None;
+    }
+    Some(EffectFn { rules, fallback })
+}
+
+/// The state an effect helper returns. The call is always kept, so only the
+/// first return expression has to be a literal: the remaining expressions still
+/// run inside the preserved call, and the single assignment target at the call
+/// site truncates them exactly as before.
+fn effect_return_state(values: &[Expr]) -> Option<State> {
+    match values.first() {
+        None => Some(State::Nil),
+        Some(Expr::Const(lit)) => state_of_literal(lit.clone()),
+        Some(_) => None,
+    }
+}
+
+/// The literal a branch of an effect helper returns. Every nested return is
+/// refused, because a conditional return would make the mapping depend on
+/// mutable state the trace cannot see.
+fn effect_arm(arm: &Block, param: VarId) -> Option<State> {
+    let last = arm.stmts.last()?;
+    let StmtKind::Return { values } = &last.kind else {
+        return None;
+    };
+    let next = effect_return_state(values)?;
+    for effect in &arm.stmts[..arm.stmts.len() - 1] {
+        if stmt_unsafe_for_unflatten(effect, param) {
+            return None;
+        }
+    }
+    Some(next)
+}
+
+/// Recognise `pc = helper(pc)` for a collected effect helper and return the
+/// call rewritten with the literal state plus the literal state it returns.
+fn effect_update(
+    expr: &Expr,
+    pc: VarId,
+    state: &State,
+    effect_fns: &EffectFns,
+) -> Option<(Expr, State)> {
+    let Expr::Call { func, args } = expr else {
+        return None;
+    };
+    let Expr::Var(helper) = func.as_ref() else {
+        return None;
+    };
+    let info = effect_fns.get(helper)?;
+    if args.is_empty() || !matches!(&args[0], Expr::Var(v) if *v == pc) {
+        return None;
+    }
+    let next = info.apply(state);
+    // Only the state argument becomes a literal. Every other argument is kept
+    // verbatim, so its evaluation order and side effects stay exactly as they
+    // were; the helper's literal mapping cannot depend on them because the
+    // dispatch chain compares the state parameter alone.
+    let mut args = args.clone();
+    args[0] = Expr::Const(state.literal());
+    Some((Expr::Call { func: func.clone(), args }, next))
+}
+
+/// Recognise `cell = helper(cell)` for a collected effect helper and return
+/// the call rewritten with the literal state plus the literal state it returns.
+/// The helper's first parameter is the one matched against states; every other
+/// argument is kept verbatim, so its evaluation order and effects stay exactly
+/// as they were. An argument that still reads the state cell or its snapshot is
+/// refused, because the preserved call now runs outside the loop.
+fn cell_effect_update(
+    expr: &Expr,
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    state: &State,
+    effect_fns: &EffectFns,
+) -> Option<(Expr, State)> {
+    let Expr::Call { func, args } = expr else {
+        return None;
+    };
+    let Expr::Var(helper) = func.as_ref() else {
+        return None;
+    };
+    let info = effect_fns.get(helper)?;
+    let first = args.first()?;
+    let reads_state = cell_expr(first) == Some((cell.table, cell.key.clone()))
+        || matches!(first, Expr::Var(v) if Some(*v) == snapshot);
+    if !reads_state {
+        return None;
+    }
+    for arg in &args[1..] {
+        let probe = Statement::new(StmtKind::Expr(arg.clone()), Span::default());
+        if stmt_reads_cell(&probe, cell, snapshot) {
+            return None;
+        }
+    }
+    let next = info.apply(state);
+    let mut args = args.clone();
+    args[0] = Expr::Const(state.literal());
+    Some((Expr::Call { func: func.clone(), args }, next))
+}
+
+/// Evaluate a next-state expression at trace time. A pure expression is
+/// evaluated statically; an effect-helper call is emitted as the original
+/// assignment (with a literal argument) so its work still runs, and the trace
+/// continues from the literal it returns.
+fn resolve_next(
+    expr: &Expr,
+    pc: VarId,
+    state: &State,
+    trans: Option<(VarId, &BTreeMap<State, State>)>,
+    transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
+    out: &mut Vec<Statement>,
+) -> Option<State> {
+    if let Some(next) = next_state(expr, pc, state, trans, transition_fns) {
+        return Some(next);
+    }
+    let (call, next) = effect_update(expr, pc, state, effect_fns)?;
+    out.push(Statement::new(
+        StmtKind::Assign {
+            targets: vec![Place::Var(pc)],
+            values: vec![call],
+        },
+        Span::default(),
+    ));
+    Some(next)
 }
 
 /// Read a transition helper body. A flat chain is tried first; the dispatcher
@@ -742,6 +1027,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
     }
     let handler_tables = collect_handler_tables(module, &captured);
     let transition_fns = collect_transition_fns(module, &captured);
+    let effect_fns = collect_effect_fns(module, &captured);
     let mut captured_by: BTreeMap<VarId, BTreeSet<FuncId>> = BTreeMap::new();
     for f in &module.functions {
         for v in &f.upvalues {
@@ -768,6 +1054,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
             &no_fresh,
             &handler_tables,
             &transition_fns,
+            &effect_fns,
             &mut stats,
         );
         module.functions[f].body = body;
@@ -785,6 +1072,7 @@ fn unflatten_block(
     inherited_fresh: &BTreeSet<VarId>,
     handler_tables: &BTreeMap<VarId, HandlerTable>,
     transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
     stats: &mut UnflattenStats,
 ) {
     let mut out: Vec<Statement> = Vec::with_capacity(b.stmts.len());
@@ -809,21 +1097,21 @@ fn unflatten_block(
         // Recurse into nested blocks first.
         match &mut st.kind {
             StmtKind::Do(inner) => {
-                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, stats)
+                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats)
             }
             StmtKind::If { branches, else_block } => {
                 for (_, inner) in branches.iter_mut() {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats);
                 }
                 if let Some(inner) = else_block {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats);
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, effect_fns, stats)
             }
             StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, effect_fns, stats)
             }
             _ => {}
         }
@@ -868,11 +1156,11 @@ fn unflatten_block(
                 // the tables that still hold known literal cells and try them
                 // when the direct trace fails.
                 if !captured.contains(&pc) {
-                    let mut traced = trace(body, pc, &initial, &shape, None, captured, transition_fns);
+                    let mut traced = trace(body, pc, &initial, &shape, None, captured, transition_fns, effect_fns);
                     if traced.is_none() {
                         for (table, cells) in transition_maps(&pending_cells, captured) {
                             if let Some(found) =
-                                trace(body, pc, &initial, &shape, Some((table, &cells)), captured, transition_fns)
+                                trace(body, pc, &initial, &shape, Some((table, &cells)), captured, transition_fns, effect_fns)
                             {
                                 traced = Some(found);
                                 break;
@@ -927,7 +1215,15 @@ fn unflatten_block(
             if replacement.is_none() && matches!(shape, Shape::WhileTrue) {
                 if let Some((cell, snapshot, initial)) = cell_candidate(body, &pending_cells, captured) {
                     if let Some((seq, recovered, final_state)) =
-                        trace_cell(body, &cell, snapshot, &initial, &pending_cells, &shape)
+                        trace_cell(
+                            body,
+                            &cell,
+                            snapshot,
+                            &initial,
+                            &pending_cells,
+                            &shape,
+                            effect_fns,
+                        )
                     {
                         stats.dispatchers += 1;
                         stats.blocks_recovered += recovered;
@@ -948,7 +1244,15 @@ fn unflatten_block(
                 if let Some((cell, snapshot, initial)) = cell_candidate(body, &pending_cells, captured) {
                     if cell == exit_cell {
                         if let Some((seq, recovered, final_state)) =
-                            trace_cell(body, &cell, snapshot, &initial, &pending_cells, &shape)
+                            trace_cell(
+                                body,
+                                &cell,
+                                snapshot,
+                                &initial,
+                                &pending_cells,
+                                &shape,
+                                effect_fns,
+                            )
                         {
                             stats.dispatchers += 1;
                             stats.blocks_recovered += recovered;
@@ -1256,14 +1560,16 @@ fn trace(
     trans: Option<(VarId, &BTreeMap<State, State>)>,
     captured: &BTreeSet<VarId>,
     transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
 ) -> Option<(Vec<Statement>, u64, State)> {
-    let (branches, else_block) = match &body.stmts.first()?.kind {
-        StmtKind::If { branches, else_block } => (branches, else_block.as_ref()),
-        _ => return None,
-    };
-    if branches.is_empty() {
-        return None;
-    }
+    let (branches, else_block): (&[(Expr, Block)], Option<&Block>) =
+        match &body.stmts.first()?.kind {
+            StmtKind::If { branches, else_block } => (branches.as_slice(), else_block.as_ref()),
+            // A branchless dispatcher has only its shared update in the body:
+            // every visited state takes that same update and nothing runs per
+            // state, so the recovered code is just the sequence of updates.
+            _ => (&[], None),
+        };
     // A trailing guard is part of the loop control, not of a branch.
     let guard = matches!(shape, Shape::WhileGuard(_));
     let payload = if guard {
@@ -1278,20 +1584,35 @@ fn trace(
     // every branch: `if ... end; state = next[state]`. The update must be a
     // single assignment to the state variable; branch-local updates are then
     // refused because the shared one would overwrite them.
-    let shared_update: Option<(&Statement, &Expr)> = match payload {
-        1 => None,
-        2 => {
-            let (targets, values) = state_update(&body.stmts[1])?;
-            if targets.len() == 1
-                && matches!(&targets[0], Place::Var(v) if *v == pc)
-                && values.len() == 1
-            {
-                Some((&body.stmts[1], &values[0]))
-            } else {
-                return None;
-            }
+    let shared_update: Option<(&Statement, &Expr)> = if branches.is_empty() {
+        if payload != 1 {
+            return None;
         }
-        _ => return None,
+        let (targets, values) = state_update(&body.stmts[0])?;
+        if targets.len() == 1
+            && matches!(&targets[0], Place::Var(v) if *v == pc)
+            && values.len() == 1
+        {
+            Some((&body.stmts[0], &values[0]))
+        } else {
+            return None;
+        }
+    } else {
+        match payload {
+            1 => None,
+            2 => {
+                let (targets, values) = state_update(&body.stmts[1])?;
+                if targets.len() == 1
+                    && matches!(&targets[0], Place::Var(v) if *v == pc)
+                    && values.len() == 1
+                {
+                    Some((&body.stmts[1], &values[0]))
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
     };
     // Reads are accounted for after the branches are parsed: a condition reads
     // the state once, and an arithmetic update such as pc = pc + 1 reads it
@@ -1320,7 +1641,7 @@ fn trace(
     // example a call to error) is therefore not an immediate refusal: if the
     // trace stays inside the dispatch set, the default is unreachable and may
     // be dropped. A trace that does reach an unmatched state still refuses.
-    let fallback: Option<(Block, FallbackEnd)> = else_block.as_ref().and_then(|block| {
+    let mut fallback: Option<(Block, FallbackEnd)> = else_block.as_ref().and_then(|block| {
         if contains_goto(block) || contains_continue(block) || contains_label(block) {
             return None;
         }
@@ -1372,6 +1693,12 @@ fn trace(
         // rather than a live dispatcher and do not refuse the arm.
         Some((Block::new(seq), end))
     });
+    // With no handler branch every state is unmatched, so the shared update is
+    // the one transition the loop has. Apply it on each visit through an empty
+    // fallback block.
+    if fallback.is_none() && branches.is_empty() && shared_update.is_some() {
+        fallback = Some((Block::new(Vec::new()), FallbackEnd::Shared));
+    }
     let mut map: BTreeMap<State, (Block, Next)> = BTreeMap::new();
     let mut consumed_reads = 0u32;
     for (cond, block) in branches {
@@ -1415,13 +1742,19 @@ fn trace(
                 {
                     return None;
                 }
-                let k = next_state(
+                let step = match next_state(
                     &values[0],
                     pc,
                     &key,
                     trans.as_ref().map(|(table, cells)| (*table, *cells)),
                     transition_fns,
-                )?;
+                ) {
+                    Some(k) => Next::Jump(k),
+                    None => {
+                        let (call, next) = effect_update(&values[0], pc, &key, effect_fns)?;
+                        Next::Effect { call, next }
+                    }
+                };
                 let mut update_reads: BTreeMap<VarId, u32> = BTreeMap::new();
                 count_reads_block(&Block::new(vec![last.clone()]), &mut update_reads);
                 let reads = update_reads.get(&pc).copied().unwrap_or(0);
@@ -1431,9 +1764,9 @@ fn trace(
                     }
                     None => 0,
                 };
-                Some((residual, k, reads, uses))
+                Some((residual, step, reads, uses))
             });
-            if let Some((residual, k, reads, uses)) = consumed {
+            if let Some((residual, step, reads, uses)) = consumed {
                 extra_reads += reads;
                 table_uses += uses;
                 let index = seq.len() - 1;
@@ -1441,19 +1774,23 @@ fn trace(
                 if let Some(residual) = residual {
                     seq.insert(index, residual);
                 }
-                next = Some(Next::Jump(k));
+                next = Some(step);
             }
         }
         if next.is_none() {
             if let Some((_, expr)) = shared_update {
-                next = next_state(
+                next = match next_state(
                     expr,
                     pc,
                     &key,
                     trans.as_ref().map(|(table, cells)| (*table, *cells)),
                     transition_fns,
-                )
-                .map(Next::Jump);
+                ) {
+                    Some(k) => Some(Next::Jump(k)),
+                    None => effect_update(expr, pc, &key, effect_fns).map(|(call, next)| {
+                        Next::Effect { call, next }
+                    }),
+                };
             }
         }
         let next = next?;
@@ -1565,12 +1902,14 @@ fn trace(
                         // The default arm is one more handler: apply the shared
                         // update and keep tracing from its literal result.
                         let (_, expr) = shared_update?;
-                        state = next_state(
+                        state = resolve_next(
                             expr,
                             pc,
                             &state,
                             trans.as_ref().map(|(table, cells)| (*table, *cells)),
                             transition_fns,
+                            effect_fns,
+                            &mut out,
                         )?;
                         if guard && shape.exited(&state) {
                             break;
@@ -1581,22 +1920,27 @@ fn trace(
                         continue;
                     }
                     FallbackEnd::Update(expr) => {
-                        state = next_state(
+                        state = resolve_next(
                             expr,
                             pc,
                             &state,
                             trans.as_ref().map(|(table, cells)| (*table, *cells)),
                             transition_fns,
+                            effect_fns,
+                            &mut out,
                         )?;
-                        // The shared update after the branch chain runs after
-                        // the default arm's own store in the same iteration.
+                        // A shared update after the branch chain also runs after
+                        // a default arm that stores its own next state: the last
+                        // store wins, so the trace continues from its result.
                         if let Some((_, shared)) = shared_update {
-                            state = next_state(
+                            state = resolve_next(
                                 shared,
                                 pc,
                                 &state,
                                 trans.as_ref().map(|(table, cells)| (*table, *cells)),
                                 transition_fns,
+                                effect_fns,
+                                &mut out,
                             )?;
                         }
                         if guard && shape.exited(&state) {
@@ -1624,6 +1968,22 @@ fn trace(
             Next::Jump(k) => {
                 state = k.clone();
                 // The trailing guard observes the freshly written state.
+                if guard && shape.exited(&state) {
+                    break;
+                }
+            }
+            Next::Effect { call, next: k } => {
+                // The helper's work must still run, in the position the
+                // original update ran it; only the state variable's
+                // intermediate values are dropped.
+                out.push(Statement::new(
+                    StmtKind::Assign {
+                        targets: vec![Place::Var(pc)],
+                        values: vec![call.clone()],
+                    },
+                    Span::default(),
+                ));
+                state = k.clone();
                 if guard && shape.exited(&state) {
                     break;
                 }
@@ -2200,17 +2560,31 @@ fn final_var_store(pc: VarId, state: &State, span: Span) -> Statement {
     )
 }
 
-fn final_cell_store(cell: &Cell, state: &State, span: Span) -> Statement {
+fn effect_cell_store(cell: &Cell, call: Expr) -> Statement {
+    Statement::new(
+        StmtKind::Assign {
+            targets: vec![cell_place(cell)],
+            values: vec![call],
+        },
+        Span::default(),
+    )
+}
+
+fn cell_place(cell: &Cell) -> Place {
     let key = match &cell.key {
         CellKey::Int(n) => Literal::Int(*n),
         CellKey::Str(s) => Literal::Str(s.clone()),
     };
+    Place::Index {
+        obj: Expr::Var(cell.table),
+        key: Expr::Const(key),
+    }
+}
+
+fn final_cell_store(cell: &Cell, state: &State, span: Span) -> Statement {
     Statement::new(
         StmtKind::Assign {
-            targets: vec![Place::Index {
-                obj: Expr::Var(cell.table),
-                key: Expr::Const(key),
-            }],
+            targets: vec![cell_place(cell)],
             values: vec![Expr::Const(state.literal())],
         },
         span,
@@ -2613,6 +2987,7 @@ fn trace_cell(
     initial: &State,
     _pending: &BTreeMap<Cell, State>,
     shape: &Shape,
+    effect_fns: &EffectFns,
 ) -> Option<(Vec<Statement>, u64, State)> {
     // A snapshot local is the first statement; direct dispatchers test the
     // cell expression itself, and the candidate names the table in that case.
@@ -2708,13 +3083,20 @@ fn trace_cell(
             if targets.len() != 1 || values.len() != 1 || !place_writes_cell(&targets[0], cell) {
                 return None;
             }
-            let step = next_cell_state(&values[0], cell, snapshot, &key)?;
+            let step = match next_cell_state(&values[0], cell, snapshot, &key) {
+                Some(step) => Next::Jump(step),
+                None => {
+                    let (call, next) =
+                        cell_effect_update(&values[0], cell, snapshot, &key, effect_fns)?;
+                    Next::Effect { call, next }
+                }
+            };
             let index = seq.len() - 1;
             seq.remove(index);
             if let Some(residual) = residual {
                 seq.insert(index, residual);
             }
-            next = Some(Next::Jump(step));
+            next = Some(step);
         }
         // The branch state is its key, so substitute the known value now and
         // then refuse any remaining use of the state table or snapshot. A
@@ -2773,12 +3155,23 @@ fn trace_cell(
                     continue;
                 }
                 Next::Deferred(expr) => {
-                    state = next_cell_state(expr, cell, snapshot, &state)?;
+                    state = match next_cell_state(expr, cell, snapshot, &state) {
+                        Some(next) => next,
+                        None => {
+                            let (call, next) =
+                                cell_effect_update(expr, cell, snapshot, &state, effect_fns)?;
+                            out.push(effect_cell_store(cell, call));
+                            next
+                        }
+                    };
                     if count > 1024 {
                         return None;
                     }
                     continue;
                 }
+                // The fallback only defers an update; a call is resolved in the
+                // main trace where its block has already been emitted.
+                Next::Effect { .. } => return None,
                 Next::Stop | Next::Return => break,
             }
         };
@@ -2789,7 +3182,24 @@ fn trace_cell(
         }
         match next {
             Next::Jump(next) => state = next.clone(),
-            Next::Deferred(expr) => state = next_cell_state(expr, cell, snapshot, &state)?,
+            Next::Deferred(expr) => {
+                state = match next_cell_state(expr, cell, snapshot, &state) {
+                    Some(next) => next,
+                    None => {
+                        let (call, next) =
+                            cell_effect_update(expr, cell, snapshot, &state, effect_fns)?;
+                        out.push(effect_cell_store(cell, call));
+                        next
+                    }
+                };
+            }
+            Next::Effect { call, next } => {
+                // The helper's work must still run in the position the original
+                // update ran it; only the cell's intermediate values are
+                // dropped, and the call receives the literal state.
+                out.push(effect_cell_store(cell, call.clone()));
+                state = next.clone();
+            }
             Next::Stop | Next::Return => break,
         }
     }
