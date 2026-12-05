@@ -698,6 +698,14 @@ fn handler_entries(
     entries: &[TableEntry],
     aliases: &BTreeMap<VarId, FuncId>,
 ) -> Option<HandlerTable> {
+    // A trailing positional call or vararg expands to an unknown number of
+    // fields, so it can overwrite explicit handler keys after the modelled
+    // list position. The table is not a fixed dispatch map then.
+    if let Some(TableEntry::Value(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)) =
+        entries.last()
+    {
+        return None;
+    }
     let mut fields: BTreeMap<Key, Option<FuncId>> = BTreeMap::new();
     let mut next = 1i64;
     for entry in entries {
@@ -2055,6 +2063,11 @@ fn prove_self_tables(
     tables: &BTreeMap<TableKey, HandlerTable>,
 ) -> BTreeMap<FuncId, TableKey> {
     let mut sets: BTreeMap<FuncId, BTreeSet<TableKey>> = BTreeMap::new();
+    // A plain `t[k](x, ...)` call passes whatever `x` evaluates to as the
+    // handler's first parameter, so that handler can run against any table.
+    // The call proves nothing and must cancel a proof another site gives, or
+    // the body would be rewritten for one table and then run against another.
+    let mut unknown: BTreeSet<FuncId> = BTreeSet::new();
     let mut unique: BTreeMap<FuncId, TableKey> = BTreeMap::new();
     for _ in 0..64 {
         let mut changed = false;
@@ -2068,13 +2081,10 @@ fn prove_self_tables(
                 // A method call and the explicit `table.step(table, ...)`
                 // spelling carry the same receiver identity. A plain
                 // `table[key](...)` call does not pass the table, so it
-                // proves nothing about the handler's self.
+                // proves nothing about the handler's self and cancels one.
                 let Some(dispatch) = dispatch_call(e) else {
                     return;
                 };
-                if !dispatch.self_arg {
-                    return;
-                }
                 let Some(key) = receiver_key(dispatch.receiver, p0, self_key, aliases, tables)
                 else {
                     return;
@@ -2083,6 +2093,10 @@ fn prove_self_tables(
                 else {
                     return;
                 };
+                if !dispatch.self_arg {
+                    unknown.insert(*handler);
+                    return;
+                }
                 if sets.entry(*handler).or_default().insert(key) {
                     changed = true;
                 }
@@ -2090,7 +2104,7 @@ fn prove_self_tables(
         }
         let mut next: BTreeMap<FuncId, TableKey> = BTreeMap::new();
         for (fid, set) in &sets {
-            if set.len() == 1 {
+            if set.len() == 1 && !unknown.contains(fid) {
                 if let Some(key) = set.iter().next() {
                     next.insert(*fid, *key);
                 }
