@@ -14,6 +14,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Duplicated return after a spliced handler**: a handler copied verbatim at a
+  return site already ends in a top-level `return` on some paths. The splice
+  appended another bare `return`, which is unreachable and invalid Lua because
+  a return must be the last statement of its block. Dead-code removal hid it in
+  the default pipeline, but a library caller that disables DCE received source
+  that could not be parsed. The bare return is now emitted only for a body that
+  falls off its end, and a regression test reparses the output with DCE off.
+
 - **Step budget across every probe**: the closed-program evaluation and each
   closed-region probe now run under the request's `max_steps` instead of a
   fixed two-million limit. Raising the budget lets a heavier closed interpreter

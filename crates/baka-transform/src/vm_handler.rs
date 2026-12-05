@@ -2953,8 +2953,18 @@ fn inline_site(
         // returns, dead-code removes the trailing statement.
         let mut inner = Vec::with_capacity(prelude.len() + body.stmts.len() + 1);
         inner.extend(prelude);
+        // A copied top-level return already returns from the caller. Appending
+        // another return after it is both unreachable and invalid Lua, because
+        // a return has to be the last statement of its block. Only a body that
+        // falls off its end needs the bare return that closes the path.
+        let falls_through = !matches!(
+            body.stmts.last().map(|statement| &statement.kind),
+            Some(StmtKind::Return { .. })
+        );
         inner.extend(body.stmts);
-        inner.push(Statement::new(StmtKind::Return { values: Vec::new() }, span));
+        if falls_through {
+            inner.push(Statement::new(StmtKind::Return { values: Vec::new() }, span));
+        }
         let mut out = Vec::with_capacity(1);
         out.push(Statement::new(StmtKind::Do(Block::new(inner)), span));
         budget.sites += 1;
