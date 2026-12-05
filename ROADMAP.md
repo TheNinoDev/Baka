@@ -17,7 +17,7 @@ fixed.
 | Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
-| Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist |
+| Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent table construction from a literal seed |
 | Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction; jumps, live values and neutral locals are proven; `region` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
@@ -42,7 +42,7 @@ fixed.
 | Embedded workspace | DONE | served from the binary, API-driven |
 | Self-update | DONE | fixed GitHub release channel, published SHA-256 required, atomic replace with rollback, cached checks, CLI and workspace flows |
 | Portable single executable | DONE | 16.7 MB release binary with the workspace and manifest inside |
-| Randomized obfuscation regression suite | DONE | sixteen generated families (dispatchers, state machines, loops, decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables and explicit-self handler chains), default 471 cases, stress-verified at 10000 cases per family |
+| Randomized obfuscation regression suite | DONE | seventeen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables and explicit-self handler chains), default 495 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; lifting the instruction semantics to readable source is the planned `vm-lifting` capability in M3 |
