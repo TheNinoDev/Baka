@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.8.0)
+## Current state (v0.9.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -18,13 +18,13 @@ fixed.
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, `arith` benchmark |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist |
-| Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay |
-| Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals; jumps, live values and neutral locals are proven; `region` benchmark |
+| Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent table construction from a literal seed |
+| Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction; jumps, live values and neutral locals are proven; `region` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, helper dispatchers |
-| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites, tables filled by consecutive function-sugar stores, captured tables in modules without environment/debug introspection or `_G`/`_ENV` indexing, and handler upvalues that name an enclosing local the call-site closure does not capture |
+| VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, nested handler chains with a depth bound, uniform return arity, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites, tables filled by consecutive function-sugar stores, captured tables in modules without environment/debug introspection or `_G`/`_ENV` indexing, handler fields installed from a single-definition local function, and handler upvalues that name an enclosing local the call-site closure does not capture |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 512 for pure local bodies, final counter preserved |
@@ -160,6 +160,12 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.9.0 capability release
+
+- A pair/next/generalized-iteration loop that fills a fresh table with one distinct key per entry and a value that depends only on the entry is now sanctioned by whole-program evaluation. The inverse-map form `out[v] = k` additionally requires distinct literal seed values and an unmodified seed table, and the filled table may only be indexed or appear directly in the final return value list.
+- Closed-region evaluation admits the same construction loops, so an impure chunk recovers a lookup or inverse map before a host boundary without whole-program evaluation.
+- A handler field whose value names a local variable is resolved when that variable has exactly one write and the write is a closure literal, covering both constructor and assignment forms of `local function step(self, ...)`.
 
 ### v0.8.0 capability release
 
