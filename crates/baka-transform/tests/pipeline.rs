@@ -640,6 +640,362 @@ return out, pc"#;
 }
 
 #[test]
+fn unflattens_a_dispatcher_through_an_effectful_transition_helper() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  elseif s == 2 then
+    out = out .. "b"
+    return 0
+  end
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  s = step(s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    // The helper still runs once per state; only the loop is gone.
+    assert_eq!(code.matches("= step(").count(), 2, "helper calls lost: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""ab", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn uses_an_effectful_helper_as_a_shared_update() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "A"
+    return 2
+  elseif s == 2 then
+    out = out .. "B"
+    return 0
+  end
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  if s == 1 then out = out .. "1"
+  elseif s == 2 then out = out .. "2" end
+  s = step(s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""1A2B", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn uses_an_effect_helper_else_arm_instead_of_its_dead_tail() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  else
+    out = out .. "z"
+    return 0
+  end
+  return missing_global
+end
+local s = 1
+local hits = 0
+while s ~= 0 do
+  if s == 1 then hits = hits + 1
+  elseif s == 2 then hits = hits + 10 end
+  s = step(s)
+end
+return out, hits, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""az""#), "wrong text: {sig}");
+    assert!(sig.contains("11"), "wrong hits: {sig}");
+    assert!(sig.contains(r#""az", 11, 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn uses_an_effect_helper_else_that_falls_through_to_its_tail() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  else
+    out = out .. "e"
+  end
+  return 0
+end
+local s = 1
+local hits = 0
+while s ~= 0 do
+  if s == 1 then hits = hits + 1
+  elseif s == 2 then hits = hits + 10 end
+  s = step(s)
+end
+return out, hits, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""ae", 11, 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_through_a_multi_return_effect_helper() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2, "unused"
+  elseif s == 2 then
+    out = out .. "b"
+    return 0, out
+  end
+  return 0, nil
+end
+local s = 1
+while s ~= 0 do
+  s = step(s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""ab", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_through_an_effect_helper_with_extra_arguments() {
+    let src = r#"local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  end
+  out = out .. tag
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  if s == 1 then out = out .. "1"
+  elseif s == 2 then out = out .. "2" end
+  s = step(s, "x")
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""1x2x", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_dispatcher_through_consecutive_effect_helper_ifs() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  end
+  if s == 2 then
+    out = out .. "b"
+    return 0
+  end
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  if s == 1 then out = out .. "1"
+  elseif s == 2 then out = out .. "2" end
+  s = step(s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""1a2b", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_cell_dispatcher_through_an_effectful_transition_helper() {
+    let src = r#"local state = { 1 }
+local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  elseif s == 2 then
+    out = out .. tag
+    return 0
+  end
+  return 0
+end
+while state[1] ~= 0 do
+  local s = state[1]
+  if s == 1 then
+    out = out .. "1"
+    state[1] = step(state[1], "x")
+  elseif s == 2 then
+    out = out .. "2"
+    state[1] = step(state[1], "x")
+  end
+end
+return out, state[1]"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    assert_eq!(code.matches("= step(").count(), 2, "helper calls lost: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""1x2x", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_direct_cell_dispatcher_through_an_effectful_helper() {
+    let src = r#"local state = { 1 }
+local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  end
+  out = out .. "b"
+  return 0
+end
+while state[1] ~= 0 do
+  if state[1] == 1 then
+    out = out .. "1"
+    state[1] = step(state[1])
+  elseif state[1] == 2 then
+    out = out .. "2"
+    state[1] = step(state[1])
+  end
+end
+return out, state[1]"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "dispatcher survived: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    let sig = signature(&run(&code));
+    assert!(sig.contains(r#""1a2b", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_a_cell_dispatcher_whose_helper_reads_the_cell_in_another_argument() {
+    let src = r#"local state = { 1 }
+local out = ""
+local function step(s, extra)
+  if s == 1 then
+    out = out .. tostring(extra)
+    return 2
+  end
+  return 0
+end
+while state[1] ~= 0 do
+  if state[1] == 1 then
+    out = out .. "1"
+    state[1] = step(state[1], state[1])
+  elseif state[1] == 2 then
+    out = out .. "2"
+    state[1] = step(state[1], state[1])
+  end
+end
+return out, state[1]"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a cell-reading argument was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was removed: {code}");
+}
+
+#[test]
+fn evaluates_a_default_update_before_the_shared_update() {
+    let src = r#"local s = 1
+local out = ""
+while s ~= 19 do
+  if s == 1 then out = out .. "a"
+  else out = out .. "b" s = 13 end
+  s = s + 6
+end
+return s, out"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher survived:
+{code}");
+    assert!(sig.contains("19, \"ab\""), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_a_dispatcher_whose_helper_returns_a_computed_state() {
+    let src = r#"local function step(s)
+  if s == 1 then return s - 1 end
+  return 0
+end
+local s = 1
+local acc = 0
+while s ~= 0 do
+  if s == 1 then acc = acc + 10 end
+  s = step(s)
+end
+return acc, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "unsafe helper was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn keeps_a_dispatcher_whose_effect_helper_captures_the_state_variable() {
+    let src = r#"local s = 1
+local seen = ""
+local function step(x)
+  if x == 1 then
+    seen = seen .. s
+    s = 99
+    return 2
+  end
+  return 0
+end
+while s ~= 0 do
+  s = step(s)
+end
+return seen, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    // A closure that captures the dispatcher could observe an intermediate
+    // state the linearised code no longer produces.
+    assert_eq!(dispatchers, 0, "captured-state helper was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn keeps_a_dispatcher_whose_helper_returns_conditionally() {
+    let src = r#"local flag = true
+local function step(s)
+  if s == 1 then
+    if flag then return 5 end
+    return 2
+  end
+  return 0
+end
+local s = 1
+local acc = 0
+while s ~= 0 do
+  if s == 1 then acc = acc + 10 end
+  s = step(s)
+end
+return acc, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "conditional helper was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
 fn stops_a_repeat_dispatcher_at_its_until_test() {
     let src = r#"local pc = 1
 local out = ""

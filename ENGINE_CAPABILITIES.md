@@ -474,12 +474,16 @@ proven-constant cell, a cell of a fresh literal transition map such as
 `state = next[state]` (a missing key yields `nil`, which ends a truthiness
 loop), a shared update kept after the branch chain, a default `else` arm that
 stores a next state (evaluated against the state the trace reaches it with), or
-a call to a pure closure that matches its only parameter against literal states
-and returns a literal state. The helper itself may be a second
-literal dispatcher: a `while true` branch chain that returns a literal, a loop
-that rewrites its parameter through a literal branch chain until a literal exit
-test holds and then returns that parameter, or the same loop reading a fresh
-local literal transition map (`s = next_state[s]`). A single dispatch branch with a
+a call to a closure that matches its first parameter against literal states and
+returns a literal state. That helper may be pure, so its call is folded away, or
+it may do real work on the way, such as writing a captured local or calling a
+library function; the call is then kept with the literal state as its first
+argument (every other argument is preserved verbatim), runs in the same
+iteration position as before, and the trace follows the literal it returns. The helper itself may be a second literal dispatcher: a
+`while true` branch chain that returns a literal, a loop that rewrites its
+parameter through a literal branch chain until a literal exit test holds and then
+returns that parameter, or the same loop reading a fresh local literal
+transition map (`s = next_state[s]`). A single dispatch branch with a
 terminating default is also recovered, a default arm that falls through to the
 shared update continues the trace as one more handler, and a default arm that
 stores a literal next state is traced as the last handler. A dispatch table of
@@ -497,12 +501,14 @@ writes that state back after the recovered block.
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
 refused, as are non-provable conditional updates, jumps and data-dependent
-dispatch. A transition helper with upvalues, extra parameters, a non-literal
-comparison or a computed return is preserved, as is a helper loop that contains
-a missing branch or map key, a cycle or a non-literal exit test, an update that
-does not fold for the state the trace reaches, and a handler closure that is
-also called outside the dispatcher. A handler table that mixes
-state-assignment and return-form handlers is preserved.
+dispatch. A pure transition helper with an extra parameter, a non-literal
+comparison or a conditional or computed return is preserved, as is a helper loop
+that contains a missing branch or map key, a cycle or a non-literal exit test, a
+helper that captures the dispatcher state, an effect helper argument that would
+read the state cell after the loop is removed, an update that does not fold for
+the state the trace reaches, and a handler closure that is also called outside
+the dispatcher. A handler table that mixes state-assignment and return-form
+handlers is preserved.
 
 ### Pure standard-library call folding - partial
 
