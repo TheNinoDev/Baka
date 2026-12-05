@@ -10,6 +10,10 @@ baka-parser = { path = "../baka-parser" }
 baka-ir = { path = "../baka-ir" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Shortest round-trip float formatting. `ryu` breaks an exact tie toward the
+# even digit, which is what Luau's Schubfach port prints; Rust's own `Display`
+# rounds the tie away from zero and would diverge.
+ryu = "1"
 # Roblox's `utf8` extends the reference library with grapheme clusters and
 # Unicode normalization. Both are table-driven Unicode algorithms, so the
 # crates provide the data instead of a hand-rolled approximation.

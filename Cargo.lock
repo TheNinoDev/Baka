@@ -355,6 +355,7 @@ version = "0.12.1"
 dependencies = [
  "baka-ir",
  "baka-parser",
+ "ryu",
  "serde",
  "serde_json",
  "unicode-normalization",
