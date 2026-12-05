@@ -14,6 +14,13 @@ semantic versioning once the engine leaves 0.x.
   leaves the final value to an assignment order the manual does not specify.
   Both shapes are now refused, so the decoder keeps its call and the original
   constructor still runs.
+- **Table results preserve holes and sparse keys**: a table returned by a pure
+  decoder is now rebuilt slot by slot, including nil list fields, so
+  `{1, nil, 3}` keeps its border of 3 instead of being refused. A positive
+  integer key past the array part is rebuilt as an explicit `[k] = v` field,
+  which keeps the same array/hash split and the same `#` while making `t[k]`
+  readable. A table whose hash contains a key inside the array part is still
+  refused, because a constructor cannot express it without a duplicate field.
 
 ## [0.11.0] - 2026-12-05
 

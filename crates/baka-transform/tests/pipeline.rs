@@ -1781,6 +1781,34 @@ return t[1] + t[2][1]"#;
 }
 
 #[test]
+fn replays_a_decoded_table_with_a_nil_hole() {
+    // The array part keeps its size when a list value is nil, so `#t` must
+    // still be 3 after the table result is rebuilt as a constructor.
+    let src = r#"local function make() return { 1, nil, 3 } end
+local t = make()
+return #t"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong border: {sig}\n{code}");
+    assert!(!code.contains("make("), "holed table result survived: {code}");
+}
+
+#[test]
+fn replays_a_decoded_table_with_a_sparse_key() {
+    // The key belongs to the hash part, so the replay must keep the array at
+    // [1, 2] and add `[5] = 5` instead of growing the list part.
+    let src = r#"local function make()
+  local t = { 1, 2 }
+  t[5] = 5
+  return t
+end
+local t = make()
+return #t, t[5]"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[2, 5]|[]", "wrong geometry: {sig}\n{code}");
+    assert!(!code.contains("make("), "sparse table result survived: {code}");
+}
+
+#[test]
 fn refuses_a_helper_that_returns_a_captured_table() {
     // The returned table is the same object as `shared`; rebuilding it would
     // make `copy` and `shared` distinct after the mutation below.
