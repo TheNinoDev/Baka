@@ -1,6 +1,6 @@
 # ENGINE_CAPABILITIES.md
 
-This is the authoritative capability matrix for BAKA 0.11.0. It is generated from
+This is the authoritative capability matrix for BAKA 0.12.0. It is generated from
 the same constants the engine exposes through `GET /api/v1/capabilities` and
 `BAKA capabilities --json`, so the product, the API and this document cannot
 drift apart without an obvious diff. The `baka-core` test

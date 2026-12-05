@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.11.0)
+## Current state (v0.12.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -160,6 +160,21 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.12.0 capability release
+
+- A closure created inside a dispatch handler is copied with its own frame: its
+  locals are cloned, a reference to a handler local follows the copy, and an
+  enclosing binding is kept only when the call site names the same variable. A
+  closure that captures the receiver refuses the handler.
+- At a direct `return vm:step(...)` site whose handler paths disagree about
+  return arity, the body is copied verbatim; every copied return returns from
+  the caller, so the dispatch call no longer survives when the arity is
+  unknown. This reaches a handler whose tail calls one of its own closures.
+- `pcall` and `xpcall` around a certified decoder fold, fresh library tables
+  accept inline literal constructor arguments, decoders may use deterministic
+  `tostring`/`string.format`, and stored factories and table results replay
+  with exact holes, sparse keys and identity guards.
 
 ### v0.11.0 capability release
 
