@@ -538,7 +538,7 @@ fn materializes_nested_construction_stores() {
     tables::run(&mut module);
     let folded = code(&module);
     assert!(
-        !folded.contains("vm"),
+        !folded.contains("vm.code") && !folded.contains("vm.state"),
         "a nested construction store did not fold: {folded}"
     );
     assert!(

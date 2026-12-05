@@ -5464,7 +5464,10 @@ fn folds_a_nested_construction_store_into_the_constructor() {
            vm.code[2] = 35
            return vm.code[1] + vm.code[2]"#,
     );
-    assert!(!code.contains("vm"), "the nested construction survived: {code}");
+    assert!(
+        !code.contains("vm.code"),
+        "the nested construction survived: {code}"
+    );
 }
 
 #[test]

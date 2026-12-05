@@ -510,13 +510,37 @@ fn entry_value_mut(entry: &mut TableEntry) -> &mut Expr {
     }
 }
 
+/// Whether a keyed field may be appended at this constructor level. A
+/// positional call expands to an unknown number of keys, so a field after it
+/// could collide with one of them; a keyed field that already collides with a
+/// positional field is stored in a dialect-dependent order. Neither shape can
+/// be modelled, and appending must not turn a readable constructor into one.
+fn appendable(entries: &[TableEntry]) -> bool {
+    if let Some(TableEntry::Value(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)) =
+        entries.last()
+    {
+        return false;
+    }
+    !list_key_collision(entries)
+}
+
 /// Append `entry` to the constructor a store path names. Every intermediate
 /// cell must already be a constructor written in place: a missing or
 /// non-constructor cell would raise on the index at run time, and the merged
-/// source must not invent a table the original never built.
+/// source must not invent a table the original never built. A key that would
+/// collide with a positional field at the target level is refused, because the
+/// merged constructor would then store the two fields in a dialect-dependent
+/// order and the original two statements would not.
 fn append_entry(entries: &mut Vec<TableEntry>, path: &[Expr], entry: TableEntry) -> bool {
+    if !appendable(entries) {
+        return false;
+    }
     let Some((step, rest)) = path.split_first() else {
         entries.push(entry);
+        if list_key_collision(entries) {
+            entries.pop();
+            return false;
+        }
         return true;
     };
     let Some(key) = step
