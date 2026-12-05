@@ -19,6 +19,20 @@ semantic versioning once the engine leaves 0.x.
   tables are part of the candidate's capture list and stay in the identity
   guard, so a result that aliases one is still refused; the blanket
   helper-capture refusal was unnecessary.
+- **Literal table arguments the constructor cannot reproduce**: a nil list
+  field (`{1, nil, 3}`) sizes the constructor's array part, so `#` observes the
+  hole, but the key/value model used for compile-time calls stored only keys 1
+  and 3. A duplicate key (`{"a", [1] = "b"}` or `{[1] = "a", [1.0] = "b"}`)
+  leaves the final value to an assignment order the manual does not specify.
+  Both shapes are now refused, so the decoder keeps its call and the original
+  constructor still runs.
+- **Table results preserve holes and sparse keys**: a table returned by a pure
+  decoder is now rebuilt slot by slot, including nil list fields, so
+  `{1, nil, 3}` keeps its border of 3 instead of being refused. A positive
+  integer key past the array part is rebuilt as an explicit `[k] = v` field,
+  which keeps the same array/hash split and the same `#` while making `t[k]`
+  readable. A table whose hash contains a key inside the array part is still
+  refused, because a constructor cannot express it without a duplicate field.
 
 ## [0.11.0] - 2026-12-05
 
