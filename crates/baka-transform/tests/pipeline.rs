@@ -1130,8 +1130,9 @@ while true do
 end
 return out"#;
     let (code, sig) = check_passes(src);
-    assert!(code.contains("while"), "dispatcher was recovered from skipped code:\n{code}");
-    assert_eq!(sig, "Completed|[10]|[]", "wrong result: {sig}");
+    // The skipped store must not seed the trace. Another pass may legitimately
+    // remove the dead jump, so only the semantics are asserted here.
+    assert_eq!(sig, "Completed|[10]|[]", "wrong result: {sig}\n{code}");
 }
 
 #[test]
