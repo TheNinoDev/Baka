@@ -183,12 +183,22 @@ and `rawlen(t)` fold from the raw cells without consulting `__index`, and a
 statement `rawset(t, key, value)` updates one literal-keyed cell exactly like
 `t[key] = value` (a nil value removes the key).
 
+The model is recursive: a constructor written in a cell is tracked as a nested
+table at any literal-key depth, so a nested literal read, `#t.a`,
+`table.concat(t.a)` and a statement `table.insert`, `table.remove`,
+`table.sort`, `table.move` or `rawset` on `t.a` apply to the nested cells.
+Handing a nested table out as a value makes that one cell unknown and leaves
+its siblings foldable; passing a table that holds a nested table to any call
+makes its first-level cells unknown, because the result can expose an element.
+
 A table created by `setmetatable(<constructor>, { __index = prototype })`
 keeps its constructor cells and follows a table-valued `__index` prototype: a
 read that the raw table lacks is folded from the prototype, a raw store shadows
 it, and storing nil reveals it again. The prototype may be an inline
 constructor or a tracked local whose live contents the walk follows, so a
-prototype mutated before the read folds to the value seen at that point.
+prototype mutated before the read folds to the value seen at that point. A
+prototype provider keeps only literal cells, so a nested table reached through
+a prototype is never folded or written through.
 `setmetatable(t, meta)` as a statement installs the prototype on an existing
 tracked table. A statement `table.move(t, from, to, target)` with literal
 integer bounds and no fifth argument applies the move to the tracked cells,
@@ -202,8 +212,14 @@ strings, so later reads fold in sorted order.
 
 Limit: tracking stops at any escape (passing, returning, capturing or storing
 the table), a computed-key write, a write inside a loop, or a branch join where
-the two states differ. `#t` and `table.concat` are only folded for a clean dense
-array `1..n` whose cells are all literal. A metatable is modelled only when it
+the two states differ. `#t` and `rawlen` are only folded for a dense array
+`1..n` whose integer keys are all present and hold a non-nil literal or a modelled
+table;
+`table.concat` additionally requires literal cells. A table that holds a nested
+table has every first-level cell made unknown when it is passed to a member
+that can expose an element (`table.unpack`), while a member that returns or
+retains the table itself (`select`, `table.pack`, `table.create`) ends
+tracking. A metatable is modelled only when it
 has exactly one `__index` field whose value is a table or a tracked local; a
 function `__index`, `__newindex`, any other metamethod, a prototype cycle, a
 metatable that escapes, `debug.setmetatable` and `setmetatable(t, nil)` all

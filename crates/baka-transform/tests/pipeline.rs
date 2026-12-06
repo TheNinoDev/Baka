@@ -2407,14 +2407,26 @@ fn keeps_a_write_that_follows_a_construction_prefix() {
 }
 
 #[test]
-fn refuses_to_fold_a_nested_read_after_a_deep_write() {
+fn folds_a_nested_read_after_a_deep_literal_write() {
     let src = "local t = { a = { 1 } } t.a[1] = 5 return t.a[1]";
     let (code, sig) = check_passes(src);
+    assert!(sig.contains("5"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 5"),
+        "the write was not applied to the nested model:\n{code}"
+    );
+}
+
+#[test]
+fn a_dynamic_nested_write_blocks_the_read() {
+    // A computed key could write any cell, including the one read below.
+    let src = "local t = { a = { 1 } } local k = 2 t.a[k] = 5 return t.a[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("1"), "wrong runtime result: {sig}");
     assert!(
         code.contains("t.a[1]"),
-        "a nested read survived its write:\n{code}"
+        "a read survived a dynamic nested write:\n{code}"
     );
-    assert!(sig.contains("5"), "wrong runtime result: {sig}");
 }
 
 #[test]
@@ -6728,6 +6740,68 @@ fn keeps_the_identity_of_a_named_table_that_a_library_call_retains() {
 }
 
 #[test]
+fn a_retained_table_argument_blocks_a_stale_read() {
+    // `table.pack` stores the argument itself in the result. A write through
+    // that second owner must invalidate the model of the original table.
+    let src = "local t = { 1 } local p = table.pack(t) p[1][1] = 99 return t[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("99"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1]"),
+        "a retained alias did not escape the table:\n{code}"
+    );
+}
+
+#[test]
+fn a_table_returned_by_select_blocks_a_stale_read() {
+    // `select` hands the table back, so the caller gains a second owner.
+    let src = "local t = { 1 } local u = select(1, t) u[1] = 99 return t[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("99"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1]"),
+        "a table returned by select was folded through:\n{code}"
+    );
+}
+
+#[test]
+fn a_table_repeated_by_table_create_blocks_a_stale_read() {
+    // `table.create` writes the argument into every slot, the same retention
+    // as `table.pack`.
+    let src = "local t = { 1 } local p = table.create(2, t) p[1][1] = 99 return t[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("99"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1]"),
+        "a table repeated by table.create was folded through:\n{code}"
+    );
+}
+
+#[test]
+fn a_nested_table_exposed_by_unpack_blocks_a_stale_read() {
+    // `table.unpack` only copies literal cells, but a nested table is handed
+    // out by identity and can then be mutated behind the model.
+    let src = "local t = { a = { 1 } } local u = table.unpack(t) u[1] = 9 return t.a[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t.a[1]"),
+        "a nested table exposed by unpack was folded through:\n{code}"
+    );
+}
+
+#[test]
+fn a_nested_table_returned_by_rawget_blocks_a_stale_read() {
+    let src = r#"local t = { a = { 1 } } local u = rawget(t, "a") u[1] = 9 return t.a[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t.a[1]"),
+        "a nested table returned by rawget was folded through:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_fresh_table_that_stores_the_argument_twice() {
     // `table.create` writes the same table into every slot. Copying it would
     // turn one shared object into two independent constructors.
@@ -7262,7 +7336,10 @@ fn folds_a_nested_constructor_read() {
            return t.a.b + 1"#,
     );
     assert!(sig.contains("42"), "{sig}: {code}");
-    assert!(!code.contains("t.a.b"), "the nested read survived:\n{code}");
+    assert!(
+        code.contains("return 42"),
+        "the nested read was not folded:\n{code}"
+    );
 }
 
 #[test]
@@ -7273,7 +7350,10 @@ fn folds_a_nested_array_write() {
            return t.a[1] + t.a[2]"#,
     );
     assert!(sig.contains("10"), "{sig}: {code}");
-    assert!(!code.contains("t.a["), "the nested write was not folded:\n{code}");
+    assert!(
+        code.contains("return 10"),
+        "the nested write was not applied:\n{code}"
+    );
 }
 
 #[test]
@@ -7285,7 +7365,10 @@ fn builds_a_nested_table_store_cell_by_cell() {
            return t.a.b"#,
     );
     assert!(sig.contains("5"), "{sig}: {code}");
-    assert!(!code.contains("t.a.b"), "the deep store was lost:\n{code}");
+    assert!(
+        code.contains("return 5"),
+        "the deep store was lost:\n{code}"
+    );
 }
 
 #[test]
@@ -7295,7 +7378,10 @@ fn folds_a_nested_constructor_of_constructors() {
            return t[1][1] + t[2][2]"#,
     );
     assert!(sig.contains("5"), "{sig}: {code}");
-    assert!(!code.contains("t[1]"), "the nested positional read survived:\n{code}");
+    assert!(
+        code.contains("return 5"),
+        "the nested positional read survived:\n{code}"
+    );
 }
 
 #[test]
@@ -7305,7 +7391,10 @@ fn folds_the_length_of_a_nested_table() {
            return #t.a"#,
     );
     assert!(sig.contains("1"), "{sig}: {code}");
-    assert!(!code.contains("#t.a"), "the nested length survived:\n{code}");
+    assert!(
+        code.contains("return 1"),
+        "the nested length survived:\n{code}"
+    );
 }
 
 #[test]
@@ -7315,7 +7404,10 @@ fn folds_table_concat_of_a_nested_constant_array() {
            return table.concat(t.a)"#,
     );
     assert!(sig.contains("xy"), "{sig}: {code}");
-    assert!(!code.contains("table.concat"), "the nested concat survived:\n{code}");
+    assert!(
+        code.contains("return \"xy\""),
+        "the nested concat survived:\n{code}"
+    );
 }
 
 #[test]
@@ -7326,7 +7418,10 @@ fn folds_table_insert_into_a_nested_array() {
            return t.a[1] + t.a[2]"#,
     );
     assert!(sig.contains("3"), "{sig}: {code}");
-    assert!(!code.contains("table.insert"), "the nested insert survived:\n{code}");
+    assert!(
+        code.contains("return 3"),
+        "the nested insert was not applied:\n{code}"
+    );
 }
 
 #[test]
@@ -7352,7 +7447,10 @@ fn a_nested_table_read_stays_an_alias() {
            return #t.a"#,
     );
     assert!(sig.contains("2"), "{sig}: {code}");
-    assert!(code.contains("t.a"), "the nested table read was copied:\n{code}");
+    assert!(
+        code.contains("local u = t.a"),
+        "the nested table read was copied:\n{code}"
+    );
 }
 
 #[test]

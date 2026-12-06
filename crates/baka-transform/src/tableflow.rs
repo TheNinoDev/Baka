@@ -65,8 +65,10 @@ const MAX_NESTING: u8 = 24;
 /// accepted; a function prototype would be arbitrary code.
 #[derive(Clone, PartialEq)]
 enum Prototype {
-    /// An anonymous constructor that only the metatable can reach.
-    Inline(TableState),
+    /// An anonymous constructor that only the metatable can reach. Boxed
+    /// because a prototype is part of a table state and would otherwise make
+    /// the type infinitely large.
+    Inline(Box<TableState>),
     /// A tracked local used as the prototype; reads follow its live contents.
     Variable(VarId),
 }
@@ -249,9 +251,8 @@ fn modelled_metatable(meta: &Expr) -> bool {
 fn prototype_of(value: &Expr) -> Option<Prototype> {
     match value {
         Expr::Var(v) => Some(Prototype::Variable(*v)),
-        Expr::Table(entries) => {
-            flow_table(entries, 1).map(|entries| Prototype::Inline(plain(entries)))
-        }
+        Expr::Table(entries) => flow_table(entries, 1)
+            .map(|entries| Prototype::Inline(Box::new(plain(entries)))),
         _ => None,
     }
 }
@@ -1853,14 +1854,12 @@ fn fold_expr(
     fold_expr_at(expr, candidates, aliases, libs, env, stats, ReadMode::Value);
 }
 
-/// How the value of an expression is used. A receiver is not read; a read-only
-/// argument is observed by a deterministic member that cannot retain or mutate
-/// it, so a table argument does not escape. Every other value may be held or
-/// mutated by the caller, so a modelled table handed out becomes unknown.
+/// How the value of an expression is used. A receiver is not read; every other
+/// position may hold or mutate the value, so a modelled nested table handed out
+/// there becomes unknown. A bare literal cell is a value copy and stays folded.
 #[derive(Clone, Copy, PartialEq)]
 enum ReadMode {
     Value,
-    ReadOnly,
     Receiver,
 }
 
@@ -1974,22 +1973,13 @@ fn fold_expr_at(
     match expr {
         Expr::Call { func, args } => {
             fold_expr_at(func, candidates, aliases, libs, env, stats, ReadMode::Receiver);
-            let reads_only = libs.pristine
-                && libs
-                    .path_of(func)
-                    .map(|path| LibraryKnowledge::call_reads_only(&path))
-                    .unwrap_or(false);
             for arg in args.iter_mut() {
-                let arg_mode = if reads_only {
-                    ReadMode::ReadOnly
-                } else {
-                    ReadMode::Value
-                };
-                fold_expr_at(arg, candidates, aliases, libs, env, stats, arg_mode);
+                fold_expr_at(arg, candidates, aliases, libs, env, stats, ReadMode::Value);
             }
             if let Some(path) = libs.path_of(func) {
                 materialize_readonly_arguments(&path, args, aliases, env, libs);
             }
+            taint_nested_arguments(args, aliases, libs, env);
         }
         Expr::MethodCall { obj, method, args } => {
             fold_expr_at(obj, candidates, aliases, libs, env, stats, ReadMode::Receiver);
@@ -2009,34 +1999,10 @@ fn fold_expr_at(
                     _ => {}
                 }
             }
-            let reads_only = matches!(obj.as_ref(), Expr::Const(Literal::Str(_)))
-                && std::str::from_utf8(method)
-                    .map(|name| {
-                        matches!(
-                            name,
-                            "gsub"
-                                | "find"
-                                | "match"
-                                | "len"
-                                | "sub"
-                                | "byte"
-                                | "rep"
-                                | "upper"
-                                | "lower"
-                                | "reverse"
-                                | "format"
-                                | "char"
-                        )
-                    })
-                    .unwrap_or(false);
             for arg in args.iter_mut() {
-                let arg_mode = if reads_only {
-                    ReadMode::ReadOnly
-                } else {
-                    ReadMode::Value
-                };
-                fold_expr_at(arg, candidates, aliases, libs, env, stats, arg_mode);
+                fold_expr_at(arg, candidates, aliases, libs, env, stats, ReadMode::Value);
             }
+            taint_nested_arguments(args, aliases, libs, env);
             // `("abc"):gsub(".", map)` names the same read-only member as
             // `string.gsub("abc", ".", map)`; the receiver is a literal, so the
             // method has no metamethod or alias to hide behind.
@@ -2087,6 +2053,39 @@ fn fold_expr_at(
             }
         }
         _ => {}
+    }
+}
+
+/// A bare tracked table handed to a read-only member may have its elements
+/// exposed by the result (`table.unpack`). Only a nested table can gain a
+/// second owner that way: a literal cell handed out is a value copy, but the
+/// inner table can be mutated behind this model. So when the table holds a
+/// nested table every first-level cell becomes unknown, while a literal-only
+/// table keeps folding. A member that returns the table itself (`select`) or
+/// stores it in a fresh table (`table.pack`, `table.create`) is not a read:
+/// the escape scan drops the whole binding.
+fn taint_nested_arguments(
+    args: &[Expr],
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    for arg in args {
+        let Expr::Var(var) = arg else {
+            continue;
+        };
+        let nested = env
+            .get(&aliases.canonical(*var))
+            .map(|state| {
+                state
+                    .entries
+                    .values()
+                    .any(|value| matches!(value, FlowValue::Table(_)))
+            })
+            .unwrap_or(false);
+        if nested {
+            taint_table(arg, aliases, libs, env);
+        }
     }
 }
 
