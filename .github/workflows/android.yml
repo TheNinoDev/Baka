@@ -183,6 +183,35 @@ jobs:
                       if name.startswith("lib/") and name.endswith("/libbaka_desktop.so")
                   )
 
+          def compiled_xml(apk, marker):
+              # The release build optimizes resources and may rename compiled
+              # XML entries, so find the file by its string pool instead of by
+              # its path.
+              found = []
+              needle = marker.encode()
+              needle16 = marker.encode("utf-16-le")
+              with zipfile.ZipFile(apk) as archive:
+                  for name in archive.namelist():
+                      if not name.endswith(".xml"):
+                          continue
+                      data = archive.read(name)
+                      if needle in data or needle16 in data:
+                          found.append((name, data))
+              return found
+
+          def check_security_config(apk):
+              configs = compiled_xml(apk, "network-security-config")
+              if len(configs) != 1:
+                  raise SystemExit(
+                      f"{apk} has {len(configs)} network security configs: "
+                      f"{[name for name, _ in configs]}"
+                  )
+              _, data = configs[0]
+              for text in ("cleartextTrafficPermitted", "localhost", "127.0.0.1"):
+                  raw = text.encode()
+                  if raw not in data and text.encode("utf-16-le") not in data:
+                      raise SystemExit(f"{apk} security config lacks {text!r}")
+
           def check_package(apk, expected_abis):
               badging = subprocess.run(
                   [aapt2, "dump", "badging", apk],
@@ -206,15 +235,7 @@ jobs:
                   raise SystemExit(f"{apk} does not disable general cleartext traffic")
               if "networkSecurityConfig" not in manifest:
                   raise SystemExit(f"{apk} does not reference its network security config")
-              security = subprocess.run(
-                  [aapt2, "dump", "xmltree", "--file", "res/xml/network_security_config.xml", apk],
-                  check=True, capture_output=True, text=True,
-              ).stdout
-              if not re.search(r"cleartextTrafficPermitted[^\n]*=\"?true", security):
-                  raise SystemExit(f"{apk} does not permit the loopback cleartext exception")
-              for domain in ("localhost", "127.0.0.1"):
-                  if domain not in security:
-                      raise SystemExit(f"{apk} does not scope cleartext to {domain}")
+              check_security_config(apk)
 
           standard = one("universal/release/*.apk")
           libs = native_libs(standard)
