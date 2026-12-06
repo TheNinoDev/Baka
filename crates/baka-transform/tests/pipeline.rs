@@ -10445,6 +10445,48 @@ return vm:step(5)"#;
 }
 
 #[test]
+fn expands_a_handler_whose_nested_closure_calls_a_handler_through_the_receiver() {
+    // The returned closure carries the receiver as an upvalue. The copy
+    // rebinds that upvalue to the same table instance, so a receiver use that
+    // is safe in the handler frame is safe in the closure too.
+    let src = r#"local vm = {
+  new = function(self, n)
+    local state = { n = n }
+    return function()
+      state.n = state.n + self:step()
+      return state.n
+    end
+  end,
+  step = function(self) return 1 end,
+}
+local run = vm:new(41)
+return run()"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a closure that calls a handler through the receiver was not expanded: {report:?}\n{code}"
+    );
+    assert!(!code.contains(":new("), "the dispatch call survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_handler_whose_nested_closure_calls_an_unknown_method_on_the_receiver() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return function() return self:nope() end
+  end,
+}
+local f = vm:step(1)
+return f()"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an unknown receiver method was copied: {report:?}\n{code}"
+    );
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_whose_closure_reads_a_visible_upvalue() {
     let src = r#"local offset = 10
 local vm = {
