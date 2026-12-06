@@ -967,10 +967,21 @@ follows the reference name: the local or field at a direct call site, the
 module-qualified name (`string.find`) when a function is reached indirectly
 through `pcall`, the method name with the receiver excluded from the argument
 number and `calling '<method>' on bad self` for a bad receiver, and `no value`
-for an argument that was never passed. The rest of the message is BAKA's own
-wording, and a Luau chunk keeps the established Lua-style text (`bad argument`,
-no missing-argument form) instead of Luau's `invalid argument` diagnostic. A
-caught message is marked simulated, so a fold never replays it.
+for an argument that was never passed. A Luau-dialect diagnostic uses the
+reference wording instead: `invalid argument #N to '<short>' (X expected, got
+Y)` for a value, and `missing argument #N to '<short>' (X expected)` when a
+type check hit a slot that was never filled, with the receiver counted in the
+number and the function named without its library prefix. A plain range or
+option error stays `invalid` even for an absent slot, as in the reference. A bare
+`missing argument #N` appears where the reference omits the check, as in
+`string.format`, `tonumber`, `tostring` and `pcall`. The details that differ
+between the dialects are also reproduced: Luau's `invalid option '<byte>' to
+'format'`, its `os.date` message without the offending specifier, its
+`utf8.char` range cap at U+10FFFF and `invalid value` for `string.char`, its
+`out of range` text in `utf8.codepoint`, and the two-argument
+`math.random` interval error numbered by its upper bound. The rest of the
+message is BAKA's own wording. A caught message is marked simulated, so a fold
+never replays it.
 
 The interpreter releases its environment when a run ends. `_G` is the global
 table itself for the whole run, and the self-reference is dropped on teardown so

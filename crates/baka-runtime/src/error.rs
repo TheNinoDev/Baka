@@ -150,6 +150,73 @@ impl LuaError {
         self.message = message;
         true
     }
+
+    /// Rewrite a library argument diagnostic for Luau.
+    ///
+    /// The library builds the Lua form. Luau names the function without its
+    /// module prefix and words a type check as `missing argument` when the
+    /// checked slot was never filled, omitting the observed type; every other
+    /// check, including a range or option error on an absent slot, is an
+    /// `invalid argument` because Luau's plain argerror does not inspect the
+    /// slot. `argc` is the number of arguments actually passed, which is the
+    /// only record of absence: an explicit nil is still an invalid argument.
+    pub(crate) fn luau_argument_error(&mut self, argc: usize) -> bool {
+        if !self.argument {
+            return false;
+        }
+        let (kind, rest) = if let Some(rest) = self.message.strip_prefix("bad argument #") {
+            ("bad", rest)
+        } else if let Some(rest) = self.message.strip_prefix("invalid argument #") {
+            ("invalid", rest)
+        } else if let Some(rest) = self.message.strip_prefix("missing argument #") {
+            ("missing", rest)
+        } else {
+            return false;
+        };
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let Ok(number) = rest[..digits].parse::<usize>() else {
+            return false;
+        };
+        let tail = &rest[digits..];
+        // A bare missing argument carries no name, so there is nothing to
+        // normalise.
+        if tail.is_empty() {
+            return false;
+        }
+        let Some(tail) = tail.strip_prefix(" to '") else {
+            return false;
+        };
+        let Some(end) = tail.find("' (") else {
+            return false;
+        };
+        let name = &tail[..end];
+        let Some(detail) = tail[end + 2..].strip_prefix('(').and_then(|d| d.strip_suffix(')')) else {
+            return false;
+        };
+        // Luau reports the function's own name; the module prefix is not part
+        // of it even when the library built a qualified diagnostic.
+        let short = name.rsplit('.').next().unwrap_or(name);
+        let message = if kind != "bad" {
+            // The diagnostic is already worded for Luau; only a qualified name
+            // still has to lose its module prefix.
+            format!("{kind} argument #{number} to '{short}' ({detail})")
+        } else if number > argc && detail == "no value" {
+            // `string.format` reports a bare missing argument in the reference.
+            format!("missing argument #{number}")
+        } else if number > argc && detail.contains(" expected, got ") {
+            let expected = detail.split_once(", got ").map_or(detail, |(e, _)| e);
+            format!("missing argument #{number} to '{short}' ({expected})")
+        } else {
+            format!("invalid argument #{number} to '{short}' ({detail})")
+        };
+        if let Value::Str(old) = &self.value {
+            if old.as_ref() == self.message.as_bytes() {
+                self.value = Value::str(message.clone());
+            }
+        }
+        self.message = message;
+        true
+    }
 }
 
 impl std::fmt::Display for LuaError {
@@ -200,6 +267,8 @@ pub fn lua_err(message: impl Into<String>) -> Flow {
     // Every argument diagnostic in the library is raised through this
     // constructor. Marking it here lets the call-site rename apply only to
     // diagnostics the library actually produced.
-    error.argument = error.message.starts_with("bad argument #");
+    error.argument = error.message.starts_with("bad argument #")
+        || error.message.starts_with("invalid argument #")
+        || error.message.starts_with("missing argument #");
     Flow::Error(error)
 }

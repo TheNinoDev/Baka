@@ -348,6 +348,43 @@ const CASES: &[(&str, &str)] = &[
          print(math.sqrt(4), math.huge, -math.huge)\n\
          print(math.tointeger(2.0), math.tointeger(2.25))",
     ),
+    (
+        "library argument diagnostics",
+        "local function strip(e)\n\
+           local s = tostring(e)\n\
+           return (s:gsub(\"^.*:%d+: \", \"\", 1))\n\
+         end\n\
+         local function show(label, f, ...)\n\
+           local ok, e = pcall(f, ...)\n\
+           print(label, ok, ok and \"\" or strip(e))\n\
+         end\n\
+         show(\"sub-none\", string.sub)\n\
+         show(\"sub-table\", string.sub, \"x\", {})\n\
+         show(\"method-none\", function() return (\"x\"):sub() end)\n\
+         show(\"method-table\", function() return (\"x\"):sub({}) end)\n\
+         show(\"floor-string\", math.floor, \"x\")\n\
+         show(\"insert-nil\", table.insert, nil, 1)\n\
+         show(\"setmt-one\", setmetatable, {})\n\
+         show(\"setmt-none\", setmetatable)\n\
+         show(\"fmt-none\", string.format)\n\
+         show(\"fmt-missing\", string.format, \"%d\")\n\
+         show(\"fmt-option\", string.format, \"%y\", 1)\n\
+         show(\"fmt-trunc\", string.format, \"%5\", 1)\n\
+         show(\"fmt-number\", string.format, \"%d\", \"x\")\n\
+         show(\"tonumber-none\", tonumber)\n\
+         show(\"tostring-none\", tostring)\n\
+         show(\"pcall-none\", pcall)\n\
+         show(\"ipairs-none\", ipairs)\n\
+         show(\"ipairs-nil\", ipairs, nil)\n\
+         show(\"pairs-none\", pairs)\n\
+         show(\"resume-none\", coroutine.resume)\n\
+         show(\"status-number\", coroutine.status, 1)\n\
+         show(\"codepoint-high\", utf8.codepoint, \"x\", 5)\n\
+         show(\"char-range\", string.char, 300)\n\
+         show(\"date-bad\", os.date, \"%Q\")\n\
+         show(\"random-two\", math.random, 5, 1)\n\
+         show(\"random-zero\", math.random, 0)",
+    ),
 ];
 
 #[test]

@@ -3,6 +3,38 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Fixed
+
+- **Luau library argument diagnostics**: a Luau-dialect argument error now
+  uses the reference wording. A type check reports
+  `invalid argument #N to '<short>' (X expected, got Y)` for a value and
+  `missing argument #N to '<short>' (X expected)` for a slot that was never
+  filled; a plain range or option error stays `invalid` even then, as in the
+  reference. `string.format`, `tonumber`, `tostring` and `pcall` produce
+  the bare `missing argument #N` the reference omits a check from. The function is
+  named without its library prefix (`sub`, not `string.sub`) and a method's
+  receiver is counted, so `("x"):sub({})` reports #2. The remaining
+  dialect-specific details match too: `string.format` reports
+  `invalid option '%y' to 'format'` and truncates the message when the
+  conversion byte is missing, `%q` accepts modifiers, `os.date` omits the
+  offending specifier, `utf8.char` caps at U+10FFFF and still accepts
+  surrogates, `string.char` reports `invalid value`, `utf8.codepoint`
+  reports `out of range`, `math.random(5, 1)` numbers the interval error #2,
+  `ipairs`/`pairs` validate their table up front, and `setmetatable`
+  requires its second argument. A user error raised through `error` or
+  `assert` that quotes the same text is never renamed.
+- **Missing-argument checks shared by both dialects**: `tonumber()` and
+  `tostring()` with no argument now raise the reference argument error instead
+  of returning nil or a host message, `setmetatable({})` raises instead of
+  silently clearing the metatable, and `coroutine.resume`, `coroutine.status`
+  and Luau `coroutine.finally` report a numbered `thread expected` argument
+  error. A two-argument `math.random` interval error keeps Lua's #1 and uses
+  Luau's #2, `math.random(0)` returns a full-width integer under Lua and is
+  an empty interval under Luau, and a third argument raises
+  `wrong number of arguments` in both dialects.
+
 ## [0.15.0] - 2026-12-06
 
 This release deepens dispatcher recovery and makes diagnostics and edge
