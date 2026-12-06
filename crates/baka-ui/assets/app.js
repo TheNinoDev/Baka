@@ -1079,7 +1079,8 @@
       indent: Number($("opt-indent").value) || 2,
       max_rounds: Math.max(1, Math.min(64, Number($("opt-rounds").value) || 16)),
       compare_profiles: Math.max(1, Math.min(16, Number($("opt-profiles").value) || 5)),
-      max_steps: Math.max(1000, Math.min(500000000, Number($("opt-steps").value) || 5000000))
+      max_steps: Math.max(1000, Math.min(500000000, Number($("opt-steps").value) || 5000000)),
+      verify_case_ms: Math.max(100, Math.min(60000, Number($("opt-verify-ms").value) || 4000))
     };
   }
 
@@ -2597,6 +2598,7 @@
       if (typeof o.max_rounds === "number") $("opt-rounds").value = String(o.max_rounds);
       if (typeof o.compare_profiles === "number") $("opt-profiles").value = String(o.compare_profiles);
       if (typeof o.max_steps === "number") $("opt-steps").value = String(o.max_steps);
+      if (typeof o.verify_case_ms === "number") $("opt-verify-ms").value = String(o.verify_case_ms);
       return true;
     } catch (e) { return false; }
   }
@@ -3263,7 +3265,7 @@
   $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
   $("about-install").addEventListener("click", installUpdate);
 
-  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-region", "opt-inline", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps"].forEach(function (id) {
+  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-region", "opt-inline", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps", "opt-verify-ms"].forEach(function (id) {
     $(id).addEventListener("change", function () {
       syncVerifyOptions();
       updateModeHint();
