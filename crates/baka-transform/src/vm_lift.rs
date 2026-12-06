@@ -29,8 +29,10 @@
 //! operations they expose.
 //!
 //! A module that can change a function environment or alias the global table
-//! (`setfenv`, `getfenv`, `debug`, `_G`, `_ENV`) is never lifted: such code
-//! can rebind a cell or a library without a write this pass can see.
+//! (`setfenv`, `getfenv`, `debug`, `_G`, `_ENV`), compile code at runtime
+//! (`load`, `loadstring`) or read a primitive metatable (`getmetatable`) is
+//! never lifted: such code can rebind a cell or a library without a write this
+//! pass can see.
 //!
 //! Rejection is always safe: the loop stays exactly as written.
 
@@ -63,8 +65,11 @@ pub fn run(module: &mut Module) -> VmLiftStats {
         return stats;
     }
     // Environment introspection can rebind a cell or a library without a
-    // syntactic write, so no literal is trustworthy in such a module.
-    if crate::vm_handler::env_introspection(module) {
+    // syntactic write, so no literal is trustworthy in such a module. Loading
+    // a chunk can run the same writes behind a string, and reading the
+    // metatable of a string or number exposes a table a later arm can rewrite,
+    // so those names also disqualify the module.
+    if crate::vm_handler::env_introspection(module) || mentions_dynamic_environment(module) {
         return stats;
     }
     let libs = LibraryKnowledge::analyze(module);
@@ -81,6 +86,23 @@ pub fn run(module: &mut Module) -> VmLiftStats {
         module.functions[fid as usize].body = body;
     }
     stats
+}
+
+/// Whether the module names a global that can run or reach code this pass
+/// cannot see: a dynamic chunk, a primitive metatable, or the debug library
+/// (already covered by `env_introspection` for the last one).
+fn mentions_dynamic_environment(module: &Module) -> bool {
+    let mut found = false;
+    for function in &module.functions {
+        baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
+            if let Expr::Global(name) = e {
+                if matches!(name.as_str(), "load" | "loadstring" | "getmetatable" | "debug") {
+                    found = true;
+                }
+            }
+        });
+    }
+    found
 }
 
 fn has_while(block: &Block) -> bool {

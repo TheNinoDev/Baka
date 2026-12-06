@@ -778,7 +778,9 @@ immutable inside the loop, and the executed instruction count is capped at 512
 with at most 4096 emitted statements. A table-cell counter, a handler-table
 dispatch, a stream captured by a closure, a runtime-dependent opcode read, an arm
 with an unmodelled jump, or a loop that would exceed the instruction cap stays a
-loop. The result is still differentially verified.
+loop. A module that mentions dynamic compilation, a primitive metatable or
+environment introspection is never lifted. The result is still differentially
+verified.
 
 ### Pure helper inlining - partial
 
