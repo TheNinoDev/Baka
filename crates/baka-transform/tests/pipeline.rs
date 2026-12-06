@@ -1912,19 +1912,54 @@ return b[1]"#;
 }
 
 #[test]
-fn refuses_a_returned_table_with_a_metatable() {
-    // The metatable is created inside the decoder, so the table result itself
-    // is the only reason to refuse: a constructor cannot carry it.
+fn replays_a_returned_table_with_a_literal_metatable() {
+    // The metatable is created inside the decoder, so the replay has to carry
+    // it: the caller compares it against nil.
     let src = r#"local function make(n) return setmetatable({ n }, {}) end
 local t = make(7)
 return getmetatable(t) ~= nil, t[1]"#;
-    let (code, _sig) = check_passes(src);
-    // Inlining may copy the helper body to the call site, but the setmetatable
-    // call itself must survive: collapsing it into a bare constructor would
-    // drop the metatable the caller observes.
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig {
+            whole_program: false,
+            closed_region: false,
+            ..TransformConfig::default()
+        },
+    );
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert!(
+        report.evaluated_calls > 0,
+        "the decoder result was not folded: {report:?}"
+    );
     assert!(
         code.contains("setmetatable("),
-        "metatable-bearing table was rebuilt: {code}"
+        "metatable-bearing table was rebuilt without its metatable: {code}"
+    );
+    // The call itself is gone; the replay replaced it.
+    assert!(!code.contains("make(7)"), "the folded call survived: {code}");
+}
+
+#[test]
+fn refuses_a_returned_table_with_a_function_metatable() {
+    // A __index closure cannot be rebuilt from literals, and the fold must not
+    // run it on behalf of the caller.
+    let src = r#"local function make(n) return setmetatable({ n }, { __index = function() return 0 end }) end
+local t = make(7)
+return t[1]"#;
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig {
+            whole_program: false,
+            closed_region: false,
+            ..TransformConfig::default()
+        },
+    );
+    assert_eq!(
+        report.evaluated_calls, 0,
+        "a function-metatable result was folded: {report:?}"
     );
 }
 
