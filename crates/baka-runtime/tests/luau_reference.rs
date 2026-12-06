@@ -445,6 +445,14 @@ const CASES: &[(&str, &str)] = &[
          print(pcall(next, e, 9))",
     ),
     (
+        "os time and week numbers",
+        "print(os.time({year=2021, month=13, day=1}))\n\
+         print(os.time({year=2021, month=0, day=1}), os.time({year=2021, month=1, day=32}), os.time({year=2021, month=1, day=1, hour=25}))\n\
+         print(os.time({year=1971, month=-10, day=1}), os.time({year=2021, month=1, day=1, min=1.9}))\n\
+         print(os.time({year=1969, month=12, day=31}), os.time({year=1970, month=1, day=1, hour=0}))\n\
+         print(os.date(\"!%U-%W\", 1767225600), os.date(\"!%U %W\", 1767484800), os.date(\"!%U %W\", 1767571200))",
+    ),
+    (
         "library argument diagnostics",
         "local function strip(e)\n\
            local s = tostring(e)\n\
@@ -479,6 +487,12 @@ const CASES: &[(&str, &str)] = &[
          show(\"codepoint-low\", utf8.codepoint, \"x\", 0)\n\
          show(\"char-invalid\", string.char, 300)\n\
          show(\"date-bad\", os.date, \"%Q\")\n\
+         show(\"seed-none\", math.randomseed)\n\
+         show(\"seed-nil\", math.randomseed, nil)\n\
+         show(\"time-missing\", os.time, {month=1})\n\
+         show(\"time-month\", os.time, {year=2021, day=1})\n\
+         show(\"time-text\", os.time, {year=2021, month=\"x\", day=1})\n\
+         show(\"time-type\", os.time, 5)\n\
          show(\"random-two\", math.random, 5, 1)\n\
          show(\"random-zero\", math.random, 0)\n\
          show(\"utf8char-high\", utf8.char, 0x110000)",

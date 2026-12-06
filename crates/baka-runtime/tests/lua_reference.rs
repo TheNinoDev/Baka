@@ -349,6 +349,10 @@ const CASES: &[(&str, &str)] = &[
          print(math.tointeger(2.0), math.tointeger(2.25))",
     ),
     (
+        "os date week numbers",
+        "print(os.date(\"!%U-%W\", 1767225600), os.date(\"!%U %W\", 1767484800), os.date(\"!%U %W\", 1767571200))",
+    ),
+    (
         "library argument diagnostics",
         "local function strip(e)\n\
            local s = tostring(e)\n\
@@ -382,6 +386,13 @@ const CASES: &[(&str, &str)] = &[
          show(\"codepoint-high\", utf8.codepoint, \"x\", 5)\n\
          show(\"char-range\", string.char, 300)\n\
          show(\"date-bad\", os.date, \"%Q\")\n\
+         show(\"seed-float\", math.randomseed, 1.5)\n\
+         show(\"seed-nil\", math.randomseed, nil)\n\
+         show(\"time-missing\", os.time, {month=1})\n\
+         show(\"time-month\", os.time, {year=2021, day=1})\n\
+         show(\"time-int\", os.time, {year=2021, month=1.5, day=1})\n\
+         show(\"time-type\", os.time, 5)\n\
+         print(math.randomseed(42))\n\
          show(\"random-two\", math.random, 5, 1)\n\
          show(\"random-zero\", math.random, 0)",
     ),

@@ -117,8 +117,12 @@ the subnormal range, `math.clamp` matches Luau's NaN behaviour, `string.format`
 implements Luau's `%*` and the reference's C-library scan (an unused flag is
 ignored, `%s` is a C string once a modifier is present, a string of 100 bytes
 or more is appended whole without a precision, width and precision take at most
-two digits, and a precision suppresses zero padding), and Roblox `utf8.graphemes`/`nfcnormalize`/
-`nfdnormalize` use real grapheme clusters and canonical normalization.
+two digits, and a precision suppresses zero padding), `os.time` validates and
+normalizes a date table per dialect (including Luau's own `os_timegm` and its
+pre-epoch `nil`), `math.randomseed` follows the dialect's arity and return
+values, `os.date` zero-pads `%U` and `%W`, and Roblox
+`utf8.graphemes`/nfcnormalize/`nfdnormalize` use real grapheme clusters and
+canonical normalization.
 Closures expose their shared upvalue cells through `debug.getupvalue`,
 `debug.setupvalue`, `debug.upvalueid` and `debug.upvaluejoin`; the Lua surface
 gains the four entry points while Luau keeps its smaller `debug` library.
@@ -138,8 +142,8 @@ dropped, a plain range or option error kept `invalid` for an absent slot, a
 bare `missing argument #N` where the check is omitted, and the dialect's own
 `string.format` option text, `os.date` message, `utf8` range checks and
 `math.random` numbering. The remaining differences are documented host
-spellings (NaN text, timezone, addresses, the location prefix of a caught error
-message and the identity text of an object).
+spellings (NaN text, timezone, addresses, the host `mktime` range, the location
+prefix of a caught error message and the identity text of an object).
 
 The table library and `ipairs` in Lua mode now follow `__len`/`__index`/
 `__newindex`; Lua's `pairs` honours `__pairs` on every value type, reads it

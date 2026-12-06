@@ -990,6 +990,23 @@ modifier, a string of 100 bytes or more is appended whole when no precision is
 given, width and precision take at most two digits, and the zero flag is
 ignored under a precision for the integer conversions.
 
+`os.time` validates a date table the way its dialect does. Lua reads `year`,
+`month`, `day`, `hour`, `min` and `sec` in that order, requires the first three,
+reports a non-integral field as `field 'X' is not an integer`, keeps every field
+inside a C `int`, normalizes out-of-range fields and writes the normalized
+result back into the table through the table's own read and write paths, so
+`__index` and `__newindex` are honoured. Luau reads `sec` through `year`, treats
+a non-number as absent, truncates every number with a C `int` cast, and returns
+`nil` when its own `os_timegm` refuses the date; that algorithm adjusts the year
+with a truncating division, so a negative month follows the reference instead of
+a clean calendar, and every day before the epoch is refused. Local time is UTC
+in both dialects; the reference's `mktime` can also refuse a date its host
+cannot represent, while the sandbox computes UTC without a host range limit.
+`os.date` zero-pads `%U` and `%W` to two digits.
+`math.randomseed` returns the two seed halves in Lua and rejects a value without
+an exact integer representation; the Luau form takes one integer and returns
+nothing.
+
 The interpreter releases its environment when a run ends. `_G` is the global
 table itself for the whole run, and the self-reference is dropped on teardown so
 independent runs do not accumulate the standard library. Reference cycles that a
@@ -1186,7 +1203,8 @@ Documented limitations inside the runtime:
   suspension (a producer driven by repeated resume, or a state machine that
   continues after a yield) is marked simulated instead of being replayed.
   Suspension and resumption are planned in [ROADMAP.md](ROADMAP.md) (M4).
-- `os.time` and `os.clock` return deterministic sandbox values.
+- `os.time` without a date table and `os.clock` return deterministic sandbox
+  values.
 - `io` and `require` of host modules do not touch the filesystem or network.
 - Loaded chunks with a non-table environment or binary bytecode are refused.
 - Buffers use native byte order, exactly like Luau; a multi-byte value written
