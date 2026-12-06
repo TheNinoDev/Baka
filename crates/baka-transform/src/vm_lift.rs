@@ -63,13 +63,13 @@ const MAX_EMITTED_STATEMENTS: usize = 4096;
 /// table cell; the proof is the same, plus a rule that the cell lives in a
 /// single-definition literal table that never escapes and whose only writes
 /// are the terminal advances this pass reproduces.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Counter {
     Var(VarId),
     Cell(Cell),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Cell {
     table: VarId,
     key: Literal,
@@ -93,6 +93,89 @@ impl Cell {
             obj: Expr::Var(self.table),
             key: Expr::Const(self.key.clone()),
         }
+    }
+}
+
+/// Module-wide facts about literal-cell tables, collected before any function
+/// body is taken out of the module. A table that is only ever the base of an
+/// index with a literal key cannot be reached through another binding, and its
+/// writes are exactly the literal-key stores counted here.
+#[derive(Default)]
+struct CellFacts {
+    escapes: BTreeSet<VarId>,
+    writes: BTreeMap<(VarId, Key), usize>,
+}
+
+impl CellFacts {
+    fn collect(module: &Module) -> Self {
+        let mut facts = CellFacts::default();
+        for function in &module.functions {
+            let mut uses: BTreeMap<VarId, usize> = BTreeMap::new();
+            let mut literal_indexes: BTreeMap<VarId, usize> = BTreeMap::new();
+            baka_analysis::walk::each_block(&function.body, &mut |block| {
+                for stmt in &block.stmts {
+                    let StmtKind::Assign { targets, .. } = &stmt.kind else {
+                        continue;
+                    };
+                    for target in targets {
+                        match target {
+                            Place::Var(var) => {
+                                facts.escapes.insert(*var);
+                            }
+                            Place::Index { obj, key } => {
+                                let Expr::Var(table) = obj else {
+                                    continue;
+                                };
+                                if let Some(key) =
+                                    key.as_literal().and_then(|literal| normalize_key(&literal))
+                                {
+                                    *literal_indexes.entry(*table).or_default() += 1;
+                                    *facts.writes.entry((*table, key)).or_default() += 1;
+                                } else {
+                                    facts.escapes.insert(*table);
+                                }
+                            }
+                            Place::Global(_) => {}
+                        }
+                    }
+                }
+            });
+            baka_analysis::walk::each_block_expr(&function.body, &mut |expr| match expr {
+                Expr::Var(var) => {
+                    *uses.entry(*var).or_default() += 1;
+                }
+                Expr::Index(obj, key) => {
+                    let Expr::Var(table) = obj.as_ref() else {
+                        return;
+                    };
+                    if key
+                        .as_literal()
+                        .is_some_and(|literal| normalize_key(&literal).is_some())
+                    {
+                        *literal_indexes.entry(*table).or_default() += 1;
+                    } else {
+                        facts.escapes.insert(*table);
+                    }
+                }
+                _ => {}
+            });
+            for (table, count) in uses {
+                if count != literal_indexes.get(&table).copied().unwrap_or(0) {
+                    facts.escapes.insert(table);
+                }
+            }
+        }
+        facts
+    }
+
+    fn escaped(&self, table: VarId) -> bool {
+        self.escapes.contains(&table)
+    }
+
+    fn writes(&self, cell: &Cell) -> usize {
+        cell.normalized()
+            .and_then(|key| self.writes.get(&(cell.table, key)).copied())
+            .unwrap_or(0)
     }
 }
 
@@ -151,9 +234,19 @@ pub fn run(module: &mut Module) -> VmLiftStats {
         .collect();
     let defs = crate::library::collect_definitions(module);
     let literals = literal_locals(module, &defs, &libs, &captured);
+    let cells = CellFacts::collect(module);
     for fid in 0..module.functions.len() as u32 {
         let mut body = std::mem::take(&mut module.functions[fid as usize].body);
-        lift_block(module, fid, &mut body, &libs, &captured, &literals, &mut stats);
+        lift_block(
+            module,
+            fid,
+            &mut body,
+            &libs,
+            &captured,
+            &literals,
+            &cells,
+            &mut stats,
+        );
         module.functions[fid as usize].body = body;
     }
     stats
@@ -351,6 +444,7 @@ fn lift_block(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    cells: &CellFacts,
     stats: &mut VmLiftStats,
 ) {
     // Nested loops are lifted first. An arm copied by an outer lift then holds
@@ -358,21 +452,21 @@ fn lift_block(
     for stmt in &mut block.stmts {
         match &mut stmt.kind {
             StmtKind::Do(inner) => {
-                lift_block(module, fid, inner, libs, captured, literals, stats)
+                lift_block(module, fid, inner, libs, captured, literals, cells, stats)
             }
             StmtKind::If { branches, else_block } => {
                 for (_, body) in branches.iter_mut() {
-                    lift_block(module, fid, body, libs, captured, literals, stats);
+                    lift_block(module, fid, body, libs, captured, literals, cells, stats);
                 }
                 if let Some(body) = else_block {
-                    lift_block(module, fid, body, libs, captured, literals, stats);
+                    lift_block(module, fid, body, libs, captured, literals, cells, stats);
                 }
             }
             StmtKind::While { body, .. }
             | StmtKind::Repeat { body, .. }
             | StmtKind::NumericFor { body, .. }
             | StmtKind::GenericFor { body, .. } => {
-                lift_block(module, fid, body, libs, captured, literals, stats)
+                lift_block(module, fid, body, libs, captured, literals, cells, stats)
             }
             _ => {}
         }
@@ -395,6 +489,7 @@ fn lift_block(
             libs,
             captured,
             literals,
+            cells,
         );
         let Some((replacement, instructions)) = lifted else {
             index += 1;
@@ -423,6 +518,7 @@ fn lift_loop(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    cells: &CellFacts,
 ) -> Option<(Vec<Statement>, u64)> {
     eprintln!("vm_lift trace: loop cond = {cond:?}");
     let (counter, cmp, bound_expr) = counter_condition(cond)?;
@@ -563,7 +659,7 @@ fn lift_loop(
         // The table must never escape and every write to the cell in the
         // module must be one of the terminal advances this lift reproduces;
         // any other store could move the counter behind the simulation's back.
-        if cell_table_escapes(module, cell) {
+        if cells.escaped(cell.table) {
             eprintln!("vm_lift trace: cell table escapes for {cell:?}");
             return None;
         }
@@ -576,11 +672,7 @@ fn lift_loop(
                 .filter(|arm| matches!(arm.1, ArmEnd::Advance))
                 .is_some() as usize;
         let inside = count_cell_writes(body, cell);
-        let total: usize = module
-            .functions
-            .iter()
-            .map(|function| count_cell_writes(&function.body, cell))
-            .sum();
+        let total = cells.writes(cell);
         if inside != advances || total != inside {
             eprintln!("vm_lift trace: cell writes inside={inside}, advances={advances}, total={total}");
             return None;
@@ -950,68 +1042,6 @@ fn count_cell_writes(block: &Block, cell: &Cell) -> usize {
         }
     });
     count
-}
-
-/// Whether the cell's table can be reached as anything but the base of a
-/// literal-key index. A read is one `Expr::Index` whose object is the table;
-/// a write is a `Place::Index` with the same shape. Every other use — an
-/// argument, a return, an assignment to the variable itself, a computed key or
-/// a nested table that could alias the cell — is an escape. When every
-/// occurrence of the table is such an index, no code the pass cannot see can
-/// hold the table and write the cell behind the simulation.
-fn cell_table_escapes(module: &Module, cell: &Cell) -> bool {
-    for function in &module.functions {
-        let mut escapes = false;
-        let mut uses = 0usize;
-        let mut literal_indexes = 0usize;
-        // Assignment targets are places, not expressions: a literal-key store
-        // through the table is counted here so it balances its object use, and
-        // a store to the table variable itself is an immediate escape.
-        baka_analysis::walk::each_block(&function.body, &mut |block| {
-            for stmt in &block.stmts {
-                let StmtKind::Assign { targets, .. } = &stmt.kind else {
-                    continue;
-                };
-                for target in targets {
-                    match target {
-                        Place::Var(var) if *var == cell.table => escapes = true,
-                        Place::Index { obj, key } => {
-                            if matches!(obj, Expr::Var(var) if *var == cell.table) {
-                                if key
-                                    .as_literal()
-                                    .is_some_and(|literal| normalize_key(&literal).is_some())
-                                {
-                                    literal_indexes += 1;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        });
-        baka_analysis::walk::each_block_expr(&function.body, &mut |expr| match expr {
-            Expr::Var(var) if *var == cell.table => uses += 1,
-            Expr::Index(obj, key) => {
-                if matches!(obj.as_ref(), Expr::Var(var) if *var == cell.table)
-                    && key
-                        .as_literal()
-                        .is_some_and(|literal| normalize_key(&literal).is_some())
-                {
-                    literal_indexes += 1;
-                }
-            }
-            _ => {}
-        });
-        if escapes || uses != literal_indexes {
-            eprintln!(
-                "vm_lift trace: table {} escapes={escapes}, uses={uses}, literal_indexes={literal_indexes}",
-                cell.table
-            );
-            return true;
-        }
-    }
-    false
 }
 
 /// Evaluate a read or a condition for one iteration. The counter, the cell it
