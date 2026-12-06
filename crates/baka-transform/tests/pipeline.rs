@@ -6068,10 +6068,11 @@ setmetatable(t, meta)
 local z = game
 return t.y"#,
     );
-    assert!(
-        code.contains("setmetatable("),
-        "the metatable was not replayed:\n{code}"
-    );
+    // The region probe replays the table with its metatable, and the
+    // flow-sensitive table pass then resolves `t.y` through the literal
+    // `__index` prototype, so the whole appendix folds to the value.
+    assert!(code.contains("return 2"), "the prototype read was not folded:\n{code}");
+    assert!(!code.contains("setmetatable"), "the replayed table survived:\n{code}");
     assert!(!code.contains("local proto"), "the fresh proto survived:\n{code}");
     assert!(sig.contains("2"), "the prototype read was lost: {sig}");
 }
