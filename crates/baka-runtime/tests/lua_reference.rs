@@ -329,6 +329,18 @@ const CASES: &[(&str, &str)] = &[
          print(#({ 1, 2, 3, [1] = 9 }))",
     ),
     (
+        "clearing during traversal",
+        "local t = {10, 20, 30, a = 1, b = 2}\n\
+         local seen = 0\n\
+         for k in pairs(t) do t[k] = nil; seen = seen + 1 end\n\
+         print(seen, next(t), pcall(next, t, \"never\"))\n\
+         print(pcall(next, {1, nil, 3}, 2))\n\
+         print(pcall(next, {10, 20, 30}, 3))\n\
+         local a = {1, 2, 3}\n\
+         for k in pairs(a) do a[k] = nil end\n\
+         print(#a, next(a))",
+    ),
+    (
         "math",
         "print(math.abs(-4), math.max(1, 9, 3), math.min(1, 9, 3))\n\
          print(math.floor(-2.5), math.ceil(-2.5), math.fmod(-5, 3), -5 % 3)\n\

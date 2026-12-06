@@ -2472,6 +2472,49 @@ fn next_rejects_an_invalid_key_and_select_rejects_a_non_number() {
 }
 
 #[test]
+fn next_continues_from_a_key_cleared_during_traversal() {
+    let r = returns(
+        r#"local t = {10, 20, 30, a = 1, b = 2}
+           local seen = 0
+           for k in pairs(t) do
+             t[k] = nil
+             seen = seen + 1
+           end
+           local absent_ok = pcall(next, t, "never")
+           local outside_ok = pcall(next, {10, 20, 30}, 4)
+           return seen, next(t), absent_ok, outside_ok,
+                  (next({10, 20, 30}, 2)), (next({1, nil, 3}, 2)),
+                  (next({10, 20, 30}, 3))"#,
+    );
+    assert_eq!(r[0], 5);
+    assert_eq!(r[1], serde_json::Value::Null);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], 3);
+    assert_eq!(r[5], 3);
+    assert_eq!(r[6], serde_json::Value::Null);
+    assert_eq!(r.len(), 7);
+}
+
+#[test]
+fn luau_generalized_iteration_survives_clearing_the_current_key() {
+    let r = luau_returns(
+        r#"local e = {[1] = {1}, [2] = {2}, [3] = {3}, other = 42}
+           local n = 0
+           for k, v in e do
+             if type(k) == "number" then
+               e[k] = nil
+               n = n + 1
+             end
+           end
+           return n, next(e), type(next(e))"#,
+    );
+    assert_eq!(r[0], 3);
+    assert_eq!(r[1], "other");
+    assert_eq!(r[2], "string");
+}
+
+#[test]
 fn table_constructors_keep_nil_holes_in_the_array_part() {
     let r = returns(
         r#"local a = {1, nil, 3}

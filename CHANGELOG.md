@@ -7,6 +7,13 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Clearing a key during traversal**: dropping a field with `t[k] = nil` while
+  `pairs` or Luau generalized iteration was visiting it made the next `next`
+  call raise `invalid key to 'next'`, aborting decoders that drain a work
+  queue as they walk it (the Luraph VM does exactly this). A cleared field now
+  leaves the dead slot the reference keeps until a rehash, so the traversal
+  continues from the key it just returned; a key that never existed still
+  raises, and a cleared array slot keeps its position.
 - **Ignored trailing arguments**: a mutating or reading call whose reference
   implementation ignores everything after its fixed arguments now applies
   exactly that operation. `table.remove(t, 1, 2)`, `rawset(t, k, v, x)`,

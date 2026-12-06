@@ -398,6 +398,16 @@ const CASES: &[(&str, &str)] = &[
          print(v == vector.create(1, 2, 3), v == vector.zero, vector.zero == vector.create(0, 0, 0))\n\
          print(vector.create(-0.0, 0.0, -1.0), vector.normalize(vector.zero))\n",
     ),
+    (
+        "generalized iteration while clearing",
+        "local e = {[1] = {1}, [2] = {2}, [3] = {3}, other = 42}\n\
+         local n = 0\n\
+         for k, v in e do\n\
+           if type(k) == \"number\" then e[k] = nil; n = n + 1 end\n\
+         end\n\
+         print(n, next(e), type(next(e)))\n\
+         print(pcall(next, e, 9))",
+    ),
 ];
 
 #[test]

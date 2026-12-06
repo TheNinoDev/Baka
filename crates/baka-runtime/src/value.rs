@@ -446,6 +446,13 @@ impl Table {
     }
 
     /// Raw set. Returns false when the table is readonly.
+    ///
+    /// Clearing an existing field leaves a dead slot instead of dropping the
+    /// key, exactly like PUC Lua's dead nodes. The manual allows setting
+    /// existing fields to nil during traversal, and `next` must then continue
+    /// from the key it just returned; a key that never existed is still
+    /// rejected. A cleared array field also keeps its slot, because both
+    /// references accept a continuation key anywhere inside the array part.
     pub fn set(&mut self, key: LuaKey, value: Value) -> bool {
         if self.readonly {
             return false;
@@ -456,9 +463,6 @@ impl Table {
                 let idx = (i - 1) as usize;
                 if idx < self.array.len() {
                     self.array[idx] = value;
-                    if nil {
-                        self.compact();
-                    }
                     return true;
                 }
                 if idx == self.array.len() && !nil {
@@ -477,27 +481,23 @@ impl Table {
                     }
                     return true;
                 }
-                if !nil {
-                    self.hash.insert(key, value);
-                } else {
-                    self.hash.remove(&key);
-                }
+                self.set_hash(key, value, nil);
                 true
             }
             _ => {
-                if nil {
-                    self.hash.remove(&key);
-                } else {
-                    self.hash.insert(key, value);
-                }
+                self.set_hash(key, value, nil);
                 true
             }
         }
     }
 
-    fn compact(&mut self) {
-        while matches!(self.array.last(), Some(v) if v.is_nil()) {
-            self.array.pop();
+    fn set_hash(&mut self, key: LuaKey, value: Value, nil: bool) {
+        if nil {
+            if let Some(slot) = self.hash.get_mut(&key) {
+                *slot = Value::Nil;
+            }
+        } else {
+            self.hash.insert(key, value);
         }
     }
 
@@ -565,7 +565,7 @@ impl Table {
                     return Ok(Some((Value::Int(i as i64 + 1), v.clone())));
                 }
             }
-            return Ok(self.hash.iter().next().map(|(k, v)| (k.to_value(), v.clone())));
+            return Ok(self.hash_first_live());
         }
         if let Some(i) = prev.as_i64() {
             if i >= 1 {
@@ -577,7 +577,7 @@ impl Table {
                     idx += 1;
                 }
                 if (i as usize) <= self.array.len() {
-                    return Ok(self.hash.iter().next().map(|(k, v)| (k.to_value(), v.clone())));
+                    return Ok(self.hash_first_live());
                 }
             }
         }
@@ -585,14 +585,23 @@ impl Table {
             Some(k) => k,
             None => return Err(lua_err("invalid key to 'next'")),
         };
+        // A dead key is a legal continuation, a key that never existed is not.
         if !self.hash.contains_key(&key) {
             return Err(lua_err("invalid key to 'next'"));
         }
         Ok(self
             .hash
             .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
-            .next()
+            .find(|(_, v)| !v.is_nil())
             .map(|(k, v)| (k.to_value(), v.clone())))
+    }
+
+    fn hash_first_live(&self) -> Option<(Value, Value)> {
+        self
+            .hash
+            .iter()
+            .find(|(_, v)| !v.is_nil())
+            .map(|(k, v)| (k.to_value(), v.clone()))
     }
     pub fn entries(&self) -> Vec<(Value, Value)> {
         let mut out = Vec::with_capacity(self.len_hint());
