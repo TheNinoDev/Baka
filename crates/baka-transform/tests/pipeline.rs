@@ -5300,6 +5300,220 @@ fn unflattens_a_handler_table_with_string_states_and_residual_locals() {
 }
 
 #[test]
+fn unflattens_a_field_installed_handler_table_dispatcher() {
+    let src = r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = {
+             [1] = function() out = out .. "a" state = 2 end,
+             [2] = function() out = out .. "b" state = 0 end,
+           }
+           while state ~= 0 do
+             env.handlers[state]()
+           end
+           return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the install was not recovered:\n{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    // The full pipeline must preserve the recovered program.
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("while"), "{code}");
+}
+
+#[test]
+fn unflattens_a_string_state_field_handler_table() {
+    let src = r#"local out = ""
+           local state = "start"
+           local env = {}
+           env["handlers"] = {
+             start = function() out = out .. "A" state = "middle" end,
+             middle = function() out = out .. "B" state = "done" end,
+           }
+           while state ~= "done" do
+             env["handlers"][state]()
+           end
+           return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the string-keyed field was not recovered:\n{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("while"), "{code}");
+}
+
+#[test]
+fn unflattens_an_integer_keyed_field_handler_table() {
+    let src = r#"local acc = 0
+           local state = 1
+           local env = {}
+           env[7] = {
+             [1] = function() acc = acc + 2 state = 2 end,
+             [2] = function() acc = acc + 3 state = 0 end,
+           }
+           while state ~= 0 do
+             env[7][state]()
+           end
+           return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the integer-keyed field was not recovered:\n{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("while"), "{code}");
+}
+
+/// A field-installed handler table may only be recovered when every guard
+/// holds; the dispatcher pass alone has to leave the loop in place.
+fn assert_field_handler_refused(src: &str) {
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "recovered a refused shape:\n{code}\n{src}");
+    assert!(code.contains("while"), "{code}");
+}
+
+#[test]
+fn refuses_a_field_handler_table_with_an_alias() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           local alias = env
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_handler_table_that_escapes() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           print(env)
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_second_field_on_the_handler_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.other = 1
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_conditional_field_install() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           if true then
+             env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           end
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_install_after_the_dispatch_loop() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           while state ~= 0 do env.handlers[state]() end
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_computed_field_key() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           local key = "handlers"
+           env[key] = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_handler_that_mentions_the_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = {
+             [1] = function() env.marker = 1 out = out .. "a" state = 0 end,
+           }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_handler_table_in_a_function_with_a_label() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           ::done::
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_non_empty_handler_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = { marker = 1 }
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_second_install_on_the_same_handler_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           env.handlers = { [1] = function() out = out .. "b" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_install_with_a_non_closure_entry() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = 1 }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
 fn refuses_a_handler_table_that_is_called_elsewhere() {
     let (code, _) = check_passes(
         r#"local acc = 0

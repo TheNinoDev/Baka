@@ -591,10 +591,11 @@ transition map (`s = next_state[s]`). A single dispatch branch with a
 terminating default is also recovered, a default arm that falls through to the
 shared update continues the trace as one more handler, and a default arm that
 stores a literal next state is traced as the last handler. A dispatch table of
-single-use closures is linearised in place; a handler may end by assigning the
-state or by returning the next state, optionally computed from its state
-argument, and redundant nested guards on a proven state are resolved into their
-enclosing branch. A handler body or default arm may read the state as a value
+single-use closures is linearised in place, including one installed into a
+literal-key field of a fresh local table whose only other mention is the
+dispatcher; a handler may end by assigning the state or by returning the next
+state, optionally computed from its state argument, and redundant nested guards
+on a proven state are resolved into their enclosing branch. A handler body or default arm may read the state as a value
 or a table key; every read is replaced with the literal state the trace reached
 that arm with.
 
@@ -612,7 +613,9 @@ helper that captures the dispatcher state, an effect helper argument that would
 read the state cell after the loop is removed, an update that does not fold for
 the state the trace reaches, and a handler closure that is also called outside
 the dispatcher. A handler table that mixes state-assignment and return-form
-handlers is preserved.
+handlers is preserved. A field-installed handler table is preserved when the
+install is conditional or repeated, when the root is aliased, escaped or
+non-empty, when the field key is computed, or when a handler mentions the root.
 
 ### Pure standard-library call folding - partial
 
