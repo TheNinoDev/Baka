@@ -815,7 +815,7 @@ fn lua_user_errors_that_quote_an_argument_diagnostic_keep_their_text() {
                   strip(select(2, pcall(assert, false, quoted)))"#,
     );
     for value in &r {
-        assert_eq!(value.as_str(), "bad argument #1 to 'x' (y)");
+        assert_eq!(value.as_str(), Some("bad argument #1 to 'x' (y)"));
     }
 }
 
