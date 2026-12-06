@@ -3,7 +3,16 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.14.1] - 2026-12-06
+
+This patch makes traversal and table results faithful to the reference.
+Clearing a field while `pairs` or Luau generalized iteration visits it now
+leaves the dead slot the reference keeps, so a decoder that drains a work queue
+as it walks it no longer aborts with `invalid key to 'next'`. A call whose
+reference implementation ignores trailing arguments now applies exactly its
+fixed operation. A returned or live table that carries a literal metatable is
+replayed with an explicit `setmetatable` instead of refusing the fold, and a
+prototype reached through a proxy leaves the flow model with its last proxy.
 
 ### Added
 
@@ -2020,7 +2029,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.1
 [0.14.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.0
 [0.13.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.13.0
 [0.12.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.12.1

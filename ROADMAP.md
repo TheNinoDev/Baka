@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.14.0)
+## Current state (v0.14.1)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
