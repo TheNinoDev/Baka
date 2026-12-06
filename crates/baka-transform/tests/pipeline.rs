@@ -7195,6 +7195,52 @@ fn removes_the_last_cell_by_default() {
 }
 
 #[test]
+fn a_luau_default_remove_keeps_key_zero() {
+    // Luau returns before the store when the array is empty, so key 0 stays.
+    let (code, _sig) = check_passes(
+        r#"local z: any = { [0] = 7 }
+           table.remove(z)
+           return z[0]"#,
+    );
+    assert!(
+        code.contains("return 7"),
+        "the dialect no-op was applied as a Lua removal:
+{code}"
+    );
+}
+
+#[test]
+fn removes_with_ignored_extra_arguments() {
+    // The reference functions ignore every argument after the position.
+    let (code, _sig) = check_passes(
+        r#"local t = { "a", "b" }
+           table.remove(t, 1, 2)
+           return t[1], #t"#,
+    );
+    assert!(
+        code.contains("return \"b\", 1"),
+        "the removal with an extra argument was not applied:
+{code}"
+    );
+}
+
+#[test]
+fn removes_key_zero_by_default_when_the_array_is_empty() {
+    // Lua's default position is the array size, so \`table.remove(t)\` on an
+    // empty array reads and clears key 0. Luau returns before the store.
+    let (code, _sig) = check_passes(
+        r#"local z = { [0] = 7, x = 1 }
+           table.remove(z)
+           return z[0], z.x"#,
+    );
+    assert!(
+        !code.contains("z[0]"),
+        "the cleared key zero was still folded:
+{code}"
+    );
+}
+
+#[test]
 fn inserts_an_unknown_value_without_losing_the_shift() {
     let (code, _sig) = check_passes(
         r#"local t = { 10, 20 }
@@ -7239,6 +7285,20 @@ fn refuses_a_table_insert_with_a_computed_position() {
 }
 
 #[test]
+fn rawset_ignores_extra_arguments() {
+    let (code, _sig) = check_passes(
+        r#"local t = { a = { x = 1 } }
+           rawset(t.a, "x", 2, true)
+           return t.a.x"#,
+    );
+    assert!(
+        code.contains("return 2"),
+        "the store with an extra argument was not applied:
+{code}"
+    );
+}
+
+#[test]
 fn refuses_a_table_remove_whose_value_is_used() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }
@@ -7248,6 +7308,34 @@ fn refuses_a_table_remove_whose_value_is_used() {
     assert!(
         code.contains("table.remove"),
         "a table mutation with a live result was folded:
+{code}"
+    );
+}
+
+#[test]
+fn setmetatable_ignores_extra_arguments() {
+    let (code, _sig) = check_passes(
+        r#"local t = { a = { x = 1 } }
+           setmetatable(t.a, { __index = { y = 42 } }, true)
+           return t.a.y"#,
+    );
+    assert!(
+        code.contains("return 42"),
+        "the installed prototype with an extra argument was not applied:
+{code}"
+    );
+}
+
+#[test]
+fn sorts_with_an_explicit_nil_comparator() {
+    let (code, _sig) = check_passes(
+        r#"local t = { 2, 1 }
+           table.sort(t, nil)
+           return t[1], t[2]"#,
+    );
+    assert!(
+        code.contains("return 1, 2"),
+        "the explicit nil comparator was not treated as the default:
 {code}"
     );
 }
