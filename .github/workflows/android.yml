@@ -8,6 +8,7 @@ on:
       - "Cargo.lock"
       - "crates/**"
       - "models/**"
+      - ".github/scripts/**"
       - ".github/workflows/android.yml"
   pull_request:
     paths:
@@ -15,6 +16,7 @@ on:
       - "Cargo.lock"
       - "crates/**"
       - "models/**"
+      - ".github/scripts/**"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
@@ -388,5 +390,6 @@ jobs:
           path: |
             android-smoke.png
             android-logcat.txt
+            android-sockets.txt
           if-no-files-found: warn
           retention-days: 14

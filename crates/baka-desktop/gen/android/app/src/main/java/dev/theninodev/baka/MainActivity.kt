@@ -18,6 +18,13 @@ import java.io.File
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
+    // Debug packages expose the WebView DevTools socket so the emulator smoke
+    // test can read the live page target. Chromium reads the flag when the
+    // WebView is constructed, so it must run before super.onCreate().
+    if (BuildConfig.DEBUG) {
+      WebView.setWebContentsDebuggingEnabled(true)
+    }
+
     // The workspace is dark, so both bars get light icons over a transparent
     // background that the page paints under.
     enableEdgeToEdge(

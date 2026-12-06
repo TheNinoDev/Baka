@@ -14,10 +14,13 @@ adb shell am start -W -n dev.theninodev.baka/.MainActivity
 # title and a http://127.0.0.1 URL prove the server started, served the bundle
 # and the WebView parsed it.
 ready=0
+adb forward --remove tcp:9222 > /dev/null 2>&1 || true
 for _ in $(seq 1 90); do
   pid="$(adb shell pidof dev.theninodev.baka | tr -d '\r' || true)"
+  socket="webview_devtools_remote_$pid"
   if [ -n "$pid" ] \
-    && adb forward tcp:9222 "localabstract:webview_devtools_remote_$pid" > /dev/null 2>&1 \
+    && adb shell cat /proc/net/unix 2>/dev/null | grep -q "$socket" \
+    && adb forward tcp:9222 "localabstract:$socket" > /dev/null 2>&1 \
     && curl -fsS --max-time 5 http://127.0.0.1:9222/json > /tmp/devtools.json; then
     ready=1
     break
@@ -27,6 +30,7 @@ done
 
 adb exec-out screencap -p > android-smoke.png
 adb logcat -d > android-logcat.txt
+adb shell cat /proc/net/unix 2>/dev/null | grep webview_devtools > android-sockets.txt || true
 cat /tmp/devtools.json || true
 test "$ready" = "1"
 
