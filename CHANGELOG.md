@@ -15,7 +15,9 @@ semantic versioning once the engine leaves 0.x.
   `calling 'sub' on bad self`. An argument that was never passed reads
   `got no value` instead of `got nil`, while an explicit `nil` keeps its own
   text, and `string.gsub` now validates its replacement type (including the
-  `got boolean` suffix) even when the pattern never matches.
+  `got boolean` suffix) even when the pattern never matches. A user error
+  raised through `error` or `assert` that quotes the same diagnostic keeps
+  its own text instead of being renamed.
 
 ## [0.14.1] - 2026-12-06
 

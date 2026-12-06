@@ -28,6 +28,10 @@ pub struct LuaError {
     /// argument error is renamed for the call site that actually invoked the
     /// function, and the epoch tells a direct callee apart from a nested one.
     pub(crate) native_epoch: u64,
+    /// True when the diagnostic was built by an argument check in the
+    /// standard library. Only such an error may be renamed for its call site:
+    /// a user error that happens to quote the same text keeps it verbatim.
+    pub(crate) argument: bool,
     pub line: u32,
     /// 1-based byte column of the operation that failed, when it is known.
     /// Minified programs put the whole script on one line, so the line alone
@@ -58,6 +62,7 @@ impl LuaError {
             value: Value::str(message.clone()),
             message,
             native_epoch: 0,
+            argument: false,
             line: 0,
             column: 0,
             traceback: Vec::new(),
@@ -75,6 +80,7 @@ impl LuaError {
             value: Value::str(format!("'{}' is not available in the analysis runtime", api)),
             message: format!("'{}' is not available in the analysis runtime", api),
             native_epoch: 0,
+            argument: false,
             line: 0,
             column: 0,
             traceback: Vec::new(),
@@ -91,6 +97,7 @@ impl LuaError {
             value: Value::str(message.clone()),
             message,
             native_epoch: 0,
+            argument: false,
             line: 0,
             column: 0,
             traceback: Vec::new(),
@@ -105,6 +112,9 @@ impl LuaError {
     /// that is not a `bad argument` diagnostic is left untouched, so a user
     /// error that happens to quote one is never rewritten.
     pub(crate) fn retarget_argument_error(&mut self, name: &str, method: bool, argc: usize) -> bool {
+        if !self.argument {
+            return false;
+        }
         let Some(rest) = self.message.strip_prefix("bad argument #") else {
             return false;
         };
@@ -186,5 +196,10 @@ impl std::fmt::Display for RuntimeError {
 }
 
 pub fn lua_err(message: impl Into<String>) -> Flow {
-    Flow::Error(LuaError::new(message))
+    let mut error = LuaError::new(message);
+    // Every argument diagnostic in the library is raised through this
+    // constructor. Marking it here lets the call-site rename apply only to
+    // diagnostics the library actually produced.
+    error.argument = error.message.starts_with("bad argument #");
+    Flow::Error(error)
 }
