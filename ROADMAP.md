@@ -114,7 +114,10 @@ Lua or Luau position rules. `debug.getmetatable`/`debug.setmetatable` read and
 replace the per-type metatable of any value, `math.noise` reproduces Luau's
 Perlin field bit for bit, `math.frexp`/`ldexp` are portable and exact across
 the subnormal range, `math.clamp` matches Luau's NaN behaviour, `string.format`
-implements Luau's `%*`, and Roblox `utf8.graphemes`/`nfcnormalize`/
+implements Luau's `%*` and the reference's C-library scan (an unused flag is
+ignored, `%s` is a C string once a modifier is present, a string of 100 bytes
+or more is appended whole without a precision, width and precision take at most
+two digits, and a precision suppresses zero padding), and Roblox `utf8.graphemes`/`nfcnormalize`/
 `nfdnormalize` use real grapheme clusters and canonical normalization.
 Closures expose their shared upvalue cells through `debug.getupvalue`,
 `debug.setupvalue`, `debug.upvalueid` and `debug.upvaluejoin`; the Lua surface
