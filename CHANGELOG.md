@@ -30,6 +30,12 @@ prototype reached through a proxy leaves the flow model with its last proxy.
 
 ### Fixed
 
+- **Metatable-aware verification**: a tabled result was compared only by the
+  presence of a metatable, so an output whose literal `__index` prototype held
+  a different value still matched. The verifier now walks the metatable's own
+  array and hash cells and renders its identity, so a changed prototype field is
+  a mismatch. A cycle stays a cycle marker, and a function-valued field remains
+  coarse because two closures cannot be compared across runs.
 - **Clearing a key during traversal**: dropping a field with `t[k] = nil` while
   `pairs` or Luau generalized iteration was visiting it made the next `next`
   call raise `invalid key to 'next'`, aborting decoders that drain a work

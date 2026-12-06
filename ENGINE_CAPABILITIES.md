@@ -877,7 +877,11 @@ computed conservatively from every closure value in a reachable body.
 ### Independent output verification - supported
 
 Emitted source is reparsed, re-lowered, printed to a fixed point and executed
-side by side with the input under deterministic profiles.
+side by side with the input under deterministic profiles. A tabled result
+compares by its rendered array and hash contents, its length border, its
+read-only flag and its metatable's own contents; an identity-bearing key and a
+function-valued field fall back to a coarse form, because those identities
+cannot be equal across two runs.
 
 A verification run models an empty standard input for `io.read` and records
 how many reads it served. Both sides must observe the same simulation labels

@@ -431,8 +431,10 @@ fn value_text(v: &Value, luau: bool) -> String {
 /// Tables used to print as the bare word `table`, which hid every content
 /// change: a prefix that replayed `{1,2,3}` with a missing element still
 /// "matched". The renderer walks the array and hash parts, includes the length
-/// border, and refuses to compare a table whose keys carry identity (a table,
-/// function or userdata key cannot be equal across two runs).
+/// border, and renders a metatable's own contents so replacing one literal
+/// metamethod field is visible. Keys and values that carry identity (a table,
+/// function or userdata key cannot be equal across two runs) keep a coarse form
+/// instead of reporting a guaranteed false mismatch.
 fn render_value(v: &Value, depth: u32, seen: &mut Vec<usize>, luau: bool) -> String {
     match v {
         Value::Nil => "nil".into(),
@@ -506,11 +508,25 @@ fn render_table(table: &baka_runtime::TableRef, depth: u32, seen: &mut Vec<usize
     if table.array.len() > 64 || table.hash.len() > 64 {
         parts.push("...".into());
     }
+    // A table's metatable is observable through getmetatable, __index and
+    // every metamethod lookup. Rendering only its presence accepted an output
+    // whose literal __index prototype held a different value, so walk it as a
+    // nested table as well. A cycle back to the table renders as a cycle
+    // marker because the outer pointer is already in `seen`; a function field
+    // stays the coarse `function` text, since two closures cannot be compared
+    // by identity across runs.
+    let metatable = table
+        .metatable
+        .as_ref()
+        .map(|meta| render_table(meta, depth + 1, seen, luau));
     seen.pop();
     format!(
-        "table#{length}{}{}{{{}}}",
-        if table.metatable.is_some() { "mt" } else { "" },
+        "table#{length}{}{}{}{{{}}}",
+        if metatable.is_some() { "mt" } else { "" },
         if table.readonly { "ro" } else { "" },
+        metatable
+            .map(|meta| format!("<{meta}>"))
+            .unwrap_or_default(),
         parts.join(",")
     )
 }

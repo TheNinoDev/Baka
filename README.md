@@ -293,9 +293,12 @@ sandbox reproduces the original's observable behavior.
 
 Verification executes both programs with bounded steps, memory and output, no
 filesystem, no process and no network access. The original is run twice per
-profile to detect nondeterminism. A tabled result is accepted only when its
-contents, geometry and identity are exact; shared, cyclic, holed and
-metatable-bearing tables are refused.
+profile to detect nondeterminism. A tabled result is compared by rendering its
+array and hash contents, its length border, its read-only flag and its
+metatable's own contents; a cycle becomes a cycle marker, while a table whose
+keys carry identity (a table, function or userdata key) and a function-valued
+field are compared only coarsely, because those identities cannot be equal
+across two runs. This is path-based evidence, not a formal proof.
 
 ## Proof against known obfuscators
 

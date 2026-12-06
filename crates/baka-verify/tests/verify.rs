@@ -56,6 +56,18 @@ fn semantic_change_is_detected() {
 }
 
 #[test]
+fn a_literal_metatable_field_change_is_detected() {
+    // A table's metatable is observable through getmetatable and __index.
+    // Comparing only its presence accepted an output whose literal prototype
+    // held a different value.
+    let original = "return setmetatable({ 1 }, { __index = { y = 2 } })";
+    let changed = "return setmetatable({ 1 }, { __index = { y = 3 } })";
+    let module = lower(original);
+    let report = verify(&module, original, changed, &quick(VerifyConfig::default()));
+    assert_eq!(report.status, VerifyStatus::Mismatch, "{report:#?}");
+}
+
+#[test]
 fn undetected_chunks_run_the_same_union_surface_on_both_sides() {
     // This chunk proves no dialect: it reaches the Luau-only `typeof` through
     // reflection. The original and the reprint must both execute with the
