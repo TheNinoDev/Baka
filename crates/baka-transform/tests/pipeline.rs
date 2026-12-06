@@ -11409,7 +11409,7 @@ return st[1]"#,
 
 #[test]
 fn refuses_a_table_cell_counter_read_with_a_computed_key() {
-    // st[#code] is the same cell at runtime, but the key is not a literal the
+    // st[pc] is the same cell at runtime, but the key is not a literal the
     // proof can name; the table could be reached through an index the pass
     // does not model.
     let (code, report) = check_lift(
@@ -11419,7 +11419,7 @@ while st[1] <= #code do
   local pc = st[1]
   local op = string.byte(code, pc)
   if op == 1 then
-    local seen = st[#code]
+    local seen = st[pc]
     st[1] = pc + 1
   else
     break
