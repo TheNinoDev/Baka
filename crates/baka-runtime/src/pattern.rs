@@ -471,16 +471,17 @@ pub fn find_all(src: &[u8], pat: &[u8], max: usize) -> LuaResult<Vec<MatchResult
 /// an anchor) and an empty match at the end of the previous match is skipped so
 /// the scan still advances. The caller supplies a bound because both the match
 /// count and the pattern engine's backtracking are inputs from untrusted code.
-pub fn gmatch_all(src: &[u8], pat: &[u8], max: usize) -> LuaResult<Vec<MatchResult>> {
+pub fn gmatch_all(src: &[u8], pat: &[u8], max: usize, luau: bool) -> LuaResult<Vec<MatchResult>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut last_match: Option<usize> = None;
     while pos <= src.len() {
         let m = loop {
             match find_raw(src, pat, pos)? {
-                Some(m) if m.end == m.start && Some(m.end) == last_match => {
-                    // Identical to the iterator: an empty match at the end of
-                    // the previous one advances one byte instead of yielding.
+                Some(m) if !luau && m.end == m.start && Some(m.end) == last_match => {
+                    // Identical to the iterator: in the Lua dialect an empty
+                    // match at the end of the previous one advances one byte
+                    // instead of yielding. Luau yields it instead.
                     if m.end >= src.len() {
                         break None;
                     }
@@ -505,7 +506,11 @@ mod tests {
     use super::*;
 
     fn texts(source: &str, pattern: &str) -> Vec<String> {
-        gmatch_all(source.as_bytes(), pattern.as_bytes(), 256)
+        texts_in(source, pattern, false)
+    }
+
+    fn texts_in(source: &str, pattern: &str, luau: bool) -> Vec<String> {
+        gmatch_all(source.as_bytes(), pattern.as_bytes(), 256, luau)
             .expect("pattern")
             .iter()
             .map(|m| {
@@ -527,6 +532,16 @@ mod tests {
                     .join("|")
             })
             .collect()
+    }
+
+    #[test]
+    fn gmatch_all_follows_the_luau_empty_match_rule() {
+        // Luau yields the empty match that ends a non-empty one; Lua skips it.
+        assert_eq!(texts_in("aaa", "a*", true), ["aaa", ""]);
+        assert_eq!(texts_in("abc", "a*", true), ["a", "", "", ""]);
+        assert_eq!(texts_in("abc", "", true), ["", "", "", ""]);
+        assert_eq!(texts_in("abc", "b*", true), ["", "b", "", ""]);
+        assert_eq!(texts_in("aaa", "a*", false), ["aaa"]);
     }
 
     #[test]
