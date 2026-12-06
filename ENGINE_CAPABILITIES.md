@@ -237,7 +237,8 @@ bounds below 2^20, and `rawget`/`rawset` only with a key that resolves to a
 literal; `rawlen` requires the same clean dense array as `#t`. A
 `table.move` whose source range is not fully present in the raw cells drops a
 table with a modelled prototype, because the move reads that range through
-`__index`.
+`__index`, and a move that copies a nested table drops the binding because the
+moved table is one object at both cells.
 
 ### Pure string/decoder evaluation - partial
 

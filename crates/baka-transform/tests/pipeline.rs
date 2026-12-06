@@ -7058,6 +7058,21 @@ fn a_prototype_source_blocks_the_move() {
 }
 
 #[test]
+fn a_move_of_a_nested_table_blocks_the_destination_read() {
+    // The moved nested table is one object at both cells. The tree model cannot
+    // share a state, so a write through the destination must not be folded over
+    // while the source keeps the old value.
+    let (code, sig) = check_passes(
+        "local t = { { 1 } } table.move(t, 1, 1, 2) t[2][1] = 9 return t[1][1]",
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1][1]"),
+        "a move of a nested table kept a stale source cell:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_table_move_with_a_fifth_destination_argument() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }

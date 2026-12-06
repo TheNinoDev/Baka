@@ -1184,7 +1184,18 @@ fn apply_table_move(
         };
         moved.push((Key::Int(destination), value));
     }
+    // A moved nested table is the same object at its source and destination.
+    // The tree model cannot share a state between two cells, so keeping it
+    // would let a write through either name leave the other stale.
+    if moved
+        .iter()
+        .any(|(_, value)| matches!(value, Some(FlowValue::Table(_))))
+    {
+        abandon_receiver(receiver, aliases, libs, env);
+        return;
+    }
     let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     for (key, value) in moved {

@@ -50,6 +50,10 @@ taints the first-level cells.
   table, but the flow walk treated the wrapper as an unknown value. A `rawset`,
   a store path, a `setmetatable` install and an in-place mutation now apply to
   the nested table instead of leaving a stale cell.
+- **`table.move` of a nested table**: the moved table is one object at the
+  source and the destination, but the tree model keeps one state per cell, so a
+  write through either name left the other stale. A move that copies a nested
+  table now drops the binding.
 
 ## [0.13.0] - 2026-12-06
 
