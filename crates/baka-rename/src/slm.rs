@@ -91,7 +91,13 @@ pub fn embedded_model_path() -> Result<PathBuf, String> {
         include_bytes!(concat!(env!("OUT_DIR"), "/smollm2-360m-instruct-q4_k_m.gguf"));
     const CACHE_ID: &str = "smollm2-360m-instruct-q4_k_m-v1";
 
-    let directory = std::env::temp_dir().join("baka-naming-model");
+    // Android cannot write to the process temporary directory, so the shell
+    // points BAKA_MODEL_CACHE at the application cache before the first
+    // rename request. The variable is optional everywhere else.
+    let directory = std::env::var_os("BAKA_MODEL_CACHE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("baka-naming-model"));
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("create {}: {error}", directory.display()))?;
     let target = directory.join(format!("{CACHE_ID}.gguf"));

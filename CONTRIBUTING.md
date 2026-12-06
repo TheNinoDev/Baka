@@ -38,8 +38,8 @@ executed only inside the sandbox.
 - Do not merge with a red or missing CI run or an unresolved review thread.
   Delete the branch after merge.
 - CI is the only build and test evidence. Do not ask a reviewer to trust a local
-  `cargo test` run; the workspace suite, the AI build check and the release build
-  run on GitHub Actions.
+  `cargo test` run; the workspace suite, the AI build check, the Android APK
+  build with its emulator smoke test and the release build run on GitHub Actions.
 - New rewrites need a precondition, a positive test and a refusal test. New
   runtime functions must be deterministic and independent of table iteration
   order before they may be used for compile-time evaluation.
@@ -58,5 +58,5 @@ executed only inside the sandbox.
 
 `MAJOR.MINOR.PATCH`. Patches are frequent and small, minors are the normal
 feature releases, majors are breaking or architectural. Every published state is
-a GitHub release with four Windows archives built by CI, each with a SHA-256
-digest published by GitHub.
+a GitHub release with four Windows archives and three Android packages built by
+CI, each with a SHA-256 digest published by GitHub.

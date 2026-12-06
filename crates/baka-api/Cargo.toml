@@ -15,6 +15,9 @@ gpu = ["slm", "baka-core/gpu"]
 # The AI release variant, with the embedded SmolLM2 model and the Vulkan
 # backend enabled by default.
 slm-embedded = ["slm", "gpu", "baka-core/slm-embedded"]
+# The Android AI variant: the same embedded model, but llama.cpp runs on the
+# CPU because the Android build image carries no Vulkan shader toolchain.
+slm-embedded-cpu = ["slm", "baka-core/slm-embedded-cpu"]
 
 [dependencies]
 baka-core = { path = "../baka-core" }

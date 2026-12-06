@@ -15,6 +15,11 @@ It ships as a single BAKA.exe with three front ends that share one engine:
 - headless: `BAKA serve` exposes the JSON API;
 - terminal: `BAKA deobfuscate | analyze | verify | run | fetch | bench`.
 
+The same `baka-desktop` crate also builds the Android package, which hosts the
+identical workspace in the system Android WebView and runs the same engine on a
+loopback port. The standard APK has no model; the AI APK embeds SmolLM2 and runs
+it on the CPU.
+
 No network service, language model or cloud API is involved in reconstruction
 (see [AI_USAGE.md](AI_USAGE.md) for the optional local naming hint).
 
@@ -83,7 +88,7 @@ No network service, language model or cloud API is involved in reconstruction
 | `baka-core` | engine orchestration, report schema, capabilities, engine tests |
 | `baka-api` | axum router, job store, server-sent events, embedded workspace assets |
 | `baka-cli` | argument parsing, terminal output, launcher, benchmark suite |
-| `baka-desktop` | Tauri window that hosts the workspace against a loopback API |
+| `baka-desktop` | Tauri desktop window and Android package that host the workspace against a loopback API (tracked project in `gen/android`) |
 | `baka-ui` | static HTML/CSS/JS compiled into the binary |
 
 Dependency direction is acyclic: parser -> ir -> analysis -> transform -> codegen
@@ -143,7 +148,9 @@ failure is allowed for diagnosis, never as verification.
 
 `ci.yml` runs on every push to `main` and every pull request. It checks the AI
 build with the Vulkan backend, builds the release binary and runs the complete
-workspace test suite. A red run blocks the change.
+workspace test suite. `android.yml` builds the standard and AI APKs, verifies
+the packages and launches the standard APK in an emulator. A red run blocks the
+change.
 
 - The engine-level suite is `crates/baka-core/tests/engine.rs` and the
   randomized obfuscation suite is `crates/baka-core/tests/randomized.rs`. Both
@@ -214,8 +221,9 @@ public issue, development, release and security guides live in the wiki:
   work that was not done. If it cannot be fixed, leave it open and record the
   limitation in `ROADMAP.md` and `ENGINE_CAPABILITIES.md`.
 - Keep the published repository current: every release gets a GitHub release
-  with curated notes from `CHANGELOG.md`, the four Windows archives (each with
-  the SHA-256 digest GitHub publishes for it) and a matching tag. Follow
+  with curated notes from `CHANGELOG.md`, the four Windows archives, the three
+  Android packages (each with the SHA-256 digest GitHub publishes for it) and a
+  matching tag. Follow
   `RELEASING.md`.
 
 ## Versioning and release cadence
@@ -282,6 +290,11 @@ A new pass must:
 - The desktop window requires the system WebView2 runtime on Windows. Without
   it, `BAKA ui` reports the missing runtime and the CLI and headless API remain
   fully functional.
+- The Android package requires Android 7.0 (API 24) or newer and is installed
+  outside Google Play. It refuses the in-app update routes; updates are newer
+  APKs. Exports are written to `Downloads/BAKA` through a native bridge because
+  Android WebView has no download manager for Blob URLs, and the AI package runs
+  the naming model on the CPU because Android builds carry no Vulkan backend.
 
 ## Definition of done
 

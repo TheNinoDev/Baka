@@ -1,0 +1,8 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Theme.baka_desktop" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Match the workspace background so the transparent system bars and
+             the window behind the webview never flash a light surface. -->
+        <item name="android:windowBackground">@color/baka_background</item>
+    </style>
+</resources>
