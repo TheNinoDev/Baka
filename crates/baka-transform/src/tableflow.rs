@@ -14,10 +14,11 @@
 //! `table.concat(binding)` and `#binding` at the point of use, and keeps a
 //! table only while every branch agrees on its full contents. A binding is a
 //! candidate only when it is defined once by a literal constructor and every
-//! use is a literal-key store, a literal-key read, `#binding`, or the table
-//! argument of `table.concat`. Anything else (passing, returning, capturing,
-//! storing, calling, a computed key) makes the binding escape and it is never
-//! folded.
+//! use is a literal-key store, a literal-key read, `#binding`, the table
+//! argument of `table.concat`, or a read whose key the model cannot name.
+//! Passing, returning, capturing, storing or calling the binding makes it
+//! escape and it is never folded; a computed-key read only makes every nested
+//! table in the first level unknown, because it may select any of them.
 //!
 //! A constructor written in place becomes a nested modelled table, so
 //! `local t = { a = { 1 } }` and `t.a[1] = 2` are tracked at any literal-key
@@ -1262,6 +1263,25 @@ fn taint_index(
     parent.entries.insert(key, FlowValue::Unknown);
 }
 
+/// Make every nested table in the first level of a modelled table unknown.
+/// A read with a key the model cannot name may select any of those cells, and
+/// the selected table would be handed out by identity.
+fn taint_nested_cells(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Some(state) = table_state_mut(expr, aliases, libs, env) else {
+        return;
+    };
+    for value in state.entries.values_mut() {
+        if matches!(value, FlowValue::Table(_)) {
+            *value = FlowValue::Unknown;
+        }
+    }
+}
+
 /// Mark every first-level cell of a table unknown. Used when a computed
 /// `rawget` key could hand any cell out by value.
 fn taint_table(
@@ -1910,6 +1930,16 @@ fn fold_expr_at(
     if let Expr::Index(obj, key) = expr {
         fold_expr_at(obj, candidates, aliases, libs, env, stats, ReadMode::Receiver);
         fold_expr(key, candidates, aliases, libs, env, stats);
+        // A key the model cannot name can select any first-level cell. A nested
+        // table there would gain a second owner through this read, so every
+        // nested cell becomes unknown. Literal cells are values, not owners,
+        // and the siblings that hold one keep folding.
+        if resolve_literal(key, libs)
+            .and_then(|literal| normalize_key(&literal))
+            .is_none()
+        {
+            taint_nested_cells(obj, aliases, libs, env);
+        }
         if mode != ReadMode::Receiver {
             let resolved = resolve_index_value(obj, key, aliases, libs, env);
             match resolved {

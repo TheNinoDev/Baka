@@ -37,6 +37,11 @@ taints the first-level cells.
   nested table exposes the inner table by identity. The first-level cells are
   now made unknown, so a later mutation through the exposed table cannot be
   folded over.
+- **Computed-key reads**: a read such as `u = t[k]` with a key the model
+  cannot name can select any first-level cell and hand a nested table out by
+  identity. Every nested cell at that level becomes unknown, so a later write
+  through the alias is never folded over; a computed method receiver
+  `t[k]:m()` follows the same rule.
 
 ## [0.13.0] - 2026-12-06
 

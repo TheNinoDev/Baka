@@ -7535,6 +7535,38 @@ fn refuses_a_nested_read_with_a_computed_key() {
     assert!(sig.contains("10") || sig.contains("20"), "{sig}");
 }
 #[test]
+fn a_computed_read_of_a_nested_table_blocks_the_read() {
+    // The key is a runtime value, so it can select the nested table and hand
+    // it out. A write through that alias must not be folded over.
+    let src = r#"local t = { a = { 1 } }
+                 local k = host or "a"
+                 local u = t[k]
+                 u[1] = 9
+                 return t.a[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t.a[1]"),
+        "a computed read handed a nested table out:\n{code}"
+    );
+}
+
+#[test]
+fn a_computed_receiver_blocks_the_nested_read() {
+    // The method receives the table `t[k]` selects as `self`, so a mutation
+    // through it must make the nested cells unknown.
+    let src = r#"local t = { a = { 1, x = function(self) self[1] = 9 end } }
+                 local k = host or "a"
+                 t[k]:x()
+                 return t.a[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t.a[1]"),
+        "a computed receiver handed a nested table out:\n{code}"
+    );
+}
+#[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }

@@ -190,6 +190,10 @@ table at any literal-key depth, so a nested literal read, `#t.a`,
 Handing a nested table out as a value makes that one cell unknown and leaves
 its siblings foldable; passing a table that holds a nested table to any call
 makes its first-level cells unknown, because the result can expose an element.
+A read with a key the model cannot name, such as `u = t[k]`, can select any
+first-level cell, so every nested table there becomes unknown as well; literal
+cells keep folding, and a computed method receiver `t[k]:m()` is treated the
+same way.
 
 A table created by `setmetatable(<constructor>, { __index = prototype })`
 keeps its constructor cells and follows a table-valued `__index` prototype: a
