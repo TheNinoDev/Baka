@@ -1747,7 +1747,7 @@ fn collect_written_fields_block(
     }
 }
 
-fn count_statements(block: &Block) -> usize {
+pub(crate) fn count_statements(block: &Block) -> usize {
     block
         .stmts
         .iter()
@@ -1837,7 +1837,7 @@ fn place_destroys_cell(place: &Place, cell: &Cell) -> bool {
 
 /// Locals declared by the body itself, including inner loop variables. Vars
 /// declared inside a closure body are not part of this frame and are ignored.
-fn collect_body_vars(block: &Block, out: &mut BTreeSet<VarId>) {
+pub(crate) fn collect_body_vars(block: &Block, out: &mut BTreeSet<VarId>) {
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Local { vars, .. } => out.extend(vars.iter().copied()),

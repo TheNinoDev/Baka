@@ -5,6 +5,18 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Added
+
+- **Literal bytecode dispatch loops are lifted**: a `while` whose counter,
+  bound and opcode stream are literal is specialised into the arms it actually
+  executes. The opcode read is evaluated for every iteration, the selected arm
+  is copied with its counter and opcode reads replaced by that iteration's
+  literals, and the counter is left at the value the original loop would
+  produce. The instruction set is never named: the pass reads the program's own
+  comparisons, and a runtime-dependent read, a table-cell counter or an
+  unmodelled jump leaves the loop untouched. The executed count is capped at 512
+  instructions and 4096 emitted statements.
+
 ### Fixed
 
 - **Closed regions read back a fresh metatable**: `getmetatable(t)` on a table

@@ -175,9 +175,10 @@ fn capability_matrix_is_explicit_about_vm_support() {
     assert_eq!(vm.support, Support::Partial);
     assert!(vm.detail.contains("primitive"), "{}", vm.detail);
     let lifting = matrix.iter().find(|c| c.id == "vm-lifting").expect("lifting entry");
-    // Lifting is a real planned capability, not a permanent exclusion.
-    assert_eq!(lifting.support, Support::Planned);
-    assert!(lifting.detail.contains("Planned"), "{}", lifting.detail);
+    // A literal dispatch loop is specialised from its own stream; a VM whose
+    // instruction count or state depends on runtime input stays a loop.
+    assert_eq!(lifting.support, Support::Partial);
+    assert!(lifting.detail.contains("instruction set"), "{}", lifting.detail);
     let ai = matrix.iter().find(|c| c.id == "ai").expect("ai entry");
     assert_eq!(ai.support, Support::Unsupported);
 }
