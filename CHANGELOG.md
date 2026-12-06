@@ -3,6 +3,18 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Fixed
+
+- **Prototype reachable through its proxy**: a prototype local installed by
+  `setmetatable(t, { __index = proto })` stayed tracked even after `t` itself
+  was passed, returned, captured or stored. Code holding `t` can call
+  `getmetatable(t)` and mutate `proto` through the metatable, which the forward
+  walk never sees, so a later read of `proto.x` folded the old value. A prototype
+  now leaves the model with the last proxy that could still reach it, and a
+  prototype that was itself a proxy propagates the escape.
+
 ## [0.14.0] - 2026-12-06
 
 This release makes the table-flow model recursive and identity-aware. A

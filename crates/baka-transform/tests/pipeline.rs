@@ -6945,6 +6945,43 @@ fn folds_a_prototype_variable_with_its_live_value() {
 }
 
 #[test]
+fn a_metatable_observation_blocks_a_prototype_read() {
+    // The proxy's metatable is reachable through `getmetatable`. Writing the
+    // prototype through it must stop the prototype read from folding, even
+    // though the prototype binding itself is never handed out by name.
+    let (code, _sig) = check_passes(
+        r#"local proto = { x = 1 }
+           local t = setmetatable({}, { __index = proto })
+           local m = getmetatable(t)
+           m.__index.x = 5
+           return proto.x"#,
+    );
+    assert!(
+        code.contains("proto.x"),
+        "a prototype reached through its metatable was folded:\n{code}"
+    );
+}
+
+#[test]
+fn an_escaped_proxy_takes_its_prototype_with_it() {
+    // A proxy handed to other code can have its metatable read there, so its
+    // prototype is no longer a binding this walk can prove.
+    let (code, _sig) = check_passes(
+        r#"local function touch(proxy)
+               getmetatable(proxy).__index.x = 5
+           end
+           local proto = { x = 1 }
+           local t = setmetatable({}, { __index = proto })
+           touch(t)
+           return proto.x"#,
+    );
+    assert!(
+        code.contains("proto.x"),
+        "a prototype shared with an escaped proxy was folded:\n{code}"
+    );
+}
+
+#[test]
 fn a_raw_write_shadows_the_prototype() {
     let (code, _sig) = check_passes(
         r#"local proto = { x = 41 }
