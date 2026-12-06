@@ -3,6 +3,22 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Fixed
+
+- **Luau `string.format` scanner**: a Luau-dialect format now follows the
+  reference's C-library pass instead of Lua 5.4's strict per-conversion
+  validator. Any of the five flags is accepted for every conversion and an
+  unused one is ignored (`%+u`, `%#c`, `%+s`, `%#d`), `%s` becomes a C
+  string as soon as the form carries a modifier (so an embedded zero truncates
+  it and `%05s` zero-pads it), a string of 100 bytes or more is appended
+  whole when no precision is given, width and precision are limited to two
+  digits, and zero padding is dropped under a precision for the integer
+  conversions. A missing argument still wins over an invalid conversion,
+  `%q` still ignores modifiers, and a bare `%*` remains the tostring
+  conversion.
+
 ## [0.15.1] - 2026-12-06
 
 This patch makes a library argument diagnostic speak the dialect that raised it

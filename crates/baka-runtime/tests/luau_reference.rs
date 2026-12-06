@@ -184,6 +184,41 @@ const CASES: &[(&str, &str)] = &[
          print(pcall(string.format, \"%d\", \"3.9\"))",
     ),
     (
+        "format scanner and flags",
+        "local function f(...) return string.format(...) end\n\
+         print(f(\"%+u\", 7), f(\"%#c\", 65), f(\"%+s\", \"x\"))\n\
+         print(f(\"%05c\", 65), f(\"%05s\", \"x\"), f(\"%5s\", \"a\\0b\"))\n\
+         print(f(\"%s\", \"a\\0b\"), #f(\"%5s\", string.rep(\"y\", 100)), f(\"%.5s\", string.rep(\"y\", 100)))\n\
+         print(f(\"%05.3d\", 7), f(\"%05.0d\", 0), f(\"%#05x\", 10), f(\"%#05o\", 8))\n\
+         print(f(\"%+05d\", 42), f(\"%-05d\", 42), f(\"% 05d\", 42), f(\"%5.2d\", -7))\n\
+         print(f(\"%6.2s\", \"a\\0b\"), f(\"%5c\", 65), f(\"%-5c\", 65), f(\"%5s\", \"\\195\\169\"))\n\
+         print(f(\"%#.0f\", 3), f(\"%#.0e\", 1), f(\"%#.0g\", 1), f(\"%#.3g\", 1))\n\
+         print(f(\"%.0d\", 0), f(\"%+.0d\", 0), f(\"%#.0o\", 0), f(\"%#.0x\", 0))\n\
+         print(f(\"%u\", -1), f(\"%.4x\", 255), f(\"%c\", 300.7), f(\"%d\", -3.9))\n\
+         print(f(\"%d\", 1e300), f(\"%f\", 1/0), f(\"%+f\", 1/0), f(\"% f\", 1/0))\n\
+         print(f(\"%e\", 1234.5), f(\"%g\", 0.0001), f(\"%g\", 1000000.0), f(\"%.17g\", 0.1))\n\
+         print(f(\"%q\", \"\\0\\1\"), f(\"%q\", \"a\\rb\"), f(\"%5q\", \"a\"), f(\"%q\", 3.5))\n\
+         local function probe(fmt, ...)\n\
+           local ok, err = pcall(string.format, fmt, ...)\n\
+           print(fmt, ok, ok and \"\" or err)\n\
+         end\n\
+         probe(\"%000000d\", 1)\n\
+         probe(\"%100d\", 1)\n\
+         probe(\"%.100d\", 1)\n\
+         probe(\"%..d\", 1)\n\
+         probe(\"%5.\", 1)\n\
+         probe(\"%p\", 1)\n\
+         probe(\"%a\", 1.5)\n\
+         probe(\"%q\", true)\n\
+         probe(\"%d\", \"x\")\n\
+         probe(\"%s\", true)\n\
+         probe(\"%5*\", 3)\n\
+         probe(\"%*\")\n\
+         probe(\"%d\")\n\
+         probe(\"%100d\")\n\
+         probe(\"%..d\")",
+    ),
+    (
         "tables",
         "local t = {5, 2, 8, 1}\n\
          table.sort(t)\n\

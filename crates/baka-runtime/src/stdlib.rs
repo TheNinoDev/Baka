@@ -1588,6 +1588,9 @@ pub fn format_values(
     render: &mut dyn FnMut(&Value) -> LuaResult<Vec<u8>>,
     notes: &mut Vec<String>,
 ) -> LuaResult<Vec<u8>> {
+    if luau {
+        return format_values_luau(fmt, args, render, notes);
+    }
     let mut out: Vec<u8> = Vec::with_capacity(fmt.len() + 16);
     let mut argi = 1usize;
     let mut k = 0usize;
@@ -2022,6 +2025,337 @@ pub fn format_values(
     Ok(out)
 }
 
+/// Luau 0.749's `string.format`. Its implementation is a thin wrapper over the
+/// host C library: the scan accepts any run of the five C flags (until a sixth),
+/// at most two width digits, an optional dot with at most two precision digits,
+/// and then passes the form to `snprintf`. Flags a conversion does not use are
+/// therefore ignored by the C library, `%s` is formatted as a C string when it
+/// has modifiers (so an embedded zero truncates it and the width pads it), and a
+/// string of 100 bytes or more with no precision is appended whole even when a
+/// width is present. Lua 5.4 validates flags per conversion instead, which is why
+/// the two dialects need separate scanners.
+fn format_values_luau(
+    fmt: &[u8],
+    args: &[Value],
+    render: &mut dyn FnMut(&Value) -> LuaResult<Vec<u8>>,
+    notes: &mut Vec<String>,
+) -> LuaResult<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(fmt.len() + 16);
+    let mut k = 0usize;
+    let mut argi = 1usize;
+    while k < fmt.len() {
+        let c = fmt[k];
+        if c != b'%' {
+            out.push(c);
+            k += 1;
+            continue;
+        }
+        k += 1;
+        if k < fmt.len() && fmt[k] == b'%' {
+            out.push(b'%');
+            k += 1;
+            continue;
+        }
+        if k < fmt.len() && fmt[k] == b'*' {
+            k += 1;
+            if argi >= args.len() {
+                return Err(lua_err(format!("missing argument #{}", argi + 1)));
+            }
+            let v = arg(args, argi);
+            argi += 1;
+            out.extend_from_slice(&render(&v)?);
+            continue;
+        }
+        // The reference claims the value before it scans the specification, so a
+        // missing argument wins over an invalid conversion.
+        if argi >= args.len() {
+            return Err(lua_err(format!("missing argument #{}", argi + 1)));
+        }
+        let v = arg(args, argi);
+        argi += 1;
+        let argno = argi;
+        let scan_start = k;
+        let mut p = k;
+        let mut flag_count = 0usize;
+        while p < fmt.len() && matches!(fmt[p], b'-' | b'+' | b' ' | b'#' | b'0') {
+            p += 1;
+            flag_count += 1;
+        }
+        // sizeof(FLAGS) includes the terminator, so six flags are one too many.
+        if flag_count >= 6 {
+            return Err(lua_err("invalid format (repeated flags)"));
+        }
+        let flags_end = p;
+        let width_start = p;
+        let mut digits = 0usize;
+        while p < fmt.len() && fmt[p].is_ascii_digit() && digits < 2 {
+            p += 1;
+            digits += 1;
+        }
+        let width_end = p;
+        let mut precision: Option<usize> = None;
+        if p < fmt.len() && fmt[p] == b'.' {
+            p += 1;
+            let pstart = p;
+            digits = 0;
+            while p < fmt.len() && fmt[p].is_ascii_digit() && digits < 2 {
+                p += 1;
+                digits += 1;
+            }
+            // A bare dot is an explicit precision of zero.
+            precision = Some(
+                std::str::from_utf8(&fmt[pstart..p])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0),
+            );
+        }
+        if p < fmt.len() && fmt[p].is_ascii_digit() {
+            return Err(lua_err("invalid format (width or precision too long)"));
+        }
+        let spec = match fmt.get(p) {
+            Some(spec) => *spec,
+            // The reference reads the terminating zero as the conversion byte
+            // and its message is a C string, so only the percent sign shows.
+            None => return Err(lua_err("invalid option '%")),
+        };
+        k = p + 1;
+        let flags = &fmt[scan_start..flags_end];
+        let width: usize = std::str::from_utf8(&fmt[width_start..width_end])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let left = flags.contains(&b'-');
+        // C ignores the zero flag for the integer conversions when a precision
+        // is present; the precision already supplies leading zeros.
+        let integer_conversion = matches!(spec, b'd' | b'i' | b'u' | b'o' | b'x' | b'X');
+        let zero = flags.contains(&b'0') && !left && !(integer_conversion && precision.is_some());
+        let plus = flags.contains(&b'+');
+        let space = flags.contains(&b' ');
+        let alt = flags.contains(&b'#');
+        let mut text = match spec {
+            b'c' => {
+                // The C conversion takes an int and prints its low byte; the
+                // precision is not applicable, the width and the zero flag are.
+                let n = luau_format_integer_arg(&v, argno)?;
+                let mut bytes = vec![n as u8];
+                pad_bytes(&mut bytes, width, left, if zero { b'0' } else { b' ' });
+                out.extend_from_slice(&bytes);
+                continue;
+            }
+            b'd' | b'i' => {
+                let n = luau_format_integer_arg(&v, argno)?;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    n.unsigned_abs().to_string()
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                if n < 0 {
+                    s.insert(0, '-');
+                } else if plus {
+                    s.insert(0, '+');
+                } else if space {
+                    s.insert(0, ' ');
+                }
+                s
+            }
+            b'u' => {
+                let n = luau_format_integer_arg(&v, argno)? as u64;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    n.to_string()
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                s
+            }
+            b'o' => {
+                let n = luau_format_integer_arg(&v, argno)? as u64;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    format!("{n:o}")
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                if alt && !s.starts_with('0') {
+                    s.insert(0, '0');
+                }
+                s
+            }
+            b'x' => {
+                let n = luau_format_integer_arg(&v, argno)? as u64;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    format!("{n:x}")
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                if alt && n != 0 {
+                    s.insert_str(0, "0x");
+                }
+                s
+            }
+            b'X' => {
+                let n = luau_format_integer_arg(&v, argno)? as u64;
+                let mut s = if n == 0 && precision == Some(0) {
+                    String::new()
+                } else {
+                    format!("{n:X}")
+                };
+                if let Some(p) = precision {
+                    while s.len() < p {
+                        s.insert(0, '0');
+                    }
+                }
+                if alt && n != 0 {
+                    s.insert_str(0, "0X");
+                }
+                s
+            }
+            b'f' => {
+                let n = luau_format_number_arg(&v, argno)?;
+                if n.is_nan() {
+                    notes.push("text of a NaN value".to_string());
+                }
+                let mut s = format_fixed(n, precision.unwrap_or(6));
+                if alt && precision == Some(0) && s.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                    s.push('.');
+                }
+                if !s.starts_with('-') {
+                    if plus {
+                        s.insert(0, '+');
+                    } else if space {
+                        s.insert(0, ' ');
+                    }
+                }
+                s
+            }
+            b'e' | b'E' => {
+                let n = luau_format_number_arg(&v, argno)?;
+                if n.is_nan() {
+                    notes.push("text of a NaN value".to_string());
+                }
+                let mut s = format_exp(n, precision.unwrap_or(6), spec == b'E');
+                if alt && precision == Some(0) {
+                    if let Some(pos) = s.find(['e', 'E']) {
+                        s.insert(pos, '.');
+                    }
+                }
+                if !s.starts_with('-') {
+                    if plus {
+                        s.insert(0, '+');
+                    } else if space {
+                        s.insert(0, ' ');
+                    }
+                }
+                s
+            }
+            b'g' | b'G' => {
+                let n = luau_format_number_arg(&v, argno)?;
+                if n.is_nan() {
+                    notes.push("text of a NaN value".to_string());
+                }
+                let mut s = format_g(n, precision.unwrap_or(6), alt, spec == b'G');
+                if !s.starts_with('-') {
+                    if plus {
+                        s.insert(0, '+');
+                    } else if space {
+                        s.insert(0, ' ');
+                    }
+                }
+                s
+            }
+            b'q' => {
+                // addquoted ignores the form entirely and accepts strings and
+                // numbers only.
+                quote_luau(&v, &mut out, argno)?;
+                continue;
+            }
+            b's' => {
+                // luaL_checklstring: strings and numbers, nothing else.
+                let mut bytes = match &v {
+                    Value::Str(s) => s.to_vec(),
+                    Value::Int(_) | Value::Num(_) => render(&v)?,
+                    other => {
+                        return Err(lua_err(format!(
+                            "invalid argument #{} to 'format' (string expected, got {})",
+                            argno,
+                            other.type_name()
+                        )))
+                    }
+                };
+                // A bare %s, or any form without a precision over a string of
+                // at least 100 bytes, is appended whole; the width is ignored.
+                if p == scan_start || (precision.is_none() && bytes.len() >= 100) {
+                    out.extend_from_slice(&bytes);
+                    continue;
+                }
+                if let Some(pos) = bytes.iter().position(|b| *b == 0) {
+                    bytes.truncate(pos);
+                }
+                if let Some(pr) = precision {
+                    bytes.truncate(pr.min(bytes.len()));
+                }
+                pad_bytes(&mut bytes, width, left, if zero { b'0' } else { b' ' });
+                out.extend_from_slice(&bytes);
+                continue;
+            }
+            b'*' => {
+                // Only a bare %* is handled above.
+                return Err(lua_err("'%*' does not take a form"));
+            }
+            _ => {
+                return Err(lua_err(if spec == 0 {
+                    "invalid option '%".to_string()
+                } else {
+                    format!("invalid option '%{}' to 'format'", spec as char)
+                }));
+            }
+        };
+        if width > text.chars().count() {
+            let pad = width - text.chars().count();
+            if left {
+                text.push_str(&" ".repeat(pad));
+            } else if zero {
+                let sign_len = usize::from(
+                    text.starts_with('-') || text.starts_with('+') || text.starts_with(' '),
+                );
+                let (sign, rest) = text.split_at(sign_len);
+                let hex_prefix = matches!(spec, b'x' | b'X')
+                    && alt
+                    && (rest.starts_with("0x") || rest.starts_with("0X"));
+                if hex_prefix {
+                    let (prefix, digits) = rest.split_at(2);
+                    text = format!("{sign}{prefix}{}{digits}", "0".repeat(pad));
+                } else {
+                    text = format!("{sign}{}{rest}", "0".repeat(pad));
+                }
+            } else {
+                text = format!("{}{}", " ".repeat(pad), text);
+            }
+        }
+        out.extend_from_slice(text.as_bytes());
+    }
+    Ok(out)
+}
+
 /// Format arguments that are already primitive values, for compile-time
 /// constant folding. The text is deterministic for every accepted value; the
 /// caller refuses NaN arguments before this point.
@@ -2161,6 +2495,26 @@ fn luau_format_integer_arg(v: &Value, argno: usize) -> LuaResult<i64> {
         }
     };
     Ok(crate::value::luau_number_to_int(n))
+}
+
+/// `luaL_checknumber` for a Luau format argument: numbers and numeric strings,
+/// with the dialect's own wording for everything else.
+fn luau_format_number_arg(v: &Value, argno: usize) -> LuaResult<f64> {
+    let invalid = |got: &str| {
+        lua_err(format!(
+            "invalid argument #{} to 'format' (number expected, got {})",
+            argno, got
+        ))
+    };
+    match v {
+        Value::Int(n) => Ok(*n as f64),
+        Value::Num(n) => Ok(*n),
+        Value::Str(s) => match parse_number_bytes(s) {
+            Some(number) => Ok(number.as_f64()),
+            None => Err(invalid("string")),
+        },
+        other => Err(invalid(other.type_name())),
+    }
 }
 
 fn format_arg_type_error(argno: usize, got: &str) -> crate::error::Flow {

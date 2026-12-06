@@ -983,6 +983,13 @@ between the dialects are also reproduced: Luau's `invalid option '<byte>' to
 message is BAKA's own wording. A caught message is marked simulated, so a fold
 never replays it.
 
+For Luau, `string.format` reproduces the reference's C-library scan rather than
+Lua 5.4's validator: all five C flags are accepted for every conversion and an
+unused flag is ignored, `%s` is formatted as a C string once the form has a
+modifier, a string of 100 bytes or more is appended whole when no precision is
+given, width and precision take at most two digits, and the zero flag is
+ignored under a precision for the integer conversions.
+
 The interpreter releases its environment when a run ends. `_G` is the global
 table itself for the whole run, and the self-reference is dropped on teardown so
 independent runs do not accumulate the standard library. Reference cycles that a

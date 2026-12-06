@@ -3346,6 +3346,107 @@ fn luau_format_star_formats_any_value() {
 }
 
 #[test]
+fn luau_format_accepts_the_reference_scanner() {
+    // Luau 0.749 scans the form and hands it to the C library: flags a
+    // conversion does not use are ignored instead of rejected, %s becomes a
+    // C string as soon as the form has modifiers, and a string of 100 bytes or
+    // more is appended whole when no precision is given.
+    let r = luau_returns(
+        r#"local function f(...) return string.format(...) end
+           local long = string.rep("y", 100)
+           return f("%+u", 7), f("%#c", 65), f("%+s", "x"),
+                  f("%05c", 65), f("%05s", "x"), f("%5s", "a\0b"),
+                  f("%s", "a\0b"), f("%5s", long), f("%.5s", long),
+                  f("%#d", 5), f("%#u", 5), f("%+o", 8), f("%+x", 255),
+                  f("%0d", 5)"#,
+    );
+    assert_eq!(r[0], "7");
+    assert_eq!(r[1], "A");
+    assert_eq!(r[2], "x");
+    assert_eq!(r[3], "0000A");
+    assert_eq!(r[4], "0000x");
+    assert_eq!(r[5], "    a");
+    assert_eq!(r[6], "a\u{0}b");
+    assert_eq!(r[7], "y".repeat(100));
+    assert_eq!(r[8], "yyyyy");
+    assert_eq!(r[9], "5");
+    assert_eq!(r[10], "5");
+    assert_eq!(r[11], "10");
+    assert_eq!(r[12], "ff");
+    assert_eq!(r[13], "5");
+}
+
+#[test]
+fn luau_format_width_and_precision_follow_c_printf() {
+    let r = luau_returns(
+        r#"local function f(...) return string.format(...) end
+           return f("%05.3d", 7), f("%08.3d", 5), f("%05.0d", 0),
+                  f("%#05x", 10), f("%#05o", 8), f("%+05d", 42),
+                  f("%-05d", 42), f("% 05d", 42), f("%5.2d", -7),
+                  f("%6.2s", "a\0b"), f("%5c", 65), f("%-5c", 65),
+                  f("%5s", "\195\169")"#,
+    );
+    assert_eq!(r[0], "  007");
+    assert_eq!(r[1], "     005");
+    assert_eq!(r[2], "     ");
+    assert_eq!(r[3], "0x00a");
+    assert_eq!(r[4], "00010");
+    assert_eq!(r[5], "+0042");
+    assert_eq!(r[6], "42   ");
+    assert_eq!(r[7], " 0042");
+    assert_eq!(r[8], "  -07");
+    assert_eq!(r[9], "     a");
+    assert_eq!(r[10], "    A");
+    assert_eq!(r[11], "A    ");
+    assert_eq!(r[12], "   \u{e9}");
+}
+
+#[test]
+fn luau_format_reports_the_reference_diagnostics() {
+    let source = r#"local function probe(...)
+        local ok, err = pcall(string.format, ...)
+        print(ok, err)
+    end
+    probe("%000000d", 1)
+    probe("%100d", 1)
+    probe("%.100d", 1)
+    probe("%..d", 1)
+    probe("%5.", 1)
+    probe("%p", 1)
+    probe("%a", 1.5)
+    probe("%q", true)
+    probe("%d", "x")
+    probe("%s", true)
+    probe("%5*", 3)
+    probe("%*")
+    probe("%d")
+    probe("%100d")
+    probe("%..d")"#;
+    let result = execute_as(source, Language::Luau, &RuntimeConfig::default()).expect("parse");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.output,
+        vec![
+            "false\tinvalid format (repeated flags)",
+            "false\tinvalid format (width or precision too long)",
+            "false\tinvalid format (width or precision too long)",
+            "false\tinvalid option '%.' to 'format'",
+            "false\tinvalid option '%",
+            "false\tinvalid option '%p' to 'format'",
+            "false\tinvalid option '%a' to 'format'",
+            "false\tinvalid argument #2 to 'format' (string expected, got boolean)",
+            "false\tinvalid argument #2 to 'format' (number expected, got string)",
+            "false\tinvalid argument #2 to 'format' (string expected, got boolean)",
+            "false\t'%*' does not take a form",
+            "false\tmissing argument #2",
+            "false\tmissing argument #2",
+            "false\tmissing argument #2",
+            "false\tmissing argument #2",
+        ]
+    );
+}
+
+#[test]
 fn lua_format_rejects_the_star_conversion() {
     let r = lua_returns(
         r#"local ok, err = pcall(string.format, "%*", 5)
