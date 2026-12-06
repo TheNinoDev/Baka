@@ -959,9 +959,15 @@ of at most 50 just before the field that follows it, so
 keyed `nil` field removes the key instead of being ignored.
 
 Limit: resource limits and unsupported host APIs are reported explicitly as
-budget, timeout or unsupported statuses. Error text raised by a library function
-is BAKA's own wording, not a byte-for-byte copy of Lua's, because Lua derives
-the reported function name from the call site.
+budget, timeout or unsupported statuses. A Lua-dialect library argument error
+follows the reference name: the local or field at a direct call site, the
+module-qualified name (`string.find`) when a function is reached indirectly
+through `pcall`, the method name with the receiver excluded from the argument
+number and `calling '<method>' on bad self` for a bad receiver, and `no value`
+for an argument that was never passed. The rest of the message is BAKA's own
+wording, and a Luau chunk keeps the established Lua-style text (`bad argument`,
+no missing-argument form) instead of Luau's `invalid argument` diagnostic. A
+caught message is marked simulated, so a fold never replays it.
 
 The interpreter releases its environment when a run ends. `_G` is the global
 table itself for the whole run, and the self-reference is dropped on teardown so

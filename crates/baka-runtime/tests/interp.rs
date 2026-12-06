@@ -708,9 +708,91 @@ fn debug_metatable_access_is_raw_and_per_type() {
     assert_eq!(r[7], "num:foo");
     assert_eq!(
         r[8],
-        "bad argument #2 to 'setmetatable' (nil or table expected, got number)"
+        "bad argument #2 to 'debug.setmetatable' (nil or table expected, got number)"
     );
     assert_eq!(r[9], serde_json::Value::Null);
+}
+
+#[test]
+fn lua_argument_errors_name_the_call_site() {
+    // `luaL_argerror` names a library function from the instruction that
+    // called it: a field or local name at a direct call site, and the loaded
+    // module name (`string.find`) when a C function is called indirectly.
+    // A method call does not count its receiver, so its numbers are one
+    // lower and a bad receiver is reported as a bad self.
+    let r = lua_returns(
+        r#"local function caught(f)
+             local _, err = pcall(f)
+             return err
+           end
+           local alias = string.find
+           local direct = caught(function() return string.find("x", "x", true) end)
+           local indirect = select(2, pcall(string.find, "x", "x", true))
+           local through_alias = select(2, pcall(alias, "x", "x", true))
+           local alias_site = caught(function() return alias("x", "x", true) end)
+           local method = caught(function() return ("x"):find("%d", true) end)
+           local missing = caught(function() return ("x"):rep() end)
+           local short = caught(function() return ("x"):sub({}) end)
+           local self_bad = caught(function()
+             return setmetatable({}, { __index = string }):sub(1)
+           end)
+           local format = caught(function() return string.format("%d", "x") end)
+           local concat = caught(function() return table.concat({}, {}) end)
+           local substitute = caught(function() return string.gsub("abc", "z", true) end)
+           local method_gsub = caught(function() return ("abc"):gsub("z", true) end)
+           local bad_limit = caught(function() return string.gsub("abc", "z", true, "x") end)
+           local debug_name = select(2, pcall(debug.setmetatable, {}, 3))
+           return direct, indirect, through_alias, alias_site, method, missing,
+                  short, self_bad, format, concat, substitute, method_gsub,
+                  bad_limit, debug_name"#,
+    );
+    assert_eq!(r[0], "bad argument #3 to 'find' (number expected, got boolean)");
+    assert_eq!(
+        r[1],
+        "bad argument #3 to 'string.find' (number expected, got boolean)"
+    );
+    assert_eq!(
+        r[2],
+        "bad argument #3 to 'string.find' (number expected, got boolean)"
+    );
+    assert_eq!(
+        r[3],
+        "bad argument #3 to 'alias' (number expected, got boolean)"
+    );
+    assert_eq!(r[4], "bad argument #2 to 'find' (number expected, got boolean)");
+    assert_eq!(
+        r[5],
+        "bad argument #1 to 'rep' (number expected, got no value)"
+    );
+    assert_eq!(r[6], "bad argument #1 to 'sub' (number expected, got table)");
+    assert_eq!(
+        r[7],
+        "calling 'sub' on bad self (string expected, got table)"
+    );
+    assert_eq!(
+        r[8],
+        "bad argument #2 to 'format' (number expected, got string)"
+    );
+    assert_eq!(
+        r[9],
+        "bad argument #2 to 'concat' (string expected, got table)"
+    );
+    assert_eq!(
+        r[10],
+        "bad argument #3 to 'gsub' (string/function/table expected, got boolean)"
+    );
+    assert_eq!(
+        r[11],
+        "bad argument #2 to 'gsub' (string/function/table expected, got boolean)"
+    );
+    assert_eq!(
+        r[12],
+        "bad argument #4 to 'gsub' (number expected, got string)"
+    );
+    assert_eq!(
+        r[13],
+        "bad argument #2 to 'debug.setmetatable' (nil or table expected, got number)"
+    );
 }
 
 #[test]
