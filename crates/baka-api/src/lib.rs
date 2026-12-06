@@ -446,6 +446,8 @@ pub struct OptionsRequest {
     pub fallback_on_mismatch: Option<bool>,
     pub compare_profiles: Option<usize>,
     pub max_steps: Option<u64>,
+    /// Wall-clock limit in milliseconds for one differential verification run.
+    pub verify_case_ms: Option<u64>,
     /// `off`, `summary` or `full`; applies to `/run` only.
     pub trace: Option<String>,
     /// Maximum number of trace events kept.
@@ -534,6 +536,9 @@ impl OptionsRequest {
         }
         if let Some(v) = self.max_steps {
             options.max_steps = v.clamp(1_000, 500_000_000);
+        }
+        if let Some(v) = self.verify_case_ms {
+            options.verify_case_ms = v.clamp(100, 60_000);
         }
         if let Some(v) = &self.trace {
             options.trace = match v.to_ascii_lowercase().as_str() {
@@ -1289,5 +1294,22 @@ mod tests {
         let options = request.to_engine().unwrap();
         assert!(!options.emit_types);
         assert!(!options.blank_lines);
+    }
+
+    #[test]
+    fn verify_case_budget_is_clamped_and_applied() {
+        let request: OptionsRequest = serde_json::from_value(serde_json::json!({
+            "verify_case_ms": 900_000u64
+        }))
+        .unwrap();
+        let options = request.to_engine().unwrap();
+        assert_eq!(options.verify_case_ms, 60_000);
+
+        let request: OptionsRequest = serde_json::from_value(serde_json::json!({
+            "verify_case_ms": 10u64
+        }))
+        .unwrap();
+        let options = request.to_engine().unwrap();
+        assert_eq!(options.verify_case_ms, 100);
     }
 }

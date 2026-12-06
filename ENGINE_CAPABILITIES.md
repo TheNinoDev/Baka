@@ -890,7 +890,9 @@ inconclusive. Standard input is modelled because a program that probes the host
 is otherwise untestable; reading a file or the network remains unsupported.
 
 Limit: path-based evidence, not a formal proof. Non-terminating or
-environment-dependent programs are reported as unverified.
+environment-dependent programs are reported as unverified. Each differential
+run also stops after four seconds by default (request option `verify_case_ms`,
+up to sixty seconds), so a heavy payload cannot stall verification.
 
 ### Runtime environment log - supported
 

@@ -239,6 +239,10 @@ struct EngineArgs {
     /// evaluation and every differential verification profile.
     #[arg(long, value_name = "N", help_heading = "Verification")]
     max_steps: Option<u64>,
+    /// Wall-clock limit in milliseconds for each sandboxed verification run
+    /// (default 4000).
+    #[arg(long, value_name = "MS", help_heading = "Verification")]
+    verify_case_ms: Option<u64>,
     /// Maximum fixpoint rounds.
     #[arg(long, default_value_t = 16, help_heading = "Rewrite")]
     max_rounds: u32,
@@ -268,6 +272,9 @@ impl EngineArgs {
         };
         if let Some(steps) = self.max_steps {
             options.max_steps = steps.clamp(1_000, 500_000_000);
+        }
+        if let Some(ms) = self.verify_case_ms {
+            options.verify_case_ms = ms.clamp(100, 60_000);
         }
         options.transform.max_rounds = self.max_rounds.clamp(1, 64);
         options.transform.whole_program = !self.no_whole_program;
