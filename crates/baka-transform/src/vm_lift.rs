@@ -558,7 +558,7 @@ fn lift_loop(
             + fallback
                 .as_ref()
                 .filter(|arm| matches!(arm.1, ArmEnd::Advance))
-                .count();
+                .is_some() as usize;
         let inside = count_cell_writes(body, cell);
         let total: usize = module
             .functions
@@ -760,9 +760,7 @@ fn same_place(left: &Place, right: &Place) -> bool {
                 key: right_key,
             },
         ) => {
-            let (Expr::Var(left_table), Expr::Var(right_table)) =
-                (left_obj.as_ref(), right_obj.as_ref())
-            else {
+            let (Expr::Var(left_table), Expr::Var(right_table)) = (left_obj, right_obj) else {
                 return false;
             };
             if left_table != right_table {
@@ -958,7 +956,7 @@ fn cell_table_escapes(module: &Module, cell: &Cell) -> bool {
                     match target {
                         Place::Var(var) if *var == cell.table => escapes = true,
                         Place::Index { obj, key } => {
-                            if matches!(obj.as_ref(), Expr::Var(var) if *var == cell.table) {
+                            if matches!(obj, Expr::Var(var) if *var == cell.table) {
                                 if key
                                     .as_literal()
                                     .is_some_and(|literal| normalize_key(&literal).is_some())
@@ -1041,7 +1039,7 @@ fn assigns_any(block: &Block, vars: &BTreeSet<VarId>) -> bool {
                     if targets.iter().any(|target| match target {
                         Place::Var(var) => vars.contains(var),
                         Place::Index { obj, .. } => {
-                            matches!(obj.as_ref(), Expr::Var(var) if vars.contains(var))
+                            matches!(obj, Expr::Var(var) if vars.contains(var))
                         }
                         Place::Global(_) => false,
                     }) {
