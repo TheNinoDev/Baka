@@ -57,6 +57,11 @@ pub struct VmLiftStats {
 
 pub fn run(module: &mut Module) -> VmLiftStats {
     let mut stats = VmLiftStats::default();
+    // Most modules contain no dispatch loop at all; skip the library analysis
+    // and definition map in that case.
+    if !module.functions.iter().any(|f| has_while(&f.body)) {
+        return stats;
+    }
     // Environment introspection can rebind a cell or a library without a
     // syntactic write, so no literal is trustworthy in such a module.
     if crate::vm_handler::env_introspection(module) {
@@ -76,6 +81,16 @@ pub fn run(module: &mut Module) -> VmLiftStats {
         module.functions[fid as usize].body = body;
     }
     stats
+}
+
+fn has_while(block: &Block) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_block(block, &mut |b| {
+        if b.stmts.iter().any(|st| matches!(&st.kind, StmtKind::While { .. })) {
+            found = true;
+        }
+    });
+    found
 }
 
 /// Locals whose value is a closed literal everywhere they are visible.
