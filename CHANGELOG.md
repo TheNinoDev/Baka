@@ -7,6 +7,13 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Ignored trailing arguments**: a mutating or reading call whose reference
+  implementation ignores everything after its fixed arguments now applies
+  exactly that operation. `table.remove(t, 1, 2)`, `rawset(t, k, v, x)`,
+  `setmetatable(t, mt, x)`, `table.sort(t, nil)`, `rawget(t, k, x)` and
+  `rawlen(t, x)` kept a stale table model or refused the read, so the verifier
+  rejected the output. `table.remove(t)` on an empty array clears key 0 in
+  Lua and leaves it in Luau, matching each dialect.
 - **Prototype reachable through its proxy**: a prototype local installed by
   `setmetatable(t, { __index = proto })` stayed tracked even after `t` itself
   was passed, returned, captured or stored. Code holding `t` can call

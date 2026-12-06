@@ -831,7 +831,7 @@ fn scan_statement_expr(
     if libs.pristine {
         if let Expr::Call { func, args } = expr {
             if is_setmetatable(func) {
-                if let [receiver, meta] = args.as_slice() {
+                if let [receiver, meta, ..] = args.as_slice() {
                     let receiver_tracked = match receiver {
                         Expr::Var(var) => {
                             candidates.contains_key(var) || aliases.root(*var).is_some()
@@ -863,17 +863,21 @@ fn scan_statement_expr(
             // A default-comparator table.sort reorders the array part only. A
             // custom comparator is left to the ordinary escape rule, because
             // the comparator could capture the table and observe the order.
+            // An explicit nil comparator is the default comparator.
             if is_table_sort(func, libs) {
-                if let [Expr::Var(_)] = args.as_slice() {
-                    return;
+                match args.as_slice() {
+                    [Expr::Var(_)] => return,
+                    [Expr::Var(_), Expr::Const(Literal::Nil)] => return,
+                    _ => {}
                 }
             }
             // rawset writes a literal key on its receiver in place. The key and
             // value are still ordinary values and must be scanned.
             if is_raw_global(func, libs, "rawset") {
-                if let [Expr::Var(_), key, value] = args.as_slice() {
-                    scan_expr(key, candidates, aliases, libs, escaped);
-                    scan_expr(value, candidates, aliases, libs, escaped);
+                if let [Expr::Var(_), ..] = args.as_slice() {
+                    for arg in args.iter().skip(1) {
+                        scan_expr(arg, candidates, aliases, libs, escaped);
+                    }
                     return;
                 }
             }
@@ -1197,7 +1201,7 @@ fn apply_setmetatable(
     if !is_setmetatable(func) {
         return;
     }
-    let [receiver, meta] = args.as_slice() else {
+    let [receiver, meta, ..] = args.as_slice() else {
         return;
     };
     let prototype = match meta {
@@ -1598,20 +1602,27 @@ fn apply_table_remove(
         abandon_receiver(receiver, aliases, libs, env);
         return;
     };
-    let position = match args.as_slice() {
-        [_] => n,
-        [_, position] => {
+    // An explicit nil position means the default, and every argument after
+    // the position is ignored, exactly like the reference functions.
+    let position = match args.get(1) {
+        None | Some(Expr::Const(Literal::Nil)) => n,
+        Some(position) => {
             let Some(position) = literal_int(position) else {
                 abandon_receiver(receiver, aliases, libs, env);
                 return;
             };
             position
         }
-        _ => return,
     };
     if n == 0 {
-        // The default position is 0 and the explicit empty-table position is
-        // 1: both remove a nil cell and leave the table unchanged.
+        // The default position of an empty array is 0. Lua reads and clears
+        // key 0 there; Luau returns before any store. An explicit position 0
+        // is the same Lua case and out of range in Luau.
+        if !libs.luau && position == 0 {
+            if let Some(state) = table_state_mut(receiver, aliases, libs, env) {
+                state.entries.remove(&Key::Int(0));
+            }
+        }
         return;
     }
     if position < 1 || position > n {
@@ -1691,8 +1702,10 @@ fn apply_table_sort(
     if !is_table_sort(func, libs) {
         return;
     }
-    let [receiver] = args.as_slice() else {
-        return;
+    let receiver = match args.as_slice() {
+        [receiver] => receiver,
+        [receiver, Expr::Const(Literal::Nil)] => receiver,
+        _ => return,
     };
     let Some(values) = table_state_mut(receiver, aliases, libs, env)
         .and_then(|state| clean_array(&state.entries))
@@ -1730,7 +1743,7 @@ fn apply_rawset(
     if !is_raw_global(func, libs, "rawset") {
         return;
     }
-    let [receiver, key, value] = args.as_slice() else {
+    let [receiver, key, value, ..] = args.as_slice() else {
         return;
     };
     let Some(key) = resolve_literal(key, libs).and_then(|literal| normalize_key(&literal)) else {
@@ -2501,8 +2514,10 @@ fn fold_raw_read(
     let Expr::Call { func, args } = expr else {
         return None;
     };
+    // Every argument after the modelled ones is ignored by the reference
+    // function, which still performs exactly the read modelled here.
     if is_raw_global(func, libs, "rawlen") {
-        let [receiver] = args.as_slice() else {
+        let [receiver, ..] = args.as_slice() else {
             return None;
         };
         let state = tracked_table(receiver, aliases, libs, env)?;
@@ -2512,7 +2527,7 @@ fn fold_raw_read(
     if !is_raw_global(func, libs, "rawget") {
         return None;
     }
-    let [receiver, key] = args.as_slice() else {
+    let [receiver, key, ..] = args.as_slice() else {
         return None;
     };
     let state = tracked_table(receiver, aliases, libs, env)?;

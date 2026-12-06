@@ -187,7 +187,10 @@ The model is recursive: a constructor written in a cell is tracked as a nested
 table at any literal-key depth, so a nested literal read, `#t.a`,
 `table.concat(t.a)` and a statement `table.insert`, `table.remove`,
 `table.sort`, `table.move` or `rawset` on `t.a` apply to the nested cells.
-Handing a nested table out as a value makes that one cell unknown and leaves
+Trailing arguments the reference ignores after the fixed ones do not stop the
+operation, and a default `table.remove` on an empty array follows the
+dialect's key-zero rule. Handing a nested table out as a value makes that one
+cell unknown and leaves
 its siblings foldable; passing a table that holds a nested table to any call
 makes its first-level cells unknown, because the result can expose an element.
 A read with a key the model cannot name, such as `u = t[k]`, can select any
@@ -234,7 +237,8 @@ has exactly one `__index` field whose value is a table or a tracked local; a
 function `__index`, `__newindex`, any other metamethod, a prototype cycle, a
 metatable that escapes, `debug.setmetatable` and `setmetatable(t, nil)` all
 refuse the fold. `table.insert` and `table.remove` are only followed for a
-dense array `1..n` with an in-range literal position, `table.sort` only with
+dense array `1..n` with an in-range literal position or the default,
+`table.sort` only with
 the default comparator over a homogeneous number or string array,
 `table.move` only for the four-argument in-place form with literal integer
 bounds below 2^20, and `rawget`/`rawset` only with a key that resolves to a
