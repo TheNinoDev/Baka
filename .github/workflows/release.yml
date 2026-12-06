@@ -126,3 +126,150 @@ jobs:
           gh release upload $version @assets --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release edit $version --title "BAKA $version" --notes-file dist/release-notes.md
+
+  android:
+    name: android release APKs
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      NDK_VERSION: "29.0.13846066"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-37.0" \
+            "build-tools;36.0.0" \
+            "build-tools;37.0.0" \
+            "ndk;$NDK_VERSION"
+
+      - name: Expose the compile SDK path
+        run: |
+          # API 37 installs as platforms/android-37.0, while AGP 9.5 with
+          # compileSdk = 37 resolves platforms/android-37. Provide both names.
+          if [ ! -e "$ANDROID_SDK_ROOT/platforms/android-37" ]; then
+            source="$(find "$ANDROID_SDK_ROOT/platforms" -maxdepth 1 -type d -name 'android-37*' | head -n 1)"
+            test -n "$source"
+            ln -s "$source" "$ANDROID_SDK_ROOT/platforms/android-37"
+          fi
+
+      - name: Bindgen dependency
+        run: |
+          # llama-cpp-sys generates its bindings with bindgen, which needs
+          # libclang; the runner image has clang but not the library.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          libclang="$(find /usr/lib/llvm-* -maxdepth 3 -name 'libclang.so*' 2>/dev/null | head -n 1)"
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tauri CLI
+        run: |
+          curl -fsSL -o /tmp/cargo-tauri.tgz \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+          tar -xzf /tmp/cargo-tauri.tgz -C "$HOME/.cargo/bin"
+          chmod +x "$HOME/.cargo/bin/cargo-tauri"
+          cargo tauri --version
+
+      - name: Android environment
+        run: |
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          chmod +x crates/baka-desktop/gen/android/gradlew
+
+      - name: Release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "KEYSTORE_BASE64 is missing; a release must ship signed APKs." >&2
+            exit 1
+          fi
+          store="$RUNNER_TEMP/baka-release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$store"
+          {
+            printf 'storeFile=%s\n' "$store"
+            printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+            printf 'storeType=PKCS12\n'
+          } > crates/baka-desktop/gen/android/keystore.properties
+
+      - name: Build standard APK
+        working-directory: crates/baka-desktop
+        run: cargo tauri android build --apk --target aarch64 --target x86_64
+
+      - name: Build AI APKs
+        working-directory: crates/baka-desktop
+        run: cargo tauri android build --apk --split-per-abi --features slm-embedded-cpu --target aarch64 --target x86_64
+
+      - name: Stage and verify assets
+        run: |
+          set -euo pipefail
+          pyproject="crates/baka-desktop/gen/android/app/build/outputs/apk"
+          stage="dist/android"
+          mkdir -p "$stage"
+
+          standard="$(find "$pyproject/universal/release" -maxdepth 1 -name '*.apk' -type f)"
+          ai_arm64="$(find "$pyproject/arm64/release" -maxdepth 1 -name '*.apk' -type f)"
+          ai_x86_64="$(find "$pyproject/x86_64/release" -maxdepth 1 -name '*.apk' -type f)"
+          test -n "$standard"
+          test -n "$ai_arm64"
+          test -n "$ai_x86_64"
+
+          cp "$standard" "$stage/BAKA-$TAG-android.apk"
+          cp "$ai_arm64" "$stage/BAKA-$TAG-ai-android-arm64-v8a.apk"
+          cp "$ai_x86_64" "$stage/BAKA-$TAG-ai-android-x86_64.apk"
+
+          apksigner="$ANDROID_SDK_ROOT/build-tools/37.0.0/apksigner"
+          for apk in "$stage"/*.apk; do
+            "$apksigner" verify --print-certs "$apk"
+            if [ "$(stat -c '%s' "$apk")" -lt 2000000 ]; then
+              echo "$apk is too small to be a real build" >&2
+              exit 1
+            fi
+          done
+
+          # The AI APKs carry the 270 MB embedded model in the shared library.
+          for apk in "$stage"/*-ai-*.apk; do
+            if [ "$(stat -c '%s' "$apk")" -lt 200000000 ]; then
+              echo "$apk does not contain the embedded model" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "$stage"/*.apk | tee "$stage/SHA256SUMS.txt"
+
+      - name: Publish Android assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" dist/android/*.apk --clobber

@@ -1,7 +1,7 @@
 # API.md
 
 The BAKA engine is available over HTTP for headless integrations. The same JSON
-contract backs the desktop workspace and the CLI's `--json` output.
+contract backs the desktop and Android workspaces and the CLI's `--json` output.
 
 ## Running the server
 
@@ -57,14 +57,17 @@ stage boundary, while a stage that has already started is allowed to finish.
   "requests": 7,
   "auth_required": false,
   "request_timeout_ms": 600000,
-  "features": { "renamer": false, "desktop": false }
+  "features": { "renamer": false, "desktop": false, "mobile": false }
 }
 ```
 
 `features.renamer` is true only in a build that embeds the local naming model
-(the AI archives); `features.desktop` is true when the window host is
-available. The workspace uses `renamer` to decide whether to show the Renamer
-tab and the AI settings section. `auth_required` says whether a bearer token is
+(the AI archives, including the Android AI package); `features.desktop` is true
+when the window-control host is available. `features.mobile` is a compile-time
+constant, true in an Android or iOS package. The workspace uses `renamer` to
+decide whether to show the Renamer tab and the AI settings section, and
+`mobile` to hide the desktop title bar, hide the updater and route exports
+through the native bridge. `auth_required` says whether a bearer token is
 configured; `request_timeout_ms` is `null` when the limit is disabled.
 
 ## GET /api/v1/capabilities
@@ -81,7 +84,8 @@ Compares the running version with the latest GitHub release. The answer is
 cached for six hours; append `?force=1` (or `?force=true`) to ask again. A
 network failure returns `502` with `error.code = "update/unavailable"`. When
 `BAKA_NO_UPDATE_CHECK=1` is set, the cached path returns `409 update/disabled`;
-an explicit `?force=1` still checks.
+an explicit `?force=1` still checks. A packaged Android build returns
+`409 update/unsupported` because only installing a newer APK updates it.
 
 ```json
 {
@@ -119,14 +123,16 @@ a present `Origin` header must match that host. The peer check is what keeps a
 `--bind 0.0.0.0` server from accepting a remote install that copies a loopback
 name into `Host`. Development builds return
 `409 update/development-build` instead of replacing themselves with a release
-image that lacks their commands.
+image that lacks their commands, and packaged Android builds return
+`409 update/unsupported`.
 
 ```json
 { "installed": "0.14.1", "restarting": true }
 ```
 
-Failures return `409 update/up-to-date`, `update/in-progress` or
-`update/development-build`, `415 update/unsupported-media-type`, `403
+Failures return `409 update/up-to-date`, `update/in-progress`,
+`update/development-build` or `update/unsupported`, `415
+update/unsupported-media-type`, `403
 update/forbidden-peer` / `update/forbidden-host` / `update/forbidden-origin`,
 `502 update/unavailable`, or `500 update/install-failed` /
 `update/restart-failed`. The running executable is left untouched unless the

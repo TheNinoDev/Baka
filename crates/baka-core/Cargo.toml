@@ -26,6 +26,8 @@ gpu = ["slm", "baka-rename/gpu"]
 # The embedded-model AI build. It always includes the Vulkan backend, so the
 # default AI build is GPU-capable. Naming remains an explicit action.
 slm-embedded = ["slm", "gpu", "baka-rename/embedded-model"]
+# The Android AI build: the embedded model without the Vulkan backend.
+slm-embedded-cpu = ["slm", "baka-rename/embedded-model"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

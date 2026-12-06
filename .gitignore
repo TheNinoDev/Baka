@@ -2,8 +2,9 @@
 /target/
 /dist/
 
-# Generated Tauri schemas
-/crates/baka-desktop/gen/
+# Generated Tauri schemas; the Android project is source and stays tracked
+/crates/baka-desktop/gen/*
+!/crates/baka-desktop/gen/android/
 
 # Local editor and OS files
 .vscode/

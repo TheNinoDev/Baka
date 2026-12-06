@@ -3,6 +3,20 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **Android front end**: the workspace now ships as an Android package built
+  from the same `baka-desktop` crate and the same HTML/CSS/JS bundle, hosted by
+  the system Android WebView. The activity is edge-to-edge, the two editor panes
+  stack on a phone, exports are written to `Downloads/BAKA` through a native
+  bridge, and the in-app updater is refused in favour of installing a newer APK.
+  The standard build is one universal APK; the AI build enables the embedded
+  naming model on the CPU and is split per ABI. The generated project is tracked,
+  release signing reads repository secrets, and a new workflow builds both
+  variants and launches the standard APK in an emulator.
+
 ## [0.14.1] - 2026-12-06
 
 This patch makes traversal and table results faithful to the reference.

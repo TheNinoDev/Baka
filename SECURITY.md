@@ -21,9 +21,10 @@ the fix. Please give us time to ship a patch before disclosing it publicly.
 
 ## Scope
 
-In scope: the parser, engine, sandbox, HTTP API, fetch client, desktop window and
-release archives. Sandbox escape, host file or network access, denial of service
-against the API, and supply-chain issues in a published archive are priorities.
+In scope: the parser, engine, sandbox, HTTP API, fetch client, desktop window,
+Android package and release archives. Sandbox escape, host file or network access,
+denial of service against the API, and supply-chain issues in a published archive
+are priorities.
 
 Out of scope: the correctness of a deobfuscation result; report that through the
 obfuscation issue template. Also out of scope are vulnerabilities in a script

@@ -49,6 +49,7 @@ fixed.
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; lifting the instruction semantics to readable source is the planned `vm-lifting` capability in M3 |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
+| Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
 
 ## Next milestones
 
@@ -160,7 +161,7 @@ Next:
 
 - UI: full keyboard navigation for diagnostics, explicit capability badges,
   and a dedicated side-by-side diff mode.
-- Packaging: Linux and macOS release builds.
+- Packaging: Linux and macOS release builds (Android is done).
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
