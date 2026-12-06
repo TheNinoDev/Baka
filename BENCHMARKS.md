@@ -13,7 +13,7 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 18.9 MiB (19,852,288 bytes, release v0.14.0) |
+| Binary | BAKA.exe, 18.9 MiB (19,857,920 bytes, release v0.14.1) |
 
 Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
 developer binary (the only one that ships `bench`), runs five repetitions and
