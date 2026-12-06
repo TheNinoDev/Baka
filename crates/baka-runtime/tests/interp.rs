@@ -796,6 +796,30 @@ fn lua_argument_errors_name_the_call_site() {
 }
 
 #[test]
+fn lua_user_errors_that_quote_an_argument_diagnostic_keep_their_text() {
+    // `error` and `assert` may raise any string. A user message that looks
+    // like a library argument diagnostic is not one, so no call site may
+    // rewrite it, not even the `error` frame that delivered it.
+    let r = lua_returns(
+        r#"local function strip(e)
+             return (tostring(e):gsub("^.*:%d+: ", "", 1))
+           end
+           local quoted = "bad argument #1 to 'x' (y)"
+           local function caught(f)
+             local _, err = pcall(f)
+             return strip(err)
+           end
+           return caught(function() error(quoted) end),
+                  caught(function() assert(false, quoted) end),
+                  strip(select(2, pcall(error, quoted))),
+                  strip(select(2, pcall(assert, false, quoted)))"#,
+    );
+    for value in &r {
+        assert_eq!(value.as_str(), "bad argument #1 to 'x' (y)");
+    }
+}
+
+#[test]
 fn luau_has_no_raw_metatable_access() {
     // Luau's debug library is only `info` and `traceback`, even under Roblox.
     let r = luau_returns(r#"return type(debug.getmetatable), type(debug.setmetatable)"#);
