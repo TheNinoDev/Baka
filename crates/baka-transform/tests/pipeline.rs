@@ -7039,6 +7039,40 @@ fn a_table_move_overlap_reads_the_snapshot() {
 }
 
 #[test]
+fn a_prototype_source_blocks_the_move() {
+    // `table.move` reads its source through `__index`: the raw table lacks
+    // cell 3, but the prototype supplies it. Copying a nil would fold a wrong
+    // value for `t[2]`.
+    let (code, sig) = check_passes(
+        r#"local p = {}
+           p[3] = 9
+           local t = setmetatable({ 1 }, { __index = p })
+           table.move(t, 3, 3, 2)
+           return t[2]"#,
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[2]"),
+        "a move reading a prototype cell was folded:\n{code}"
+    );
+}
+
+#[test]
+fn a_move_of_a_nested_table_blocks_the_destination_read() {
+    // The moved nested table is one object at both cells. The tree model cannot
+    // share a state, so a write through the destination must not be folded over
+    // while the source keeps the old value.
+    let (code, sig) = check_passes(
+        "local t = { { 1 } } table.move(t, 1, 1, 2) t[2][1] = 9 return t[1][1]",
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1][1]"),
+        "a move of a nested table kept a stale source cell:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_table_move_with_a_fifth_destination_argument() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }
@@ -7533,6 +7567,87 @@ fn refuses_a_nested_read_with_a_computed_key() {
     );
     assert!(code.contains("t.a[i]"), "a computed nested key was folded:\n{code}");
     assert!(sig.contains("10") || sig.contains("20"), "{sig}");
+}
+#[test]
+fn a_computed_read_of_a_nested_table_blocks_the_read() {
+    // The key is a runtime value, so it can select the nested table and hand
+    // it out. A write through that alias must not be folded over.
+    let src = r#"local t = { a = { 1 } }
+                 local k = host or "a"
+                 local u = t[k]
+                 u[1] = 9
+                 return t.a[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t.a[1]"),
+        "a computed read handed a nested table out:\n{code}"
+    );
+}
+
+#[test]
+fn a_computed_receiver_blocks_the_nested_read() {
+    // The method receives the table `t[k]` selects as `self`, so a mutation
+    // through it must make the nested cells unknown.
+    let src = r#"local t = { a = { 1, x = function(self) self[1] = 9 end } }
+                 local k = host or "a"
+                 t[k]:x()
+                 return t.a[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t.a[1]"),
+        "a computed receiver handed a nested table out:\n{code}"
+    );
+}
+#[test]
+fn a_type_asserted_rawset_applies_to_the_nested_table() {
+    // A Luau type assertion is erased at run time; the receiver is the same
+    // nested table, so the raw store must update the model.
+    let (code, sig) = check_passes(
+        "local t = { a = { 1 } } rawset(t.a :: any, 1, 9) return t.a[1]",
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 9"),
+        "a type-asserted rawset was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn a_type_asserted_store_path_applies() {
+    let (code, sig) = check_passes(
+        "local t = { a = { 1 } }; (t.a :: any)[1] = 9; return t.a[1]",
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 9"),
+        "a type-asserted store path was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn a_type_asserted_metatable_install_applies() {
+    let (code, sig) = check_passes(
+        "local t = { a = {} } setmetatable(t.a :: any, { __index = { [1] = 5 } }) return t.a[1]",
+    );
+    assert!(sig.contains("5"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 5"),
+        "a type-asserted metatable was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn a_type_asserted_insert_applies_to_the_nested_table() {
+    let (code, sig) = check_passes(
+        "local t = { a = { 1 } } table.insert(t.a :: any, 2) return t.a[2]",
+    );
+    assert!(sig.contains("2"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 2"),
+        "a type-asserted insert was not applied:\n{code}"
+    );
 }
 #[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {

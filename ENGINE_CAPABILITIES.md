@@ -190,6 +190,12 @@ table at any literal-key depth, so a nested literal read, `#t.a`,
 Handing a nested table out as a value makes that one cell unknown and leaves
 its siblings foldable; passing a table that holds a nested table to any call
 makes its first-level cells unknown, because the result can expose an element.
+A read with a key the model cannot name, such as `u = t[k]`, can select any
+first-level cell, so every nested table there becomes unknown as well; literal
+cells keep folding, and a computed method receiver `t[k]:m()` is treated the
+same way. A Luau type assertion (`t.a :: any`) is erased before execution, so
+a read, a store path, a `rawset`, a `setmetatable` receiver and an in-place
+mutation behind one name and update the same nested table.
 
 A table created by `setmetatable(<constructor>, { __index = prototype })`
 keeps its constructor cells and follows a table-valued `__index` prototype: a
@@ -228,7 +234,11 @@ dense array `1..n` with an in-range literal position, `table.sort` only with
 the default comparator over a homogeneous number or string array,
 `table.move` only for the four-argument in-place form with literal integer
 bounds below 2^20, and `rawget`/`rawset` only with a key that resolves to a
-literal; `rawlen` requires the same clean dense array as `#t`.
+literal; `rawlen` requires the same clean dense array as `#t`. A
+`table.move` whose source range is not fully present in the raw cells drops a
+table with a modelled prototype, because the move reads that range through
+`__index`, and a move that copies a nested table drops the binding because the
+moved table is one object at both cells.
 
 ### Pure string/decoder evaluation - partial
 

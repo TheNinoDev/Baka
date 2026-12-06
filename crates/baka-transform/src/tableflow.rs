@@ -14,10 +14,11 @@
 //! `table.concat(binding)` and `#binding` at the point of use, and keeps a
 //! table only while every branch agrees on its full contents. A binding is a
 //! candidate only when it is defined once by a literal constructor and every
-//! use is a literal-key store, a literal-key read, `#binding`, or the table
-//! argument of `table.concat`. Anything else (passing, returning, capturing,
-//! storing, calling, a computed key) makes the binding escape and it is never
-//! folded.
+//! use is a literal-key store, a literal-key read, `#binding`, the table
+//! argument of `table.concat`, or a read whose key the model cannot name.
+//! Passing, returning, capturing, storing or calling the binding makes it
+//! escape and it is never folded; a computed-key read only makes every nested
+//! table in the first level unknown, because it may select any of them.
 //!
 //! A constructor written in place becomes a nested modelled table, so
 //! `local t = { a = { 1 } }` and `t.a[1] = 2` are tracked at any literal-key
@@ -1111,6 +1112,7 @@ fn apply_setmetatable(
         },
     };
     let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     state.prototype = prototype;
@@ -1131,11 +1133,12 @@ fn apply_table_move(
     let Some((receiver, from, to, target)) = table_move_target(expr, libs) else {
         return;
     };
-    let entries = {
+    let (entries, has_prototype) = {
         let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+            abandon_receiver(receiver, aliases, libs, env);
             return;
         };
-        state.entries.clone()
+        (state.entries.clone(), state.prototype.is_some())
     };
     let span = match to.checked_sub(from).and_then(|distance| distance.checked_add(1)) {
         Some(span) if span <= 0 => return,
@@ -1149,6 +1152,22 @@ fn apply_table_move(
             return;
         }
     };
+    // `table.move` reads its source through `__index`, so a source cell the
+    // raw table lacks can be supplied by the modelled prototype. The pair
+    // list cannot express that read against the raw destination, so the
+    // binding is dropped instead of copying a nil.
+    if has_prototype {
+        for offset in 0..span {
+            let Some(index) = from.checked_add(offset) else {
+                abandon_receiver(receiver, aliases, libs, env);
+                return;
+            };
+            if !entries.contains_key(&Key::Int(index)) {
+                abandon_receiver(receiver, aliases, libs, env);
+                return;
+            }
+        }
+    }
     // An outer None removes a key; a value is copied from the snapshot, so an
     // overlapping move never reads a cell it already overwrote.
     let mut moved: Vec<(Key, Option<FlowValue>)> = Vec::with_capacity(span as usize);
@@ -1165,7 +1184,18 @@ fn apply_table_move(
         };
         moved.push((Key::Int(destination), value));
     }
+    // A moved nested table is the same object at its source and destination.
+    // The tree model cannot share a state between two cells, so keeping it
+    // would let a write through either name leave the other stale.
+    if moved
+        .iter()
+        .any(|(_, value)| matches!(value, Some(FlowValue::Table(_))))
+    {
+        abandon_receiver(receiver, aliases, libs, env);
+        return;
+    }
     let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     for (key, value) in moved {
@@ -1191,7 +1221,7 @@ fn table_state_mut<'a>(
 ) -> Option<&'a mut TableState> {
     // Collect the key chain from the inside out, then walk it downward once.
     let mut keys = Vec::new();
-    let mut current = expr;
+    let mut current = peel(expr);
     loop {
         match current {
             Expr::Var(var) => {
@@ -1200,10 +1230,35 @@ fn table_state_mut<'a>(
             }
             Expr::Index(obj, key) => {
                 keys.push(normalize_key(&resolve_literal(key, libs)?)?);
-                current = obj.as_ref();
+                current = peel(obj);
             }
             _ => return None,
         }
+    }
+}
+
+/// A type assertion or a truncating wrapper names the same value as its inner
+/// expression: only the value position changes, never identity.
+fn peel(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => peel(inner),
+        _ => expr,
+    }
+}
+
+/// Whether every key from the root of `expr` resolves to a literal key. A
+/// computed key can name a cell the model tracks, so a mutation that cannot be
+/// placed through it must drop the whole binding.
+fn literal_path(expr: &Expr, libs: &LibraryKnowledge) -> bool {
+    match peel(expr) {
+        Expr::Var(_) => true,
+        Expr::Index(obj, key) => {
+            literal_path(obj, libs)
+                && resolve_literal(key, libs)
+                    .and_then(|literal| normalize_key(&literal))
+                    .is_some()
+        }
+        _ => false,
     }
 }
 
@@ -1221,7 +1276,7 @@ fn descend_keys<'a>(state: &'a mut TableState, keys: &[Key]) -> Option<&'a mut T
 
 /// The root local of an index chain, if it starts at one.
 fn index_root(expr: &Expr) -> Option<VarId> {
-    match expr {
+    match peel(expr) {
         Expr::Var(var) => Some(*var),
         Expr::Index(obj, _) => index_root(obj),
         _ => None,
@@ -1262,6 +1317,25 @@ fn taint_index(
     parent.entries.insert(key, FlowValue::Unknown);
 }
 
+/// Make every nested table in the first level of a modelled table unknown.
+/// A read with a key the model cannot name may select any of those cells, and
+/// the selected table would be handed out by identity.
+fn taint_nested_cells(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Some(state) = table_state_mut(expr, aliases, libs, env) else {
+        return;
+    };
+    for value in state.entries.values_mut() {
+        if matches!(value, FlowValue::Table(_)) {
+            *value = FlowValue::Unknown;
+        }
+    }
+}
+
 /// Mark every first-level cell of a table unknown. Used when a computed
 /// `rawget` key could hand any cell out by value.
 fn taint_table(
@@ -1292,11 +1366,21 @@ fn abandon_receiver(
     libs: &LibraryKnowledge,
     env: &mut BTreeMap<VarId, TableState>,
 ) {
-    match expr {
+    match peel(expr) {
         Expr::Var(var) => {
             env.remove(&aliases.canonical(*var));
         }
-        Expr::Index(obj, key) => taint_index(obj, key, aliases, libs, env),
+        Expr::Index(obj, key) => {
+            // A computed key anywhere on the path can name a modelled cell,
+            // so only dropping the root is provably stale-free.
+            if !literal_path(expr, libs) {
+                if let Some(root) = index_root(expr) {
+                    env.remove(&aliases.canonical(root));
+                }
+                return;
+            }
+            taint_index(peel(obj), key, aliases, libs, env);
+        }
         _ => {}
     }
 }
@@ -1552,6 +1636,7 @@ fn apply_rawset(
     };
     let value = flow_value(value, 0);
     let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     if matches!(value, FlowValue::Literal(Literal::Nil)) {
@@ -1662,7 +1747,7 @@ fn apply_writes(
 /// The root local and literal keys from it to `expr`, when the expression is
 /// an index chain.
 fn place_path(expr: &Expr, libs: &LibraryKnowledge) -> Option<(VarId, Vec<Key>)> {
-    match expr {
+    match peel(expr) {
         Expr::Var(var) => Some((*var, Vec::new())),
         Expr::Index(obj, key) => {
             let (root, mut path) = place_path(obj, libs)?;
@@ -1910,6 +1995,16 @@ fn fold_expr_at(
     if let Expr::Index(obj, key) = expr {
         fold_expr_at(obj, candidates, aliases, libs, env, stats, ReadMode::Receiver);
         fold_expr(key, candidates, aliases, libs, env, stats);
+        // A key the model cannot name can select any first-level cell. A nested
+        // table there would gain a second owner through this read, so every
+        // nested cell becomes unknown. Literal cells are values, not owners,
+        // and the siblings that hold one keep folding.
+        if resolve_literal(key, libs)
+            .and_then(|literal| normalize_key(&literal))
+            .is_none()
+        {
+            taint_nested_cells(obj, aliases, libs, env);
+        }
         if mode != ReadMode::Receiver {
             let resolved = resolve_index_value(obj, key, aliases, libs, env);
             match resolved {

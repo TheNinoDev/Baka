@@ -1085,11 +1085,12 @@ impl<'a> Parser<'a> {
 }
 
 fn is_assignable(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Field { .. } => true,
-        ExprKind::Paren(inner) => is_assignable(inner),
-        _ => false,
-    }
+    // The target itself must be a name, a field or an index; its base may be
+    // any prefix expression (`f().x = 1`). A parenthesized or type-asserted
+    // value is not a target: both Lua and Luau reject `(x) = 1` and
+    // `t.a :: any = 1`, while `(t.a :: any)[1] = 1` is an index whose base is
+    // the assertion and stays valid.
+    matches!(&e.kind, ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Field { .. })
 }
 
 fn compound_op(kind: &TokenKind) -> Option<(BinOp, Sym)> {

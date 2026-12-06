@@ -37,6 +37,29 @@ taints the first-level cells.
   nested table exposes the inner table by identity. The first-level cells are
   now made unknown, so a later mutation through the exposed table cannot be
   folded over.
+- **Computed-key reads**: a read such as `u = t[k]` with a key the model
+  cannot name can select any first-level cell and hand a nested table out by
+  identity. Every nested cell at that level becomes unknown, so a later write
+  through the alias is never folded over; a computed method receiver
+  `t[k]:m()` follows the same rule.
+- **`table.move` source through a prototype**: `table.move(t, from, to,
+  target)` reads its source through `__index`, but the model only copied raw
+  cells. A source range the raw table lacks now drops a table with a prototype
+  instead of copying nil over the destination.
+- **Luau type assertion as an index base**: `(t.a :: any)[1] = 9` and
+  `(t.a :: any).b = 1` are valid Luau, but the parser rejected them because
+  the parenthesized assertion was not an assignment target. The target must be
+  a name, field or index, and its base may now be an assertion. A parenthesized
+  value (`(x) = 1`) and a bare asserted value (`t.a :: any = 1`) are rejected,
+  matching both reference implementations.
+- **Type-asserted receivers**: a Luau `t.a :: any` receiver names the same
+  table, but the flow walk treated the wrapper as an unknown value. A `rawset`,
+  a store path, a `setmetatable` install and an in-place mutation now apply to
+  the nested table instead of leaving a stale cell.
+- **`table.move` of a nested table**: the moved table is one object at the
+  source and the destination, but the tree model keeps one state per cell, so a
+  write through either name left the other stale. A move that copies a nested
+  table now drops the binding.
 
 ## [0.13.0] - 2026-12-06
 
