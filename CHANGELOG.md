@@ -5,6 +5,17 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Added
+
+- **Field-installed handler tables**: a dispatch table of single-use closures
+  installed into a literal-key field of a fresh local table
+  (`local env = {}; env.handlers = {...}; while state ~= 0 do
+  env.handlers[state]() end`) is now linearised in place. The install must be
+  an unconditional statement of the same function body, the root must be an
+  empty constructor with a single write, the install and the dispatch must be
+  its only two mentions, and no jump may skip the install. Everything else is
+  preserved.
+
 ### Fixed
 
 - **Library argument errors name the call site**: a Lua-dialect diagnostic now

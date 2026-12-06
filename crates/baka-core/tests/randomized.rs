@@ -485,6 +485,25 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             source.push_str("}\nwhile state ~= 0 do handlers[state]() end\nreturn tostring(acc)\n");
             expected = acc.to_string();
         }
+        21 => {
+            // A dispatch table of closures installed into a field of a fresh
+            // local table, the shape a VM environment object takes.
+            let count = 2 + rng.below(4) as usize;
+            let mut acc = 0i64;
+            source.push_str("local acc = 0\nlocal state = 1\nlocal env = {}\nenv.handlers = {\n");
+            for i in 0..count {
+                let add = rng.range(1, 50);
+                acc += add;
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!(
+                    "  [{}] = function() acc = acc + {} state = {next} end,\n",
+                    i + 1,
+                    obf_int(rng, add)
+                ));
+            }
+            source.push_str("}\nwhile state ~= 0 do env.handlers[state]() end\nreturn tostring(acc)\n");
+            expected = acc.to_string();
+        }
         4 => {
             // A literal table that is filled but never read must disappear.
             let value = rng.range(-90, 90);
@@ -1864,7 +1883,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 21;
+        let variant = case as usize % 22;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -1903,7 +1922,7 @@ fn randomized_structural_families_round_trip() {
             12 => {
                 assert!(!report.code.contains("ipairs"), "seed {seed}: ipairs survived\n{}", report.code);
             }
-            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 | 20 => {
+            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 | 20 | 21 => {
                 assert!(
                     !report.code.contains("while") && !report.code.contains("repeat"),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",

@@ -139,6 +139,14 @@ struct HandlerTable {
     fids: BTreeSet<FuncId>,
 }
 
+/// Where a handler table lives: a fresh local constructor, or a literal-key
+/// field of a fresh local table produced by `local env = {}`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HandlerRef {
+    Local(VarId),
+    Field(VarId, CellKey),
+}
+
 struct HandlerBody {
     /// Statements executed by the handler before its control transfer.
     body: Block,
@@ -148,7 +156,7 @@ struct HandlerBody {
     ret: Option<Expr>,
 }
 
-fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeMap<VarId, HandlerTable> {
+fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeMap<HandlerRef, HandlerTable> {
     // Every closure expression may be used exactly once: as a value of the
     // handler table. A second use (aliasing, calling it directly) means the
     // table does not describe every way the body can run.
@@ -170,7 +178,7 @@ fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeM
     }
     let defs = crate::library::collect_definitions(module);
     let mut out = BTreeMap::new();
-    for (var, writes) in defs {
+    for (&var, writes) in &defs {
         if writes.len() != 1 || captured.contains(&var) {
             continue;
         }
@@ -183,54 +191,150 @@ fn collect_handler_tables(module: &Module, captured: &BTreeSet<VarId>) -> BTreeM
         let Expr::Table(entries) = expr else {
             continue;
         };
-        let mut table = BTreeMap::new();
-        let mut fids = BTreeSet::new();
-        let mut index = 0i64;
-        let mut ok = true;
-        for entry in entries {
-            let (key, value) = match entry {
-                TableEntry::Value(v) => {
-                    index += 1;
-                    (State::Int(index), v)
-                }
-                TableEntry::Named { name, value } => (State::Str(name.clone()), value),
-                TableEntry::Indexed { key, value } => match state_key(key) {
-                    Some(k) => (k, value),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                },
-            };
-            let Expr::Closure(fid) = value else {
-                ok = false;
-                break;
-            };
-            if closure_uses.get(fid).copied().unwrap_or(0) != 1 {
-                ok = false;
-                break;
-            }
-            let Some(func) = module.functions.get(*fid as usize) else {
-                ok = false;
-                break;
-            };
-            let Some(handler) = handler_parts(func, &var) else {
-                ok = false;
-                break;
-            };
-            fids.insert(*fid);
-            if table.insert(key, handler).is_some() {
-                // A duplicate literal key would make the effective handler
-                // depend on construction order in a way a trace must not guess.
-                ok = false;
-                break;
-            }
-        }
-        if ok && !table.is_empty() {
-            out.insert(var, HandlerTable { entries: table, fids });
+        if let Some((table, fids)) = handler_entries(module, entries, &closure_uses, var) {
+            out.insert(HandlerRef::Local(var), HandlerTable { entries: table, fids });
         }
     }
+    collect_field_handler_tables(module, captured, &defs, &table_uses, &closure_uses, &mut out);
     out
+}
+
+/// The closures of one handler table, keyed by the state they handle.
+fn handler_entries(
+    module: &Module,
+    entries: &[TableEntry],
+    closure_uses: &BTreeMap<FuncId, u32>,
+    root: VarId,
+) -> Option<(BTreeMap<State, HandlerBody>, BTreeSet<FuncId>)> {
+    let mut table = BTreeMap::new();
+    let mut fids = BTreeSet::new();
+    let mut index = 0i64;
+    let mut ok = true;
+    for entry in entries {
+        let (key, value) = match entry {
+            TableEntry::Value(v) => {
+                index += 1;
+                (State::Int(index), v)
+            }
+            TableEntry::Named { name, value } => (State::Str(name.clone()), value),
+            TableEntry::Indexed { key, value } => match state_key(key) {
+                Some(k) => (k, value),
+                None => {
+                    ok = false;
+                    break;
+                }
+            },
+        };
+        let Expr::Closure(fid) = value else {
+            ok = false;
+            break;
+        };
+        if closure_uses.get(fid).copied().unwrap_or(0) != 1 {
+            ok = false;
+            break;
+        }
+        let Some(func) = module.functions.get(*fid as usize) else {
+            ok = false;
+            break;
+        };
+        let Some(handler) = handler_parts(func, &root) else {
+            ok = false;
+            break;
+        };
+        fids.insert(*fid);
+        if table.insert(key, handler).is_some() {
+            // A duplicate literal key would make the effective handler
+            // depend on construction order in a way a trace must not guess.
+            ok = false;
+            break;
+        }
+    }
+    if ok && !table.is_empty() {
+        Some((table, fids))
+    } else {
+        None
+    }
+}
+
+/// Handler tables installed into a literal-key field of a fresh local table.
+///
+/// The install and the dispatch must be the only two mentions of the root,
+/// the root must be an empty constructor with a single write, and the install
+/// must be a direct statement of the same function body. Those facts make the
+/// field private: nothing can alias, observe, mutate or metatable it.
+fn collect_field_handler_tables(
+    module: &Module,
+    captured: &BTreeSet<VarId>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    table_uses: &BTreeMap<VarId, u32>,
+    closure_uses: &BTreeMap<FuncId, u32>,
+    out: &mut BTreeMap<HandlerRef, HandlerTable>,
+) {
+    for f in &module.functions {
+        // A jump could skip the install or re-enter the dispatch before it.
+        let mut jumps = false;
+        baka_analysis::walk::each_block(&f.body, &mut |b| {
+            for st in &b.stmts {
+                if matches!(&st.kind, StmtKind::Goto(_) | StmtKind::Label(_)) {
+                    jumps = true;
+                }
+            }
+        });
+        if jumps {
+            continue;
+        }
+        let mut roots: BTreeSet<VarId> = BTreeSet::new();
+        for st in &f.body.stmts {
+            let StmtKind::Local { vars, values } = &st.kind else {
+                continue;
+            };
+            if vars.len() != 1 {
+                continue;
+            }
+            let [Expr::Table(entries)] = values.as_slice() else {
+                continue;
+            };
+            if entries.is_empty() {
+                roots.insert(vars[0]);
+            }
+        }
+        if roots.is_empty() {
+            continue;
+        }
+        for st in &f.body.stmts {
+            let StmtKind::Assign { targets, values } = &st.kind else {
+                continue;
+            };
+            if targets.len() != 1 || values.len() != 1 {
+                continue;
+            }
+            let Place::Index { obj, key } = &targets[0] else {
+                continue;
+            };
+            let Expr::Var(root) = obj else {
+                continue;
+            };
+            if !roots.contains(root) || captured.contains(root) {
+                continue;
+            }
+            if table_uses.get(root).copied().unwrap_or(0) != 2 {
+                continue;
+            }
+            match defs.get(root) {
+                Some(writes) if writes.len() == 1 => {}
+                _ => continue,
+            }
+            let Some(field) = cell_key(key) else {
+                continue;
+            };
+            let Expr::Table(entries) = &values[0] else {
+                continue;
+            };
+            if let Some((table, fids)) = handler_entries(module, entries, closure_uses, *root) {
+                out.insert(HandlerRef::Field(*root, field), HandlerTable { entries: table, fids });
+            }
+        }
+    }
 }
 
 /// A pure next-state helper. Two shapes are recognised:
@@ -901,9 +1005,9 @@ fn count_var_writes(body: &Block, var: VarId) -> u32 {
 /// `handlers[state]()`, `handlers[state](state)`, or
 /// `state = handlers[state](state)`.
 ///
-/// Returns the table variable, whether the state is passed as an argument, and
-/// whether the call result is stored back into the state.
-fn dispatch_call(body: &Block, pc: VarId) -> Option<(VarId, bool, bool)> {
+/// Returns the handler reference, whether the state is passed as an argument,
+/// and whether the call result is stored back into the state.
+fn dispatch_call(body: &Block, pc: VarId) -> Option<(HandlerRef, bool, bool)> {
     if body.stmts.len() != 1 {
         return None;
     }
@@ -929,13 +1033,20 @@ fn dispatch_call(body: &Block, pc: VarId) -> Option<(VarId, bool, bool)> {
     let Expr::Index(obj, key) = func.as_ref() else {
         return None;
     };
-    let Expr::Var(table) = obj.as_ref() else {
-        return None;
-    };
     if !matches!(key.as_ref(), Expr::Var(v) if *v == pc) {
         return None;
     }
-    Some((*table, passes_state, assigns_state))
+    let table = match obj.as_ref() {
+        Expr::Var(v) => HandlerRef::Local(*v),
+        Expr::Index(root, field) => {
+            let Expr::Var(root) = root.as_ref() else {
+                return None;
+            };
+            HandlerRef::Field(*root, cell_key(field)?)
+        }
+        _ => return None,
+    };
+    Some((table, passes_state, assigns_state))
 }
 
 /// Trace a jump-table dispatcher. Every visited handler must end in one
@@ -1044,6 +1155,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
         count_reads_block(&body, &mut reads);
         let none: BTreeMap<VarId, State> = BTreeMap::new();
         let no_fresh: BTreeSet<VarId> = BTreeSet::new();
+        let no_installs: BTreeSet<HandlerRef> = BTreeSet::new();
         unflatten_block(
             &mut body,
             &reads,
@@ -1053,6 +1165,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
             &BTreeMap::new(),
             &no_fresh,
             &handler_tables,
+            &no_installs,
             &transition_fns,
             &effect_fns,
             &mut stats,
@@ -1060,6 +1173,32 @@ pub fn run(module: &mut Module) -> UnflattenStats {
         module.functions[f].body = body;
     }
     stats
+}
+
+/// The handler table a statement installs into a literal-key field of a fresh
+/// local table, when the collector kept one.
+fn field_install_ref(
+    st: &Statement,
+    tables: &BTreeMap<HandlerRef, HandlerTable>,
+) -> Option<HandlerRef> {
+    let StmtKind::Assign { targets, values } = &st.kind else {
+        return None;
+    };
+    if targets.len() != 1 || values.len() != 1 {
+        return None;
+    }
+    let Place::Index { obj, key } = &targets[0] else {
+        return None;
+    };
+    let Expr::Var(root) = obj else {
+        return None;
+    };
+    let reference = HandlerRef::Field(*root, cell_key(key)?);
+    if tables.contains_key(&reference) && matches!(&values[0], Expr::Table(_)) {
+        Some(reference)
+    } else {
+        None
+    }
 }
 
 fn unflatten_block(
@@ -1070,7 +1209,8 @@ fn unflatten_block(
     inherited: &BTreeMap<VarId, State>,
     inherited_cells: &BTreeMap<Cell, State>,
     inherited_fresh: &BTreeSet<VarId>,
-    handler_tables: &BTreeMap<VarId, HandlerTable>,
+    handler_tables: &BTreeMap<HandlerRef, HandlerTable>,
+    installed: &BTreeSet<HandlerRef>,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
     stats: &mut UnflattenStats,
@@ -1088,6 +1228,10 @@ fn unflatten_block(
     let no_fresh: BTreeSet<VarId> = BTreeSet::new();
     let mut pending: BTreeMap<VarId, State> = inherited.clone();
     let mut pending_cells: BTreeMap<Cell, State> = inherited_cells.clone();
+    // Field-installed handler tables whose install statement has been walked
+    // in this block or in an enclosing block that is known to run first.
+    let mut installed_now: BTreeSet<HandlerRef> = installed.clone();
+    let no_installs: BTreeSet<HandlerRef> = BTreeSet::new();
     // Locals whose initializer is a literal table constructor. These are fresh
     // objects that cannot carry a metatable, so a literal store into one of
     // their cells is an ordinary raw write. The proof is dropped as soon as the
@@ -1097,23 +1241,26 @@ fn unflatten_block(
         // Recurse into nested blocks first.
         match &mut st.kind {
             StmtKind::Do(inner) => {
-                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats)
+                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats)
             }
             StmtKind::If { branches, else_block } => {
                 for (_, inner) in branches.iter_mut() {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats);
                 }
                 if let Some(inner) = else_block {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, transition_fns, effect_fns, stats);
+                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats);
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, effect_fns, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, &no_installs, transition_fns, effect_fns, stats)
             }
             StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, transition_fns, effect_fns, stats)
+                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, &no_installs, transition_fns, effect_fns, stats)
             }
             _ => {}
+        }
+        if let Some(reference) = field_install_ref(&st, handler_tables) {
+            installed_now.insert(reference);
         }
         let mut replacement: Option<(Source, Block)> = None;
         let mut scalar_shape: Option<(Shape, &Block, Option<VarId>)> = None;
@@ -1181,8 +1328,15 @@ fn unflatten_block(
                 // A body that calls into a fresh literal table of handler
                 // closures is a jump-table dispatcher. The trace inlines the
                 // handler bodies in executed order.
-                if let Some((table_var, passes_state, assigns_state)) = dispatch_call(body, pc) {
-                    if let Some(table) = handler_tables.get(&table_var) {
+                if let Some((handler_ref, passes_state, assigns_state)) = dispatch_call(body, pc) {
+                    // A field-installed table is only usable after its install
+                    // statement has been walked in a block that runs first.
+                    let ready = matches!(&handler_ref, HandlerRef::Local(_))
+                        || installed_now.contains(&handler_ref);
+                    if !ready {
+                        continue;
+                    }
+                    if let Some(table) = handler_tables.get(&handler_ref) {
                         let only_handlers = captured_by
                             .get(&pc)
                             .map_or(true, |fns| fns.iter().all(|f| table.fids.contains(f)));
