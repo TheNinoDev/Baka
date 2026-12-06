@@ -2345,10 +2345,11 @@ fn gmatch_iter(i: &mut Interp, state: &mut Vec<Value>, _args: Vec<Value>) -> Lua
         return one(Value::Nil);
     }
     // Lua's gmatch also refuses an empty match whose end equals the previous
-    // match end, advancing one position instead of yielding it.
+    // match end, advancing one position instead of yielding it. Luau yields
+    // that empty match, so the guard only applies to the Lua dialect.
     let found = loop {
         match pattern::find_raw(&s, &pat, pos)? {
-            Some(m) if m.end == m.start && Some(m.end as i64) == last_match => {
+            Some(m) if !i.luau && m.end == m.start && Some(m.end as i64) == last_match => {
                 if m.end >= s.len() {
                     break None;
                 }
@@ -2397,8 +2398,10 @@ fn s_gsub(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             None => break,
         };
         // Lua refuses an empty match that ends where the previous match
-        // ended; the character is copied and scanning continues.
-        if m.end == m.start && Some(m.end) == last_match {
+        // ended; the character is copied and scanning continues. Luau has no
+        // such guard and replaces the empty match that immediately follows a
+        // non-empty one, so the check is dialect-specific.
+        if !i.luau && m.end == m.start && Some(m.end) == last_match {
             if pos < s.len() {
                 out.push(s[pos]);
                 pos += 1;
@@ -2422,8 +2425,8 @@ fn s_gsub(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             Vec::new()
         };
         let replacement: Vec<u8> = match &repl {
-            Value::Str(t) => substitute(t, &whole, &caps)?,
-            Value::Int(_) | Value::Num(_) => substitute(tostring(&repl, false).as_bytes(), &whole, &caps)?,
+            Value::Str(t) => substitute(t, &whole, &caps, i.luau)?,
+            Value::Int(_) | Value::Num(_) => substitute(tostring(&repl, false).as_bytes(), &whole, &caps, i.luau)?,
             Value::Table(t) => {
                 let key = caps.first().cloned().unwrap_or_else(|| Value::str(whole.clone()));
                 // Lua's add_value performs an ordinary lua_gettable, so a
@@ -2497,7 +2500,7 @@ fn replacement_uses_captures(t: &[u8]) -> bool {
     false
 }
 
-fn substitute(t: &[u8], whole: &[u8], caps: &[Value]) -> LuaResult<Vec<u8>> {
+fn substitute(t: &[u8], whole: &[u8], caps: &[Value], luau: bool) -> LuaResult<Vec<u8>> {
     let mut out = Vec::with_capacity(t.len());
     let mut k = 0;
     while k < t.len() {
@@ -2518,12 +2521,27 @@ fn substitute(t: &[u8], whole: &[u8], caps: &[Value]) -> LuaResult<Vec<u8>> {
             }
             if c.is_ascii_digit() {
                 let idx = (c - b'1') as usize;
+                // Lua's push_onecapture treats capture index zero as the whole
+                // match, and a replacement `%1` on a pattern with no captures
+                // lands on that index: it substitutes the whole match instead
+                // of raising. `%2` and above stay invalid.
+                if caps.is_empty() && idx == 0 {
+                    out.extend_from_slice(whole);
+                    k += 2;
+                    continue;
+                }
                 if let Some(Value::Str(s)) = caps.get(idx) {
                     out.extend_from_slice(s);
                 } else if let Some(v) = caps.get(idx) {
                     out.extend_from_slice(tostring(v, false).as_bytes());
                 } else {
-                    return Err(lua_err(format!("invalid capture index %{}", c as char)));
+                    // Luau's replacement expansion drops the capture number
+                    // from the message; Lua names it.
+                    return Err(lua_err(if luau {
+                        "invalid capture index".to_string()
+                    } else {
+                        format!("invalid capture index %{}", c as char)
+                    }));
                 }
                 k += 2;
                 continue;
@@ -3213,13 +3231,16 @@ fn m_modf(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(vec![num_value(i, ip), Value::Num(frac)])
 }
 
+/// `math.max` and `math.min` compare with the language's `<`, so strings
+/// order lexicographically, `__lt` is obeyed, and a mixed comparison raises
+/// the same order error as the operator with the operands in argument order.
 fn m_max(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if args.is_empty() {
         return Err(lua_err("bad argument #1 to 'max' (value expected)"));
     }
     let mut best = args[0].clone();
     for v in &args[1..] {
-        if compare_gt(i, v, &best)? {
+        if i.less_than(&best, v)? {
             best = v.clone();
         }
     }
@@ -3232,25 +3253,11 @@ fn m_min(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     }
     let mut best = args[0].clone();
     for v in &args[1..] {
-        if compare_lt(i, v, &best)? {
+        if i.less_than(v, &best)? {
             best = v.clone();
         }
     }
     one(best)
-}
-
-fn compare_lt(_i: &mut Interp, a: &Value, b: &Value) -> LuaResult<bool> {
-    match (a.number(), b.number()) {
-        (Some(x), Some(y)) => Ok(x.lt(y)),
-        _ => Err(lua_err(format!("attempt to compare {} with {}", a.type_name(), b.type_name()))),
-    }
-}
-
-fn compare_gt(_i: &mut Interp, a: &Value, b: &Value) -> LuaResult<bool> {
-    match (a.number(), b.number()) {
-        (Some(x), Some(y)) => Ok(y.lt(x)),
-        _ => Err(lua_err(format!("attempt to compare {} with {}", a.type_name(), b.type_name()))),
-    }
 }
 
 fn m_round(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {

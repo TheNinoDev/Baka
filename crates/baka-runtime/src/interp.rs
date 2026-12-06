@@ -1958,7 +1958,7 @@ impl<'a> Interp<'a> {
                         full.extend(args);
                         self.call_value(&mm, full)
                     }
-                    None => Err(lua_err("attempt to call a table value")),
+                    None => Err(lua_err(format!("attempt to call a {} value", self.obj_type_name(f)))),
                 }
             }
             Value::UserData(u) => {
@@ -1970,10 +1970,10 @@ impl<'a> Interp<'a> {
                         full.extend(args);
                         self.call_value(&mm, full)
                     }
-                    _ => Err(lua_err(format!("attempt to call a {} value", u.type_name()))),
+                    _ => Err(lua_err(format!("attempt to call a {} value", self.obj_type_name(f)))),
                 }
             }
-            other => Err(lua_err(format!("attempt to call a {} value", other.type_name()))),
+            _ => Err(lua_err(format!("attempt to call a {} value", self.obj_type_name(f)))),
         }
     }
 
@@ -2212,8 +2212,8 @@ impl<'a> Interp<'a> {
             return format!("attempt to index {} with {}", obj.type_name(), key_text);
         }
         match origin {
-            Some(origin) => format!("attempt to index a {} value ({origin})", obj.type_name()),
-            None => format!("attempt to index a {} value", obj.type_name()),
+            Some(origin) => format!("attempt to index a {} value ({origin})", self.obj_type_name(obj)),
+            None => format!("attempt to index a {} value", self.obj_type_name(obj)),
         }
     }
 
@@ -2509,18 +2509,39 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// The name a value reports in an order error. Lua's `luaT_objtypename`
+    /// prefers a string `__name` in the metatable of a table or full userdata,
+    /// so two instances of a named class raise "two Point values".
+    fn obj_type_name(&self, v: &Value) -> String {
+        if matches!(v, Value::Table(_) | Value::UserData(_)) {
+            if let Some(Value::Str(name)) = self.metamethod(v, "__name") {
+                return String::from_utf8_lossy(&name).into_owned();
+            }
+        }
+        v.type_name().to_string()
+    }
+
+    /// Lua names the two operand types and collapses an equal pair into "two
+    /// X values"; Luau prints the operator instead ("attempt to compare X < Y").
+    fn order_error_text(&self, op: BinOp, a: &Value, b: &Value) -> String {
+        if self.luau {
+            let symbol = if op == BinOp::Le { "<=" } else { "<" };
+            return format!("attempt to compare {} {} {}", a.type_name(), symbol, b.type_name());
+        }
+        let (left, right) = (self.obj_type_name(a), self.obj_type_name(b));
+        if left == right {
+            format!("attempt to compare two {} values", left)
+        } else {
+            format!("attempt to compare {} with {}", left, right)
+        }
+    }
+
     fn order_lt(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
         if let Some(mm) = self.metamethod2(a, b, "__lt") {
             let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.first().map(|v| v.truthy()).unwrap_or(false));
         }
-        // Lua names the two operand types ("attempt to compare X with Y");
-        // Luau prints the operator instead ("attempt to compare X < Y").
-        Err(lua_err(if self.luau {
-            format!("attempt to compare {} < {}", a.type_name(), b.type_name())
-        } else {
-            format!("attempt to compare {} with {}", a.type_name(), b.type_name())
-        }))
+        Err(lua_err(self.order_error_text(BinOp::Lt, a, b)))
     }
 
     fn order_le(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
@@ -2538,11 +2559,7 @@ impl<'a> Interp<'a> {
                 return Ok(!r.first().map(|v| v.truthy()).unwrap_or(false));
             }
         }
-        Err(lua_err(if self.luau {
-            format!("attempt to compare {} <= {}", a.type_name(), b.type_name())
-        } else {
-            format!("attempt to compare {} with {}", a.type_name(), b.type_name())
-        }))
+        Err(lua_err(self.order_error_text(BinOp::Le, a, b)))
     }
 
     fn arith(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
@@ -2596,7 +2613,7 @@ impl<'a> Interp<'a> {
                 b.type_name()
             )));
         }
-        Err(lua_err(format!("attempt to perform arithmetic on a {} value", bad.type_name())))
+        Err(lua_err(format!("attempt to perform arithmetic on a {} value", self.obj_type_name(bad))))
     }
 
     fn bitwise(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
@@ -2625,8 +2642,17 @@ impl<'a> Interp<'a> {
             let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
         }
-        let bad = if ia.is_none() { a } else { b };
-        Err(lua_err(format!("number has no integer representation ({} value)", bad.type_name())))
+        // Lua distinguishes a fractional number ("number has no integer
+        // representation") from an operand the operator cannot accept at all,
+        // and names that operand's value type.
+        if matches!(a, Value::Int(_) | Value::Num(_)) && matches!(b, Value::Int(_) | Value::Num(_)) {
+            return Err(lua_err("number has no integer representation"));
+        }
+        let bad = if matches!(a, Value::Int(_) | Value::Num(_)) { b } else { a };
+        Err(lua_err(format!(
+            "attempt to perform bitwise operation on a {} value",
+            self.obj_type_name(bad)
+        )))
     }
 
     fn concat(&mut self, a: &Value, b: &Value) -> LuaResult<Value> {
@@ -2671,7 +2697,7 @@ impl<'a> Interp<'a> {
                     )));
                 }
                 let bad = if as_bytes(a).is_some() { b } else { a };
-                Err(lua_err(format!("attempt to concatenate a {} value", bad.type_name())))
+                Err(lua_err(format!("attempt to concatenate a {} value", self.obj_type_name(bad))))
             }
         }
     }
@@ -2693,7 +2719,7 @@ impl<'a> Interp<'a> {
                 Err(lua_err(if self.luau {
                     format!("attempt to perform arithmetic (unm) on {}", v.type_name())
                 } else {
-                    format!("attempt to perform arithmetic on a {} value", v.type_name())
+                    format!("attempt to perform arithmetic on a {} value", self.obj_type_name(v))
                 }))
             }
             UnOp::Len => match v {
@@ -2715,7 +2741,7 @@ impl<'a> Interp<'a> {
                         let r = self.call_value(&mm, vec![v.clone()])?;
                         Ok(r.into_iter().next().unwrap_or(Value::Nil))
                     } else {
-                        Err(lua_err(format!("attempt to get length of a {} value", v.type_name())))
+                        Err(lua_err(format!("attempt to get length of a {} value", self.obj_type_name(v))))
                     }
                 }
             },
@@ -2725,8 +2751,13 @@ impl<'a> Interp<'a> {
                     if let Some(mm) = self.metamethod(v, "__bnot") {
                         let r = self.call_value(&mm, vec![v.clone(), v.clone()])?;
                         Ok(r.into_iter().next().unwrap_or(Value::Nil))
+                    } else if matches!(v, Value::Int(_) | Value::Num(_)) {
+                        Err(lua_err("number has no integer representation"))
                     } else {
-                        Err(lua_err(format!("number has no integer representation ({} value)", v.type_name())))
+                        Err(lua_err(format!(
+                            "attempt to perform bitwise operation on a {} value",
+                            self.obj_type_name(v)
+                        )))
                     }
                 }
             },

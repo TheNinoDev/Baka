@@ -1918,16 +1918,108 @@ fn math_atan_fmod_tointeger_and_modf_follow_lua_54() {
 
 #[test]
 fn utf8_offset_and_gsub_replacement_details() {
+    // A replacement `%1` on a pattern with no captures substitutes the whole
+    // match: Lua indexes captures from zero there, and index zero is the match.
     let r = returns(
-        r#"local ok, err = pcall(string.gsub, "abc", "b", "%1")
+        r#"local ok, text, count = pcall(string.gsub, "abc", "b", "%1")
+           local ok2, err2 = pcall(string.gsub, "abc", "b", "%2")
            return utf8.offset("abc", 2), utf8.offset("abc", 4), utf8.offset("abc", -1),
-                 ok, err"#,
+                 ok, text, count, ok2, err2"#,
     );
     assert_eq!(r[0], 2);
     assert_eq!(r[1], 4);
     assert_eq!(r[2], 3.0);
-    assert_eq!(r[3], false);
-    assert_eq!(r[4], "invalid capture index %1");
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], "abc");
+    assert_eq!(r[5], 1);
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "invalid capture index %2");
+}
+
+#[test]
+fn order_errors_name_types_and_the_whole_match_replacement() {
+    let r = returns(
+        r#"local whole, whole_count = string.gsub("abc", "a*", "<%1>")
+           local same = select(2, pcall(function() return {} < {} end))
+           local mixed = select(2, pcall(function() return {} < 1 end))
+           local named = select(2, pcall(function()
+             return setmetatable({}, { __name = "Point" }) < setmetatable({}, { __name = "Point" })
+           end))
+           local named_le = select(2, pcall(function()
+             return setmetatable({}, { __name = "Point" }) <= setmetatable({}, { __name = "Point" })
+           end))
+           local cross = select(2, pcall(function()
+             return setmetatable({}, { __name = "Point" }) < setmetatable({}, { __name = "Vec" })
+           end))
+           local max_string = math.max("a", "b", "ab")
+           local min_string = math.min("b", "a", "ab")
+           local mixed_max = select(2, pcall(math.max, 1, "2"))
+           local max_table = select(2, pcall(math.max, 1, {}))
+           local min_table = select(2, pcall(math.min, {}, 1))
+           return whole, whole_count, same, mixed, named, named_le, cross,
+                  max_string, min_string, mixed_max, max_table, min_table"#,
+    );
+    assert_eq!(r[0], "<a>b<>c<>");
+    assert_eq!(r[1], 3);
+    assert_eq!(r[2], "attempt to compare two table values");
+    assert_eq!(r[3], "attempt to compare table with number");
+    assert_eq!(r[4], "attempt to compare two Point values");
+    assert_eq!(r[5], "attempt to compare two Point values");
+    assert_eq!(r[6], "attempt to compare Point with Vec");
+    assert_eq!(r[7], "b");
+    assert_eq!(r[8], "a");
+    assert_eq!(r[9], "attempt to compare number with string");
+    assert_eq!(r[10], "attempt to compare number with table");
+    assert_eq!(r[11], "attempt to compare number with table");
+}
+
+#[test]
+fn type_errors_use_a_named_metatable_and_bitwise_wording() {
+    let r = returns(
+        r#"local p = setmetatable({}, { __name = "Point" })
+           local call = select(2, pcall(function() return p(1) end))
+           local arith = select(2, pcall(function() return p + 1 end))
+           local concat = select(2, pcall(function() return p .. "x" end))
+           local length = select(2, pcall(function() return #1 end))
+           local band = select(2, pcall(function() return 1 & {} end))
+           local band_left = select(2, pcall(function() return {} & 1 end))
+           local fraction = select(2, pcall(function() return 1.5 & 1 end))
+           local frac_unm = select(2, pcall(function() return ~1.5 end))
+           return call, arith, concat, length, band, band_left, fraction, frac_unm"#,
+    );
+    assert_eq!(r[0], "attempt to call a Point value");
+    assert_eq!(r[1], "attempt to perform arithmetic on a Point value");
+    assert_eq!(r[2], "attempt to concatenate a Point value");
+    assert_eq!(r[3], "attempt to get length of a number value");
+    assert_eq!(r[4], "attempt to perform bitwise operation on a table value");
+    assert_eq!(r[5], "attempt to perform bitwise operation on a table value");
+    assert_eq!(r[6], "number has no integer representation");
+    assert_eq!(r[7], "number has no integer representation");
+}
+
+#[test]
+fn luau_replaces_empty_matches_after_a_non_empty_one() {
+    // Luau has no "same position as the previous match" guard, so the empty
+    // match that ends a non-empty one is replaced; Lua skips it.
+    let r = luau_returns(
+        r#"local text, count = string.gsub("abc", "a*", "-")
+           local named, named_count = string.gsub("abc", "a*", "<%1>")
+           local out = {}
+           for m in string.gmatch("aaa", "a*") do out[#out + 1] = "<" .. m .. ">" end
+           local whole, whole_count = string.gsub("abc", "b", "%1")
+           local ok, err = pcall(string.gsub, "abc", "b", "%2")
+           return text, count, named, named_count, table.concat(out),
+                  whole, whole_count, ok, err"#,
+    );
+    assert_eq!(r[0], "--b-c-");
+    assert_eq!(r[1], 4);
+    assert_eq!(r[2], "<a><>b<>c<>");
+    assert_eq!(r[3], 4);
+    assert_eq!(r[4], "<aaa><>");
+    assert_eq!(r[5], "abc");
+    assert_eq!(r[6], 1);
+    assert_eq!(r[7], false);
+    assert_eq!(r[8], "invalid capture index");
 }
 
 #[test]

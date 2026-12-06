@@ -816,7 +816,8 @@ fn unroll_gmatch(
     } else {
         MAX_PLAIN_ITERATIONS
     };
-    let matches = baka_runtime::pattern::gmatch_all(source, pattern, cap as usize + 1).ok()?;
+    let matches =
+        baka_runtime::pattern::gmatch_all(source, pattern, cap as usize + 1, libraries.luau).ok()?;
     if matches.len() as i128 > cap {
         return None;
     }
