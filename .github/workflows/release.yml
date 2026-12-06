@@ -146,7 +146,21 @@ jobs:
           java-version: "17"
 
       - name: Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          # The ubuntu image ships the SDK and the command-line tools. Do not
+          # use android-actions/setup-android: it always installs the retired
+          # `tools` package and the job dies when sdkmanager cannot find it.
+          root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          test -d "$root"
+          sdkmanager="$root/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(find "$root/cmdline-tools" -type f -name sdkmanager | head -n 1)"
+          fi
+          test -x "$sdkmanager"
+          "$sdkmanager" --version
+          echo "ANDROID_SDK_ROOT=$root" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$root" >> "$GITHUB_ENV"
+          echo "$(dirname "$sdkmanager")" >> "$GITHUB_PATH"
 
       - name: Install SDK packages
         run: |
