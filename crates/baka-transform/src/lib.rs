@@ -24,6 +24,7 @@ pub mod tableflow;
 pub mod unflatten;
 pub mod unroll;
 pub mod vm_handler;
+pub mod vm_lift;
 
 use baka_ir::Module;
 use serde::Serialize;
@@ -104,6 +105,8 @@ pub struct TransformReport {
     pub unrolled_loops: u64,
     pub unrolled_iterations: u64,
     pub handler_sites: u64,
+    pub lifted_vms: u64,
+    pub lifted_instructions: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +125,9 @@ pub struct TransformConfig {
     pub handler_summary: bool,
     /// Unroll short numeric loops whose bounds are literal integers.
     pub unroll: bool,
+    /// Specialise a bounded bytecode dispatch loop over a literal instruction
+    /// stream into the straight-line arms it actually executes.
+    pub vm_lift: bool,
     /// Evaluate a fully closed, pure main chunk to its returned literals.
     pub whole_program: bool,
     /// Step budget for one whole-chunk evaluation run. A full engine request
@@ -151,6 +157,7 @@ impl Default for TransformConfig {
             table_constants: true,
             handler_summary: true,
             unroll: true,
+            vm_lift: true,
             whole_program: true,
             whole_program_steps: 2_000_000,
             closed_region: true,
@@ -234,6 +241,12 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
             let s = evalcalls::run(module);
             report.evaluated_calls += s.evaluated;
             record(&mut report, &mut phase, "evaluate_calls", s.evaluated);
+        }
+        if config.vm_lift {
+            let s = vm_lift::run(module);
+            report.lifted_vms += s.loops;
+            report.lifted_instructions += s.instructions;
+            record(&mut report, &mut phase, "vm_lift", s.loops);
         }
         if config.simplification {
             let s = simplify::run(module);

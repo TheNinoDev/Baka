@@ -46,7 +46,7 @@ fixed.
 | Randomized obfuscation regression suite | DONE | eighteen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables, explicit-self handler chains and mixed Lua/Luau syntax), default 531 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
-| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; lifting the instruction semantics to readable source is the planned `vm-lifting` capability in M3 |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream is specialised into the arms it executes (`vm-lifting`), while table-cell counters, handler dispatch and runtime-dependent state remain planned |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
 
@@ -74,35 +74,34 @@ fixed.
   unit. Still open: coroutine scheduling in the generated programs.
 - Track a per-capability score in `BENCHMARKS.md` so regressions are visible.
 
-### M3 - VM instruction lifting (PLANNED)
+### M3 - VM instruction lifting (IN PROGRESS)
 
 Goal: recover the semantics of a bytecode interpreter without an opcode table and
-emit equivalent readable source. Lifting is a planned capability, not an
-exclusion: the `vm-lifting` entry in the capability matrix says `planned` until it
-lands.
+emit equivalent readable source. The `vm-lifting` capability is partial, not an
+exclusion: the matrix states exactly which loop shapes are specialised today.
 
 Implemented today: a closed interpreter that decodes a byte string and returns a
 primitive is executed once by whole-program evaluation and replaced by that
-primitive. Separately, a method call through a provably stable literal handler
-table is expanded to the exact handler body (the `vm-handler-summary`
+primitive. A bounded `while` loop whose counter, bound and opcode stream are
+literal is specialised into the arms it actually executes: the opcode read folds
+for every iteration, the selected arm is copied with its counter and opcode reads
+replaced by that iteration's literals, and the counter is left at the value the
+loop would produce. Separately, a method call through a provably stable literal
+handler table is expanded to the exact handler body (the `vm-handler-summary`
 capability), which exposes a dispatch loop's steps without decoding them; a
 handler with its own loops is copied with an early-return flag. The randomized
 suite builds a random opcode map and embeds it in
 while, repeat, table-cell, handler-table and nested-function shapes, so the
-recovery does not depend on a known instruction set. A decoder call inside a
-larger program is folded to the literal payload it produces even when the loaded
-chunk itself reads the host environment.
+recovery does not depend on a known instruction set.
 
-Planned work:
+Remaining work:
 
-1. Lift the decoded instruction stream to readable MIR instead of its result.
-2. Recover opcode effects when the VM's state depends on runtime input.
-3. Verify the lifted program against the interpreter on generated inputs.
+1. Lift a table-cell counter and a handler-table dispatch loop.
+2. Lift an interpreter whose opcode read or state depends on runtime input.
+3. Verify the lifted program against the interpreter on generated inputs beyond
+   the differential profiles.
 
-The open research questions are how to prove a handler's effect from the
-interpreter's own data flow and how to bound that proof. Until the milestone
-lands, BAKA preserves such scripts rather than guessing, and the capability
-matrix says exactly which subset is covered today.
+Rejection is always safe: a loop whose proof fails stays exactly as written.
 
 ### M4 - runtime fidelity (IN PROGRESS)
 
@@ -584,7 +583,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
 | F-008 | `yield` does not suspend | open (planned: M4): `yield` returns its arguments, the first `resume` runs the body to completion, `status` is then `dead` and a second `resume` answers `cannot resume dead coroutine`; the run is marked simulated |
-| F-009 | VM bytecode is not lifted | open (planned: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result; recovering opcode semantics as readable source is the planned next step |
+| F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms; table-cell counters, handler dispatch and runtime-dependent opcode reads remain planned |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |
 | F-011 | Direct table iteration refuses whole-program folding | open by design: iteration order is unspecified; an order-independent integer fold over a confined table is certified by its `Int` result in whole-program, prefix and helper-call evaluation, including `pairs`, `next` and Luau generalized iteration, while every other direct-iteration shape stays refused |

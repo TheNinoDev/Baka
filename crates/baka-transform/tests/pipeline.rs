@@ -11009,3 +11009,225 @@ return a, b"#;
         "the dispatch call survived:\n{code}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// VM instruction lifting
+// ---------------------------------------------------------------------------
+
+fn check_lift(src: &str) -> (String, baka_transform::TransformReport) {
+    let config = TransformConfig {
+        whole_program: false,
+        closed_region: false,
+        ..TransformConfig::default()
+    };
+    let original = run(src);
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    let transformed = run_module(&module, src);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    (code, report)
+}
+
+#[test]
+fn lifts_a_literal_bytecode_dispatch_loop() {
+    // A two-instruction program: store 7 in register 2, then 9 in register 3.
+    // The opcode stream, the counter and every selected arm are literal, so
+    // the loop is straight-line code and the register reads fold.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 2, 3)
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the loop was not lifted: {report:?}");
+    assert!(
+        report.lifted_instructions >= 2,
+        "the instructions were not counted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn lifts_range_dispatch_with_an_else_arm() {
+    // Range conditions (`op <= 10`) and a final else arm are evaluated the
+    // same way; the interpreter state after four instructions is literal.
+    let (code, report) = check_lift(
+        r#"local code = string.char(20, 1, 33, 2)
+local acc = 0
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op <= 10 then
+    acc = acc + op
+    pc = pc + 1
+  elseif op <= 30 then
+    acc = acc * 2
+    pc = pc + 1
+  else
+    acc = acc - 1
+    pc = pc + 1
+  end
+end
+return acc"#,
+    );
+    assert!(report.lifted_vms > 0, "the range loop was not lifted: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("2"), "the accumulated value was lost:\n{code}");
+}
+
+#[test]
+fn lifts_an_arm_that_returns_from_the_function() {
+    // The highest opcode is a HALT arm: selecting it ends the function. The
+    // copy keeps the return and drops every later iteration.
+    let (code, report) = check_lift(
+        r#"local code = string.char(2)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    return "halted"
+  end
+end
+return "done""#,
+    );
+    assert!(report.lifted_vms > 0, "the halt loop was not lifted: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("halted"), "the halt arm was lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_that_never_runs() {
+    // The condition is false at entry, so only the pure condition evaluation
+    // is removed and the counter keeps its initial value.
+    let (code, report) = check_lift(
+        r#"local code = "abc"
+local pc = 10
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the empty loop was not removed: {report:?}");
+    assert_eq!(report.lifted_instructions, 0, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_loop_whose_opcode_read_is_not_literal() {
+    // Two-byte string.byte returns two values, so the assigned first value is
+    // not a proven literal (const_eval refuses a multi-byte read), and the
+    // arm can never be selected statically.
+    let (code, report) = check_lift(
+        r#"local code = "abc"
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc, pc + 1)
+  if op == 97 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an unproven opcode was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_an_arm_that_writes_the_counter_twice() {
+    // Two advances in one arm mean the loop has an internal counter write the
+    // simulation does not model; the whole loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a double advance was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_module_that_loads_code() {
+    // A loaded chunk can replace a library member behind a string the pass
+    // cannot read, so no folded read in the module is trustworthy.
+    let (code, report) = check_lift(
+        r#"local compile = load
+local code = string.char(1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return type(compile), pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a loop beside dynamic code was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_over_a_captured_stream() {
+    // The arm creates a closure that reads the stream, so the stream is an
+    // upvalue and a write behind the closure's cell need not be visible in the
+    // loop; the literal proof does not hold.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local box = {}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    box[1] = function() return code end
+    pc = pc + 1
+  else
+    break
+  end
+end
+return box[1](), pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a captured stream was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}

@@ -365,6 +365,12 @@ Recovery highlights:
 - **VM interpretation** — a closed interpreter that decodes a byte string and
   returns a primitive is executed and replaced by that primitive without an
   opcode table.
+- **VM instruction lifting** — a bounded `while` whose counter, bound and
+  opcode stream are literal is specialised into the arms the stream actually
+  selects. The instruction set is never named: the pass reads the program's own
+  comparisons and copies each selected arm with that iteration's counter and
+  opcode literals. A runtime-dependent read, a table-cell counter or an
+  unmodelled jump leaves the loop untouched.
 - **Dispatch-table handlers** - a call through a provably stable literal
   handler table is replaced by the exact handler body, preserving visible
   upvalues, handler-to-handler chains, loop early returns, the handler's
@@ -377,7 +383,8 @@ Recovery highlights:
 
 What BAKA does **not** claim:
 
-- VM bytecode is executed and folded, not lifted back to readable instructions.
+- A VM whose counter, bound or opcode read depends on runtime input is executed
+  and folded, not lifted back to readable instructions.
 - Coroutines are eager; `yield` records a simulation note.
 - Roblox geometry (raycasts, terrain, physics) returns documented empty results.
 - Verification is path-based evidence on deterministic inputs, not a formal proof.

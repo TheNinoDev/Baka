@@ -646,8 +646,8 @@ is executed in the sandbox by whole-program evaluation and replaced by that
 primitive, without knowing its instruction set. The randomized suite builds
 programs for a random opcode map and embeds them in while, repeat, table-cell,
 handler-table and nested-function shapes. Interpreters whose result is a table, a
-closure or a runtime-dependent value are preserved unchanged. Lifting the
-instruction semantics back to readable source is the separate, planned
+closure or a runtime-dependent value are preserved unchanged. Lifting a bounded
+dispatch loop over a literal stream to readable source is the separate
 `vm-lifting` capability.
 
 Limit: requires a closed, deterministic chunk with a primitive result. A VM whose
@@ -751,25 +751,36 @@ first argument other than the table, reads a handler field,
 indexes `self` dynamically, calls `error` with a level other than 0 or 1, or
 uses a global in a module that can change an environment. A `setmetatable`-based table additionally
 needs a provably standard `setmetatable` and an untouched environment. The
-summary exposes the handler body; it does not decode an instruction set or lift
-the VM, which stays the planned `vm-lifting` capability. A vararg handler is
+summary exposes the handler body; it does not decode an instruction set.
+Specialising a bounded literal dispatch loop is the separate `vm-lifting`
+capability. A vararg handler is
 also kept at a call site whose trailing argument expands to a variable number
 of values, and a vararg handler without a named first parameter is never
 copied because the receiver arrives through `...` and the self-safety scan
 cannot follow it.
 
-### VM instruction lifting - planned
+### VM instruction lifting - partial
 
-Planned: recover a decoded instruction set into readable MIR from the
-interpreter's own data flow, so a VM-protected payload is emitted as ordinary Lua
-instead of being executed only for its result. The proof must establish each
-handler's effect without an opcode table and then verify the lifted program
-against the interpreter on generated inputs. The current engine executes a
-closed, deterministic interpreter to its primitive result and preserves every
-other VM unchanged.
+A bounded dispatch loop over a literal byte stream is specialised into the arms it
+actually executes, without knowing its instruction set. The proof requires a
+local integer counter declared in the same block before the loop, a literal
+integer bound such as `#code` on a literal string, a body that is exactly one
+opcode read followed by one dispatch chain, a read that folds to a literal for
+every executed instruction, conditions that are closed literal tests, and arms
+that each end in exactly one counter advance, a `break` or a `return`. The
+selected arm is copied, its counter and opcode reads are replaced by that
+iteration's literals, the counter is left at the value the original loop would
+produce, and the later constant and table passes fold the register effects the
+arms expose. The instruction set is never named and no opcode map is assumed.
 
-Limit: not implemented yet. Tracked as milestone M3 in [ROADMAP.md](ROADMAP.md);
-until the lifting proof exists the input is preserved rather than guessed.
+Limit: the counter and the stream must be same-function locals that stay
+immutable inside the loop, and the executed instruction count is capped at 512
+with at most 4096 emitted statements. A table-cell counter, a handler-table
+dispatch, a stream captured by a closure, a runtime-dependent opcode read, an arm
+with an unmodelled jump, or a loop that would exceed the instruction cap stays a
+loop. A module that mentions dynamic compilation, a primitive metatable or
+environment introspection is never lifted. The result is still differentially
+verified.
 
 ### Pure helper inlining - partial
 
@@ -1242,9 +1253,10 @@ formal equivalence proof, and the report says so.
 BAKA does not:
 
 - execute downloaded scripts outside the sandbox;
-- lift a bytecode VM yet: generic lifting is the planned `vm-lifting`
-  capability in [ROADMAP.md](ROADMAP.md); until it lands the VM is preserved
-  rather than guessed;
+- lift a bytecode VM whose state depends on runtime input: a bounded loop over
+  a literal instruction stream is `vm-lifting` in
+  [ROADMAP.md](ROADMAP.md), and every other interpreter is preserved rather than
+  guessed;
 - call a cloud service, or use a language model to decide what a script means
   (the optional local naming hint only suggests identifiers for code that was
   already reconstructed deterministically; see [AI_USAGE.md](AI_USAGE.md));

@@ -48,7 +48,7 @@ async fn health_and_capabilities() {
     assert!(caps.iter().any(|c| c["id"] == "vm" && c["support"] == "partial"));
     assert!(caps
         .iter()
-        .any(|c| c["id"] == "vm-lifting" && c["support"] == "planned"));
+        .any(|c| c["id"] == "vm-lifting" && c["support"] == "partial"));
     assert!(caps.iter().any(|c| c["id"] == "verification" && c["support"] == "supported"));
     assert!(body["formats"].as_array().unwrap().iter().any(|f| f == "luau"));
 }

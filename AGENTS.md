@@ -261,7 +261,10 @@ A new pass must:
 
 ## Known limitations (kept current)
 
-- VM bytecode interpretation is detected, not lifted. See `ROADMAP.md`.
+- VM bytecode interpretation is detected and partially lifted: a bounded
+  `while` over a literal instruction stream is specialised into the arms it
+  executes, while a table-cell counter or runtime-dependent state is preserved.
+  See `ROADMAP.md`.
 - Coroutines are eager: `yield` records a simulation note instead of suspending.
 - `load`/`loadstring` accept UTF-8 text only. `load` also accepts a reader
   function (pieces are concatenated until nil or an empty string) and the

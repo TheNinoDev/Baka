@@ -164,6 +164,8 @@ pub struct TransformSummary {
     pub unrolled_loops: u64,
     pub unrolled_iterations: u64,
     pub handler_sites: u64,
+    pub lifted_vms: u64,
+    pub lifted_instructions: u64,
     pub passes: Vec<(String, u64)>,
 }
 
@@ -185,6 +187,8 @@ impl From<TransformReport> for TransformSummary {
             unrolled_loops: r.unrolled_loops,
             unrolled_iterations: r.unrolled_iterations,
             handler_sites: r.handler_sites,
+            lifted_vms: r.lifted_vms,
+            lifted_instructions: r.lifted_instructions,
             passes: r.passes.into_iter().map(|p| (p.kind, p.changes)).collect(),
         }
     }

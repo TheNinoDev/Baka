@@ -860,7 +860,7 @@ fn global_written(module: &Module, name: &str) -> bool {
 /// table: `setfenv`, `debug`, `getfenv`, `_G` as a value and a dynamic `_G`
 /// write are all refused. `_G.field` reads and writes stay allowed because the
 /// only write that would matter, `setmetatable`, is checked separately.
-fn env_introspection(module: &Module) -> bool {
+pub(crate) fn env_introspection(module: &Module) -> bool {
     if module.env.is_some() {
         return true;
     }
