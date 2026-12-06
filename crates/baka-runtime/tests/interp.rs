@@ -694,6 +694,35 @@ fn dialect_specific_argument_checks_match_the_reference() {
 }
 
 #[test]
+fn random_argument_shapes_follow_the_reference_dialects() {
+    // Lua 5.4 answers a single zero with a full-width integer; Luau calls the
+    // same shape an empty interval. Both refuse a third argument.
+    let lua = lua_returns(
+        r#"local ok = pcall(math.random, 0)
+           local zero = math.random(0)
+           local ok_neg, e_neg = pcall(math.random, -1)
+           local ok_many, e_many = pcall(math.random, 1, 2, 3)
+           return ok, math.type(zero), ok_neg, e_neg, ok_many, e_many"#,
+    );
+    assert_eq!(lua[0], true);
+    assert_eq!(lua[1], "integer");
+    assert_eq!(lua[2], false);
+    assert_eq!(lua[3], "bad argument #1 to 'random' (interval is empty)");
+    assert_eq!(lua[4], false);
+    assert_eq!(lua[5], "wrong number of arguments");
+
+    let luau = luau_returns(
+        r#"local ok_zero, e_zero = pcall(math.random, 0)
+           local ok_many, e_many = pcall(math.random, 1, 2, 3)
+           return ok_zero, e_zero, ok_many, e_many"#,
+    );
+    assert_eq!(luau[0], false);
+    assert_eq!(luau[1], "invalid argument #1 to 'random' (interval is empty)");
+    assert_eq!(luau[2], false);
+    assert_eq!(luau[3], "wrong number of arguments");
+}
+
+#[test]
 fn pcall_and_error() {
     let r = returns(
         r#"local ok, err = pcall(function() error("boom") end)

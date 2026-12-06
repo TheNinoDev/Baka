@@ -31,7 +31,9 @@ semantic versioning once the engine leaves 0.x.
   silently clearing the metatable, and `coroutine.resume`, `coroutine.status`
   and Luau `coroutine.finally` report a numbered `thread expected` argument
   error. A two-argument `math.random` interval error keeps Lua's #1 and uses
-  Luau's #2.
+  Luau's #2, `math.random(0)` returns a full-width integer under Lua and is
+  an empty interval under Luau, and a third argument raises
+  `wrong number of arguments` in both dialects.
 
 ## [0.15.0] - 2026-12-06
 

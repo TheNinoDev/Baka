@@ -3657,13 +3657,18 @@ fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
         1 => {
             let n = arg_int(i, &args, 0, "random")?;
+            // Lua 5.4 answers a single zero with a full random integer; Luau
+            // treats the same call as an empty interval.
+            if n == 0 && !i.luau {
+                return one(Value::Int(i.rng_next() as i64));
+            }
             if n < 1 {
                 return Err(lua_err("bad argument #1 to 'random' (interval is empty)"));
             }
             let r = (i.rng_next() % n as u64) as i64 + 1;
             one(Value::Int(r))
         }
-        _ => {
+        2 => {
             let lo = arg_int(i, &args, 0, "random")?;
             let hi = arg_int(i, &args, 1, "random")?;
             if lo > hi {
@@ -3678,6 +3683,7 @@ fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             let r = (i.rng_next() as u128 % span) as i64 + lo;
             one(Value::Int(r))
         }
+        _ => Err(lua_err("wrong number of arguments")),
     }
 }
 
