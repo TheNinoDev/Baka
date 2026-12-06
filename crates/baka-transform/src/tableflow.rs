@@ -18,11 +18,18 @@
 //! argument of `table.concat`. Anything else (passing, returning, capturing,
 //! storing, calling, a computed key) makes the binding escape and it is never
 //! folded.
+//!
+//! A constructor written in place becomes a nested modelled table, so
+//! `local t = { a = { 1 } }` and `t.a[1] = 2` are tracked at any literal-key
+//! depth. A nested table handed out as a value (read without being indexed,
+//! passed to a call, or returned) becomes unknown at that cell only: the rest
+//! of the parent stays foldable. A table reached through an `__index`
+//! prototype is never written through, because it belongs to another binding.
 
 use crate::const_eval::format_number;
 use crate::library::LibraryKnowledge;
 use crate::tables::{
-    collect_definitions, partial_literal_table, normalize_key, table_entries, Key, LiteralTable, PartialTable,
+    collect_definitions, list_key_collision, normalize_key, table_entries, Key, LiteralTable,
 };
 use baka_ir::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,16 +40,35 @@ const MAX_CONCAT: usize = 4 * 1024 * 1024;
 /// optional table-valued `__index` installed by `setmetatable`.
 #[derive(Clone, PartialEq)]
 struct TableState {
-    entries: PartialTable,
+    entries: FlowTable,
     prototype: Option<Prototype>,
 }
+
+/// The modelled contents of one table. A cell that holds a constructor written
+/// in place is a table itself; every other non-literal value is unknown.
+type FlowTable = BTreeMap<Key, FlowValue>;
+
+/// One cell of a modelled table. `Unknown` is never folded and never aliases a
+/// modelled table: another binding, a call or a metatable could change it.
+#[derive(Clone, PartialEq)]
+enum FlowValue {
+    Literal(Literal),
+    Table(TableState),
+    Unknown,
+}
+
+/// How deeply a nested constructor is modelled. A deeper constructor stays
+/// unknown; its parent and siblings remain foldable.
+const MAX_NESTING: u8 = 24;
 
 /// The `__index` value of a modelled metatable. Only a table prototype is
 /// accepted; a function prototype would be arbitrary code.
 #[derive(Clone, PartialEq)]
 enum Prototype {
-    /// An anonymous constructor that only the metatable can reach.
-    Inline(PartialTable),
+    /// An anonymous constructor that only the metatable can reach. Boxed
+    /// because a prototype is part of a table state and would otherwise make
+    /// the type infinitely large.
+    Inline(Box<TableState>),
     /// A tracked local used as the prototype; reads follow its live contents.
     Variable(VarId),
 }
@@ -54,8 +80,66 @@ const MAX_PROTOTYPE_DEPTH: u8 = 8;
 /// span is simply not applied; the binding is dropped instead.
 const MAX_MOVE: i64 = 1 << 20;
 
-fn plain(entries: PartialTable) -> TableState {
+fn plain(entries: FlowTable) -> TableState {
     TableState { entries, prototype: None }
+}
+
+/// Model one constructor recursively. `None` means the constructor cannot be
+/// modelled at all: a non-literal key could collide with any read, a trailing
+/// positional call makes the array length unknown, and a keyed key that
+/// collides with a positional field is stored in a dialect-dependent order.
+fn flow_table(entries: &[TableEntry], depth: u8) -> Option<FlowTable> {
+    if depth > MAX_NESTING {
+        return None;
+    }
+    if let Some(TableEntry::Value(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)) =
+        entries.last()
+    {
+        return None;
+    }
+    if list_key_collision(entries) {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    let mut next = 1i64;
+    for entry in entries {
+        let (key, value) = match entry {
+            TableEntry::Value(value) => {
+                let key = Key::Int(next);
+                next = next.checked_add(1)?;
+                (key, value)
+            }
+            TableEntry::Named { name, value } => (Key::Str(name.clone()), value),
+            TableEntry::Indexed { key, value } => {
+                let key = normalize_key(&key.as_literal()?)?;
+                (key, value)
+            }
+        };
+        let value = flow_value(value, depth);
+        // Lua stores nil as a removal, so a nil field is an absent key. The
+        // positional index still advances: `{ nil, "b" }` has key 2 set.
+        if matches!(value, FlowValue::Literal(Literal::Nil)) {
+            out.remove(&key);
+        } else {
+            out.insert(key, value);
+        }
+    }
+    Some(out)
+}
+
+/// The stored value of one constructor field. Only a constructor written in
+/// place becomes a modelled table; every other expression stays unknown.
+fn flow_value(value: &Expr, depth: u8) -> FlowValue {
+    if let Some(entries) = table_entries(value) {
+        return match flow_table(entries, depth + 1) {
+            Some(entries) => FlowValue::Table(plain(entries)),
+            None => FlowValue::Unknown,
+        };
+    }
+    match value.as_literal() {
+        Some(literal) => FlowValue::Literal(literal),
+        None => FlowValue::Unknown,
+    }
 }
 
 fn is_setmetatable(func: &Expr) -> bool {
@@ -118,11 +202,10 @@ fn literal_int(expr: &Expr) -> Option<i64> {
 /// The tracked receiver and integer bounds of a modelled statement
 /// `table.move(t, from, to, target)`. Only the four-argument form, where the
 /// destination is the source table, is modelled.
-fn table_move_target(
-    expr: &Expr,
-    aliases: &Aliases,
+fn table_move_target<'a>(
+    expr: &'a Expr,
     libs: &LibraryKnowledge,
-) -> Option<(VarId, i64, i64, i64)> {
+) -> Option<(&'a Expr, i64, i64, i64)> {
     let Expr::Call { func, args } = expr else {
         return None;
     };
@@ -132,11 +215,8 @@ fn table_move_target(
     let [receiver, from, to, target] = args.as_slice() else {
         return None;
     };
-    let Expr::Var(var) = receiver else {
-        return None;
-    };
     Some((
-        aliases.canonical(*var),
+        receiver,
         literal_int(from)?,
         literal_int(to)?,
         literal_int(target)?,
@@ -171,7 +251,8 @@ fn modelled_metatable(meta: &Expr) -> bool {
 fn prototype_of(value: &Expr) -> Option<Prototype> {
     match value {
         Expr::Var(v) => Some(Prototype::Variable(*v)),
-        Expr::Table(entries) => partial_literal_table(entries).map(Prototype::Inline),
+        Expr::Table(entries) => flow_table(entries, 1)
+            .map(|entries| Prototype::Inline(Box::new(plain(entries)))),
         _ => None,
     }
 }
@@ -226,7 +307,7 @@ impl Aliases {
 
     fn is_alias_init(
         &self,
-        candidates: &BTreeMap<VarId, PartialTable>,
+        candidates: &BTreeMap<VarId, FlowTable>,
         alias: VarId,
         source: VarId,
     ) -> bool {
@@ -241,22 +322,71 @@ pub fn run(module: &mut Module) -> TableFlowStats {
     let candidates = collect_fold_candidates(module);
     let aliases = collect_aliases(module, &candidates);
     let escaped = scan_escapes(module, &candidates, &aliases, &libs);
-    let candidates: BTreeMap<VarId, PartialTable> = candidates
+    let candidates: BTreeMap<VarId, FlowTable> = candidates
         .into_iter()
         .filter(|(var, _)| !escaped.contains(var))
         .collect();
     if candidates.is_empty() {
         return TableFlowStats::default();
     }
+    let prototypes = prototype_vars(module, &aliases);
 
     let mut stats = TableFlowStats::default();
     for index in 0..module.functions.len() {
         let mut body = std::mem::take(&mut module.functions[index].body);
         let mut env: BTreeMap<VarId, TableState> = BTreeMap::new();
-        fold_block(&mut body, &candidates, &aliases, &libs, &mut env, &mut stats);
+        fold_block(
+            &mut body,
+            &candidates,
+            &aliases,
+            &libs,
+            &prototypes,
+            &mut env,
+            &mut stats,
+        );
         module.functions[index].body = body;
     }
     stats
+}
+
+/// Every binding used as the value of an `__index` field anywhere in the
+/// module, resolved through aliases. Such a binding is shared with every proxy
+/// that installs it: a nested table stored in it would gain a second owner that
+/// the forward walk cannot see, so its cells are kept literal.
+fn prototype_vars(module: &Module, aliases: &Aliases) -> BTreeSet<VarId> {
+    let mut out = BTreeSet::new();
+    for function in &module.functions {
+        baka_analysis::walk::each_block_expr(&function.body, &mut |expr| {
+            let Expr::Call { func, args } = expr else {
+                return;
+            };
+            if !is_setmetatable(func) {
+                return;
+            }
+            let [_, meta] = args.as_slice() else {
+                return;
+            };
+            if let Some(Expr::Var(var)) = metatable_index(meta) {
+                out.insert(aliases.canonical(*var));
+            }
+        });
+    }
+    out
+}
+
+/// A prototype provider may only supply literals. A nested table stored in it
+/// is replaced by `Unknown`: the proxy could hand the same object out, and a
+/// write through either name would leave the other stale.
+fn sanitize_prototypes(env: &mut BTreeMap<VarId, TableState>, prototypes: &BTreeSet<VarId>) {
+    for var in prototypes {
+        if let Some(state) = env.get_mut(var) {
+            for value in state.entries.values_mut() {
+                if matches!(value, FlowValue::Table(_)) {
+                    *value = FlowValue::Unknown;
+                }
+            }
+        }
+    }
 }
 
 /// Literal-table bindings that cannot be mutated behind the pass's back: one
@@ -276,10 +406,10 @@ pub(crate) fn confined_literal_tables(module: &Module) -> BTreeMap<VarId, Litera
         let mut fully_literal = true;
         for (key, value) in table {
             match value {
-                Some(value) => {
+                FlowValue::Literal(value) => {
                     complete.insert(key, value);
                 }
-                None => {
+                FlowValue::Table(_) | FlowValue::Unknown => {
                     fully_literal = false;
                     break;
                 }
@@ -292,7 +422,7 @@ pub(crate) fn confined_literal_tables(module: &Module) -> BTreeMap<VarId, Litera
     out
 }
 
-fn confined_partial_tables(module: &Module, libs: &LibraryKnowledge) -> BTreeMap<VarId, PartialTable> {
+fn confined_partial_tables(module: &Module, libs: &LibraryKnowledge) -> BTreeMap<VarId, FlowTable> {
     let mut candidates = collect_candidates(module);
     if candidates.is_empty() {
         return candidates;
@@ -304,7 +434,7 @@ fn confined_partial_tables(module: &Module, libs: &LibraryKnowledge) -> BTreeMap
     candidates
 }
 
-fn collect_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
+fn collect_candidates(module: &Module) -> BTreeMap<VarId, FlowTable> {
     let defs = collect_definitions(module);
     let mut out = BTreeMap::new();
     for (var, writes) in &defs {
@@ -323,7 +453,7 @@ fn collect_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
         let Some(entries) = table_entries(value) else {
             continue;
         };
-        if let Some(table) = partial_literal_table(entries) {
+        if let Some(table) = flow_table(entries, 0) {
             out.insert(*var, table);
         }
     }
@@ -334,7 +464,7 @@ fn collect_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
 /// once by `setmetatable(<constructor>, <modelled metatable>)`. The unroll
 /// pass keeps the stricter plain list because a cursor needs fully literal
 /// contents that no prototype can fill in.
-fn collect_fold_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
+fn collect_fold_candidates(module: &Module) -> BTreeMap<VarId, FlowTable> {
     let mut candidates = collect_candidates(module);
     let defs = collect_definitions(module);
     for (var, writes) in &defs {
@@ -347,14 +477,14 @@ fn collect_fold_candidates(module: &Module) -> BTreeMap<VarId, PartialTable> {
         let Some((entries, _)) = setmetatable_table(value) else {
             continue;
         };
-        if let Some(table) = partial_literal_table(entries) {
+        if let Some(table) = flow_table(entries, 0) {
             candidates.insert(*var, table);
         }
     }
     candidates
 }
 
-fn collect_aliases(module: &Module, candidates: &BTreeMap<VarId, PartialTable>) -> Aliases {
+fn collect_aliases(module: &Module, candidates: &BTreeMap<VarId, FlowTable>) -> Aliases {
     let mut aliases = Aliases::default();
     // Chains (`local b = a`) are resolved to a fixpoint, because the alias they
     // name may be declared after them in statement order of another block.
@@ -372,7 +502,7 @@ fn collect_aliases(module: &Module, candidates: &BTreeMap<VarId, PartialTable>) 
 
 fn collect_alias_defs(
     block: &Block,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &mut Aliases,
     changed: &mut bool,
 ) {
@@ -423,7 +553,7 @@ fn is_table_concat(func: &Expr) -> bool {
 
 fn scan_escapes(
     module: &Module,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
 ) -> BTreeSet<VarId> {
@@ -443,7 +573,7 @@ fn scan_escapes(
 
 fn scan_block(
     block: &Block,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
@@ -551,7 +681,7 @@ fn scan_block(
 /// itself as an escaping value.
 fn scan_constructor(
     entries: &[TableEntry],
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
@@ -574,7 +704,7 @@ fn scan_constructor(
 /// through `__index`, which the forward walk follows.
 fn scan_metatable(
     meta: &Expr,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
@@ -589,7 +719,7 @@ fn scan_metatable(
 /// normally, so a nested `setmetatable` call still escapes its receiver.
 fn scan_statement_expr(
     expr: &Expr,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
@@ -612,7 +742,7 @@ fn scan_statement_expr(
             }
             // A modelled in-place table.move writes only literal integers;
             // it does not hand the tracked table out.
-            if is_table_move(func, libs) && table_move_target(expr, aliases, libs).is_some() {
+            if is_table_move(func, libs) && table_move_target(expr, libs).is_some() {
                 return;
             }
             // table.insert and table.remove mutate their receiver in place.
@@ -650,7 +780,7 @@ fn scan_statement_expr(
 
 fn scan_expr(
     expr: &Expr,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
@@ -764,7 +894,7 @@ fn scan_expr(
 
 fn is_tracked(
     expr: &Expr,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
 ) -> bool {
     match expr {
@@ -775,9 +905,10 @@ fn is_tracked(
 
 fn fold_block(
     block: &mut Block,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
+    prototypes: &BTreeSet<VarId>,
     env: &mut BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
 ) {
@@ -795,7 +926,7 @@ fn fold_block(
                         continue;
                     };
                     if let Some(entries) = table_entries(value) {
-                        if let Some(table) = partial_literal_table(entries) {
+                        if let Some(table) = flow_table(entries, 0) {
                             env.insert(*var, plain(table));
                         }
                         continue;
@@ -809,7 +940,7 @@ fn fold_block(
                     let Some((entries, meta)) = setmetatable_table(value) else {
                         continue;
                     };
-                    let Some(entries) = partial_literal_table(entries) else {
+                    let Some(entries) = flow_table(entries, 0) else {
                         continue;
                     };
                     let Some(prototype) = metatable_index(meta).and_then(prototype_of) else {
@@ -824,14 +955,22 @@ fn fold_block(
                 }
                 for target in targets.iter_mut() {
                     if let Place::Index { obj, key } = target {
-                        fold_expr_at(obj, candidates, aliases, libs, env, stats, false);
+                        fold_expr_at(
+                            obj,
+                            candidates,
+                            aliases,
+                            libs,
+                            env,
+                            stats,
+                            ReadMode::Receiver,
+                        );
                         fold_expr(key, candidates, aliases, libs, env, stats);
                     }
                 }
                 apply_writes(targets, values, aliases, libs, env, stats);
             }
             StmtKind::Expr(expr) => {
-                fold_expr(expr, candidates, aliases, libs, env, stats);
+                fold_statement_expr(expr, candidates, aliases, libs, env, stats);
                 // A statement `setmetatable(t, meta)` installs the prototype
                 // on t itself; the call also returns t, but that result is
                 // discarded here.
@@ -842,14 +981,24 @@ fn fold_block(
                 apply_table_sort(expr, aliases, libs, env);
                 apply_rawset(expr, aliases, libs, env);
             }
-            StmtKind::Do(inner) => fold_block(inner, candidates, aliases, libs, env, stats),
+            StmtKind::Do(inner) => {
+                fold_block(inner, candidates, aliases, libs, prototypes, env, stats)
+            }
             StmtKind::If { branches, else_block } => {
                 let incoming = env.clone();
                 let mut states: Vec<BTreeMap<VarId, TableState>> = Vec::new();
                 for (cond, body) in branches.iter_mut() {
                     fold_expr(cond, candidates, aliases, libs, env, stats);
                     let mut branch_env = env.clone();
-                    fold_block(body, candidates, aliases, libs, &mut branch_env, stats);
+                    fold_block(
+                        body,
+                        candidates,
+                        aliases,
+                        libs,
+                        prototypes,
+                        &mut branch_env,
+                        stats,
+                    );
                     if !terminates(body) {
                         states.push(branch_env);
                     }
@@ -857,7 +1006,15 @@ fn fold_block(
                 match else_block {
                     Some(body) => {
                         let mut branch_env = env.clone();
-                        fold_block(body, candidates, aliases, libs, &mut branch_env, stats);
+                        fold_block(
+                            body,
+                            candidates,
+                            aliases,
+                            libs,
+                            prototypes,
+                            &mut branch_env,
+                            stats,
+                        );
                         if !terminates(body) {
                             states.push(branch_env);
                         }
@@ -877,10 +1034,10 @@ fn fold_block(
                     env.remove(&var);
                 }
                 fold_expr(cond, candidates, aliases, libs, env, stats);
-                loop_body(body, candidates, aliases, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, prototypes, env, stats);
             }
             StmtKind::Repeat { body, cond } => {
-                loop_body(body, candidates, aliases, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, prototypes, env, stats);
                 fold_expr(cond, candidates, aliases, libs, env, stats);
             }
             StmtKind::NumericFor { start, limit, step, body, .. } => {
@@ -889,13 +1046,13 @@ fn fold_block(
                 if let Some(step) = step {
                     fold_expr(step, candidates, aliases, libs, env, stats);
                 }
-                loop_body(body, candidates, aliases, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, prototypes, env, stats);
             }
             StmtKind::GenericFor { exprs, body, .. } => {
                 for expr in exprs.iter_mut() {
                     fold_expr(expr, candidates, aliases, libs, env, stats);
                 }
-                loop_body(body, candidates, aliases, libs, env, stats);
+                loop_body(body, candidates, aliases, libs, prototypes, env, stats);
             }
             StmtKind::Return { values } => {
                 for value in values.iter_mut() {
@@ -913,6 +1070,7 @@ fn fold_block(
             }
             _ => {}
         }
+        sanitize_prototypes(env, prototypes);
     }
 }
 
@@ -938,13 +1096,6 @@ fn apply_setmetatable(
     let [receiver, meta] = args.as_slice() else {
         return;
     };
-    let Expr::Var(receiver) = receiver else {
-        return;
-    };
-    let root = aliases.canonical(*receiver);
-    if !env.contains_key(&root) {
-        return;
-    }
     let prototype = match meta {
         // An empty metatable has no metamethods, so it reads as no prototype.
         Expr::Table(entries) if entries.is_empty() => None,
@@ -954,14 +1105,15 @@ fn apply_setmetatable(
         _ => match metatable_index(meta).and_then(prototype_of) {
             Some(prototype) => Some(prototype),
             None => {
-                env.remove(&root);
+                abandon_receiver(receiver, aliases, libs, env);
                 return;
             }
         },
     };
-    if let Some(state) = env.get_mut(&root) {
-        state.prototype = prototype;
-    }
+    let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+        return;
+    };
+    state.prototype = prototype;
 }
 
 /// Apply a modelled statement `table.move(t, from, to, target)` to the
@@ -976,48 +1128,44 @@ fn apply_table_move(
     libs: &LibraryKnowledge,
     env: &mut BTreeMap<VarId, TableState>,
 ) {
-    let Some((root, from, to, target)) = table_move_target(expr, aliases, libs) else {
+    let Some((receiver, from, to, target)) = table_move_target(expr, libs) else {
         return;
-    };
-    if !env.contains_key(&root) {
-        return;
-    }
-    let span = match to.checked_sub(from).and_then(|distance| distance.checked_add(1)) {
-        Some(span) if span <= 0 => return,
-        Some(span) if span <= MAX_MOVE => span,
-        Some(_) => {
-            env.remove(&root);
-            return;
-        }
-        None => {
-            env.remove(&root);
-            return;
-        }
     };
     let entries = {
-        let Some(state) = env.get(&root) else {
+        let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
             return;
         };
         state.entries.clone()
     };
-    // Option<Option<Literal>>: the outer None removes a key, an inner None
-    // records that the copied value is not provably literal.
-    let mut moved: Vec<(Key, Option<Option<Literal>>)> = Vec::with_capacity(span as usize);
+    let span = match to.checked_sub(from).and_then(|distance| distance.checked_add(1)) {
+        Some(span) if span <= 0 => return,
+        Some(span) if span <= MAX_MOVE => span,
+        Some(_) => {
+            abandon_receiver(receiver, aliases, libs, env);
+            return;
+        }
+        None => {
+            abandon_receiver(receiver, aliases, libs, env);
+            return;
+        }
+    };
+    // An outer None removes a key; a value is copied from the snapshot, so an
+    // overlapping move never reads a cell it already overwrote.
+    let mut moved: Vec<(Key, Option<FlowValue>)> = Vec::with_capacity(span as usize);
     for offset in 0..span {
         let (Some(source), Some(destination)) =
             (from.checked_add(offset), target.checked_add(offset))
         else {
-            env.remove(&root);
+            abandon_receiver(receiver, aliases, libs, env);
             return;
         };
         let value = match entries.get(&Key::Int(source)) {
-            Some(Some(Literal::Nil)) | None => None,
-            Some(Some(value)) => Some(Some(value.clone())),
-            Some(None) => Some(None),
+            Some(FlowValue::Literal(Literal::Nil)) | None => None,
+            Some(value) => Some(value.clone()),
         };
         moved.push((Key::Int(destination), value));
     }
-    let Some(state) = env.get_mut(&root) else {
+    let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
         return;
     };
     for (key, value) in moved {
@@ -1032,10 +1180,131 @@ fn apply_table_move(
     }
 }
 
+/// The tracked table a receiver expression names. A bare local names the root
+/// binding; an index chain walks modelled nested tables. A path through an
+/// unknown, absent or non-table cell names no modelled table.
+fn table_state_mut<'a>(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &'a mut BTreeMap<VarId, TableState>,
+) -> Option<&'a mut TableState> {
+    // Collect the key chain from the inside out, then walk it downward once.
+    let mut keys = Vec::new();
+    let mut current = expr;
+    loop {
+        match current {
+            Expr::Var(var) => {
+                let state = env.get_mut(&aliases.canonical(*var))?;
+                return descend_keys(state, &keys);
+            }
+            Expr::Index(obj, key) => {
+                keys.push(normalize_key(&resolve_literal(key, libs)?)?);
+                current = obj.as_ref();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Follow a key chain collected from the outermost key last. Recursion keeps
+/// the borrow chain anchored to the root map.
+fn descend_keys<'a>(state: &'a mut TableState, keys: &[Key]) -> Option<&'a mut TableState> {
+    match keys.split_last() {
+        None => Some(state),
+        Some((key, rest)) => match state.entries.get_mut(key)? {
+            FlowValue::Table(next) => descend_keys(next, rest),
+            _ => None,
+        },
+    }
+}
+
+/// The root local of an index chain, if it starts at one.
+fn index_root(expr: &Expr) -> Option<VarId> {
+    match expr {
+        Expr::Var(var) => Some(*var),
+        Expr::Index(obj, _) => index_root(obj),
+        _ => None,
+    }
+}
+
+/// Mark the cell a store or a handed-out value changes as unknown. A missing
+/// first-level key filled by a prototype drops the whole binding instead: the
+/// proof lives in another tracked table that this write could mutate.
+fn taint_index(
+    obj: &Expr,
+    key: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Some(key) = resolve_literal(key, libs).and_then(|literal| normalize_key(&literal)) else {
+        return;
+    };
+    if let Expr::Var(var) = obj {
+        let root = aliases.canonical(*var);
+        let filled_by_prototype = match env.get(&root) {
+            Some(state) => !state.entries.contains_key(&key) && state.prototype.is_some(),
+            None => return,
+        };
+        if filled_by_prototype {
+            env.remove(&root);
+            return;
+        }
+        if let Some(state) = env.get_mut(&root) {
+            state.entries.insert(key, FlowValue::Unknown);
+        }
+        return;
+    }
+    let Some(parent) = table_state_mut(obj, aliases, libs, env) else {
+        return;
+    };
+    parent.entries.insert(key, FlowValue::Unknown);
+}
+
+/// Mark every first-level cell of a table unknown. Used when a computed
+/// `rawget` key could hand any cell out by value.
+fn taint_table(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    match expr {
+        Expr::Var(var) => {
+            let root = aliases.canonical(*var);
+            if let Some(state) = env.get_mut(&root) {
+                for value in state.entries.values_mut() {
+                    *value = FlowValue::Unknown;
+                }
+            }
+        }
+        Expr::Index(obj, key) => taint_index(obj, key, aliases, libs, env),
+        _ => {}
+    }
+}
+
+/// Drop or taint whatever a mutation receiver names when the mutation cannot
+/// be applied to the model. A stale model would fold a wrong cell later.
+fn abandon_receiver(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    match expr {
+        Expr::Var(var) => {
+            env.remove(&aliases.canonical(*var));
+        }
+        Expr::Index(obj, key) => taint_index(obj, key, aliases, libs, env),
+        _ => {}
+    }
+}
+
 /// The exact array length of a tracked table: every integer key `1..n` is
 /// present with a literal non-nil value and no integer key is larger than
 /// `n`. Other keys do not affect `#t`; they are left in place by a shift.
-fn dense_array_length(entries: &PartialTable) -> Option<i64> {
+fn dense_array_length(entries: &FlowTable) -> Option<i64> {
     let mut max = 0i64;
     for key in entries.keys() {
         if let Key::Int(index) = key {
@@ -1044,10 +1313,20 @@ fn dense_array_length(entries: &PartialTable) -> Option<i64> {
             }
         }
     }
+    // Every index in 1..=max must be a distinct key, so a maximum larger than
+    // the entry count cannot be dense. This also bounds the scan: a crafted
+    // `t[1e18] = 1` must not spin the engine.
+    if max as usize > entries.len() {
+        return None;
+    }
     for index in 1..=max {
         match entries.get(&Key::Int(index)) {
-            Some(Some(value)) if !matches!(value, Literal::Nil) => {}
-            _ => return None,
+            Some(FlowValue::Literal(Literal::Nil)) | Some(FlowValue::Unknown) | None => {
+                return None;
+            }
+            // A nested table is a present, non-nil value and counts toward
+            // the border even though concat cannot spell it.
+            Some(_) => {}
         }
     }
     Some(max)
@@ -1071,22 +1350,20 @@ fn apply_table_insert(
     if !is_table_insert(func, libs) {
         return;
     }
-    let Some(Expr::Var(receiver)) = args.first() else {
+    let Some(receiver) = args.first() else {
         return;
     };
-    let root = aliases.canonical(*receiver);
-    let Some(state) = env.get(&root) else {
-        return;
-    };
-    let Some(n) = dense_array_length(&state.entries) else {
-        env.remove(&root);
+    let Some(n) = table_state_mut(receiver, aliases, libs, env)
+        .and_then(|state| dense_array_length(&state.entries))
+    else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     let (position, value) = match args.as_slice() {
         [_, value] => (n + 1, value),
         [_, position, value] => {
             let Some(position) = literal_int(position) else {
-                env.remove(&root);
+                abandon_receiver(receiver, aliases, libs, env);
                 return;
             };
             (position, value)
@@ -1094,25 +1371,19 @@ fn apply_table_insert(
         _ => return,
     };
     if position < 1 || position > n + 1 {
-        env.remove(&root);
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     }
-    let Some(state) = env.get_mut(&root) else {
+    let value = flow_value(value, 0);
+    let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
         return;
     };
     for index in (position..=n).rev() {
-        match state.entries.get(&Key::Int(index)).cloned().unwrap_or(None) {
-            Some(value) => {
-                state.entries.insert(Key::Int(index + 1), Some(value));
-            }
-            None => {
-                state.entries.insert(Key::Int(index + 1), None);
-            }
+        if let Some(value) = state.entries.get(&Key::Int(index)).cloned() {
+            state.entries.insert(Key::Int(index + 1), value);
         }
     }
-    state
-        .entries
-        .insert(Key::Int(position), resolve_literal(value, libs));
+    state.entries.insert(Key::Int(position), value);
 }
 
 /// Apply a modelled statement `table.remove(t)` or `table.remove(t, position)`
@@ -1131,22 +1402,20 @@ fn apply_table_remove(
     if !is_table_remove(func, libs) {
         return;
     }
-    let Some(Expr::Var(receiver)) = args.first() else {
+    let Some(receiver) = args.first() else {
         return;
     };
-    let root = aliases.canonical(*receiver);
-    let Some(state) = env.get(&root) else {
-        return;
-    };
-    let Some(n) = dense_array_length(&state.entries) else {
-        env.remove(&root);
+    let Some(n) = table_state_mut(receiver, aliases, libs, env)
+        .and_then(|state| dense_array_length(&state.entries))
+    else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     let position = match args.as_slice() {
         [_] => n,
         [_, position] => {
             let Some(position) = literal_int(position) else {
-                env.remove(&root);
+                abandon_receiver(receiver, aliases, libs, env);
                 return;
             };
             position
@@ -1159,19 +1428,19 @@ fn apply_table_remove(
         return;
     }
     if position < 1 || position > n {
-        env.remove(&root);
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     }
-    let Some(state) = env.get_mut(&root) else {
+    let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
         return;
     };
     for index in position..n {
-        match state.entries.get(&Key::Int(index + 1)).cloned().unwrap_or(None) {
+        match state.entries.get(&Key::Int(index + 1)).cloned() {
             Some(value) => {
-                state.entries.insert(Key::Int(index), Some(value));
+                state.entries.insert(Key::Int(index), value);
             }
             None => {
-                state.entries.insert(Key::Int(index), None);
+                state.entries.remove(&Key::Int(index));
             }
         }
     }
@@ -1238,28 +1507,23 @@ fn apply_table_sort(
     let [receiver] = args.as_slice() else {
         return;
     };
-    let Expr::Var(receiver) = receiver else {
-        return;
-    };
-    let root = aliases.canonical(*receiver);
-    let Some(state) = env.get(&root) else {
-        return;
-    };
-    let Some(values) = clean_array(&state.entries) else {
-        env.remove(&root);
+    let Some(values) = table_state_mut(receiver, aliases, libs, env)
+        .and_then(|state| clean_array(&state.entries))
+    else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     let Some(ordered) = sorted_literal_array(values) else {
-        env.remove(&root);
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
-    let Some(state) = env.get_mut(&root) else {
+    let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
         return;
     };
     for (index, value) in ordered.into_iter().enumerate() {
         state
             .entries
-            .insert(Key::Int(index as i64 + 1), Some(value));
+            .insert(Key::Int(index as i64 + 1), FlowValue::Literal(value));
     }
 }
 
@@ -1282,22 +1546,15 @@ fn apply_rawset(
     let [receiver, key, value] = args.as_slice() else {
         return;
     };
-    let Expr::Var(var) = receiver else {
-        return;
-    };
-    let root = aliases.canonical(*var);
-    if !env.contains_key(&root) {
-        return;
-    }
     let Some(key) = resolve_literal(key, libs).and_then(|literal| normalize_key(&literal)) else {
-        env.remove(&root);
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
-    let value = resolve_literal(value, libs);
-    let Some(state) = env.get_mut(&root) else {
+    let value = flow_value(value, 0);
+    let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
         return;
     };
-    if matches!(value, Some(Literal::Nil)) {
+    if matches!(value, FlowValue::Literal(Literal::Nil)) {
         state.entries.remove(&key);
     } else {
         state.entries.insert(key, value);
@@ -1312,8 +1569,39 @@ fn apply_writes(
     env: &mut BTreeMap<VarId, TableState>,
     _stats: &mut TableFlowStats,
 ) {
-    let mut seen: BTreeSet<(VarId, Key)> = BTreeSet::new();
+    let mut seen: BTreeSet<(VarId, Vec<Key>)> = BTreeSet::new();
     let mut poisoned: BTreeSet<VarId> = BTreeSet::new();
+    // Every target prefix is evaluated before the first store. When one target
+    // path is a strict prefix of another, the later store can replace the
+    // table the other target wrote through, and the model would attribute the
+    // write to the new table. Drop that root instead.
+    let mut literal_paths: Vec<(VarId, Vec<Key>)> = Vec::new();
+    for target in targets {
+        if let Place::Index { obj, key } = target {
+            let Some((root, mut path)) = place_path(obj, libs) else {
+                continue;
+            };
+            let Some(key) = resolve_literal(key, libs).and_then(|literal| normalize_key(&literal))
+            else {
+                continue;
+            };
+            path.push(key);
+            literal_paths.push((aliases.canonical(root), path));
+        }
+    }
+    for (index, (left_root, left)) in literal_paths.iter().enumerate() {
+        for (right_root, right) in literal_paths.iter().skip(index + 1) {
+            if left_root != right_root {
+                continue;
+            }
+            let left_prefix = left.len() < right.len() && right.starts_with(left);
+            let right_prefix = right.len() < left.len() && left.starts_with(right);
+            if left_prefix || right_prefix {
+                env.remove(left_root);
+                poisoned.insert(*left_root);
+            }
+        }
+    }
     for (index, target) in targets.iter().enumerate() {
         match target {
             Place::Var(var) => {
@@ -1321,39 +1609,89 @@ fn apply_writes(
             }
             Place::Global(_) => {}
             Place::Index { obj, key } => {
-                let Expr::Var(var) = obj else {
+                let Some((raw_root, mut path)) = place_path(obj, libs) else {
+                    // A computed key in the receiver chain can reach any cell.
+                    if let Some(root) = index_root(obj) {
+                        env.remove(&aliases.canonical(root));
+                    }
                     continue;
                 };
-                let var = &aliases.canonical(*var);
-                if poisoned.contains(var) {
+                let root = aliases.canonical(raw_root);
+                if poisoned.contains(&root) {
                     continue;
                 }
                 let Some(key) = resolve_literal(key, libs).and_then(|literal| normalize_key(&literal)) else {
-                    env.remove(var);
-                    poisoned.insert(*var);
+                    env.remove(&root);
+                    poisoned.insert(root);
                     continue;
                 };
-                // A value that is not provably literal makes this one key
-                // unknown instead of discarding the whole table. The key stays
-                // present, so the model never mistakes it for a hole.
-                let value = assigned_value(values, targets.len(), index)
-                    .and_then(|expr| resolve_literal(expr, libs));
-                if !seen.insert((*var, key.clone())) {
-                    env.remove(var);
-                    poisoned.insert(*var);
+                path.push(key.clone());
+                if !seen.insert((root, path.clone())) {
+                    env.remove(&root);
+                    poisoned.insert(root);
                     continue;
                 }
-                if let Some(state) = env.get_mut(var) {
-                    // Storing nil removes the key in Lua; the prototype is
-                    // consulted again for it.
-                    if matches!(value, Some(Literal::Nil)) {
-                        state.entries.remove(&key);
-                    } else {
-                        state.entries.insert(key, value);
-                    }
+                // A value that is not provably literal makes this one key
+                // unknown instead of discarding the whole table. The key stays
+                // present, so the model never mistakes it for a hole. A short
+                // value list is not provably nil: a truncating call may supply
+                // an unknown result.
+                let value = match assigned_value(values, targets.len(), index) {
+                    Some(expr) => flow_value(expr, 0),
+                    None => FlowValue::Unknown,
+                };
+                let Some(state) = walk_path_mut(env, root, &path[..path.len() - 1]) else {
+                    // The write lands in a cell this pass does not model: an
+                    // absent key could be filled by a prototype, and a store
+                    // into the wrong table would leave the real one stale.
+                    env.remove(&root);
+                    continue;
+                };
+                // Storing nil removes the key in Lua; the prototype is
+                // consulted again for it.
+                if matches!(value, FlowValue::Literal(Literal::Nil)) {
+                    state.entries.remove(&key);
+                } else {
+                    state.entries.insert(key, value);
                 }
             }
         }
+    }
+}
+
+/// The root local and literal keys from it to `expr`, when the expression is
+/// an index chain.
+fn place_path(expr: &Expr, libs: &LibraryKnowledge) -> Option<(VarId, Vec<Key>)> {
+    match expr {
+        Expr::Var(var) => Some((*var, Vec::new())),
+        Expr::Index(obj, key) => {
+            let (root, mut path) = place_path(obj, libs)?;
+            path.push(normalize_key(&resolve_literal(key, libs)?)?);
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
+/// Walk a literal key path from a root binding. Every intermediate cell must be
+/// a modelled table.
+fn walk_path_mut<'a>(
+    env: &'a mut BTreeMap<VarId, TableState>,
+    root: VarId,
+    path: &[Key],
+) -> Option<&'a mut TableState> {
+    descend(env.get_mut(&root)?, path)
+}
+
+/// Follow a key path down modelled nested tables. Recursion keeps every borrow
+/// anchored to the root, which an in-loop reassignment could not prove.
+fn descend<'a>(state: &'a mut TableState, path: &[Key]) -> Option<&'a mut TableState> {
+    match path.split_first() {
+        None => Some(state),
+        Some((key, rest)) => match state.entries.get_mut(key)? {
+            FlowValue::Table(next) => descend(next, rest),
+            _ => None,
+        },
     }
 }
 
@@ -1371,9 +1709,10 @@ fn assigned_value(values: &[Expr], targets: usize, index: usize) -> Option<&Expr
 
 fn loop_body(
     body: &mut Block,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
+    prototypes: &BTreeSet<VarId>,
     env: &mut BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
 ) {
@@ -1382,9 +1721,42 @@ fn loop_body(
     for var in &written {
         inner.remove(var);
     }
-    fold_block(body, candidates, aliases, libs, &mut inner, stats);
-    for var in written {
+    fold_block(body, candidates, aliases, libs, prototypes, &mut inner, stats);
+    for var in &written {
+        env.remove(var);
+    }
+    // A binding the body invalidated (a table handed out through a prototype,
+    // a mutation the model refused) is not trustworthy after the loop either.
+    let invalidated: Vec<VarId> = env
+        .keys()
+        .copied()
+        .filter(|var| !inner.contains_key(var))
+        .collect();
+    for var in invalidated {
         env.remove(&var);
+    }
+    // A nested table handed out in the body is unknown for every later
+    // iteration and after the loop. Values are not adopted: the body may run
+    // zero times. Only the unknown fact is monotone and safe to keep.
+    for (var, inner_state) in &inner {
+        if written.contains(var) {
+            continue;
+        }
+        if let Some(outer) = env.get_mut(var) {
+            merge_unknowns(&mut outer.entries, &inner_state.entries);
+        }
+    }
+}
+
+fn merge_unknowns(outer: &mut FlowTable, inner: &FlowTable) {
+    for (key, inner_value) in inner {
+        match (outer.get_mut(key), inner_value) {
+            (Some(outer_value), FlowValue::Unknown) => *outer_value = FlowValue::Unknown,
+            (Some(FlowValue::Table(outer_table)), FlowValue::Table(inner_table)) => {
+                merge_unknowns(&mut outer_table.entries, &inner_table.entries);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1406,8 +1778,8 @@ fn written_tables(block: &Block, aliases: &Aliases, libs: &LibraryKnowledge) -> 
             || is_table_sort(func, libs)
             || is_raw_global(func, libs, "rawset")
         {
-            if let Some(Expr::Var(var)) = args.first() {
-                out.insert(aliases.canonical(*var));
+            if let Some(var) = args.first().and_then(index_root) {
+                out.insert(aliases.canonical(var));
             }
         }
     });
@@ -1424,7 +1796,7 @@ fn collect_writes(block: &Block, aliases: &Aliases, out: &mut BTreeSet<VarId>) {
                             out.insert(aliases.canonical(*var));
                         }
                         Place::Index { obj, .. } => {
-                            if let Some(var) = obj.as_var() {
+                            if let Some(var) = index_root(obj) {
                                 out.insert(aliases.canonical(var));
                             }
                         }
@@ -1473,54 +1845,98 @@ fn join(states: Vec<BTreeMap<VarId, TableState>>) -> Option<BTreeMap<VarId, Tabl
 
 fn fold_expr(
     expr: &mut Expr,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, TableState>,
+    env: &mut BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
 ) {
-    fold_expr_at(expr, candidates, aliases, libs, env, stats, true);
+    fold_expr_at(expr, candidates, aliases, libs, env, stats, ReadMode::Value);
 }
 
-/// `allow_read` is false for the receiver of an index or call. A read that is
-/// proven nil would fold to `nil`, but the reference runtime names that read in
-/// the error (`attempt to index a nil value (field 'missing')`), so replacing
-/// it would change an observable message. The receiver chain stays intact and
-/// only the expressions inside it are folded.
-fn fold_expr_at(
+/// How the value of an expression is used. A receiver is not read; every other
+/// position may hold or mutate the value, so a modelled nested table handed out
+/// there becomes unknown. A bare literal cell is a value copy and stays folded.
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Value,
+    Receiver,
+}
+
+/// Fold the reads inside a statement expression. A modelled mutation reads its
+/// receiver in place, so the receiver is not a handed-out value.
+fn fold_statement_expr(
     expr: &mut Expr,
-    candidates: &BTreeMap<VarId, PartialTable>,
+    candidates: &BTreeMap<VarId, FlowTable>,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, TableState>,
+    env: &mut BTreeMap<VarId, TableState>,
     stats: &mut TableFlowStats,
-    allow_read: bool,
+) {
+    if libs.pristine {
+        if let Expr::Call { func, args } = expr {
+            let modelled = is_setmetatable(func)
+                || is_table_move(func, libs)
+                || is_table_insert(func, libs)
+                || is_table_remove(func, libs)
+                || is_table_sort(func, libs)
+                || is_raw_global(func, libs, "rawset");
+            if modelled {
+                fold_expr_at(func, candidates, aliases, libs, env, stats, ReadMode::Receiver);
+                for (index, arg) in args.iter_mut().enumerate() {
+                    let mode = if index == 0 {
+                        ReadMode::Receiver
+                    } else {
+                        ReadMode::Value
+                    };
+                    fold_expr_at(arg, candidates, aliases, libs, env, stats, mode);
+                }
+                return;
+            }
+        }
+    }
+    fold_expr(expr, candidates, aliases, libs, env, stats);
+}
+
+fn fold_expr_at(
+    expr: &mut Expr,
+    candidates: &BTreeMap<VarId, FlowTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+    stats: &mut TableFlowStats,
+    mode: ReadMode,
 ) {
     if let Expr::Index(obj, key) = expr {
-        fold_expr_at(obj, candidates, aliases, libs, env, stats, false);
+        fold_expr_at(obj, candidates, aliases, libs, env, stats, ReadMode::Receiver);
         fold_expr(key, candidates, aliases, libs, env, stats);
-        if allow_read {
-            if let Some(value) = resolve_index(obj, key, aliases, libs, env) {
-                *expr = Expr::Const(value);
-                stats.folded_reads += 1;
+        if mode != ReadMode::Receiver {
+            let resolved = resolve_index_value(obj, key, aliases, libs, env);
+            match resolved {
+                Some(FlowValue::Literal(value)) => {
+                    *expr = Expr::Const(value);
+                    stats.folded_reads += 1;
+                }
+                Some(FlowValue::Table(_)) if mode == ReadMode::Value => {
+                    taint_index(obj, key, aliases, libs, env);
+                }
+                Some(FlowValue::Table(_)) | Some(FlowValue::Unknown) | None => {}
             }
         }
         return;
     }
     if let Expr::Unary { op: baka_parser::UnOp::Len, operand } = expr {
-        if let Expr::Var(var) = operand.as_ref() {
-            if let Some(items) = env
-                .get(&aliases.canonical(*var))
-                .and_then(|state| clean_array(&state.entries))
-            {
-                *expr = Expr::int(items.len() as i64);
+        fold_expr_at(operand, candidates, aliases, libs, env, stats, ReadMode::Receiver);
+        if let Some(state) = tracked_table(operand, aliases, libs, env) {
+            if let Some(n) = dense_array_length(&state.entries) {
+                *expr = Expr::int(n);
                 stats.folded_reads += 1;
-                return;
             }
         }
+        return;
     }
     if libs.pristine {
-        if let Some(text) = fold_concat(expr, aliases, env, libs.luau) {
+        if let Some(text) = fold_concat(expr, aliases, libs, env) {
             *expr = Expr::str(text);
             stats.folded_calls += 1;
             return;
@@ -1528,29 +1944,65 @@ fn fold_expr_at(
         // rawget and rawlen read a raw, tracked array without consulting the
         // __index prototype. Only a value position is folded: replacing a nil
         // call result in a receiver chain would change the runtime error text.
-        if allow_read {
-            if let Some(value) = fold_raw_read(expr, aliases, libs, env) {
-                *expr = Expr::Const(value);
-                stats.folded_calls += 1;
-                return;
+        if mode != ReadMode::Receiver {
+            let value = fold_raw_read(expr, aliases, libs, env);
+            let rawget = matches!(
+                expr,
+                Expr::Call { func, .. } if is_raw_global(&**func, libs, "rawget")
+            );
+            match value {
+                Some(FlowValue::Literal(value)) => {
+                    *expr = Expr::Const(value);
+                    stats.folded_calls += 1;
+                    return;
+                }
+                Some(FlowValue::Table(_)) => {
+                    if mode == ReadMode::Value {
+                        rawget_escape(expr, aliases, libs, env);
+                    }
+                }
+                Some(FlowValue::Unknown) => {}
+                // A computed key could select any cell, including a table.
+                None if rawget && mode == ReadMode::Value => {
+                    rawget_escape(expr, aliases, libs, env);
+                }
+                None => {}
             }
         }
     }
     match expr {
         Expr::Call { func, args } => {
-            fold_expr_at(func, candidates, aliases, libs, env, stats, false);
+            fold_expr_at(func, candidates, aliases, libs, env, stats, ReadMode::Receiver);
             for arg in args.iter_mut() {
-                fold_expr(arg, candidates, aliases, libs, env, stats);
+                fold_expr_at(arg, candidates, aliases, libs, env, stats, ReadMode::Value);
             }
             if let Some(path) = libs.path_of(func) {
                 materialize_readonly_arguments(&path, args, aliases, env, libs);
             }
+            taint_nested_arguments(args, aliases, libs, env);
         }
         Expr::MethodCall { obj, method, args } => {
-            fold_expr_at(obj, candidates, aliases, libs, env, stats, false);
-            for arg in args.iter_mut() {
-                fold_expr(arg, candidates, aliases, libs, env, stats);
+            fold_expr_at(obj, candidates, aliases, libs, env, stats, ReadMode::Receiver);
+            // A method call passes the receiver as `self`. A nested table it
+            // names is handed to arbitrary code; a bare local is already an
+            // escape in the module scan.
+            if !matches!(obj.as_ref(), Expr::Const(Literal::Str(_)))
+                && tracked_table(obj, aliases, libs, env).is_some()
+            {
+                match obj.as_ref() {
+                    Expr::Index(inner, key) => {
+                        taint_index(inner, key, aliases, libs, env);
+                    }
+                    Expr::Var(var) => {
+                        env.remove(&aliases.canonical(*var));
+                    }
+                    _ => {}
+                }
             }
+            for arg in args.iter_mut() {
+                fold_expr_at(arg, candidates, aliases, libs, env, stats, ReadMode::Value);
+            }
+            taint_nested_arguments(args, aliases, libs, env);
             // `("abc"):gsub(".", map)` names the same read-only member as
             // `string.gsub("abc", ".", map)`; the receiver is a literal, so the
             // method has no metamethod or alias to hide behind.
@@ -1583,14 +2035,15 @@ fn fold_expr_at(
             fold_expr(lhs, candidates, aliases, libs, env, stats);
             fold_expr(rhs, candidates, aliases, libs, env, stats);
         }
+        Expr::FastPow { base, .. } => fold_expr(base, candidates, aliases, libs, env, stats),
         Expr::Unary { operand, .. } => fold_expr(operand, candidates, aliases, libs, env, stats),
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
-            fold_expr(inner, candidates, aliases, libs, env, stats)
+            fold_expr_at(inner, candidates, aliases, libs, env, stats, mode)
         }
         Expr::IfExpr { cond, then_body, else_body } => {
             fold_expr(cond, candidates, aliases, libs, env, stats);
-            fold_expr(then_body, candidates, aliases, libs, env, stats);
-            fold_expr(else_body, candidates, aliases, libs, env, stats);
+            fold_expr_at(then_body, candidates, aliases, libs, env, stats, mode);
+            fold_expr_at(else_body, candidates, aliases, libs, env, stats, mode);
         }
         Expr::Interp(parts) => {
             for part in parts {
@@ -1600,6 +2053,66 @@ fn fold_expr_at(
             }
         }
         _ => {}
+    }
+}
+
+/// A bare tracked table handed to a read-only member may have its elements
+/// exposed by the result (`table.unpack`). Only a nested table can gain a
+/// second owner that way: a literal cell handed out is a value copy, but the
+/// inner table can be mutated behind this model. So when the table holds a
+/// nested table every first-level cell becomes unknown, while a literal-only
+/// table keeps folding. A member that returns the table itself (`select`) or
+/// stores it in a fresh table (`table.pack`, `table.create`) is not a read:
+/// the escape scan drops the whole binding.
+fn taint_nested_arguments(
+    args: &[Expr],
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    for arg in args {
+        let Expr::Var(var) = arg else {
+            continue;
+        };
+        let nested = env
+            .get(&aliases.canonical(*var))
+            .map(|state| {
+                state
+                    .entries
+                    .values()
+                    .any(|value| matches!(value, FlowValue::Table(_)))
+            })
+            .unwrap_or(false);
+        if nested {
+            taint_table(arg, aliases, libs, env);
+        }
+    }
+}
+
+/// Mark the source of a `rawget` whose result is a table handed out by value.
+fn rawget_escape(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &mut BTreeMap<VarId, TableState>,
+) {
+    let Expr::Call { args, .. } = expr else {
+        return;
+    };
+    let Some(receiver) = args.first() else {
+        return;
+    };
+    match args.as_slice() {
+        [_, key] => {
+            if resolve_literal(key, libs).is_some() {
+                let receiver = receiver.clone();
+                let key = key.clone();
+                taint_index(&receiver, &key, aliases, libs, env);
+            } else {
+                taint_table(receiver, aliases, libs, env);
+            }
+        }
+        _ => taint_table(receiver, aliases, libs, env),
     }
 }
 
@@ -1648,10 +2161,16 @@ fn materialize_readonly_arguments(
     }
 }
 
-fn literal_constructor(table: &PartialTable) -> Option<Vec<TableEntry>> {
+fn literal_constructor(table: &FlowTable) -> Option<Vec<TableEntry>> {
     let mut entries = Vec::with_capacity(table.len());
     for (key, value) in table {
-        let value = Expr::Const(value.clone()?);
+        // A nested table is passed by identity. Replacing the named argument
+        // with a constructor would hand the callee a fresh copy of it, so only
+        // primitive contents are materialised.
+        let value = match value {
+            FlowValue::Literal(literal) => Expr::Const(literal.clone()),
+            FlowValue::Table(_) | FlowValue::Unknown => return None,
+        };
         match key {
             Key::Int(index) => entries.push(TableEntry::Indexed {
                 key: Expr::int(*index),
@@ -1670,52 +2189,100 @@ fn literal_constructor(table: &PartialTable) -> Option<Vec<TableEntry>> {
     Some(entries)
 }
 
-fn resolve_index(
+/// The modelled table an expression names. A bare local names its binding; an
+/// index reads a nested modelled table through its raw cell only.
+///
+/// A table reached through an `__index` prototype is deliberately not named:
+/// it belongs to another binding, so writing through this path would mutate a
+/// table the model tracks under a different name.
+fn tracked_table<'a>(
+    expr: &Expr,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+    env: &'a BTreeMap<VarId, TableState>,
+) -> Option<&'a TableState> {
+    match expr {
+        Expr::Var(var) => env.get(&aliases.canonical(*var)),
+        Expr::Index(obj, key) => {
+            let state = tracked_table(obj, aliases, libs, env)?;
+            let key = normalize_key(&resolve_literal(key, libs)?)?;
+            match state.entries.get(&key) {
+                Some(FlowValue::Table(next)) => Some(next),
+                _ => None,
+            }
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            tracked_table(inner, aliases, libs, env)
+        }
+        _ => None,
+    }
+}
+
+/// The value of one tracked cell. Reads through a modelled prototype only when
+/// the raw cell is absent, exactly like the reference runtime.
+///
+/// A table supplied by another binding's prototype is not returned: the alias
+/// could mutate it behind that binding's back. The owner is recorded in
+/// `poison` and dropped by the caller, which refuses every later read through
+/// it. An inline prototype is anonymous, so a table there stays unknown.
+fn resolve_index_value(
     obj: &Expr,
     key: &Expr,
     aliases: &Aliases,
     libs: &LibraryKnowledge,
-    env: &BTreeMap<VarId, TableState>,
-) -> Option<Literal> {
-    let var = obj.as_var()?;
-    let root = aliases.canonical(var);
+    env: &mut BTreeMap<VarId, TableState>,
+) -> Option<FlowValue> {
+    let state = tracked_table(obj, aliases, libs, env)?;
     let key = normalize_key(&resolve_literal(key, libs)?)?;
-    resolve_key(root, &key, aliases, env, 0)
+    let mut poison = None;
+    let value = read_cell(state, &key, aliases, env, 0, &mut poison);
+    if let Some(var) = poison {
+        env.remove(&var);
+    }
+    value
 }
 
 /// Read a raw key, following the modelled `__index` chain when the raw table
-/// has no value. A key whose value is not provably literal stays an index
-/// expression. An explicit nil is an absent key: Lua stores nil as a removal,
-/// so the prototype is consulted for it too.
-fn resolve_key(
-    root: VarId,
+/// has no value. A nested table reached through a prototype is not modelled:
+/// the proof would sit in another binding that the read does not name. An
+/// explicit nil is an absent key, so the prototype is consulted for it too.
+fn read_cell(
+    state: &TableState,
     key: &Key,
     aliases: &Aliases,
     env: &BTreeMap<VarId, TableState>,
     depth: u8,
-) -> Option<Literal> {
+    poison: &mut Option<VarId>,
+) -> Option<FlowValue> {
     if depth > MAX_PROTOTYPE_DEPTH {
         return None;
     }
-    let state = env.get(&root)?;
-    match state.entries.get(key) {
-        Some(Some(value)) if !matches!(value, Literal::Nil) => return Some(value.clone()),
-        Some(None) => return None,
-        Some(Some(_)) | None => {}
+    if let Some(value) = state.entries.get(key) {
+        if !matches!(value, FlowValue::Literal(Literal::Nil)) {
+            return Some(value.clone());
+        }
     }
     match &state.prototype {
-        None => Some(Literal::Nil),
-        Some(Prototype::Inline(table)) => match table.get(key) {
-            Some(Some(value)) if !matches!(value, Literal::Nil) => Some(value.clone()),
-            Some(None) => None,
-            Some(Some(_)) | None => Some(Literal::Nil),
-        },
+        None => Some(FlowValue::Literal(Literal::Nil)),
+        Some(Prototype::Inline(proto)) => Some(match proto.entries.get(key) {
+            Some(FlowValue::Literal(value)) if !matches!(value, Literal::Nil) => {
+                FlowValue::Literal(value.clone())
+            }
+            Some(FlowValue::Table(_)) | Some(FlowValue::Unknown) => FlowValue::Unknown,
+            Some(FlowValue::Literal(_)) | None => FlowValue::Literal(Literal::Nil),
+        }),
         Some(Prototype::Variable(source)) => {
             let next = aliases.canonical(*source);
-            if next == root {
-                return None;
+            let next_state = env.get(&next)?;
+            let value = read_cell(next_state, key, aliases, env, depth + 1, &mut *poison)?;
+            if matches!(value, FlowValue::Table(_)) {
+                // The cell belongs to the prototype binding. Handing the
+                // table out would create a second owner that the model cannot
+                // see, so drop the owner and refuse the read.
+                *poison = Some(next);
+                return Some(FlowValue::Unknown);
             }
-            resolve_key(next, key, aliases, env, depth + 1)
+            Some(value)
         }
     }
 }
@@ -1732,7 +2299,7 @@ fn fold_raw_read(
     aliases: &Aliases,
     libs: &LibraryKnowledge,
     env: &BTreeMap<VarId, TableState>,
-) -> Option<Literal> {
+) -> Option<FlowValue> {
     let Expr::Call { func, args } = expr else {
         return None;
     };
@@ -1740,9 +2307,9 @@ fn fold_raw_read(
         let [receiver] = args.as_slice() else {
             return None;
         };
-        let state = env.get(&aliases.canonical(receiver.as_var()?))?;
-        let items = clean_array(&state.entries)?;
-        return Some(Literal::Int(items.len() as i64));
+        let state = tracked_table(receiver, aliases, libs, env)?;
+        let n = dense_array_length(&state.entries)?;
+        return Some(FlowValue::Literal(Literal::Int(n)));
     }
     if !is_raw_global(func, libs, "rawget") {
         return None;
@@ -1750,16 +2317,14 @@ fn fold_raw_read(
     let [receiver, key] = args.as_slice() else {
         return None;
     };
-    let state = env.get(&aliases.canonical(receiver.as_var()?))?;
+    let state = tracked_table(receiver, aliases, libs, env)?;
     let key = normalize_key(&resolve_literal(key, libs)?)?;
-    match state.entries.get(&key) {
-        Some(Some(value)) if !matches!(value, Literal::Nil) => Some(value.clone()),
-        // An unknown cell, or a later dynamic write, could hold any value.
-        Some(None) => None,
+    Some(match state.entries.get(&key) {
+        Some(value) => value.clone(),
         // An absent key is nil. rawget never consults __index, so the
         // prototype is not involved here.
-        Some(Some(_)) | None => Some(Literal::Nil),
-    }
+        None => FlowValue::Literal(Literal::Nil),
+    })
 }
 
 fn resolve_literal(expr: &Expr, libs: &LibraryKnowledge) -> Option<Literal> {
@@ -1770,15 +2335,18 @@ fn resolve_literal(expr: &Expr, libs: &LibraryKnowledge) -> Option<Literal> {
 /// The table contents when it is a clean array `1..n` without holes, unknown
 /// cells or extra keys. `#t` and `table.concat(t)` are only folded for that
 /// shape; an unknown value could be nil, so it also breaks the array border.
-fn clean_array(table: &PartialTable) -> Option<Vec<Literal>> {
-    let n = table.len() as i64;
-    let mut out = Vec::with_capacity(table.len());
+fn clean_array(table: &FlowTable) -> Option<Vec<Literal>> {
+    // Only the integer keys matter. A hash key such as `x` is hidden from
+    // both `#t` and `table.concat`, so it must not break a clean array.
+    let n = dense_array_length(table)?;
+    let mut out = Vec::with_capacity(n as usize);
     for index in 1..=n {
-        let value = table.get(&Key::Int(index))?.as_ref()?;
-        if matches!(value, Literal::Nil) {
-            return None;
+        match table.get(&Key::Int(index))? {
+            FlowValue::Literal(value) if !matches!(value, Literal::Nil) => {
+                out.push(value.clone());
+            }
+            _ => return None,
         }
-        out.push(value.clone());
     }
     Some(out)
 }
@@ -1786,8 +2354,8 @@ fn clean_array(table: &PartialTable) -> Option<Vec<Literal>> {
 fn fold_concat(
     expr: &Expr,
     aliases: &Aliases,
+    libs: &LibraryKnowledge,
     env: &BTreeMap<VarId, TableState>,
-    luau: bool,
 ) -> Option<Vec<u8>> {
     let Expr::Call { func, args } = expr else {
         return None;
@@ -1795,7 +2363,7 @@ fn fold_concat(
     if !is_table_concat(func) {
         return None;
     }
-    let state = env.get(&aliases.canonical(args.first()?.as_var()?))?;
+    let state = tracked_table(args.first()?, aliases, libs, env)?;
     let items = clean_array(&state.entries)?;
     let separator: Vec<u8> = match args.get(1) {
         None | Some(Expr::Const(Literal::Nil)) => Vec::new(),
@@ -1826,7 +2394,11 @@ fn fold_concat(
             Literal::Str(text) => out.extend_from_slice(text),
             Literal::Int(value) => out.extend_from_slice(value.to_string().as_bytes()),
             Literal::Num(value) => {
-                let text = if luau { format_number(*value) } else { crate::const_eval::format_number_lua(*value) };
+                let text = if libs.luau {
+                    format_number(*value)
+                } else {
+                    crate::const_eval::format_number_lua(*value)
+                };
                 out.extend_from_slice(text.as_bytes());
             }
             _ => return None,

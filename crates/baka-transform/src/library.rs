@@ -156,16 +156,24 @@ impl LibraryKnowledge {
     /// write through the table they are given.
     pub fn call_reads_only(path: &[String]) -> bool {
         if path.len() == 1 {
-            return PURE_GLOBALS.contains(&path[0].as_str());
+            // `select` returns its arguments, so a table passed there gains a
+            // second owner that the fold cannot see. `rawget` and `rawlen`
+            // only read.
+            return matches!(path[0].as_str(), "rawget" | "rawlen");
         }
         if path.len() != 2 || !ROOTS.contains(&path[0].as_str()) {
             return false;
         }
         !matches!(
             (path[0].as_str(), path[1].as_str()),
+            // Mutation-capable members.
             ("table", "insert" | "remove" | "sort" | "move" | "freeze" | "clear" | "foreach"
                 | "foreachi")
                 | ("string", "dump")
+                // Members that retain an argument in the value they return.
+                // The argument gains a second owner, so a later write through
+                // the result would leave the tracked table stale.
+                | ("table", "pack" | "create")
         )
     }
 }

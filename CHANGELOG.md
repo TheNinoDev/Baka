@@ -3,6 +3,41 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+Table flow is recursive and identity-aware. A constructor held in a cell is
+tracked as a nested table at any literal-key path, so a write or a mutating
+statement on `t.a` updates the nested model and a later read folds the value
+it produced. A nested table handed out as a value makes only its own cell
+unknown; passing a table that holds one to a member that can expose an element
+taints the first-level cells.
+
+### Added
+
+- **Nested flow writes**: a store at a nested literal-key path whose
+  intermediate cells are modelled constructors (`t.a[1] = 5`) updates the
+  nested table, so reads after it fold the stored value. A computed key, a
+  loop write or a write the model cannot place drops the reachable binding
+  instead of keeping a stale cell.
+- **Nested mutating statements**: `table.insert`, `table.remove`,
+  `table.sort`, `table.move` and `rawset` apply to a nested path such as
+  `t.a`, shifting or reordering only the nested cells.
+- **Prototype containment**: a binding used as an `__index` prototype keeps
+  only literal cells, so a nested table reached through a prototype is never
+  folded or written through. A prototype local reached through a proxy drops
+  that owner instead of handing out a second reference.
+
+### Fixed
+
+- **Retained table arguments**: `select`, `table.pack` and `table.create`
+  were classified as read-only, although they return or store the table
+  itself. A write through that returned alias could leave the tracked table
+  stale, so these members now escape the whole binding.
+- **Elements exposed by `table.unpack`**: unpacking a table that holds a
+  nested table exposes the inner table by identity. The first-level cells are
+  now made unknown, so a later mutation through the exposed table cannot be
+  folded over.
+
 ## [0.13.0] - 2026-12-06
 
 This release makes the table model recursive and the handler table complete.

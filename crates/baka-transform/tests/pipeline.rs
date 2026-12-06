@@ -2402,19 +2402,36 @@ fn folds_a_table_built_by_a_construction_prefix() {
 #[test]
 fn keeps_a_write_that_follows_a_construction_prefix() {
     let src = "local vm = {} vm.code = { 1, 2, 3 } vm.code[1] = 9 return vm.code[1], #vm.code";
-    let (code, sig) = check_passes(src);
+    let (_code, sig) = check_passes(src);
     assert!(sig.contains("9, 3"), "wrong values after the write: {sig}");
 }
 
 #[test]
-fn refuses_to_fold_a_nested_read_after_a_deep_write() {
+fn folds_a_nested_read_after_a_deep_literal_write() {
     let src = "local t = { a = { 1 } } t.a[1] = 5 return t.a[1]";
     let (code, sig) = check_passes(src);
+    assert!(sig.contains("5"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 5"),
+        "the write was not applied to the nested model:\n{code}"
+    );
+}
+
+#[test]
+fn a_dynamic_nested_write_blocks_the_read() {
+    // A key that only a branch resolves could write any cell, including the
+    // one read below. The store must drop the binding, not guess a key.
+    let src = r#"local t = { a = { 1 } }
+                 local k
+                 if host then k = 1 else k = 2 end
+                 t.a[k] = 5
+                 return t.a[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("1"), "wrong runtime result: {sig}");
     assert!(
         code.contains("t.a[1]"),
-        "a nested read survived its write:\n{code}"
+        "a read survived a dynamic nested write:\n{code}"
     );
-    assert!(sig.contains("5"), "wrong runtime result: {sig}");
 }
 
 #[test]
@@ -6728,6 +6745,69 @@ fn keeps_the_identity_of_a_named_table_that_a_library_call_retains() {
 }
 
 #[test]
+fn a_retained_table_argument_blocks_a_stale_read() {
+    // `table.pack` stores the argument itself in the result. A write through
+    // that second owner must invalidate the model of the original table.
+    let src = "local t = { 1 } local p = table.pack(t) p[1][1] = 99 return t[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("99"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1]"),
+        "a retained alias did not escape the table:\n{code}"
+    );
+}
+
+#[test]
+fn a_table_returned_by_select_blocks_a_stale_read() {
+    // `select` hands the table back, so the caller gains a second owner.
+    let src = "local t = { 1 } local u = select(1, t) u[1] = 99 return t[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("99"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1]"),
+        "a table returned by select was folded through:\n{code}"
+    );
+}
+
+#[test]
+fn a_table_repeated_by_table_create_blocks_a_stale_read() {
+    // `table.create` writes the argument into every slot, the same retention
+    // as `table.pack`.
+    let src = "local t = { 1 } local p = table.create(2, t) p[1][1] = 99 return t[1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("99"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1]"),
+        "a table repeated by table.create was folded through:\n{code}"
+    );
+}
+
+#[test]
+fn a_nested_table_exposed_by_unpack_blocks_a_stale_read() {
+    // `table.unpack` iterates the array part. A nested table there is handed
+    // out by identity and can then be mutated behind the model, while a
+    // literal element would only be a copy.
+    let src = "local t = { { 1 } } local u = table.unpack(t) u[1] = 9 return t[1][1]";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[1][1]"),
+        "a nested table exposed by unpack was folded through:\n{code}"
+    );
+}
+
+#[test]
+fn a_nested_table_returned_by_rawget_blocks_a_stale_read() {
+    let src = r#"local t = { a = { 1 } } local u = rawget(t, "a") u[1] = 9 return t.a[1]"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t.a[1]"),
+        "a nested table returned by rawget was folded through:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_fresh_table_that_stores_the_argument_twice() {
     // `table.create` writes the same table into every slot. Copying it would
     // turn one shared object into two independent constructors.
@@ -7255,6 +7335,205 @@ fn refuses_rawlen_of_an_unknown_array_cell() {
     );
 }
 
+#[test]
+fn folds_a_nested_constructor_read() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { b = 41 } }
+           return t.a.b + 1"#,
+    );
+    assert!(sig.contains("42"), "{sig}: {code}");
+    assert!(
+        code.contains("return 42"),
+        "the nested read was not folded:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_nested_array_write() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 1, 2 } }
+           t.a[2] = 9
+           return t.a[1] + t.a[2]"#,
+    );
+    assert!(sig.contains("10"), "{sig}: {code}");
+    assert!(
+        code.contains("return 10"),
+        "the nested write was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn builds_a_nested_table_store_cell_by_cell() {
+    let (code, sig) = check_passes(
+        r#"local t = {}
+           t.a = {}
+           t.a.b = 5
+           return t.a.b"#,
+    );
+    assert!(sig.contains("5"), "{sig}: {code}");
+    assert!(
+        code.contains("return 5"),
+        "the deep store was lost:\n{code}"
+    );
+}
+
+#[test]
+fn folds_a_nested_constructor_of_constructors() {
+    let (code, sig) = check_passes(
+        r#"local t = { { 1, 2 }, { 3, 4 } }
+           return t[1][1] + t[2][2]"#,
+    );
+    assert!(sig.contains("5"), "{sig}: {code}");
+    assert!(
+        code.contains("return 5"),
+        "the nested positional read survived:\n{code}"
+    );
+}
+
+#[test]
+fn folds_the_length_of_a_nested_table() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 5 } }
+           return #t.a"#,
+    );
+    assert!(sig.contains("1"), "{sig}: {code}");
+    assert!(
+        code.contains("return 1"),
+        "the nested length survived:\n{code}"
+    );
+}
+
+#[test]
+fn folds_table_concat_of_a_nested_constant_array() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { "x", "y" } }
+           return table.concat(t.a)"#,
+    );
+    assert!(sig.contains("xy"), "{sig}: {code}");
+    assert!(
+        code.contains("return \"xy\""),
+        "the nested concat survived:\n{code}"
+    );
+}
+
+#[test]
+fn folds_table_insert_into_a_nested_array() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 1 } }
+           table.insert(t.a, 2)
+           return t.a[1] + t.a[2]"#,
+    );
+    assert!(sig.contains("3"), "{sig}: {code}");
+    assert!(
+        code.contains("return 3"),
+        "the nested insert was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn a_handed_out_nested_table_only_taints_its_own_cell() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 1 }, b = { 2 } }
+           local u = t.a
+           return u[1], t.b[1]"#,
+    );
+    assert!(sig.contains("1") && sig.contains("2"), "{sig}: {code}");
+    assert!(code.contains("u[1]"), "the escaped cell was folded:\n{code}");
+    assert!(!code.contains("t.b"), "the sibling cell was not folded:\n{code}");
+}
+
+#[test]
+fn a_nested_table_read_stays_an_alias() {
+    // Replacing the read with a constructor would hand `u` a fresh table: the
+    // mutation below would no longer be visible through `t.a`.
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 1 } }
+           local u = t.a
+           u[2] = 2
+           return #t.a"#,
+    );
+    assert!(sig.contains("2"), "{sig}: {code}");
+    assert!(
+        code.contains("local u = t.a"),
+        "the nested table read was copied:\n{code}"
+    );
+}
+
+#[test]
+fn an_alias_mutation_is_not_hidden_by_a_stale_nested_cell() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 1 } }
+           local u = t.a
+           u[1] = 9
+           return t.a[1]"#,
+    );
+    assert!(sig.contains("9"), "{sig}: {code}");
+    assert!(code.contains("t.a[1]"), "the stale nested cell was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_nested_read_through_a_prototype() {
+    let (code, sig) = check_passes(
+        r#"local proto = { a = { 1 } }
+           local t = setmetatable({}, { __index = proto })
+           return t.a[1]"#,
+    );
+    assert!(sig.contains("1"), "{sig}: {code}");
+    assert!(code.contains("t.a[1]"), "a prototype table was read:\n{code}");
+}
+
+#[test]
+fn a_prototype_table_aliased_through_a_proxy_poisons_the_owner() {
+    let (code, sig) = check_passes(
+        r#"local proto = { a = { 1 } }
+           local t = setmetatable({}, { __index = proto })
+           local u = t.a
+           u[1] = 9
+           return proto.a[1]"#,
+    );
+    assert!(sig.contains("9"), "{sig}: {code}");
+    assert!(code.contains("proto.a[1]"), "the prototype owner kept a stale cell:\n{code}");
+}
+
+#[test]
+fn a_loop_prototype_alias_invalidates_the_owner() {
+    let (code, sig) = check_passes(
+        r#"local proto = { a = { 1 } }
+           local t = setmetatable({}, { __index = proto })
+           for i = 1, 2 do
+             local u = t.a
+             u[1] = i
+           end
+           return proto.a[1]"#,
+    );
+    assert!(sig.contains("2"), "{sig}: {code}");
+    assert!(code.contains("proto.a[1]"), "the loop alias kept a stale cell:\n{code}");
+}
+
+#[test]
+fn a_loop_nested_write_is_not_folded_after_the_loop() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 0 } }
+           for i = 1, 3 do
+             t.a[1] = i
+           end
+           return t.a[1]"#,
+    );
+    assert!(sig.contains("3"), "{sig}: {code}");
+    assert!(code.contains("t.a[1]"), "the loop-written cell was folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_nested_read_with_a_computed_key() {
+    let (code, sig) = check_passes(
+        r#"local t = { a = { 10, 20 } }
+           local i
+           if host then i = 1 else i = 2 end
+           return t.a[i]"#,
+    );
+    assert!(code.contains("t.a[i]"), "a computed nested key was folded:\n{code}");
+    assert!(sig.contains("10") || sig.contains("20"), "{sig}");
+}
 #[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {
     let (code, _sig) = check_passes(
