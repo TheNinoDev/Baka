@@ -3,6 +3,17 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Fixed
+
+- **Closed regions read back a fresh metatable**: `getmetatable(t)` on a table
+  the region built with a proven literal metatable is now a deterministic read,
+  so `print(getmetatable(t).__index.y)` folds to the prototype value instead of
+  ending the region. A library table, a table built outside the region, and a
+  metatable that stays shared with another live local still refuse: rebuilding
+  two bindings would duplicate an identity the suffix can observe with `==`.
+
 ## [0.15.2] - 2026-12-06
 
 This patch makes the reference interpreter's time, seed and format-scanning
@@ -2144,6 +2155,7 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.15.2...HEAD
 [0.15.2]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.2
 [0.15.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.1
 [0.15.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.0
