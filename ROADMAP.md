@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.14.0)
+## Current state (v0.14.1)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -164,6 +164,24 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.14.1 patch release
+
+- A cleared table field keeps the dead slot the reference keeps until a
+  rehash, so a `pairs` or Luau generalized-iteration walk that drains a work
+  queue no longer raises `invalid key to 'next'`; a key that never existed
+  still raises, and the length operator counts trailing cleared slots as one
+  border.
+- Calls whose reference implementation ignores trailing arguments apply their
+  fixed operation: `table.remove(t, 1, 2)`, `rawset(t, k, v, x)`,
+  `setmetatable(t, mt, x)`, `table.sort(t, nil)`, `rawget(t, k, x)` and
+  `rawlen(t, x)`.
+- A returned or live table with a literal metatable is replayed as
+  `setmetatable(<constructor>, <constructor>)`; a shared, cyclic, weak or
+  non-literal metatable still refuses. Closed-region evaluation accepts the
+  narrow `setmetatable(fresh_table, fresh_literal_metatable)` statement.
+- Verification renders the metatable's own contents, so an output whose literal
+  `__index` prototype changed is a mismatch instead of a match on presence.
 
 ### v0.14.0 capability release
 

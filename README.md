@@ -93,7 +93,7 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.14.0-win64.zip` from
+Download `BAKA-v0.14.1-win64.zip` from
 [Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
 double-click `BAKA.exe` for the desktop workspace or run:
 
@@ -105,10 +105,10 @@ The same release ships four Windows archives:
 
 | Archive | Executable | Purpose |
 | --- | --- | --- |
-| `BAKA-v0.14.0-win64.zip` | `BAKA.exe` | normal build, no model |
-| `BAKA-v0.14.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
-| `BAKA-v0.14.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
-| `BAKA-v0.14.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
+| `BAKA-v0.14.1-win64.zip` | `BAKA.exe` | normal build, no model |
+| `BAKA-v0.14.1-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
+| `BAKA-v0.14.1-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
+| `BAKA-v0.14.1-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
 
 The AI archives embed the model, so they are much larger. They unlock the
 Renamer tab and the AI settings section: naming is always an explicit action,
@@ -293,9 +293,12 @@ sandbox reproduces the original's observable behavior.
 
 Verification executes both programs with bounded steps, memory and output, no
 filesystem, no process and no network access. The original is run twice per
-profile to detect nondeterminism. A tabled result is accepted only when its
-contents, geometry and identity are exact; shared, cyclic, holed and
-metatable-bearing tables are refused.
+profile to detect nondeterminism. A tabled result is compared by rendering its
+array and hash contents, its length border, its read-only flag and its
+metatable's own contents; a cycle becomes a cycle marker, while a table whose
+keys carry identity (a table, function or userdata key) and a function-valued
+field are compared only coarsely, because those identities cannot be equal
+across two runs. This is path-based evidence, not a formal proof.
 
 ## Proof against known obfuscators
 

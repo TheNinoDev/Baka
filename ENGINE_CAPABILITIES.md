@@ -1,6 +1,6 @@
 # ENGINE_CAPABILITIES.md
 
-This is the authoritative capability matrix for BAKA 0.14.0. It is generated from
+This is the authoritative capability matrix for BAKA 0.14.1. It is generated from
 the same constants the engine exposes through `GET /api/v1/capabilities` and
 `BAKA capabilities --json`, so the product, the API and this document cannot
 drift apart without an obvious diff. The `baka-core` test
@@ -263,8 +263,10 @@ and an argument may be
 a table constructor whose keys are literals and whose values are literals or
 nested constructors. A returned table is
 only rebuilt when its identity is provably its own: a table that is a captured
-or argument table, is shared between two returned values, contains a metatable,
-a hole or a cycle, or comes from a call through a helper is left in place. A
+or argument table, is shared between two returned values, has a hole or a cycle,
+or comes from a call through a helper is left in place. A literal metatable is
+reattached with an explicit `setmetatable` call, while a shared, cyclic, weak
+(`__mode`) or non-literal metatable refuses the rebuild. A
 pristine library member that allocates a fresh table on every call
 (`table.pack`, Luau `table.create` and `string.split`) is executed when every
 argument is a primitive literal or a literal constructor written at the call
@@ -427,9 +429,9 @@ output are preserved. A construction loop is refused when its value calls or
 reads the filled table, the filled table is used as a bare value other than one
 direct value of the final main-chunk return, an inverse-map subject value is not
 a distinct literal, or an inverse-map subject is modified through an index
-store. A table result is refused when it carries a metatable, has a hole or
-an out-of-range integer key, contains a non-literal value, is shared between
-two results, or is cyclic. Errors, budget
+store. A table result is refused when it carries a shared, cyclic, weak or
+non-literal metatable, or has a hole, an out-of-range integer key, a non-literal
+value, a shared subtable or a cycle. Errors, budget
 exhaustion and any simulated or unsupported call refuse the fold. Replay is also
 refused when the captured output has more lines than the program has
 expressions, so a compact output loop is not expanded into hundreds of prints.
@@ -497,7 +499,8 @@ be read or written by index after the region, but a bare use other than the
 final main-chunk return refuses the fold.
 
 Limit: a region ends before the first statement that writes a global or a
-library, reads an unknown global, calls `setmetatable`/`getmetatable`,
+library, reads an unknown global, calls `getmetatable` or a `setmetatable`
+whose target is not fresh or whose metatable is not built only from literals,
 iterates with anything but `ipairs` (or a single-definition alias) over a
 compile-time array, `string.gmatch` over a provably string subject, a certified
 order-independent table reduction over a confined local table, or a certified
@@ -874,7 +877,11 @@ computed conservatively from every closure value in a reachable body.
 ### Independent output verification - supported
 
 Emitted source is reparsed, re-lowered, printed to a fixed point and executed
-side by side with the input under deterministic profiles.
+side by side with the input under deterministic profiles. A tabled result
+compares by its rendered array and hash contents, its length border, its
+read-only flag and its metatable's own contents; an identity-bearing key and a
+function-valued field fall back to a coarse form, because those identities
+cannot be equal across two runs.
 
 A verification run models an empty standard input for `io.read` and records
 how many reads it served. Both sides must observe the same simulation labels
