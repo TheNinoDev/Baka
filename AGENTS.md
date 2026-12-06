@@ -169,8 +169,13 @@ workspace test suite. A red run blocks the change.
 - Never review a bare branch: a branch is reviewed through its pull request.
 - Review every pull request completely: read the full diff, every changed file,
   the checks and the discussion. Never skim the description.
-- Do not merge with a red or missing CI run, an unresolved review thread or an
-  unexplained benchmark regression. Delete the branch after merge.
+- Do not merge an unreviewed pull request, or one with a red or missing CI run,
+  an unresolved review thread or an unexplained benchmark regression. Delete
+  the branch after merge.
+- A pull request that has been reviewed completely and has a green required
+  check is merged without waiting for a separate request from the maintainer.
+  The review is the gate, not a later instruction: never merge what has not
+  been read and checked in full.
 - `wip/*` branches may contain unfinished, unverified work. They are not
   supported trees and must never be merged without completing and testing them.
 
