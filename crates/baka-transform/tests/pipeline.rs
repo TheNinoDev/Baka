@@ -6779,13 +6779,14 @@ fn a_table_repeated_by_table_create_blocks_a_stale_read() {
 
 #[test]
 fn a_nested_table_exposed_by_unpack_blocks_a_stale_read() {
-    // `table.unpack` only copies literal cells, but a nested table is handed
-    // out by identity and can then be mutated behind the model.
-    let src = "local t = { a = { 1 } } local u = table.unpack(t) u[1] = 9 return t.a[1]";
+    // `table.unpack` iterates the array part. A nested table there is handed
+    // out by identity and can then be mutated behind the model, while a
+    // literal element would only be a copy.
+    let src = "local t = { { 1 } } local u = table.unpack(t) u[1] = 9 return t[1][1]";
     let (code, sig) = check_passes(src);
     assert!(sig.contains("9"), "wrong runtime result: {sig}");
     assert!(
-        code.contains("t.a[1]"),
+        code.contains("t[1][1]"),
         "a nested table exposed by unpack was folded through:\n{code}"
     );
 }
