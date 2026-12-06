@@ -285,12 +285,14 @@ fn lift_block(
             index += 1;
             continue;
         };
+        let emitted = replacement.len();
         block.stmts.splice(index..=index, replacement);
         stats.loops += 1;
         stats.instructions += instructions;
         // Continue after the emitted copies so an arm's inner loop is not
-        // lifted a second time.
-        index += 1;
+        // lifted a second time (and so the next original statement after an
+        // empty replacement is not skipped).
+        index += emitted;
     }
 }
 
