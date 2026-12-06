@@ -13,7 +13,7 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 19.0 MiB (19,928,064 bytes, release v0.15.0) |
+| Binary | BAKA.exe, 19.0 MiB (19,958,272 bytes, release v0.15.1) |
 
 Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
 developer binary (the only one that ships `bench`), runs five repetitions and
@@ -78,35 +78,36 @@ and a regression test. Never upgrade a row because the report says `verified`.
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 7.31 ms | 7.23 ms | 7.75 ms | 2,002 | 1.58 MB/s | verified |
-| functions | 26.30 ms | 25.83 ms | 28.25 ms | 602 | 0.50 MB/s | verified |
-| decoder | 22.42 ms | 22.24 ms | 22.56 ms | 124 | 0.09 MB/s | verified |
-| dispatcher | 3.27 ms | 3.23 ms | 3.29 ms | 149 | 0.90 MB/s | verified |
-| mixed | 6.43 ms | 6.39 ms | 6.48 ms | 1,002 | 0.94 MB/s | verified |
-| closed | 7.72 ms | 7.61 ms | 7.81 ms | 2,403 | 0.01 MB/s | verified |
-| region | 3.03 ms | 3.00 ms | 3.09 ms | 3 | 0.03 MB/s | verified |
+| arith | 6.59 ms | 6.29 ms | 7.31 ms | 2,002 | 1.75 MB/s | verified |
+| functions | 21.57 ms | 21.15 ms | 23.72 ms | 602 | 0.61 MB/s | verified |
+| decoder | 17.18 ms | 16.98 ms | 18.02 ms | 124 | 0.12 MB/s | verified |
+| dispatcher | 2.50 ms | 2.48 ms | 2.75 ms | 149 | 1.17 MB/s | verified |
+| mixed | 5.27 ms | 5.20 ms | 5.38 ms | 1,002 | 1.15 MB/s | verified |
+| closed | 6.10 ms | 5.98 ms | 6.42 ms | 2,403 | 0.01 MB/s | verified |
+| region | 2.36 ms | 2.29 ms | 2.46 ms | 3 | 0.04 MB/s | verified |
 
-Aggregate: 35,836 bytes in 76.48 ms, 0.47 MB/s per full pipeline pass including
-verification. Every workload verified. This is within run-to-run noise of the
-v0.14.1 run (77.48 ms), so the medians are not used for a speed claim. The
-spreads differ by workload: `decoder` is tighter at 22.24-22.56 ms, while
-`functions` spans 25.83-28.25 ms across five repetitions. The `closed` workload is bound by the
+Aggregate: 35,836 bytes in 61.57 ms, 0.58 MB/s per full pipeline pass including
+verification. Every workload verified. This is 19% below the v0.15.0 run
+(76.48 ms) although this release changes only library diagnostics, so the
+difference is runner variance and the medians are not used for a speed claim.
+The spreads differ by workload: `decoder` is tight at 16.98-18.02 ms, while
+`functions` spans 21.15-23.72 ms across five repetitions. The `closed` workload is bound by the
 unroller and constant propagation rather than whole-program execution, while
 `region` remains verification-bound: the sandbox runs the original loop and the
 literal output for every profile. Absolute numbers are only comparable within
 one run (see the regression history), never across runners.
 
-## Stage breakdown (run 47656736187, 5 runs)
+## Stage breakdown (run 47672838892, 5 runs)
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.01 | 0.03 | 2.45 | 0.02 | 2.86 | 6.86 |
-| functions | 0.95 | 0.04 | 14.11 | 2.49 | 9.21 | 27.53 |
-| decoder | 0.13 | 0.01 | 5.30 | 0.04 | 16.38 | 21.98 |
-| dispatcher | 0.13 | 0.01 | 0.47 | 0.01 | 2.43 | 3.15 |
-| mixed | 0.34 | 0.02 | 3.02 | 0.04 | 2.60 | 6.22 |
-| closed | 0.03 | 0.00 | 4.72 | 0.02 | 2.68 | 7.50 |
-| region | 0.02 | 0.00 | 0.49 | 0.01 | 2.29 | 2.88 |
+| arith | 0.87 | 0.03 | 1.98 | 0.02 | 2.36 | 5.79 |
+| functions | 0.88 | 0.06 | 9.24 | 1.98 | 7.30 | 20.11 |
+| decoder | 0.12 | 0.01 | 4.17 | 0.04 | 12.48 | 16.93 |
+| dispatcher | 0.10 | 0.01 | 0.35 | 0.01 | 1.84 | 2.38 |
+| mixed | 0.34 | 0.02 | 2.44 | 0.04 | 1.96 | 4.97 |
+| closed | 0.02 | 0.00 | 3.78 | 0.02 | 2.11 | 5.97 |
+| region | 0.02 | 0.00 | 0.38 | 0.01 | 1.82 | 2.28 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -117,6 +118,7 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-06 | v0.15.1 patch release: Luau argument-diagnostic wording, the missing-argument checks and the `math.random` reference shapes; no benchmark workload changes shape | run 47672838892 on 1fe587a: 5-run medians sum to 61.57 ms with every workload verified (arith 6.59, functions 21.57, decoder 17.18, dispatcher 2.50, mixed 5.27, closed 6.10, region 2.36). This is 19% below the v0.15.0 run (76.48 ms) although the release changes only library diagnostics, so the difference is runner variance; no speed claim is made |
 | 2026-12-06 | v0.15.0 release: field-installed handler tables, the per-profile verification budget and reference edge-semantics fixes; no benchmark workload changes shape | run 47656736187 on 01673f9: 5-run medians sum to 76.48 ms with every workload verified (arith 7.31, functions 26.30, decoder 22.42, dispatcher 3.27, mixed 6.43, closed 7.72, region 3.03). 1.3% below the v0.14.1 run (77.48 ms), which is within run-to-run noise; `functions` spans 25.83-28.25 ms, so no speed claim is made |
 | 2026-12-06 | v0.14.1 release: dead-slot traversal, ignored trailing arguments, literal metatable replay and metatable-aware verification; no benchmark workload changes shape | run 47624154440 on f4abcac: 5-run medians sum to 77.48 ms with every workload verified (arith 7.29, functions 26.00, decoder 22.32, dispatcher 3.45, mixed 7.19, closed 7.91, region 3.32). Within 0.7% of the v0.14.0 run, which was treated as noisy runner evidence; the narrower spreads here (decoder 22.06-23.55 ms, functions 25.20-26.71 ms) support that reading, and no speed claim is made |
 | 2026-12-06 | v0.14.0 release plus the prototype-escape fix on b74acd3: recursive table-flow model, nested hand-out taints and the dialect key-zero rule; no benchmark workload changes shape | run 47608460654 on b74acd3: 5-run medians sum to 78.02 ms with every workload verified (arith 7.82, functions 26.78, decoder 22.59, dispatcher 3.44, mixed 6.46, closed 7.83, region 3.10). The run overlapped a pull-request CI build on the same runner pool, and arith and functions both exceed their v0.13.0 ranges, so this is recorded as noisy evidence, not a 9% regression |
