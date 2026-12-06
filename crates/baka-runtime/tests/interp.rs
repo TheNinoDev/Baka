@@ -707,7 +707,7 @@ fn random_argument_shapes_follow_the_reference_dialects() {
     assert_eq!(lua[0], true);
     assert_eq!(lua[1], "integer");
     assert_eq!(lua[2], false);
-    assert_eq!(lua[3], "bad argument #1 to 'random' (interval is empty)");
+    assert_eq!(lua[3], "bad argument #1 to 'math.random' (interval is empty)");
     assert_eq!(lua[4], false);
     assert_eq!(lua[5], "wrong number of arguments");
 
