@@ -11231,3 +11231,225 @@ return box[1](), pc"#,
     assert_eq!(report.lifted_vms, 0, "a captured stream was lifted: {report:?}");
     assert!(code.contains("while"), "the loop was rewritten:\n{code}");
 }
+
+#[test]
+fn lifts_a_table_cell_dispatch_loop() {
+    // The program counter lives in a literal table cell; the loop body copies
+    // it to a local and every arm advances the cell. The stream, the counter
+    // and every selected arm are literal, so the loop is straight-line code.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    st[1] = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    st[1] = pc + 2
+  else
+    break
+  end
+end
+return regs[7], regs[9], st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the cell loop was not lifted: {report:?}");
+    assert!(
+        report.lifted_instructions >= 2,
+        "the instructions were not counted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_keyed_table_cell_counter() {
+    // The cell comes from an explicit constructor key instead of a positional
+    // entry, and the loop ends through a false condition rather than break.
+    let (code, report) = check_lift(
+        r#"local code = string.char(2)
+local st = { [1] = 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 2 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the keyed cell loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_named_table_cell_counter() {
+    // A named field is a literal string key; the table model normalizes both
+    // spellings, so the same proof applies.
+    let (code, report) = check_lift(
+        r#"local code = string.char(3, 3)
+local st = { pc = 1 }
+while st.pc <= #code do
+  local pc = st.pc
+  local op = string.byte(code, pc)
+  if op == 3 then
+    st.pc = pc + 1
+  else
+    break
+  end
+end
+return st.pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the named cell loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_table_cell_loop_with_an_error_fallback() {
+    // The else is an error call, not a clean arm, so it is left out of the
+    // simulation. Every opcode in the stream has a branch, so the fallback is
+    // never reached and the counts still balance; the loop is lifted.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    error("bad opcode")
+  end
+end
+return st[1]"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "the error-fallback cell loop was not lifted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_written_outside_the_loop() {
+    // A store before the loop moves the counter without an advance the pass
+    // reproduces, so the constructor value is not the entry value.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1, 1)
+local st = { 1 }
+st[1] = 2
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return st[1]"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an outside store was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_whose_table_escapes() {
+    // Keeping the table in another binding lets code the pass cannot follow
+    // write the cell without an advance it reproduces.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+local keep = st
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return keep[1]"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an escaping cell table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_with_two_advances() {
+    // Two stores to the cell in one arm mean the simulation does not describe
+    // the loop; the whole loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1)
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return st[1]"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a double cell advance was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_read_with_a_computed_key() {
+    // st[#code] is the same cell at runtime, but the key is not a literal the
+    // proof can name; the table could be reached through an index the pass
+    // does not model.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local seen = st[#code]
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return #code"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a computed cell key was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_captured_by_a_closure() {
+    // The closure can observe and eventually change the cell through its
+    // upvalue, so the literal proof does not hold.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+local peek = function() return st[1] end
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return peek(), #code"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a captured cell table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}

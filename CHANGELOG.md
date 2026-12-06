@@ -13,9 +13,17 @@ semantic versioning once the engine leaves 0.x.
   is copied with its counter and opcode reads replaced by that iteration's
   literals, and the counter is left at the value the original loop would
   produce. The instruction set is never named: the pass reads the program's own
-  comparisons, and a runtime-dependent read, a table-cell counter or an
-  unmodelled jump leaves the loop untouched. The executed count is capped at 512
-  instructions and 4096 emitted statements.
+  comparisons, and a runtime-dependent read or an unmodelled jump leaves the
+  loop untouched. The executed count is capped at 512 instructions and 4096
+  emitted statements.
+- **A program counter kept in a table cell is lifted**: `local st = {1}` with
+  `while st[1] <= #code` and `local pc = st[1]` in the body is the same proof
+  as a local counter. The table must be a single-definition literal constructor
+  in the same block, may never escape, every index through it must name a
+  literal key, and every store to the cell in the module must be one of the
+  terminal advances the lift reproduces. The emitted arms leave the cell at the
+  value the original loop would produce, so a later read still sees the exact
+  counter.
 
 ### Fixed
 

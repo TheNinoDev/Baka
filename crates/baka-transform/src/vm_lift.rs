@@ -9,21 +9,27 @@
 //!
 //! # Precondition
 //!
-//! The loop is a `while` whose condition compares one local counter with a
-//! literal bound (`pc <= #code`). The counter has an integer literal initial
-//! value in the same block. The body is exactly one `local op = <read>`
-//! followed by one `if` chain; the read evaluates to a literal for every
-//! simulated counter value under pristine libraries, every condition is a
-//! closed literal test, and every arm ends in exactly one counter advance, a
-//! `break` or a `return`. No other statement may write the counter, the
-//! opcode local, the stream or any local the condition depends on; no
-//! goto/label or escaping break/continue may appear; no arm local may be
-//! captured by a closure.
+//! The loop is a `while` whose condition compares one counter with a literal
+//! bound (`pc <= #code`). The counter is a local with an integer literal
+//! initial value in the same block, or one literal-key cell of a
+//! single-definition literal table in that block (`local st = {1}`,
+//! `while st[1] <= #code`). A cell shape first copies the cell to a loop-local
+//! (`local pc = st[1]`); the read, the conditions and the advance use the
+//! copy, while the cell carries the state. The body is then exactly one
+//! `local op = <read>` followed by one `if` chain; the read evaluates to a
+//! literal for every simulated counter value under pristine libraries, every
+//! condition is a closed literal test, and every arm ends in exactly one
+//! counter advance, a `break` or a `return`. No other statement may write the
+//! counter, the opcode local, the stream or any local the condition depends
+//! on; no goto/label or escaping break/continue may appear; no arm local may
+//! be captured by a closure. A cell table must never escape, every index
+//! through it must name a literal key, and every write to the cell must be one
+//! of the terminal advances the lift reproduces.
 //!
 //! Every iteration is then known: the opcode is a literal, the selected arm is
 //! fixed, and the next counter value is a literal. The pass emits one copy of
-//! each executed arm, sets the counter to the value the original loop would
-//! leave, and drops the loop. An opcode with no matching arm ends the loop when
+//! each executed arm, leaves the counter at the value the original loop would
+//! produce, and drops the loop. An opcode with no matching arm ends the loop when
 //! the else is a break arm; otherwise the lift refuses. The copy continues to
 //! hold the original arm bodies, so later passes fold the register and table
 //! operations they expose.
@@ -42,6 +48,7 @@ use baka_ir::*;
 use baka_parser::{BinOp, Span};
 
 use crate::library::LibraryKnowledge;
+use crate::tables::{normalize_key, Key};
 
 /// Upper bound on the number of executed instructions in one lifted loop. A
 /// larger interpreter stays a loop; lifting exists to expose a short payload,
@@ -50,6 +57,70 @@ const MAX_INSTRUCTIONS: usize = 512;
 
 /// Upper bound on the statements one lifted loop may emit.
 const MAX_EMITTED_STATEMENTS: usize = 4096;
+
+/// The loop state the pass follows: one local variable, or one cell of a
+/// literal table (st[1]). Many interpreters keep the program counter in a
+/// table cell; the proof is the same, plus a rule that the cell lives in a
+/// single-definition literal table that never escapes and whose only writes
+/// are the terminal advances this pass reproduces.
+#[derive(Clone)]
+enum Counter {
+    Var(VarId),
+    Cell(Cell),
+}
+
+#[derive(Clone)]
+struct Cell {
+    table: VarId,
+    key: Literal,
+}
+
+impl Cell {
+    fn normalized(&self) -> Option<Key> {
+        normalize_key(&self.key)
+    }
+
+    fn matches(&self, expr: &Expr) -> bool {
+        let Expr::Index(obj, key) = expr else {
+            return false;
+        };
+        matches!(obj.as_ref(), Expr::Var(var) if *var == self.table)
+            && key.as_literal().and_then(|literal| normalize_key(&literal)) == self.normalized()
+    }
+
+    fn place(&self) -> Place {
+        Place::Index {
+            obj: Expr::Var(self.table),
+            key: Expr::Const(self.key.clone()),
+        }
+    }
+}
+
+impl Counter {
+    fn matches(&self, expr: &Expr) -> bool {
+        match self {
+            Counter::Var(var) => matches!(expr, Expr::Var(value) if value == var),
+            Counter::Cell(cell) => cell.matches(expr),
+        }
+    }
+}
+
+/// The counter expression in the loop condition: a local, or one literal-key
+/// cell of a local table.
+fn counter_expr(expr: &Expr) -> Option<Counter> {
+    match expr {
+        Expr::Var(var) => Some(Counter::Var(*var)),
+        Expr::Index(obj, key) => {
+            let Expr::Var(table) = obj.as_ref() else {
+                return None;
+            };
+            let key = key.as_literal()?;
+            normalize_key(&key)?;
+            Some(Counter::Cell(Cell { table: *table, key }))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub struct VmLiftStats {
@@ -224,21 +295,25 @@ fn substitute_literals(expr: &mut Expr, literals: &BTreeMap<VarId, Literal>) {
 /// Replace the loop counter and the decoded opcode with the values this
 /// iteration has. The pass only substitutes reads: the only counter write in a
 /// normal arm is its terminal advance, which is removed and re-emitted as a
-/// literal assignment.
+/// literal assignment. A cell counter is replaced at every literal-key read of
+/// the same cell.
 fn substitute_iteration(
     block: &mut Block,
-    counter: VarId,
+    counter: &Counter,
+    read_var: VarId,
     value: i64,
     opcode_var: VarId,
     opcode: i64,
 ) {
     for stmt in &mut block.stmts {
-        baka_analysis::walk::each_stmt_expr_mut(stmt, &mut |e| {
-            if let Expr::Var(v) = e {
-                if *v == counter {
-                    *e = Expr::int(value);
-                } else if *v == opcode_var {
-                    *e = Expr::int(opcode);
+        baka_analysis::walk::each_stmt_expr_mut(stmt, &mut |expr| {
+            if counter.matches(expr) {
+                *expr = Expr::int(value);
+            } else if let Expr::Var(var) = expr {
+                if *var == read_var {
+                    *expr = Expr::int(value);
+                } else if *var == opcode_var {
+                    *expr = Expr::int(opcode);
                 }
             }
         });
@@ -247,20 +322,23 @@ fn substitute_iteration(
 
 fn substitute_expr(
     expr: &mut Expr,
-    counter: VarId,
+    counter: &Counter,
+    read_var: VarId,
     value: i64,
     opcode_var: VarId,
     opcode: i64,
     literals: &BTreeMap<VarId, Literal>,
 ) {
-    baka_analysis::walk::each_expr_mut(expr, &mut |e| {
-        if let Expr::Var(v) = e {
-            if *v == counter {
-                *e = Expr::int(value);
-            } else if *v == opcode_var {
-                *e = Expr::int(opcode);
-            } else if let Some(lit) = literals.get(v) {
-                *e = Expr::Const(lit.clone());
+    baka_analysis::walk::each_expr_mut(expr, &mut |node| {
+        if counter.matches(node) {
+            *node = Expr::int(value);
+        } else if let Expr::Var(var) = node {
+            if *var == read_var {
+                *node = Expr::int(value);
+            } else if *var == opcode_var {
+                *node = Expr::int(opcode);
+            } else if let Some(literal) = literals.get(var) {
+                *node = Expr::Const(literal.clone());
             }
         }
     });
@@ -350,23 +428,67 @@ fn lift_loop(
     if !matches!(cmp, BinOp::Lt | BinOp::Le) {
         return None;
     }
-    if module.var(counter).func != fid || module.var(counter).is_param {
-        return None;
-    }
-    if captured.contains(&counter) {
-        return None;
-    }
     let bound = match eval_static(bound_expr, literals, libs)? {
         Literal::Int(value) => value,
         _ => return None,
     };
-    let initial = initial_counter(before, counter, literals, libs)?;
 
+    // A local counter is the variable itself. A cell counter first binds the
+    // cell to a loop-local (local pc = st[1]); the read, the conditions and
+    // the advance use that copy, while the state to reproduce is the cell.
+    let mut cell_initial = None;
+    let read_var = match &counter {
+        Counter::Var(var) => {
+            if module.var(*var).func != fid
+                || module.var(*var).is_param
+                || captured.contains(var)
+            {
+                return None;
+            }
+            *var
+        }
+        Counter::Cell(cell) => {
+            let table = module.var(cell.table);
+            if table.func != fid || table.is_param || captured.contains(&cell.table) {
+                return None;
+            }
+            let [copy, ..] = body.stmts.as_slice() else {
+                return None;
+            };
+            let StmtKind::Local { vars, values } = &copy.kind else {
+                return None;
+            };
+            let [copy_var] = vars.as_slice() else {
+                return None;
+            };
+            let [init] = values.as_slice() else {
+                return None;
+            };
+            if !cell.matches(init) || *copy_var == cell.table || captured.contains(copy_var) {
+                return None;
+            }
+            cell_initial = Some(initial_cell(before, cell, literals, libs)?);
+            *copy_var
+        }
+    };
+    if captured.contains(&read_var) {
+        return None;
+    }
+
+    let prefix = match &counter {
+        Counter::Var(_) => 0,
+        Counter::Cell(_) => 1,
+    };
+    let rest = body.stmts.get(prefix..)?;
     // The body is exactly the read and the dispatch chain.
-    let [read_stmt, dispatch] = body.stmts.as_slice() else {
+    let [read_stmt, dispatch] = rest else {
         return None;
     };
-    let StmtKind::Local { vars: op_vars, values: read_values } = &read_stmt.kind else {
+    let StmtKind::Local {
+        vars: op_vars,
+        values: read_values,
+    } = &read_stmt.kind
+    else {
         return None;
     };
     let [op] = op_vars.as_slice() else {
@@ -375,10 +497,14 @@ fn lift_loop(
     let [read] = read_values.as_slice() else {
         return None;
     };
-    if *op == counter || captured.contains(op) {
+    if *op == read_var || captured.contains(op) {
         return None;
     }
-    let StmtKind::If { branches, else_block } = &dispatch.kind else {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &dispatch.kind
+    else {
         return None;
     };
     if branches.is_empty() {
@@ -386,27 +512,68 @@ fn lift_loop(
     }
 
     // The conditions and the read name the only mutable inputs. No arm may
-    // write one of them: the simulation would no longer describe the loop.
+    // write one of them: the simulation would no longer describe the loop. A
+    // cell table is part of the relation so any other store into it is caught
+    // before the advance.
     let mut relation: BTreeSet<VarId> = BTreeSet::new();
     collect_vars(read, &mut relation);
     collect_vars(bound_expr, &mut relation);
     for (branch_cond, _) in branches {
         collect_vars(branch_cond, &mut relation);
     }
-    relation.insert(counter);
+    relation.insert(read_var);
     relation.insert(*op);
+    if let Counter::Cell(cell) = &counter {
+        relation.insert(cell.table);
+    }
+
+    let advance_place = match &counter {
+        Counter::Var(var) => Place::Var(*var),
+        Counter::Cell(cell) => cell.place(),
+    };
 
     let mut arms = Vec::with_capacity(branches.len());
     for (branch_cond, arm) in branches {
-        let terminal = checked_arm(arm, counter, &relation, captured)?;
+        let terminal = checked_arm(arm, &advance_place, &relation, captured)?;
         arms.push((branch_cond.clone(), arm.clone(), terminal));
     }
     // The final else is the last arm: it runs when every condition was false.
     // An else shape that is not a clean arm (for example an `error` call) is
     // left out; the lift then refuses only if the simulation reaches it.
-    let fallback = else_block
-        .as_ref()
-        .and_then(|arm| checked_arm(arm, counter, &relation, captured).map(|end| (arm.clone(), end)));
+    let fallback = else_block.as_ref().and_then(|arm| {
+        checked_arm(arm, &advance_place, &relation, captured).map(|end| (arm.clone(), end))
+    });
+
+    if let Counter::Cell(cell) = &counter {
+        // The table must never escape and every write to the cell in the
+        // module must be one of the terminal advances this lift reproduces;
+        // any other store could move the counter behind the simulation's back.
+        if cell_table_escapes(module, cell) {
+            return None;
+        }
+        let advances = arms
+            .iter()
+            .filter(|arm| matches!(arm.2, ArmEnd::Advance))
+            .count()
+            + fallback
+                .as_ref()
+                .filter(|arm| matches!(arm.1, ArmEnd::Advance))
+                .count();
+        let inside = count_cell_writes(body, cell);
+        let total: usize = module
+            .functions
+            .iter()
+            .map(|function| count_cell_writes(&function.body, cell))
+            .sum();
+        if inside != advances || total != inside {
+            return None;
+        }
+    }
+
+    let initial = match cell_initial {
+        Some(value) => value,
+        None => initial_counter(before, read_var, literals, libs)?,
+    };
 
     let mut emitted: Vec<Statement> = Vec::new();
     let mut statements = 0usize;
@@ -424,7 +591,16 @@ fn lift_loop(
         if instructions as usize >= MAX_INSTRUCTIONS {
             return None;
         }
-        let opcode = match eval_iteration(read, counter, value, u32::MAX, 0, literals, libs)? {
+        let opcode = match eval_iteration(
+            read,
+            &counter,
+            read_var,
+            value,
+            u32::MAX,
+            0,
+            literals,
+            libs,
+        )? {
             Literal::Int(byte) => byte,
             _ => return None,
         };
@@ -433,7 +609,16 @@ fn lift_loop(
         // branch is the arm the interpreter enters.
         let mut selected = None;
         for (branch_cond, arm, terminal) in &arms {
-            let test = eval_iteration(branch_cond, counter, value, *op, opcode, literals, libs)?;
+            let test = eval_iteration(
+                branch_cond,
+                &counter,
+                read_var,
+                value,
+                *op,
+                opcode,
+                literals,
+                libs,
+            )?;
             if test.truthy() {
                 selected = Some((arm.clone(), *terminal));
                 break;
@@ -450,7 +635,15 @@ fn lift_loop(
                     return None;
                 };
                 let mut advance = values.first()?.clone();
-                substitute_expr(&mut advance, counter, value, *op, opcode, literals);
+                substitute_expr(
+                    &mut advance,
+                    &counter,
+                    read_var,
+                    value,
+                    *op,
+                    opcode,
+                    literals,
+                );
                 let next = match crate::const_eval::eval_with(&advance, libs)? {
                     Literal::Int(next) => next,
                     _ => return None,
@@ -466,7 +659,7 @@ fn lift_loop(
             }
             ArmEnd::Return => value,
         };
-        substitute_iteration(&mut arm, counter, value, *op, opcode);
+        substitute_iteration(&mut arm, &counter, read_var, value, *op, opcode);
 
         let mut arm_vars = BTreeSet::new();
         crate::unroll::collect_body_vars(&arm, &mut arm_vars);
@@ -474,11 +667,11 @@ fn lift_loop(
         if statements > MAX_EMITTED_STATEMENTS {
             return None;
         }
-        let declares_locals = arm_vars.iter().any(|v| *v != counter && *v != *op);
+        let declares_locals = arm_vars.iter().any(|var| *var != read_var && *var != *op);
         if matches!(terminal, ArmEnd::Advance) {
             arm.stmts.push(Statement::new(
                 StmtKind::Assign {
-                    targets: vec![Place::Var(counter)],
+                    targets: vec![advance_place.clone()],
                     values: vec![Expr::int(next)],
                 },
                 span,
@@ -504,11 +697,11 @@ fn lift_loop(
 /// constant or escape through a goto, label or nested break.
 fn checked_arm(
     arm: &Block,
-    counter: VarId,
+    advance: &Place,
     relation: &BTreeSet<VarId>,
     captured: &BTreeSet<VarId>,
 ) -> Option<ArmEnd> {
-    let terminal = arm_end(arm, counter)?;
+    let terminal = arm_end(arm, advance)?;
     let checked: &[Statement] = match terminal {
         ArmEnd::Advance | ArmEnd::Break => &arm.stmts[..arm.stmts.len() - 1],
         ArmEnd::Return => &arm.stmts[..],
@@ -519,7 +712,7 @@ fn checked_arm(
     }
     let mut arm_vars = BTreeSet::new();
     crate::unroll::collect_body_vars(arm, &mut arm_vars);
-    if arm_vars.iter().any(|v| captured.contains(v)) {
+    if arm_vars.iter().any(|var| captured.contains(var)) {
         return None;
     }
     Some(terminal)
@@ -533,14 +726,14 @@ enum ArmEnd {
 }
 
 /// The terminal statement of an arm.
-fn arm_end(arm: &Block, counter: VarId) -> Option<ArmEnd> {
+fn arm_end(arm: &Block, advance: &Place) -> Option<ArmEnd> {
     let last = arm.stmts.last()?;
     match &last.kind {
         StmtKind::Assign { targets, values } => {
-            let [Place::Var(target)] = targets.as_slice() else {
+            let [target] = targets.as_slice() else {
                 return None;
             };
-            if *target != counter || values.len() != 1 {
+            if !same_place(target, advance) || values.len() != 1 {
                 return None;
             }
             Some(ArmEnd::Advance)
@@ -551,17 +744,56 @@ fn arm_end(arm: &Block, counter: VarId) -> Option<ArmEnd> {
     }
 }
 
-/// `pc <= bound`, `pc < bound`, or the mirrored form where the counter is on
-/// the right of the comparison.
-fn counter_condition(cond: &Expr) -> Option<(VarId, BinOp, &Expr)> {
+/// Whether two assignment places denote the same storage. A cell advance is
+/// the same literal-key index of the same table; keys are compared after the
+/// table model's normalization, so 1 and 1.0 name the same Lua key.
+fn same_place(left: &Place, right: &Place) -> bool {
+    match (left, right) {
+        (Place::Var(a), Place::Var(b)) => a == b,
+        (
+            Place::Index {
+                obj: left_obj,
+                key: left_key,
+            },
+            Place::Index {
+                obj: right_obj,
+                key: right_key,
+            },
+        ) => {
+            let (Expr::Var(left_table), Expr::Var(right_table)) =
+                (left_obj.as_ref(), right_obj.as_ref())
+            else {
+                return false;
+            };
+            if left_table != right_table {
+                return false;
+            }
+            let (Some(left_key), Some(right_key)) = (left_key.as_literal(), right_key.as_literal())
+            else {
+                return false;
+            };
+            let Some(left_key) = normalize_key(&left_key) else {
+                return false;
+            };
+            Some(left_key) == normalize_key(&right_key)
+        }
+        _ => false,
+    }
+}
+
+/// `pc <= bound`, `st[1] <= bound`, or the mirrored form where the counter
+/// is on the right of the comparison.
+fn counter_condition(cond: &Expr) -> Option<(Counter, BinOp, &Expr)> {
     let Expr::Binary { op, lhs, rhs } = cond else {
         return None;
     };
-    match (lhs.as_ref(), rhs.as_ref()) {
-        (Expr::Var(counter), bound) => Some((*counter, *op, bound)),
-        (bound, Expr::Var(counter)) => Some((*counter, flip(*op)?, bound)),
-        _ => None,
+    if let Some(counter) = counter_expr(lhs) {
+        return Some((counter, *op, rhs));
     }
+    if let Some(counter) = counter_expr(rhs) {
+        return Some((counter, flip(*op)?, lhs));
+    }
+    None
 }
 
 fn flip(op: BinOp) -> Option<BinOp> {
@@ -613,11 +845,159 @@ fn initial_counter(
     None
 }
 
-/// Evaluate a read or a condition for one iteration. The counter and opcode
-/// are replaced by this iteration's literals first.
+/// The cell's value at loop entry. The table must be declared in this block
+/// with a literal constructor that initializes the cell; the module-wide write
+/// count proves no other store to the cell exists. Only an integer cell keeps
+/// the integer/float distinction of every substituted read identical to the
+/// running loop.
+fn initial_cell(
+    before: &[Statement],
+    cell: &Cell,
+    literals: &BTreeMap<VarId, Literal>,
+    libs: &LibraryKnowledge,
+) -> Option<i64> {
+    let mut declaration = None;
+    for (index, stmt) in before.iter().enumerate().rev() {
+        if binds_var(stmt, cell.table) {
+            declaration = Some(index);
+            break;
+        }
+    }
+    let declaration = &before[declaration?];
+    let StmtKind::Local { vars, values } = &declaration.kind else {
+        return None;
+    };
+    let position = vars.iter().position(|var| *var == cell.table)?;
+    let Expr::Table(entries) = values.get(position)? else {
+        return None;
+    };
+    let value = table_cell_value(entries, &cell.key)?;
+    match eval_static(value, literals, libs)? {
+        Literal::Int(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The value the constructor stores at one key. Positional entries count as
+/// the integer keys 1, 2, ..., and a later entry overrides an earlier one,
+/// exactly like the constructor executes.
+fn table_cell_value<'a>(entries: &'a [TableEntry], key: &Literal) -> Option<&'a Expr> {
+    let target = normalize_key(key)?;
+    let mut array = 0i64;
+    let mut found = None;
+    for entry in entries {
+        match entry {
+            TableEntry::Value(value) => {
+                array += 1;
+                if target == Key::Int(array) {
+                    found = Some(value);
+                }
+            }
+            TableEntry::Named { name, value } => {
+                if target == Key::Str(name.clone()) {
+                    found = Some(value);
+                }
+            }
+            TableEntry::Indexed {
+                key: entry_key,
+                value,
+            } => {
+                let Some(entry_key) =
+                    entry_key.as_literal().and_then(|literal| normalize_key(&literal))
+                else {
+                    continue;
+                };
+                if entry_key == target {
+                    found = Some(value);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Every write to the cell in a block. Nested blocks are included; a closure
+/// is a separate function and is counted when its own body is scanned.
+fn count_cell_writes(block: &Block, cell: &Cell) -> usize {
+    let place = cell.place();
+    let mut count = 0;
+    baka_analysis::walk::each_block(block, &mut |nested| {
+        for stmt in &nested.stmts {
+            if let StmtKind::Assign { targets, .. } = &stmt.kind {
+                count += targets
+                    .iter()
+                    .filter(|target| same_place(target, &place))
+                    .count();
+            }
+        }
+    });
+    count
+}
+
+/// Whether the cell's table can be reached as anything but the base of a
+/// literal-key index. A read is one `Expr::Index` whose object is the table;
+/// a write is a `Place::Index` with the same shape. Every other use — an
+/// argument, a return, an assignment to the variable itself, a computed key or
+/// a nested table that could alias the cell — is an escape. When every
+/// occurrence of the table is such an index, no code the pass cannot see can
+/// hold the table and write the cell behind the simulation.
+fn cell_table_escapes(module: &Module, cell: &Cell) -> bool {
+    for function in &module.functions {
+        let mut escapes = false;
+        let mut uses = 0usize;
+        let mut literal_indexes = 0usize;
+        // Assignment targets are places, not expressions: a literal-key store
+        // through the table is counted here so it balances its object use, and
+        // a store to the table variable itself is an immediate escape.
+        baka_analysis::walk::each_block(&function.body, &mut |block| {
+            for stmt in &block.stmts {
+                let StmtKind::Assign { targets, .. } = &stmt.kind else {
+                    continue;
+                };
+                for target in targets {
+                    match target {
+                        Place::Var(var) if *var == cell.table => escapes = true,
+                        Place::Index { obj, key } => {
+                            if matches!(obj.as_ref(), Expr::Var(var) if *var == cell.table) {
+                                if key
+                                    .as_literal()
+                                    .is_some_and(|literal| normalize_key(&literal).is_some())
+                                {
+                                    literal_indexes += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        baka_analysis::walk::each_block_expr(&function.body, &mut |expr| match expr {
+            Expr::Var(var) if *var == cell.table => uses += 1,
+            Expr::Index(obj, key) => {
+                if matches!(obj.as_ref(), Expr::Var(var) if *var == cell.table)
+                    && key
+                        .as_literal()
+                        .is_some_and(|literal| normalize_key(&literal).is_some())
+                {
+                    literal_indexes += 1;
+                }
+            }
+            _ => {}
+        });
+        if escapes || uses != literal_indexes {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluate a read or a condition for one iteration. The counter, the cell it
+/// lives in and the opcode are replaced by this iteration's literals first.
 fn eval_iteration(
     expr: &Expr,
-    counter: VarId,
+    counter: &Counter,
+    read_var: VarId,
     value: i64,
     op: VarId,
     opcode: i64,
@@ -625,8 +1005,21 @@ fn eval_iteration(
     libs: &LibraryKnowledge,
 ) -> Option<Literal> {
     let mut probe = expr.clone();
-    substitute_expr(&mut probe, counter, value, op, opcode, literals);
+    substitute_expr(&mut probe, counter, read_var, value, op, opcode, literals);
     crate::const_eval::eval_with(&probe, libs)
+}
+
+/// Whether a statement declares or rebinds a variable. A write to an index
+/// of the variable's table is not a binding, so a field store before the loop
+/// does not hide the constructor that seeds the cell.
+fn binds_var(stmt: &Statement, var: VarId) -> bool {
+    match &stmt.kind {
+        StmtKind::Local { vars, .. } => vars.contains(&var),
+        StmtKind::Assign { targets, .. } => targets
+            .iter()
+            .any(|target| matches!(target, Place::Var(value) if *value == var)),
+        _ => false,
+    }
 }
 
 fn writes_var(stmt: &Statement, var: VarId) -> bool {
@@ -645,7 +1038,13 @@ fn assigns_any(block: &Block, vars: &BTreeSet<VarId>) -> bool {
                     }
                 }
                 StmtKind::Assign { targets, .. } => {
-                    if targets.iter().any(|t| matches!(t, Place::Var(v) if vars.contains(v))) {
+                    if targets.iter().any(|target| match target {
+                        Place::Var(var) => vars.contains(var),
+                        Place::Index { obj, .. } => {
+                            matches!(obj.as_ref(), Expr::Var(var) if vars.contains(var))
+                        }
+                        Place::Global(_) => false,
+                    }) {
                         found = true;
                     }
                 }
