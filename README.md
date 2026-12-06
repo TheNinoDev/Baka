@@ -310,7 +310,7 @@ still an encoded VM blob.
 | Obfuscator | Version | Reconstructed | What actually happens |
 | --- | --- | --- | --- |
 | Luraph | 15.2 | **None** | BAKA rewrites the loader to 6,626 lines (419,163 bytes), but the payload stays an encoded VM blob rather than Lua source. The script probes the executor/host surface and stops there; verification reproduces the original failure at 272 steps. No readable Luau is recovered. |
-| Luraph | 14.9 | **None** | BAKA rewrites the loader to 35,346 lines (3,993,659 bytes) with 1,893 rewrites, but a single 2.26 MB quoted string still holds the encoded payload and the VM bootstrap still runs it. Verification is inconclusive, so the report is `unverified`. No readable Luau is recovered. |
+| Luraph | 14.9 | **None** | BAKA rewrites the loader to 35,346 lines (3,941,338 bytes) with 1,893 rewrites, but a single 2.26 MB quoted string still holds the encoded payload and the VM bootstrap still runs it. Verification is inconclusive, so the report is `unverified`. No readable Luau is recovered. |
 | MoonSec | V3 | Not tested | No sample in the corpus yet. |
 | IronBrew | 2 | Not tested | No sample in the corpus yet. |
 
