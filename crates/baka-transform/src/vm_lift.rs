@@ -424,14 +424,20 @@ fn lift_loop(
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
 ) -> Option<(Vec<Statement>, u64)> {
+    eprintln!("vm_lift trace: loop cond = {cond:?}");
     let (counter, cmp, bound_expr) = counter_condition(cond)?;
+    eprintln!("vm_lift trace: counter = {counter:?}, cmp = {cmp:?}, bound = {bound_expr:?}");
     if !matches!(cmp, BinOp::Lt | BinOp::Le) {
         return None;
     }
-    let bound = match eval_static(bound_expr, literals, libs)? {
-        Literal::Int(value) => value,
-        _ => return None,
+    let bound = match eval_static(bound_expr, literals, libs) {
+        Some(Literal::Int(value)) => value,
+        other => {
+            eprintln!("vm_lift trace: bound did not evaluate to an integer: {other:?}");
+            return None;
+        }
     };
+    eprintln!("vm_lift trace: bound = {bound}");
 
     // A local counter is the variable itself. A cell counter first binds the
     // cell to a loop-local (local pc = st[1]); the read, the conditions and
@@ -452,10 +458,13 @@ fn lift_loop(
             if table.func != fid || table.is_param || captured.contains(&cell.table) {
                 return None;
             }
+            eprintln!("vm_lift trace: cell body = {:?}", body.stmts);
             let [copy, ..] = body.stmts.as_slice() else {
+                eprintln!("vm_lift trace: empty cell body");
                 return None;
             };
             let StmtKind::Local { vars, values } = &copy.kind else {
+                eprintln!("vm_lift trace: first cell statement is not a local: {copy:?}");
                 return None;
             };
             let [copy_var] = vars.as_slice() else {
@@ -465,9 +474,15 @@ fn lift_loop(
                 return None;
             };
             if !cell.matches(init) || *copy_var == cell.table || captured.contains(copy_var) {
+                eprintln!("vm_lift trace: cell copy mismatch: init = {init:?}, cell = {cell:?}");
                 return None;
             }
-            cell_initial = Some(initial_cell(before, cell, literals, libs)?);
+            let Some(initial) = initial_cell(before, cell, literals, libs) else {
+                eprintln!("vm_lift trace: initial_cell failed for {cell:?}, before = {before:?}");
+                return None;
+            };
+            eprintln!("vm_lift trace: initial_cell = {initial}");
+            cell_initial = Some(initial);
             *copy_var
         }
     };
@@ -549,6 +564,7 @@ fn lift_loop(
         // module must be one of the terminal advances this lift reproduces;
         // any other store could move the counter behind the simulation's back.
         if cell_table_escapes(module, cell) {
+            eprintln!("vm_lift trace: cell table escapes for {cell:?}");
             return None;
         }
         let advances = arms
@@ -566,6 +582,7 @@ fn lift_loop(
             .map(|function| count_cell_writes(&function.body, cell))
             .sum();
         if inside != advances || total != inside {
+            eprintln!("vm_lift trace: cell writes inside={inside}, advances={advances}, total={total}");
             return None;
         }
     }
@@ -644,9 +661,12 @@ fn lift_loop(
                     opcode,
                     literals,
                 );
-                let next = match crate::const_eval::eval_with(&advance, libs)? {
-                    Literal::Int(next) => next,
-                    _ => return None,
+                let next = match crate::const_eval::eval_with(&advance, libs) {
+                    Some(Literal::Int(next)) => next,
+                    other => {
+                        eprintln!("vm_lift trace: advance did not evaluate: {advance:?} -> {other:?}");
+                        return None;
+                    }
                 };
                 arm.stmts.pop();
                 next
@@ -984,6 +1004,10 @@ fn cell_table_escapes(module: &Module, cell: &Cell) -> bool {
             _ => {}
         });
         if escapes || uses != literal_indexes {
+            eprintln!(
+                "vm_lift trace: table {} escapes={escapes}, uses={uses}, literal_indexes={literal_indexes}",
+                cell.table
+            );
             return true;
         }
     }
