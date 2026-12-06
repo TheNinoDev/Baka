@@ -40,9 +40,12 @@
 //!     created by the body is copied with its own frame: its locals are
 //!     cloned, a reference to a handler local follows the copy, and an
 //!     enclosing binding must be visible at the call site. A closure that
-//!     captures the receiver refuses the handler, because the copy would let
-//!     the caller observe the table through a value the self scan cannot
-//!     follow. A goto/label refuses the handler, except that a `continue`
+//!     captures the receiver is copied only when every use of the receiver in
+//!     its body is safe under the same self rules: the clone rebinds that
+//!     upvalue to the same table instance, so a known handler receiver and
+//!     ordinary table data pass, while a bare read, a write, a handler field
+//!     read or an escape still refuses the handler. A goto/label refuses the
+//!     handler, except that a `continue`
 //!     is always allowed (it binds to a loop inside the body) and a goto/label
 //!     is allowed when the body has exactly one return as its last root
 //!     statement: then every target lies inside the body and cannot bypass the
@@ -1569,10 +1572,11 @@ fn scan_handler_expr(
         Expr::Vararg => scan.uses_vararg = true,
         Expr::Closure(fid) => {
             // A nested closure is copied by cloning its own frame into the
-            // call site. It may not capture the receiver: the copy would hand
-            // the caller a closure over a table the self scan cannot follow.
-            // Its globals and introspection calls join this summary because
-            // the copy moves the closure into the caller's environment.
+            // call site. The copy rebinds its receiver upvalue to the same
+            // table instance, so its receiver uses are scanned with the
+            // handler's self rules. Its globals and introspection calls join
+            // this summary because the copy moves the closure into the
+            // caller's environment.
             let depth = scan.closure_depth;
             scan_nested_closure(module, *fid, p0, table, scan, depth);
         }
