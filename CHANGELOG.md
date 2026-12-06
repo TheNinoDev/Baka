@@ -18,6 +18,18 @@ semantic versioning once the engine leaves 0.x.
   conversions. A missing argument still wins over an invalid conversion,
   `%q` still ignores modifiers, and a bare `%*` remains the tostring
   conversion.
+- **Runtime time and seed fidelity**: `os.time` now validates and
+  normalizes its date table for each dialect. Lua reads
+  `year`, `month`, `day`, `hour`, `min` and `sec` in that order, requires
+  the first three, reports `field 'X' is not an integer` for a non-integral
+  value and `field 'X' is out-of-bound` outside a C int, and writes the
+  normalized fields back through `__newindex` (reading each field through
+  `__index`). Luau reads `sec` through `year`, treats a non-number as absent,
+  truncates with a C `int` cast, and returns `nil` when its own `os_timegm`
+  refuses the date, including every day before the epoch. `os.date` zero-pads
+  `%U` and `%W` to two digits. `math.randomseed` returns both seed halves in
+  Lua and rejects a value without an exact integer representation, while the
+  Luau form takes one integer and returns nothing.
 
 ## [0.15.1] - 2026-12-06
 

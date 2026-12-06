@@ -4051,17 +4051,34 @@ fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let seed = match arg(&args, 0) {
-        Value::Int(n) => n as u64,
-        Value::Num(n) => n.to_bits(),
-        _ => 0,
+    if i.luau {
+        // Luau's `math.randomseed` takes one integer and returns nothing.
+        let seed = arg_int(i, &args, 0, "randomseed")? as u64;
+        i.rng = seed ^ 0x9E3779B97F4A7C15;
+        for _ in 0..4 {
+            i.rng_next();
+        }
+        return Ok(vec![]);
+    }
+    // Lua 5.4's `math.randomseed([x [, y]])` returns the two seed halves it
+    // used. With no argument it folds the clock and the stack address into the
+    // seed; the sandbox substitutes deterministic values and records that.
+    let (n1, n2) = if args.is_empty() {
+        i.note_simulated("deterministic math.randomseed seed");
+        let n1 = EPOCH_BASE + i.world.clock as i64;
+        let n2 = (i.steps as i64 & i64::MAX).wrapping_add(1);
+        (n1, n2)
+    } else {
+        let n1 = arg_int(i, &args, 0, "math.randomseed")?;
+        let n2 = opt_int(i, &args, 1, "math.randomseed", 0)?;
+        (n1, n2)
     };
-    i.rng = seed ^ 0x9E3779B97F4A7C15;
+    i.rng = (n1 as u64) ^ (n2 as u64).rotate_left(32) ^ 0x9E3779B97F4A7C15;
     // Prime the generator so small seeds diverge quickly.
     for _ in 0..4 {
         i.rng_next();
     }
-    Ok(vec![])
+    Ok(vec![Value::Int(n1), Value::Int(n2)])
 }
 
 // ---------------------------------------------------------------------------
@@ -4071,26 +4088,182 @@ fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 pub(crate) const EPOCH_BASE: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z, deterministic run base.
 
 fn o_time(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    if let Value::Table(t) = arg(&args, 0) {
-        let get = |name: &str, default: i64| -> i64 {
-            match t.borrow().get_str(name) {
-                Value::Int(n) => n,
-                Value::Num(n) => n as i64,
-                _ => default,
-            }
+    let t = match args.first() {
+        None | Some(Value::Nil) => {
+            let stamp = EPOCH_BASE + i.world.clock as i64;
+            return one(Value::Int(stamp));
+        }
+        Some(Value::Table(t)) => t.clone(),
+        Some(other) => {
+            // `luaL_checktype` names the value it got; a nil first argument is
+            // the "current time" form and never reaches this check.
+            return Err(lua_err(if i.luau {
+                format!(
+                    "invalid argument #1 to 'time' (table expected, got {})",
+                    other.type_name()
+                )
+            } else {
+                format!(
+                    "bad argument #1 to 'os.time' (table expected, got {})",
+                    other.type_name()
+                )
+            }));
+        }
+    };
+    if i.luau {
+        // Luau reads the fields in its own order, defaults hour to 12, and
+        // returns nil when its `os_timegm` refuses a date before the epoch.
+        let sec = luau_time_field(&t, "sec", Some(0))?;
+        let min = luau_time_field(&t, "min", Some(0))?;
+        let hour = luau_time_field(&t, "hour", Some(12))?;
+        let day = luau_time_field(&t, "day", None)?;
+        let month = luau_time_field(&t, "month", None)?;
+        let year = luau_time_field(&t, "year", None)?;
+        return match luau_timestamp(year, month, day, hour, min, sec) {
+            Some(stamp) => one(Value::Int(stamp)),
+            None => one(Value::Nil),
         };
-        let year = get("year", 1970);
-        let month = get("month", 1).clamp(1, 12);
-        let day = get("day", 1).clamp(1, 31);
-        let hour = get("hour", 12).clamp(0, 23);
-        let min = get("min", 0).clamp(0, 59);
-        let sec = get("sec", 0).clamp(0, 60);
-        let days = days_from_civil(year, month as u32, day as u32);
-        let stamp = days * 86400 + hour * 3600 + min * 60 + sec;
-        return one(Value::Int(stamp));
     }
-    let stamp = EPOCH_BASE + i.world.clock as i64;
+    // Lua 5.4 reads year, month and day before the optional time fields, and
+    // reports the first fault it reaches in that order.
+    let year = lua_time_field(i, &t, "year", None, 1900)?;
+    let month = lua_time_field(i, &t, "month", None, 1)?;
+    let day = lua_time_field(i, &t, "day", None, 0)?;
+    let hour = lua_time_field(i, &t, "hour", Some(12), 0)?;
+    let min = lua_time_field(i, &t, "min", Some(0), 0)?;
+    let sec = lua_time_field(i, &t, "sec", Some(0), 0)?;
+    // `getboolfield` also reads the flag through `lua_getfield`; the UTC model
+    // always normalizes it to false, so only the read itself is observable.
+    let _ = i.get_index(&Value::Table(t.clone()), &Value::str("isdst"))?;
+    let stamp = normalized_timestamp(year, month, day, hour, min, sec);
+    // The reference's mktime writes the normalized fields back into the date
+    // table through `lua_setfield`, which honours `__newindex`; Luau's
+    // os_timegm does not write anything back.
+    let (y, m, d, h, mi, s, wday, yday) = civil_from_unix(stamp);
+    let fields = [
+        ("year", y),
+        ("month", m as i64),
+        ("day", d as i64),
+        ("hour", h as i64),
+        ("min", mi as i64),
+        ("sec", s as i64),
+        ("yday", yday as i64 + 1),
+        ("wday", wday as i64 + 1),
+    ];
+    for (name, value) in fields {
+        i.set_index(&Value::Table(t.clone()), &Value::from_str(name), Value::Int(value))?;
+    }
+    i.set_index(&Value::Table(t.clone()), &Value::from_str("isdst"), Value::Bool(false))?;
     one(Value::Int(stamp))
+}
+
+/// One field of a Lua-dialect `os.time` date table. `getfield` reads through
+/// `lua_getfield`, so an `__index` table or function is followed, and a value
+/// without an exact integer representation is an error instead of a cast. A
+/// required field (`default` is `None`) must be present.
+fn lua_time_field(
+    i: &mut Interp,
+    t: &TableRef,
+    name: &str,
+    default: Option<i64>,
+    delta: i64,
+) -> LuaResult<i64> {
+    let key = Value::str(name);
+    let value = i.get_index(&Value::Table(t.clone()), &key)?;
+    if value.is_nil() {
+        return default
+            .ok_or_else(|| lua_err(format!("field '{name}' missing in date table")));
+    }
+    let n = match &value {
+        Value::Int(n) => *n,
+        Value::Num(n) => match Number::Num(*n).as_i64() {
+            Some(n) => n,
+            None => return Err(lua_err(format!("field '{name}' is not an integer"))),
+        },
+        Value::Str(s) => match parse_number_bytes(s).and_then(|n| n.as_i64()) {
+            Some(n) => n,
+            None => return Err(lua_err(format!("field '{name}' is not an integer"))),
+        },
+        _ => return Err(lua_err(format!("field '{name}' is not an integer"))),
+    };
+    // `getfield` keeps the tm-relative value inside an int.
+    let adjusted = n as i128 - delta as i128;
+    if adjusted < i32::MIN as i128 || adjusted > i32::MAX as i128 {
+        return Err(lua_err(format!("field '{name}' is out-of-bound")));
+    }
+    Ok(n)
+}
+
+/// One field of a Luau `os.time` date table. Luau's `getfield` reads the field
+/// raw, accepts any number or numeric string, and truncates it with a C `(int)`
+/// cast; a non-number is treated like an absent field.
+fn luau_time_field(t: &TableRef, name: &str, default: Option<i32>) -> LuaResult<i32> {
+    let value = t.borrow().get_str(name);
+    let number = match &value {
+        Value::Int(n) => Some(*n as f64),
+        Value::Num(n) => Some(*n),
+        Value::Str(s) => parse_number_bytes(s).map(|n| n.as_f64()),
+        _ => None,
+    };
+    match number {
+        Some(n) => Ok(luau_number_to_int32(n)),
+        None => default.ok_or_else(|| lua_err(format!("field '{name}' missing in date table"))),
+    }
+}
+
+/// C's `(int)` cast of a double as Luau performs it: truncation toward zero,
+/// and INT_MIN for NaN or a value outside the int range.
+fn luau_number_to_int32(n: f64) -> i32 {
+    let t = n.trunc();
+    if t.is_finite() && (-2_147_483_648.0..2_147_483_648.0).contains(&t) {
+        t as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// Luau's own `os_timegm`, which is not a proper `timegm`: the year adjustment
+/// uses C truncating division of `tm_mon`, so a negative month can land on a
+/// neighbouring day, and a date whose calendar day is before the epoch is
+/// refused even when its time of day would carry it past the epoch. The
+/// reference computes in C `int`, so every step wraps like two's complement.
+fn luau_timestamp(year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32) -> Option<i64> {
+    let tm_mon = month.wrapping_sub(1);
+    let mut a = if tm_mon % 12 < 2 { 1 } else { 0 };
+    a -= tm_mon / 12;
+    let y = year.wrapping_add(4800).wrapping_sub(a);
+    let m = month.wrapping_add(12i32.wrapping_mul(a)).wrapping_sub(3);
+    let jd = day
+        .wrapping_add(153i32.wrapping_mul(m).wrapping_add(2) / 5)
+        .wrapping_add(365i32.wrapping_mul(y))
+        .wrapping_add(y / 4)
+        .wrapping_sub(y / 100)
+        .wrapping_add(y / 400)
+        .wrapping_sub(32045);
+    // `utcstartasjulianday` is Jan 1 1970 in the Julian calendar.
+    const UTC_START_JD: i32 = 2_440_588;
+    if jd < UTC_START_JD {
+        return None;
+    }
+    let day_seconds = hour as i64 * 3600 + min as i64 * 60 + sec as i64;
+    let julian_seconds = jd as i64 * 86_400 + day_seconds;
+    const UTC_START_SECONDS: i64 = 2_440_588 * 86_400;
+    if julian_seconds < UTC_START_SECONDS {
+        return None;
+    }
+    Some(julian_seconds - UTC_START_SECONDS)
+}
+
+/// A Lua-dialect UTC timestamp from date-table fields. Every field is normalized
+/// the way `mktime` normalizes a `struct tm`: month 13 is January of the next
+/// year, month 0 is December of the previous one, day 0 is the last day of the
+/// previous month, and an out-of-range time rolls into the neighbouring day.
+fn normalized_timestamp(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i64 {
+    let month_index = month as i128 - 1;
+    let year_shift = month_index.div_euclid(12) as i64;
+    let month0 = month_index.rem_euclid(12) as u32;
+    let days = days_from_civil(year + year_shift, month0 + 1, 1) + (day - 1);
+    days * 86400 + hour * 3600 + min * 60 + sec
 }
 
 fn o_clock(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -4185,12 +4358,13 @@ pub(crate) fn format_time(format: &str, stamp: i64) -> String {
             Some('b') => out.push_str(&month_names[(month - 1) as usize][..3]),
             Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
             // Sunday is day zero for `%w`; `%U` counts Sunday-first weeks and
-            // `%W` Monday-first weeks, both from the first day of the year.
+            // `%W` Monday-first weeks, both from the first day of the year and
+            // both zero-padded to two digits like the C library.
             Some('w') => out.push_str(&format!("{weekday}")),
-            Some('U') => out.push_str(&format!("{}", (yday + 7 - weekday) / 7)),
+            Some('U') => out.push_str(&format!("{:02}", (yday + 7 - weekday) / 7)),
             Some('W') => {
                 let monday_first = (weekday + 6) % 7;
-                out.push_str(&format!("{}", (yday + 7 - monday_first) / 7));
+                out.push_str(&format!("{:02}", (yday + 7 - monday_first) / 7));
             }
             Some('c') => out.push_str(&format!(
                 "{} {} {:2} {:02}:{:02}:{:02} {year}",

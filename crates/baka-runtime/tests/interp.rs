@@ -3170,6 +3170,194 @@ fn tostring_metamethods_follow_lua() {
 }
 
 #[test]
+fn os_time_validates_and_normalizes_the_date_table() {
+    let r = lua_returns(
+        r#"local t = {year=2021, month=13, day=1}
+           local stamp = os.time(t)
+           local missing = select(2, pcall(os.time, {month=1}))
+           local month_missing = select(2, pcall(os.time, {year=2021, day=1}))
+           local not_int = select(2, pcall(os.time, {year=2021, month=1.5, day=1}))
+           local not_table = select(2, pcall(os.time, 5))
+           local index = setmetatable({}, {__index = {year=2021, month=1, day=1}})
+           local via_index = os.time(index)
+           local seen = {}
+           local proxied = setmetatable({year=2021, month=1, day=1}, {
+             __newindex = function(tab, k, v) rawset(tab, k, v); seen[#seen + 1] = k end,
+           })
+           local proxied_stamp = os.time(proxied)
+           local written = table.concat(seen, ",")
+           local reads = {}
+           local tracked = setmetatable({}, {__index = function(_, k)
+             reads[#reads + 1] = k
+             if k == "year" then return 2021 end
+             if k == "month" then return 1 end
+             if k == "day" then return 1 end
+           end})
+           local tracked_stamp = os.time(tracked)
+           local read_order = table.concat(reads, ",")
+           local fields = table.concat({t.year, t.month, t.day, t.hour, t.min, t.sec, t.wday, t.yday, tostring(t.isdst)}, ",")
+           return stamp, missing, month_missing, not_int, not_table, via_index, fields, proxied_stamp, written, tracked_stamp, read_order"#,
+    );
+    // The table is read through `lua_getfield` and every field is normalized
+    // like `mktime`: month 13 is January of the next year and the input table
+    // receives the normalized result.
+    assert_eq!(r[0], 1641038400);
+    assert_eq!(r[1], "field 'year' missing in date table");
+    assert_eq!(r[2], "field 'month' missing in date table");
+    assert_eq!(r[3], "field 'month' is not an integer");
+    assert_eq!(
+        r[4],
+        "bad argument #1 to 'os.time' (table expected, got number)"
+    );
+    assert_eq!(r[5], 1609502400);
+    assert_eq!(r[6], "2022,1,1,12,0,0,7,1,false");
+    // The writeback goes through `lua_setfield`, so an absent key reaches
+    // `__newindex`; the reference writes yday before wday.
+    assert_eq!(r[7], 1609502400);
+    assert_eq!(r[8], "hour,min,sec,yday,wday,isdst");
+    // `getboolfield` reads `isdst` last, after the six fields `mktime` uses.
+    assert_eq!(r[9], 1609502400);
+    assert_eq!(r[10], "year,month,day,hour,min,sec,isdst");
+}
+
+#[test]
+fn os_time_normalizes_out_of_range_fields() {
+    let r = lua_returns(
+        r#"return os.time({year=2021, month=0, day=1}),
+                  os.time({year=2021, month=1, day=0}),
+                  os.time({year=2021, month=1, day=32}),
+                  os.time({year=2021, month=1, day=1, hour=25}),
+                  os.time({year=2021, month=-1, day=1}),
+                  select(2, pcall(os.time, {year=3000000000, month=1, day=1}))"#,
+    );
+    assert_eq!(r[0], 1606824000);
+    assert_eq!(r[1], 1609416000);
+    assert_eq!(r[2], 1612180800);
+    assert_eq!(r[3], 1609549200);
+    assert_eq!(r[4], 1604232000);
+    assert_eq!(r[5], "field 'year' is out-of-bound");
+}
+
+#[test]
+fn luau_os_time_validates_in_its_own_order() {
+    let r = luau_returns(
+        r#"local missing = select(2, pcall(os.time, {month=1}))
+           local month = select(2, pcall(os.time, {year=2021, day=1}))
+           local day = select(2, pcall(os.time, {year=2021, month=1}))
+           local text = select(2, pcall(os.time, {year=2021, month="x", day=1}))
+           local kind = select(2, pcall(os.time, 5))
+           local trunc = os.time({year=2021, month=1, day=1, min=1.5})
+           local normalized = os.time({year=2021, month=13, day=1})
+           local t = {year=2021, month=13, day=1}
+           os.time(t)
+           return missing, month, day, text, kind, trunc, normalized, t.year, t.month"#,
+    );
+    // Luau reads sec through year and treats a non-number as absent, and its
+    // int fields truncate rather than requiring an exact integer.
+    assert_eq!(r[0], "field 'day' missing in date table");
+    assert_eq!(r[1], "field 'month' missing in date table");
+    assert_eq!(r[2], "field 'day' missing in date table");
+    assert_eq!(r[3], "field 'month' missing in date table");
+    assert_eq!(
+        r[4],
+        "invalid argument #1 to 'time' (table expected, got number)"
+    );
+    assert_eq!(r[5], 1609502460);
+    assert_eq!(r[6], 1641038400);
+    assert_eq!(r[7], 2021.0);
+    assert_eq!(r[8], 13.0);
+}
+
+#[test]
+fn luau_os_time_uses_its_own_timegm() {
+    let r = luau_returns(
+        r##"return os.time({year=1971, month=-10, day=1}),
+                  os.time({year=2021, month=-1, day=1}),
+                  os.time({year=1971, month=-11, day=1}),
+                  os.time({year=1969, month=12, day=31}) == nil,
+                  os.time({year=2021, month=1, day=1, hour=25}),
+                  os.time({year=2021, month=1, day=1, min=1.9}),
+                  os.time({year=1970, month=1, day=1, hour=0}),
+                  select("#", os.time({year=1969, month=12, day=31}))"##,
+    );
+    // Luau's `os_timegm` adjusts the year with truncating division of an
+    // unnormalized `tm_mon`, so month -10 lands on 1970-01-30 rather than
+    // February 1, and any calendar day before the epoch is refused.
+    assert_eq!(r[0], 2548800);
+    assert_eq!(r[1], 1604232000);
+    assert_eq!(r[2], 43200);
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], 1609549200);
+    assert_eq!(r[5], 1609502460);
+    assert_eq!(r[6], 0);
+    assert_eq!(r[7], 1);
+}
+
+#[test]
+fn os_date_pads_the_week_number() {
+    let r = lua_returns(
+        r#"return os.date("!%U-%W", 1767225600),
+                  os.date("!%U %W", 1767484800),
+                  os.date("!%U %W", 1767571200)"#,
+    );
+    assert_eq!(r[0], "00-00");
+    assert_eq!(r[1], "01 00");
+    assert_eq!(r[2], "01 01");
+}
+
+#[test]
+fn lua_randomseed_returns_the_two_halves() {
+    let r = lua_returns(
+        r##"local a, b = math.randomseed(42)
+           local c, d = math.randomseed(42, 7)
+           local e, f = math.randomseed(-1)
+           local ok, err = pcall(math.randomseed, 1.5)
+           local ok2, err2 = pcall(math.randomseed, nil)
+           local n = select("#", math.randomseed())
+           return a, b, c, d, e, f, ok, err, ok2, err2, n"##,
+    );
+    assert_eq!(r[0], 42);
+    assert_eq!(r[1], 0);
+    assert_eq!(r[2], 42);
+    assert_eq!(r[3], 7);
+    assert_eq!(r[4], -1);
+    assert_eq!(r[5], 0);
+    assert_eq!(r[6], false);
+    assert_eq!(
+        r[7],
+        "bad argument #1 to 'math.randomseed' (number has no integer representation)"
+    );
+    assert_eq!(r[8], false);
+    assert_eq!(
+        r[9],
+        "bad argument #1 to 'math.randomseed' (number expected, got nil)"
+    );
+    assert_eq!(r[10], 2);
+}
+
+#[test]
+fn luau_randomseed_is_silent_and_truncates() {
+    let r = luau_returns(
+        r##"local n = select("#", math.randomseed(42))
+           local f = select("#", math.randomseed(1.5))
+           local s = select("#", math.randomseed("42"))
+           local ok, err = pcall(math.randomseed)
+           local ok2, err2 = pcall(math.randomseed, nil)
+           return n, f, s, ok, err, ok2, err2"##,
+    );
+    assert_eq!(r[0], 0);
+    assert_eq!(r[1], 0);
+    assert_eq!(r[2], 0);
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], "missing argument #1 to 'randomseed' (number expected)");
+    assert_eq!(r[5], false);
+    assert_eq!(
+        r[6],
+        "invalid argument #1 to 'randomseed' (number expected, got nil)"
+    );
+}
+
+#[test]
 fn os_date_matches_the_windows_specifiers() {
     let r = returns(
         r#"local stamp = 1700000000
