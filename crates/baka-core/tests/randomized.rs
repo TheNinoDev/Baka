@@ -237,7 +237,8 @@ fn build_buffer_payload(rng: &mut Rng, variant: usize) -> Program {
 /// A decoder that returns a fresh literal table. The call site reads one or
 /// more entries, so rebuilding the table result is what exposes the payload.
 /// The variants cover a flat array, a nested table, a table filled by a numeric
-/// loop, string keys and a table returned beside a scalar.
+/// loop, string keys, a table returned beside a scalar and a table carrying a
+/// literal `__index` metatable.
 fn build_table_result_family(rng: &mut Rng, variant: usize) -> Program {
     let n = rng.range(1, 60);
     let add = rng.range(1, 40);
@@ -271,6 +272,13 @@ fn build_table_result_family(rng: &mut Rng, variant: usize) -> Program {
             source.push_str(&format!(
                 "local t = dec({n})\nreturn t.first + t.{key}\n"
             ));
+            n + n + add
+        }
+        5 => {
+            source.push_str(&format!(
+                "  return setmetatable({{ n }}, {{ __index = {{ extra = n + {add} }} }})\nend\n"
+            ));
+            source.push_str(&format!("local t = dec({n})\nreturn t[1] + t.extra\n"));
             n + n + add
         }
         _ => {
@@ -1743,7 +1751,7 @@ fn randomized_table_result_decoders_round_trip() {
             ^ 0x0BAD_C0DE_1234;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let program = build_table_result_family(&mut rng, case as usize % 5);
+        let program = build_table_result_family(&mut rng, case as usize % 6);
 
         let before = run(&program.source);
         assert_eq!(
