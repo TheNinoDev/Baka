@@ -46,6 +46,12 @@ taints the first-level cells.
   target)` reads its source through `__index`, but the model only copied raw
   cells. A source range the raw table lacks now drops a table with a prototype
   instead of copying nil over the destination.
+- **Luau type assertion as an index base**: `(t.a :: any)[1] = 9` and
+  `(t.a :: any).b = 1` are valid Luau, but the parser rejected them because
+  the parenthesized assertion was not an assignment target. The target must be
+  a name, field or index, and its base may now be an assertion. A parenthesized
+  value (`(x) = 1`) and a bare asserted value (`t.a :: any = 1`) are rejected,
+  matching both reference implementations.
 - **Type-asserted receivers**: a Luau `t.a :: any` receiver names the same
   table, but the flow walk treated the wrapper as an unknown value. A `rawset`,
   a store path, a `setmetatable` install and an in-place mutation now apply to

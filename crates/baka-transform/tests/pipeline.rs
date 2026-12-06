@@ -7617,7 +7617,7 @@ fn a_type_asserted_rawset_applies_to_the_nested_table() {
 #[test]
 fn a_type_asserted_store_path_applies() {
     let (code, sig) = check_passes(
-        "local t = { a = { 1 } } (t.a :: any)[1] = 9 return t.a[1]",
+        "local t = { a = { 1 } }; (t.a :: any)[1] = 9; return t.a[1]",
     );
     assert!(sig.contains("9"), "wrong runtime result: {sig}");
     assert!(

@@ -112,6 +112,26 @@ fn luau_type_assertion_still_parses() {
 }
 
 #[test]
+fn a_type_assertion_is_a_valid_index_base() {
+    // `(t.a :: any)[1] = 1` and `(t.a :: any).b = 1` are valid Luau: the
+    // target is the index or field, and its base may be an assertion.
+    parse("local t = {}; (t.a :: any)[1] = 9").expect("asserted index target");
+    parse("local t = {}; (t.a :: any).b = 1").expect("asserted field target");
+    parse("local t = {}; (t :: any).a = 1").expect("asserted base target");
+}
+
+#[test]
+fn a_parenthesized_value_is_not_an_assignment_target() {
+    // Both reference implementations reject these, so the parser must too.
+    assert!(parse("local x = 1; (x) = 2").is_err(), "(x) = 2 parsed");
+    assert!(parse("local t = {}; (t.a) = 2").is_err(), "(t.a) = 2 parsed");
+    assert!(
+        parse("local t = {}; t.a :: any = 2").is_err(),
+        "t.a :: any = 2 parsed"
+    );
+}
+
+#[test]
 fn large_integer_literals_keep_their_exact_value() {
     use baka_parser::ast::{ExprKind, StmtKind};
 
