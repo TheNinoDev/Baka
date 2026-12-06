@@ -3,7 +3,10 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.15.0] - 2026-12-06
+
+This release deepens dispatcher recovery and makes diagnostics and edge
+behaviour match the reference interpreters.
 
 ### Added
 
@@ -15,6 +18,11 @@ semantic versioning once the engine leaves 0.x.
   empty constructor with a single write, the install and the dispatch must be
   its only two mentions, and no jump may skip the install. Everything else is
   preserved.
+- **Verification time budget**: `EngineOptions` and the API gain
+  `verify_case_ms` (100 to 60000, default 4000) so a heavy script can be given
+  more wall-clock time per differential profile, and the CLI adds
+  `--verify-case-ms`. The workspace Limits group exposes the same field and
+  persists it like the other options.
 
 ### Fixed
 
@@ -29,6 +37,14 @@ semantic versioning once the engine leaves 0.x.
   `got boolean` suffix) even when the pattern never matches. A user error
   raised through `error` or `assert` that quotes the same diagnostic keeps
   its own text instead of being renamed.
+- **Reference pattern and comparison edge semantics**: a `gsub` replacement
+  `%1` on a pattern with no captures substitutes the whole match, an order
+  error collapses equal type names and reads a table's `__name`, so two
+  instances of a named class report `two Point values`, `math.max` and
+  `math.min` compare with the language's own `<` (including `__lt` and mixed
+  operands), and Luau yields the empty `gmatch`/`gsub` match that ends a
+  non-empty one while Lua skips it. A 216-case differential probe against Lua
+  5.4.5 and Luau 0.749 matches on every case after these fixes.
 
 ## [0.14.1] - 2026-12-06
 
@@ -2062,7 +2078,7 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.14.1...HEAD
+[0.15.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.0
 [0.14.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.1
 [0.14.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.0
 [0.13.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.13.0
