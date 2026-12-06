@@ -2515,6 +2515,29 @@ fn luau_generalized_iteration_survives_clearing_the_current_key() {
 }
 
 #[test]
+fn a_drained_array_has_a_single_border() {
+    let result = run(
+        r#"local t = {1, 2, 3}
+           local seen = {}
+           while #t > 0 do
+             seen[#seen + 1] = table.remove(t)
+           end
+           return #t, #seen, seen[1], seen[3]"#,
+    );
+    assert!(result.error.is_none(), "unexpected error: {:?}", result.error);
+    assert!(
+        result.simulated.is_empty(),
+        "a drained array has one border, but the run recorded {:?}",
+        result.simulated
+    );
+    let r = result.returned_json();
+    assert_eq!(r[0], 0);
+    assert_eq!(r[1], 3);
+    assert_eq!(r[2], 3);
+    assert_eq!(r[3], 1);
+}
+
+#[test]
 fn table_constructors_keep_nil_holes_in_the_array_part() {
     let r = returns(
         r#"local a = {1, nil, 3}

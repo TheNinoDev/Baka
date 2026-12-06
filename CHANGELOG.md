@@ -13,7 +13,9 @@ semantic versioning once the engine leaves 0.x.
   queue as they walk it (the Luraph VM does exactly this). A cleared field now
   leaves the dead slot the reference keeps until a rehash, so the traversal
   continues from the key it just returned; a key that never existed still
-  raises, and a cleared array slot keeps its position.
+  raises, and a cleared array slot keeps its position. The length operator now
+  counts trailing cleared slots as one border instead of a hole, so `#t` stays
+  deterministic after a drain and no longer records a simulation note.
 - **Ignored trailing arguments**: a mutating or reading call whose reference
   implementation ignores everything after its fixed arguments now applies
   exactly that operation. `table.remove(t, 1, 2)`, `rawset(t, k, v, x)`,

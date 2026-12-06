@@ -544,17 +544,43 @@ impl Table {
         n
     }
 
-    /// True when a positive integer key is missing between 1 and an existing
-    /// key. Such a table still has a border, but which border `#` returns is
-    /// deliberately unspecified by the manual.
+    /// True when `#` may return any of several borders, which the manual
+    /// leaves unspecified. A table has several borders exactly when a missing
+    /// integer key sits before a live integer key. Trailing nil slots are not
+    /// holes: a drained array keeps a single border, just like the compacted
+    /// array the reference would have kept, and a dead key from a cleared
+    /// field is not an entry.
     pub fn has_holes(&self) -> bool {
-        if self.array.iter().any(|value| value.is_nil()) {
-            return true;
+        let live_hash_int = self
+            .hash
+            .iter()
+            .any(|(key, value)| !value.is_nil() && matches!(key, LuaKey::Int(i) if *i >= 1));
+        let mut live_after = live_hash_int;
+        for value in self.array.iter().rev() {
+            if value.is_nil() {
+                if live_after {
+                    return true;
+                }
+            } else {
+                live_after = true;
+            }
         }
         let dense = self.array.len() as i64;
-        self.hash
-            .keys()
-            .any(|key| matches!(key, LuaKey::Int(i) if *i >= 1 && *i > dense))
+        let mut expected = dense + 1;
+        for (key, value) in &self.hash {
+            if value.is_nil() {
+                continue;
+            }
+            if let LuaKey::Int(i) = key {
+                if *i >= 1 && *i > dense {
+                    if *i > expected {
+                        return true;
+                    }
+                    expected += 1;
+                }
+            }
+        }
+        false
     }
 
     /// Deterministic iteration order: dense array then sorted hash keys.
