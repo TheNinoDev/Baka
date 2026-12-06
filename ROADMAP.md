@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.15.1)
+## Current state (v0.15.2)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -182,6 +182,22 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.15.2 patch release
+
+- `os.time` now validates and normalizes its date table per dialect. Lua reads
+  `year`, `month`, `day`, `hour`, `min` and `sec` through `__index`,
+  requires the first three, reports a non-integral field and an out-of-bound
+  field with the reference wording, and writes the normalized fields back
+  through `__newindex`. Luau reads `sec` through `year`, truncates with a
+  C `int` cast, and reproduces its own `os_timegm`, including the `nil`
+  result for a day before the epoch.
+- `math.randomseed` follows the dialect: Lua returns both seed halves and
+  rejects a value without an exact integer representation; Luau takes one
+  integer and returns nothing.
+- `os.date` zero-pads `%U` and `%W`, and the Luau `string.format` scanner
+  follows the reference C-library pass for flags, C-string `%s`, long strings,
+  digit limits and zero padding under a precision.
 
 ### v0.15.1 patch release
 
