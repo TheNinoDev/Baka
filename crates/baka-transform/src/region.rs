@@ -77,6 +77,7 @@ pub fn run(module: &mut Module, allow: bool, max_steps: u64) -> RegionStats {
     }
     let libs = LibraryKnowledge::analyze(module);
     let defs = collect_definitions(module);
+    let facts = baka_analysis::collect(module);
     // A `pairs` loop may run inside a region only when its fold is proven
     // order-independent. The proof is the same one whole-program evaluation
     // uses: a recognised accumulator shape over a subject that never escapes.
@@ -95,6 +96,7 @@ pub fn run(module: &mut Module, allow: bool, max_steps: u64) -> RegionStats {
         module,
         libs: &libs,
         defs: &defs,
+        facts: &facts,
         captured: &captured,
         sanctioned: &sanctioned,
         executed: BTreeSet::new(),
@@ -120,6 +122,7 @@ pub fn run(module: &mut Module, allow: bool, max_steps: u64) -> RegionStats {
                 &declared,
                 &libs,
                 &defs,
+                &facts,
                 &captured,
                 &sanctioned,
                 max_steps,
@@ -216,6 +219,7 @@ fn fold_region(
     declared_before: &BTreeSet<VarId>,
     libs: &LibraryKnowledge,
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    facts: &baka_analysis::ModuleFacts,
     captured: &BTreeSet<VarId>,
     sanctioned: &SanctionedReductions,
     max_steps: u64,
@@ -225,6 +229,7 @@ fn fold_region(
         module,
         libs,
         defs,
+        facts,
         captured,
         sanctioned,
         executed: BTreeSet::new(),
@@ -431,6 +436,13 @@ fn is_replay_value(e: &Expr) -> bool {
                 matches!(key, Expr::Const(_)) && is_replay_value(value)
             }
         }),
+        // The shape the serialiser emits for a table with a literal
+        // metatable.
+        Expr::Call { func, args } => {
+            matches!(func.as_ref(), Expr::Global(name) if name == "setmetatable")
+                && matches!(args.as_slice(), [target, meta]
+                    if is_replay_value(target) && is_replay_value(meta))
+        }
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => is_replay_value(inner),
         _ => false,
     }
@@ -718,6 +730,9 @@ struct Check<'a> {
     module: &'a Module,
     libs: &'a LibraryKnowledge,
     defs: &'a BTreeMap<VarId, Vec<Option<Expr>>>,
+    /// Whole-module binding counts. A metatable local is only treated as
+    /// fresh when this says nothing else can reach it.
+    facts: &'a baka_analysis::ModuleFacts,
     /// Locals captured by any closure in the module, used by the reduction
     /// shape proof.
     captured: &'a BTreeSet<VarId>,
@@ -1138,6 +1153,14 @@ impl<'a> Check<'a> {
     /// only the destination root has to be proven local: a library alias (or a
     /// global) would change a shared table.
     fn call_ok(&self, path: &[String], args: &[Expr], scope: &BTreeSet<VarId>) -> bool {
+        // Attaching a metatable is deterministic when both tables are fresh
+        // and the metatable is built only from literals and other fresh
+        // literal tables. Nothing outside the region can then reach the
+        // metatable to observe its identity, and no function can run through
+        // an implicit metamethod lookup.
+        if path.len() == 1 && path[0] == "setmetatable" {
+            return self.metatable_call_ok(args, scope);
+        }
         // Every member that writes a table names the argument it writes here.
         // `table.move` writes its optional destination (the fifth argument),
         // which defaults to the source. `rawset` writes one raw cell and never
@@ -1166,6 +1189,88 @@ impl<'a> Check<'a> {
         mutated
             .iter()
             .all(|index| args.get(*index).is_some_and(|arg| self.fresh_table_arg(arg, scope)))
+    }
+
+    /// `setmetatable(target, metatable)` where the target is a fresh table and
+    /// the metatable is a fresh value built only from literals.
+    ///
+    /// The target may be an inline constructor or a local that is never
+    /// replaced; the metatable may be an inline constructor or a local whose
+    /// only read in the whole module is this argument. Either way no other
+    /// binding names the metatable, so rebuilding it cannot change an identity
+    /// the suffix could observe. A metatable entry is again restricted to a
+    /// literal or such a fresh table: a library table, a global or a closure
+    /// would either be duplicated under a new identity or run code the region
+    /// proof never saw.
+    fn metatable_call_ok(&self, args: &[Expr], scope: &BTreeSet<VarId>) -> bool {
+        // Extra arguments are evaluated and discarded by the reference
+        // implementation, so their side effects are just part of the region.
+        let (Some(target), Some(metatable)) = (args.first(), args.get(1)) else {
+            return false;
+        };
+        let target_ok = match target {
+            Expr::Table(_) => true,
+            Expr::Var(_) => self.fresh_table_arg(target, scope),
+            _ => false,
+        };
+        target_ok && self.literal_metatable_expr(metatable, scope, 0)
+    }
+
+    /// A table expression that rebuilds to an identical, otherwise
+    /// unreachable value: literals, constructors of such values, and locals
+    /// that are defined once, read only here and never captured.
+    fn literal_metatable_expr(
+        &self,
+        e: &Expr,
+        scope: &BTreeSet<VarId>,
+        depth: u32,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match e {
+            Expr::Const(_) => true,
+            Expr::Table(entries) => entries
+                .iter()
+                .all(|entry| match entry {
+                    TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                        self.literal_metatable_expr(value, scope, depth + 1)
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        matches!(key, Expr::Const(_))
+                            && self.literal_metatable_expr(value, scope, depth + 1)
+                    }
+                }),
+            Expr::Var(v) => {
+                if !scope.contains(v) || self.libs.path_of_var(*v).is_some() {
+                    return false;
+                }
+                let Some(facts) = self.facts.vars.get(*v as usize) else {
+                    return false;
+                };
+                // Exactly one initialiser and exactly one read, which is
+                // this argument. A second consumer (including a field write
+                // through an alias), a capture or a reassignment would raise
+                // one of these counts.
+                if facts.defs != 1 || facts.reads != 1 || facts.captured || facts.captured_write
+                {
+                    return false;
+                }
+                match self.defs.get(v).map(|writes| writes.as_slice()) {
+                    Some([Some(Expr::Table(entries))]) => entries.iter().all(|entry| match entry {
+                        TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                            self.literal_metatable_expr(value, scope, depth + 1)
+                        }
+                        TableEntry::Indexed { key, value } => {
+                            matches!(key, Expr::Const(_))
+                                && self.literal_metatable_expr(value, scope, depth + 1)
+                        }
+                    }),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// A direct local this scope declared as a fresh table constructor and that
@@ -1558,11 +1663,11 @@ pub(crate) fn key_literal(key: &LuaKey) -> Option<Literal> {
 /// `[k] = v` field, which rebuilds the same array/hash split as the live
 /// table. A key that falls inside the array part cannot be expressed without
 /// duplicating a list field, so such a table (which the runtime never builds)
-/// is refused.
+/// is refused. A metatable is handled by the caller, which rebuilds it with an
+/// explicit setmetatable call.
 fn table_slots(table: &Table) -> Option<(Vec<&Value>, Vec<(&LuaKey, &Value)>)> {
-    // A metatable changes indexing and a readonly table rejects writes. Both
-    // are observable properties a constructor cannot reproduce.
-    if table.metatable.is_some() || table.readonly {
+    // A readonly table rejects writes, which a constructor cannot reproduce.
+    if table.readonly {
         return None;
     }
     let list: Vec<&Value> = table.array.iter().collect();
@@ -1587,9 +1692,10 @@ fn table_slots(table: &Table) -> Option<(Vec<&Value>, Vec<(&LuaKey, &Value)>)> {
 const MAX_VALUE_DEPTH: u32 = 64;
 
 /// Convert a returned or live runtime value into an expression that rebuilds
-/// it. Primitives become literals and tables become constructors; `seen`
-/// records every table pointer, so a shared subtable or a cycle is refused
-/// instead of being silently duplicated into distinct tables.
+/// it. Primitives become literals, tables become constructors and a literal
+/// metatable is reattached with `setmetatable(...)`; `seen` records every table
+/// pointer, so a shared subtable, a shared metatable or a cycle is refused
+/// instead of being silently duplicated into distinct identities.
 pub(crate) fn value_expr(
     value: &Value,
     seen: &mut BTreeSet<usize>,
@@ -1632,7 +1738,28 @@ fn value_expr_at(
                 value: value_expr_at(value, seen, bytes, depth + 1)?,
             });
         }
-        return Some(Expr::Table(entries));
+        let mut expr = Expr::Table(entries);
+        if let Some(metatable) = borrowed.metatable.clone() {
+            // A weak table's contents depend on collection, which the runtime
+            // does not model and no replay can reproduce.
+            if !metatable.borrow().get_str("__mode").is_nil() {
+                return None;
+            }
+            *bytes += 8;
+            if *bytes > MAX_RESULT_BYTES {
+                return None;
+            }
+            // The metatable is rebuilt as a distinct constructor and inserted
+            // into `seen`, so a metatable that is also reachable elsewhere
+            // (a second live table, a field of this one, or a cycle) refuses
+            // instead of silently duplicating an observable identity.
+            let rebuilt = value_expr_at(&Value::Table(metatable), seen, bytes, depth + 1)?;
+            expr = Expr::Call {
+                func: Box::new(Expr::Global("setmetatable".into())),
+                args: vec![expr, rebuilt],
+            };
+        }
+        return Some(expr);
     }
     let literal = literal_of(value)?;
     *bytes += literal_bytes(&literal);
@@ -1768,6 +1895,85 @@ mod tests {
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
         assert!(value_expr(&table_value(outer), &mut seen, &mut bytes).is_none());
+    }
+
+    fn with_metatable(table: Table, metatable: Table) -> Value {
+        let mut table = table;
+        table.metatable = Some(std::rc::Rc::new(std::cell::RefCell::new(metatable)));
+        table_value(table)
+    }
+
+    #[test]
+    fn a_literal_metatable_is_rebuilt_with_setmetatable() {
+        let mut meta = Table::new();
+        meta.set_str("__index", table_value(dense()));
+        meta.set_str("__name", Value::str("Point"));
+        let value = with_metatable(dense(), meta);
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+        let expr = value_expr(&value, &mut seen, &mut bytes).expect("a literal metatable");
+        match expr {
+            Expr::Call { func, args } => {
+                assert!(matches!(*func, Expr::Global(ref name) if name.as_str() == "setmetatable"));
+                assert_eq!(args.len(), 2);
+                assert!(matches!(&args[0], Expr::Table(_)));
+                match &args[1] {
+                    Expr::Table(entries) => assert_eq!(entries.len(), 2),
+                    other => panic!("expected a metatable constructor, got {other:?}"),
+                }
+            }
+            other => panic!("expected a setmetatable call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_shared_metatable_is_not_duplicated() {
+        let metatable = std::rc::Rc::new(std::cell::RefCell::new(Table::new()));
+        let mut first = Table::new();
+        first.metatable = Some(metatable.clone());
+        let mut second = Table::new();
+        second.metatable = Some(metatable);
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+        assert!(value_expr(&table_value(first), &mut seen, &mut bytes).is_some());
+        // Rebuilding the second table would create a distinct metatable, and
+        // two live values that share one would no longer compare equal.
+        assert!(value_expr(&table_value(second), &mut seen, &mut bytes).is_none());
+    }
+
+    #[test]
+    fn a_weak_metatable_is_refused() {
+        let mut meta = Table::new();
+        meta.set_str("__mode", Value::str("k"));
+        let value = with_metatable(Table::new(), meta);
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+        // The runtime does not collect, so a replay would promise weakness the
+        // probe never observed.
+        assert!(value_expr(&value, &mut seen, &mut bytes).is_none());
+    }
+
+    #[test]
+    fn a_metatable_with_a_non_literal_field_is_refused() {
+        let mut meta = Table::new();
+        meta.set_str(
+            "__index",
+            Value::Buffer(std::rc::Rc::new(std::cell::RefCell::new(Vec::new()))),
+        );
+        let value = with_metatable(Table::new(), meta);
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+        assert!(value_expr(&value, &mut seen, &mut bytes).is_none());
+    }
+
+    #[test]
+    fn a_table_that_is_its_own_metatable_is_refused() {
+        let table: std::rc::Rc<std::cell::RefCell<Table>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Table::new()));
+        table.borrow_mut().metatable = Some(table.clone());
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+        assert!(value_expr(&Value::Table(table), &mut seen, &mut bytes).is_none());
     }
 
     #[test]

@@ -5,6 +5,20 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Added
+
+- **Replayed metatables**: a table value whose metatable is built from literals
+  is now rebuilt as `setmetatable(<constructor>, <constructor>)` instead of
+  refusing the fold, so whole-program and closed-region evaluation recover a
+  table that carries a literal `__index` prototype or a `__name`. A shared,
+  cyclic, weak (`__mode`) or non-literal metatable still refuses: the replay
+  would duplicate an observable identity, promise collection the sandbox does
+  not model, or run a function the region proof never saw. Closed-region
+  evaluation accepts `setmetatable(fresh_table, fresh_literal_metatable)` as a
+  deterministic statement and keeps the metatable on the replayed local; a
+  metatable local qualifies only when it has one constructor definition, one
+  read in the whole module and no capture.
+
 ### Fixed
 
 - **Clearing a key during traversal**: dropping a field with `t[k] = nil` while

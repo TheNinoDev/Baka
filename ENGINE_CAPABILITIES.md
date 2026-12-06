@@ -367,7 +367,10 @@ deterministic library calls and literal-bound inputs. Output replay is exact for
 deterministic sandbox observation: each captured line becomes one literal
 `print`, and the return values follow it. A returned table is rebuilt as a
 constructor when its contents are literal and its geometry is exact, including
-nested tables.
+nested tables. A metatable built from literals is reattached with an explicit
+`setmetatable(<constructor>, <constructor>)`; a shared, cyclic, weak or
+non-literal metatable refuses instead of duplicating an identity or running an
+unproven function.
 
 An order-independent table reduction is sanctioned as well: a loop over a fresh
 local constructor table that folds every entry into one accumulator with
@@ -454,7 +457,10 @@ Primitives, tables whose contents are entirely literal and whose identity is not
 shared with another live local, and aliases of a pristine library path are
 supported. This recovers the common shape where an inline bytecode interpreter
 or decoder runs before or after the script touches `game`, `load` or another
-host dependency. Each probe runs under the request's sandbox step budget, so
+host dependency. A table may receive a metatable built from literals and other
+fresh local constructors (`setmetatable(t, { __index = proto })`); the replayed
+local keeps it. A shared, captured, weak or non-literal metatable refuses,
+because the suffix could observe the identity or an implicit metamethod call. Each probe runs under the request's sandbox step budget, so
 raising `max_steps` lets a heavier region fold and the verification profiles
 check it under the same allowance.
 

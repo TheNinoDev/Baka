@@ -6044,6 +6044,86 @@ return b, z"#,
 }
 
 #[test]
+fn folds_a_region_that_attaches_a_literal_metatable() {
+    let (code, sig) = check_prefix(
+        r#"local t = { x = 1 }
+setmetatable(t, { __index = { y = 2 }, __name = "Point" })
+local z = game
+return t.x, t.y"#,
+    );
+    assert!(
+        code.contains("setmetatable("),
+        "the metatable was not replayed:\n{code}"
+    );
+    assert!(sig.contains("2"), "the prototype read was lost: {sig}");
+}
+
+#[test]
+fn folds_a_region_whose_metatable_is_a_fresh_local() {
+    let (code, sig) = check_prefix(
+        r#"local proto = { y = 2 }
+local meta = { __index = proto }
+local t = { x = 1 }
+setmetatable(t, meta)
+local z = game
+return t.y"#,
+    );
+    // The region probe replays the table with its metatable, and the
+    // flow-sensitive table pass then resolves `t.y` through the literal
+    // `__index` prototype, so the whole appendix folds to the value.
+    assert!(code.contains("return 2"), "the prototype read was not folded:\n{code}");
+    assert!(!code.contains("setmetatable"), "the replayed table survived:\n{code}");
+    assert!(!code.contains("local proto"), "the fresh proto survived:\n{code}");
+    assert!(sig.contains("2"), "the prototype read was lost: {sig}");
+}
+
+#[test]
+fn refuses_a_region_whose_metatable_is_shared() {
+    let src = r#"local meta = { __index = { y = 2 } }
+local a = {}
+local b = {}
+setmetatable(a, meta)
+setmetatable(b, meta)
+local z = game
+return a.y, b.y"#;
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig {
+            whole_program: false,
+            ..TransformConfig::default()
+        },
+    );
+    // Rebuilding both calls would split one observable metatable into two.
+    assert_eq!(
+        report.evaluated_regions, 0,
+        "a shared metatable was duplicated: {report:?}"
+    );
+}
+
+#[test]
+fn refuses_a_region_that_attaches_a_function_metatable() {
+    let src = r#"local t = {}
+setmetatable(t, { __index = function() return 2 end })
+local z = game
+return t.y"#;
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig {
+            whole_program: false,
+            ..TransformConfig::default()
+        },
+    );
+    // The closure could run implicitly on any read, which the region proof
+    // never saw.
+    assert_eq!(
+        report.evaluated_regions, 0,
+        "a function metatable was folded: {report:?}"
+    );
+}
+
+#[test]
 fn replays_a_closed_region_print() {
     let (code, _sig) = check_prefix(
         r#"local x = ("abc"):upper()
