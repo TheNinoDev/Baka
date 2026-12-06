@@ -3,7 +3,10 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.15.1] - 2026-12-06
+
+This patch makes a library argument diagnostic speak the dialect that raised it
+and matches the reference shapes around `math.random`.
 
 ### Fixed
 
@@ -2110,6 +2113,7 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
+[0.15.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.1
 [0.15.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.0
 [0.14.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.1
 [0.14.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.0
