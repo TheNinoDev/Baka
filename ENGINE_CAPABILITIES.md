@@ -204,7 +204,11 @@ it, and storing nil reveals it again. The prototype may be an inline
 constructor or a tracked local whose live contents the walk follows, so a
 prototype mutated before the read folds to the value seen at that point. A
 prototype provider keeps only literal cells, so a nested table reached through
-a prototype is never folded or written through.
+a prototype is never folded or written through. The binding stays tracked only
+while every proxy that installs it stays confined: once a proxy is passed,
+returned, captured or stored, code holding it can call `getmetatable` and write
+the prototype through the metatable, so the prototype leaves the model with the
+proxy.
 `setmetatable(t, meta)` as a statement installs the prototype on an existing
 tracked table. A statement `table.move(t, from, to, target)` with literal
 integer bounds and no fifth argument applies the move to the tracked cells,

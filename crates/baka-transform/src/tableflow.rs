@@ -323,10 +323,11 @@ pub fn run(module: &mut Module) -> TableFlowStats {
     let candidates = collect_fold_candidates(module);
     let aliases = collect_aliases(module, &candidates);
     let escaped = scan_escapes(module, &candidates, &aliases, &libs);
-    let candidates: BTreeMap<VarId, FlowTable> = candidates
+    let mut candidates: BTreeMap<VarId, FlowTable> = candidates
         .into_iter()
         .filter(|(var, _)| !escaped.contains(var))
         .collect();
+    escape_unconfined_prototypes(module, &mut candidates, &aliases, &libs);
     if candidates.is_empty() {
         return TableFlowStats::default();
     }
@@ -373,6 +374,106 @@ fn prototype_vars(module: &Module, aliases: &Aliases) -> BTreeSet<VarId> {
         });
     }
     out
+}
+
+/// Every `setmetatable(proxy, { __index = proto })` that installs a variable
+/// prototype, as `(proxy, proto)` roots.
+///
+/// The prototype binding is reachable through the proxy's metatable. When the
+/// proxy leaves the model, other code can call `getmetatable` on it and mutate
+/// the prototype through that metatable, which the forward walk never sees.
+/// The prototype therefore stays tracked only while every proxy that installs
+/// it stays confined.
+fn prototype_links(
+    module: &Module,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+) -> Vec<(VarId, VarId)> {
+    let mut out = Vec::new();
+    if !libs.pristine {
+        return out;
+    }
+    for function in &module.functions {
+        collect_prototype_links(&function.body, aliases, &mut out);
+    }
+    out
+}
+
+fn collect_prototype_links(
+    block: &Block,
+    aliases: &Aliases,
+    out: &mut Vec<(VarId, VarId)>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Local { vars, values } => {
+                for (index, value) in values.iter().enumerate() {
+                    let Some(var) = vars.get(index) else {
+                        continue;
+                    };
+                    let Some((_, meta)) = setmetatable_table(value) else {
+                        continue;
+                    };
+                    if let Some(Expr::Var(proto)) = metatable_index(meta) {
+                        out.push((*var, aliases.canonical(*proto)));
+                    }
+                }
+            }
+            StmtKind::Expr(Expr::Call { func, args }) => {
+                if !is_setmetatable(func) {
+                    continue;
+                }
+                let [Expr::Var(proxy), meta] = args.as_slice() else {
+                    continue;
+                };
+                if let Some(Expr::Var(proto)) = metatable_index(meta) {
+                    out.push((aliases.canonical(*proxy), aliases.canonical(*proto)));
+                }
+            }
+            StmtKind::Do(inner) => collect_prototype_links(inner, aliases, out),
+            StmtKind::If { branches, else_block } => {
+                for (_, body) in branches {
+                    collect_prototype_links(body, aliases, out);
+                }
+                if let Some(body) = else_block {
+                    collect_prototype_links(body, aliases, out);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                collect_prototype_links(body, aliases, out)
+            }
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                collect_prototype_links(body, aliases, out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Escape a prototype binding once a proxy that installs it left the model,
+/// then repeat: an escaped prototype may itself have been a proxy for another
+/// prototype. Returns nothing; the tracked map is the source of truth.
+fn escape_unconfined_prototypes(
+    module: &Module,
+    candidates: &mut BTreeMap<VarId, FlowTable>,
+    aliases: &Aliases,
+    libs: &LibraryKnowledge,
+) {
+    let links = prototype_links(module, aliases, libs);
+    loop {
+        let mut changed = false;
+        for (proxy, proto) in &links {
+            if candidates.contains_key(proxy) {
+                continue;
+            }
+            if candidates.remove(proto).is_some() {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// A prototype provider may only supply literals. A nested table stored in it
@@ -430,8 +531,10 @@ fn confined_partial_tables(module: &Module, libs: &LibraryKnowledge) -> BTreeMap
     }
     // The unroll pass needs every write through every name to be visible in a
     // single forward walk, so aliases are deliberately not accepted here.
-    let escaped = scan_escapes(module, &candidates, &Aliases::default(), libs);
+    let aliases = Aliases::default();
+    let escaped = scan_escapes(module, &candidates, &aliases, libs);
     candidates.retain(|v, _| !escaped.contains(v));
+    escape_unconfined_prototypes(module, &mut candidates, &aliases, libs);
     candidates
 }
 
