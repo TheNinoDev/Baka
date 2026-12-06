@@ -944,19 +944,27 @@ impl<'a> Check<'a> {
         if !scope.contains(root) || self.libs.path_of_var(*root).is_some() {
             return false;
         }
-        self.fresh_table_var(*root, 0)
+        self.fresh_table_var(*root, scope, 0)
     }
 
     /// Whether `v` is a table this module constructs and never replaces. A
-    /// one-definition alias of such a local is the same table.
-    fn fresh_table_var(&self, v: VarId, depth: u32) -> bool {
+    /// one-definition alias of such a local is the same table, and so is the
+    /// result of a proven `setmetatable(fresh, literal)` call, because that
+    /// call returns its target.
+    fn fresh_table_var(&self, v: VarId, scope: &BTreeSet<VarId>, depth: u32) -> bool {
         if depth > 8 {
             return false;
         }
         match self.defs.get(&v).map(|writes| writes.as_slice()) {
             Some([Some(Expr::Table(_))]) => true,
             Some([Some(Expr::Var(other))]) if *other != v => {
-                self.fresh_table_var(*other, depth + 1)
+                self.fresh_table_var(*other, scope, depth + 1)
+            }
+            Some([Some(Expr::Call { func, args })])
+                if matches!(func.as_ref(), Expr::Global(name) if name == "setmetatable")
+                    && args.len() >= 2 =>
+            {
+                self.metatable_args_ok(&args[0], &args[1], scope, depth + 1)
             }
             _ => false,
         }
@@ -1161,6 +1169,22 @@ impl<'a> Check<'a> {
         if path.len() == 1 && path[0] == "setmetatable" {
             return self.metatable_call_ok(args, scope);
         }
+        // Reading the metatable of a table this scope constructed cannot
+        // expose a shared table: the metatable is either nil or the literal a
+        // proven setmetatable installed. A write through the returned table is
+        // still refused by index_write_ok, and a live result that shares an
+        // identity is refused by the replayer.
+        if path.len() == 1 && path[0] == "getmetatable" {
+            return args.len() == 1
+                && match &args[0] {
+                    Expr::Var(v) => {
+                        scope.contains(v)
+                            && self.libs.path_of_var(*v).is_none()
+                            && self.fresh_table_var(*v, scope, 0)
+                    }
+                    _ => false,
+                };
+        }
         // Every member that writes a table names the argument it writes here.
         // `table.move` writes its optional destination (the fifth argument),
         // which defaults to the source. `rawset` writes one raw cell and never
@@ -1188,7 +1212,10 @@ impl<'a> Check<'a> {
         };
         mutated
             .iter()
-            .all(|index| args.get(*index).is_some_and(|arg| self.fresh_table_arg(arg, scope)))
+            .all(|index| {
+                args.get(*index)
+                    .is_some_and(|arg| self.fresh_table_arg(arg, scope, 0))
+            })
     }
 
     /// `setmetatable(target, metatable)` where the target is a fresh table and
@@ -1208,9 +1235,22 @@ impl<'a> Check<'a> {
         let (Some(target), Some(metatable)) = (args.first(), args.get(1)) else {
             return false;
         };
+        self.metatable_args_ok(target, metatable, scope, 0)
+    }
+
+    /// The shared proof behind a `setmetatable` call and a local initialised
+    /// from one: the target is fresh and the metatable is built only from
+    /// literals. `depth` bounds the alias chain the target may follow.
+    fn metatable_args_ok(
+        &self,
+        target: &Expr,
+        metatable: &Expr,
+        scope: &BTreeSet<VarId>,
+        depth: u32,
+    ) -> bool {
         let target_ok = match target {
             Expr::Table(_) => true,
-            Expr::Var(_) => self.fresh_table_arg(target, scope),
+            Expr::Var(_) => self.fresh_table_arg(target, scope, depth),
             _ => false,
         };
         target_ok && self.literal_metatable_expr(metatable, scope, 0)
@@ -1277,14 +1317,14 @@ impl<'a> Check<'a> {
     /// can never be a library alias. A nested base or a parameter could hold a
     /// shared table at the call site; mutating it would not survive the
     /// replacement.
-    fn fresh_table_arg(&self, arg: &Expr, scope: &BTreeSet<VarId>) -> bool {
+    fn fresh_table_arg(&self, arg: &Expr, scope: &BTreeSet<VarId>, depth: u32) -> bool {
         let Expr::Var(root) = arg else {
             return false;
         };
         if !scope.contains(root) || self.libs.path_of_var(*root).is_some() {
             return false;
         }
-        self.fresh_table_var(*root, 0)
+        self.fresh_table_var(*root, scope, depth)
     }
 
     /// Iterators whose order is specified. ipairs walks 1..n; `string.gmatch`

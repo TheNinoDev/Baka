@@ -6308,6 +6308,82 @@ return t.x, t.y"#,
 }
 
 #[test]
+fn folds_a_region_that_reads_a_fresh_metatable() {
+    // The probe installs a literal metatable on a table it built itself, then
+    // reads it back. No shared table is exposed: the metatable is unreachable
+    // outside the region, so getmetatable is a deterministic read here.
+    let (code, sig) = check_prefix(
+        r#"local t = setmetatable({ x = 1 }, { __index = { y = 2 } })
+print(getmetatable(t).__index.y)
+local z = game
+return z"#,
+    );
+    assert!(sig.contains("2"), "the prototype read was lost: {sig}");
+    assert!(
+        !code.contains("getmetatable"),
+        "the metatable read survived:\n{code}"
+    );
+}
+
+#[test]
+fn reads_the_metatable_of_a_setmetatable_call_result() {
+    // `local t = setmetatable(...)` returns the target table, so the call
+    // result is still a fresh table this module owns.
+    let (code, sig) = check_prefix(
+        r#"local base = {}
+local t = setmetatable(base, { __index = { y = 2 } })
+print(t.y, getmetatable(t).__index.y)
+local z = game
+return z"#,
+    );
+    assert!(sig.contains("2"), "the prototype read was lost: {sig}");
+    assert!(
+        !code.contains("getmetatable"),
+        "the metatable read survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_region_whose_metatable_escapes_through_two_bindings() {
+    // `t` and `m` name the same metatable object. Rebuilding both would
+    // create two distinct tables, which the suffix can observe with ==.
+    let mut module = lower(
+        r#"local t = setmetatable({}, { __index = { y = 2 } })
+local m = getmetatable(t)
+local z = game
+return t, m, z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_regions, 0,
+        "a shared metatable was replayed twice: {report:?}"
+    );
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("getmetatable"), "{out}");
+}
+
+#[test]
+fn refuses_a_region_that_reads_a_library_metatable() {
+    // A library table is shared with the whole program and its metatable may
+    // be protected or mutated elsewhere, so the read is not local.
+    let mut module = lower(
+        r#"local s = string
+print(getmetatable(s) == nil)
+local z = game
+return z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_regions, 0,
+        "a library metatable was read: {report:?}"
+    );
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("getmetatable"), "{out}");
+}
+
+#[test]
 fn folds_a_region_whose_metatable_is_a_fresh_local() {
     let (code, sig) = check_prefix(
         r#"local proto = { y = 2 }

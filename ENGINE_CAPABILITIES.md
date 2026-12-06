@@ -461,8 +461,12 @@ supported. This recovers the common shape where an inline bytecode interpreter
 or decoder runs before or after the script touches `game`, `load` or another
 host dependency. A table may receive a metatable built from literals and other
 fresh local constructors (`setmetatable(t, { __index = proto })`); the replayed
-local keeps it. A shared, captured, weak or non-literal metatable refuses,
-because the suffix could observe the identity or an implicit metamethod call. Each probe runs under the request's sandbox step budget, so
+local keeps it. Reading it back with `getmetatable(t)` on such a fresh table
+folds as well, because the metatable is either absent or the literal one the
+region installed; a library table, a table built elsewhere, or a metatable that
+would stay shared with another live local refuses. A shared, captured, weak or
+non-literal metatable refuses, because the suffix could observe the identity or
+an implicit metamethod call. Each probe runs under the request's sandbox step budget, so
 raising `max_steps` lets a heavier region fold and the verification profiles
 check it under the same allowance.
 
