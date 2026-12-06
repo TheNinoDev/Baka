@@ -2402,7 +2402,7 @@ fn folds_a_table_built_by_a_construction_prefix() {
 #[test]
 fn keeps_a_write_that_follows_a_construction_prefix() {
     let src = "local vm = {} vm.code = { 1, 2, 3 } vm.code[1] = 9 return vm.code[1], #vm.code";
-    let (code, sig) = check_passes(src);
+    let (_code, sig) = check_passes(src);
     assert!(sig.contains("9, 3"), "wrong values after the write: {sig}");
 }
 
@@ -2419,8 +2419,13 @@ fn folds_a_nested_read_after_a_deep_literal_write() {
 
 #[test]
 fn a_dynamic_nested_write_blocks_the_read() {
-    // A computed key could write any cell, including the one read below.
-    let src = "local t = { a = { 1 } } local k = 2 t.a[k] = 5 return t.a[1]";
+    // A key that only a branch resolves could write any cell, including the
+    // one read below. The store must drop the binding, not guess a key.
+    let src = r#"local t = { a = { 1 } }
+                 local k
+                 if host then k = 1 else k = 2 end
+                 t.a[k] = 5
+                 return t.a[1]"#;
     let (code, sig) = check_passes(src);
     assert!(sig.contains("1"), "wrong runtime result: {sig}");
     assert!(
