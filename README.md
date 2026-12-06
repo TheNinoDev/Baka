@@ -93,7 +93,7 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.13.0-win64.zip` from
+Download `BAKA-v0.14.0-win64.zip` from
 [Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
 double-click `BAKA.exe` for the desktop workspace or run:
 
@@ -105,10 +105,10 @@ The same release ships four Windows archives:
 
 | Archive | Executable | Purpose |
 | --- | --- | --- |
-| `BAKA-v0.13.0-win64.zip` | `BAKA.exe` | normal build, no model |
-| `BAKA-v0.13.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
-| `BAKA-v0.13.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
-| `BAKA-v0.13.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
+| `BAKA-v0.14.0-win64.zip` | `BAKA.exe` | normal build, no model |
+| `BAKA-v0.14.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
+| `BAKA-v0.14.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
+| `BAKA-v0.14.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
 
 The AI archives embed the model, so they are much larger. They unlock the
 Renamer tab and the AI settings section: naming is always an explicit action,
@@ -336,11 +336,14 @@ Recovery highlights:
 
 - **Constants and branches** — flow-sensitive propagation, arithmetic,
   comparison, concat, bitwise and boolean folding, branch refinement, DCE.
-- **Tables** — single-definition literal tables tracked through literal-key
-  stores, `t[#t + 1]` appends, `#t`, `table.concat` and table-valued results
-  rebuilt as constructors; an immutable constructor is modelled recursively, so
-  nested reads such as `vm.code[1]` and `#vm.code` fold until a cell is written
-  or handed out, and a table declared empty and filled by a straight-line prefix
+- **Tables** — a single-definition literal table is tracked through literal-key
+  stores and reads, `t[#t + 1]` appends, `#t`, `table.concat`, `rawget`,
+  `rawlen`, `rawset`, `table.insert`/`remove`/`sort`/`move` and a modelled
+  `__index` prototype at any nested literal-key depth, so `vm.code[1]` and
+  `#vm.code` fold after a write or a mutating statement. Handing a nested table
+  out — by value, computed key, `table.unpack` or a move — makes only the cells
+  the model can no longer prove unknown. Table-valued results are rebuilt as
+  constructors, and a table declared empty and filled by a straight-line prefix
   of literal stores is folded like an inline literal.
 - **Decoders** — pure closures and callbacks executed in the sandbox against
   literal arguments, including `gsub` replacement maps and function callbacks.

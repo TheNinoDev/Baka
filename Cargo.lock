@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "baka-analysis"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-ir",
  "baka-parser",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "baka-api"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "axum",
  "baka-codegen",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "baka-cli"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-analysis",
  "baka-api",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "baka-codegen"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-ir",
  "baka-parser",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "baka-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-analysis",
  "baka-codegen",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "baka-desktop"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-api",
  "tauri",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "baka-diagnostics"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-parser",
  "serde",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "baka-fetch"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "baka-ir"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-parser",
  "serde",
@@ -332,14 +332,14 @@ dependencies = [
 
 [[package]]
 name = "baka-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "baka-rename"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-analysis",
  "baka-codegen",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "baka-runtime"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-ir",
  "baka-parser",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "baka-transform"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-analysis",
  "baka-codegen",
@@ -376,11 +376,11 @@ dependencies = [
 
 [[package]]
 name = "baka-ui"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "baka-update"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "baka-verify"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "baka-codegen",
  "baka-ir",
