@@ -1112,6 +1112,7 @@ fn apply_setmetatable(
         },
     };
     let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     state.prototype = prototype;
@@ -1134,6 +1135,7 @@ fn apply_table_move(
     };
     let (entries, has_prototype) = {
         let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+            abandon_receiver(receiver, aliases, libs, env);
             return;
         };
         (state.entries.clone(), state.prototype.is_some())
@@ -1208,7 +1210,7 @@ fn table_state_mut<'a>(
 ) -> Option<&'a mut TableState> {
     // Collect the key chain from the inside out, then walk it downward once.
     let mut keys = Vec::new();
-    let mut current = expr;
+    let mut current = peel(expr);
     loop {
         match current {
             Expr::Var(var) => {
@@ -1217,10 +1219,35 @@ fn table_state_mut<'a>(
             }
             Expr::Index(obj, key) => {
                 keys.push(normalize_key(&resolve_literal(key, libs)?)?);
-                current = obj.as_ref();
+                current = peel(obj);
             }
             _ => return None,
         }
+    }
+}
+
+/// A type assertion or a truncating wrapper names the same value as its inner
+/// expression: only the value position changes, never identity.
+fn peel(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => peel(inner),
+        _ => expr,
+    }
+}
+
+/// Whether every key from the root of `expr` resolves to a literal key. A
+/// computed key can name a cell the model tracks, so a mutation that cannot be
+/// placed through it must drop the whole binding.
+fn literal_path(expr: &Expr, libs: &LibraryKnowledge) -> bool {
+    match peel(expr) {
+        Expr::Var(_) => true,
+        Expr::Index(obj, key) => {
+            literal_path(obj, libs)
+                && resolve_literal(key, libs)
+                    .and_then(|literal| normalize_key(&literal))
+                    .is_some()
+        }
+        _ => false,
     }
 }
 
@@ -1238,7 +1265,7 @@ fn descend_keys<'a>(state: &'a mut TableState, keys: &[Key]) -> Option<&'a mut T
 
 /// The root local of an index chain, if it starts at one.
 fn index_root(expr: &Expr) -> Option<VarId> {
-    match expr {
+    match peel(expr) {
         Expr::Var(var) => Some(*var),
         Expr::Index(obj, _) => index_root(obj),
         _ => None,
@@ -1328,11 +1355,21 @@ fn abandon_receiver(
     libs: &LibraryKnowledge,
     env: &mut BTreeMap<VarId, TableState>,
 ) {
-    match expr {
+    match peel(expr) {
         Expr::Var(var) => {
             env.remove(&aliases.canonical(*var));
         }
-        Expr::Index(obj, key) => taint_index(obj, key, aliases, libs, env),
+        Expr::Index(obj, key) => {
+            // A computed key anywhere on the path can name a modelled cell,
+            // so only dropping the root is provably stale-free.
+            if !literal_path(expr, libs) {
+                if let Some(root) = index_root(expr) {
+                    env.remove(&aliases.canonical(root));
+                }
+                return;
+            }
+            taint_index(peel(obj), key, aliases, libs, env);
+        }
         _ => {}
     }
 }
@@ -1588,6 +1625,7 @@ fn apply_rawset(
     };
     let value = flow_value(value, 0);
     let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
+        abandon_receiver(receiver, aliases, libs, env);
         return;
     };
     if matches!(value, FlowValue::Literal(Literal::Nil)) {
@@ -1698,7 +1736,7 @@ fn apply_writes(
 /// The root local and literal keys from it to `expr`, when the expression is
 /// an index chain.
 fn place_path(expr: &Expr, libs: &LibraryKnowledge) -> Option<(VarId, Vec<Key>)> {
-    match expr {
+    match peel(expr) {
         Expr::Var(var) => Some((*var, Vec::new())),
         Expr::Index(obj, key) => {
             let (root, mut path) = place_path(obj, libs)?;

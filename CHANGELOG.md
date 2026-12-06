@@ -46,6 +46,10 @@ taints the first-level cells.
   target)` reads its source through `__index`, but the model only copied raw
   cells. A source range the raw table lacks now drops a table with a prototype
   instead of copying nil over the destination.
+- **Type-asserted receivers**: a Luau `t.a :: any` receiver names the same
+  table, but the flow walk treated the wrapper as an unknown value. A `rawset`,
+  a store path, a `setmetatable` install and an in-place mutation now apply to
+  the nested table instead of leaving a stale cell.
 
 ## [0.13.0] - 2026-12-06
 

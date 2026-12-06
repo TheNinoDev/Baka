@@ -7586,6 +7586,55 @@ fn a_computed_receiver_blocks_the_nested_read() {
     );
 }
 #[test]
+fn a_type_asserted_rawset_applies_to_the_nested_table() {
+    // A Luau type assertion is erased at run time; the receiver is the same
+    // nested table, so the raw store must update the model.
+    let (code, sig) = check_passes(
+        "local t = { a = { 1 } } rawset(t.a :: any, 1, 9) return t.a[1]",
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 9"),
+        "a type-asserted rawset was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn a_type_asserted_store_path_applies() {
+    let (code, sig) = check_passes(
+        "local t = { a = { 1 } } (t.a :: any)[1] = 9 return t.a[1]",
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 9"),
+        "a type-asserted store path was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn a_type_asserted_metatable_install_applies() {
+    let (code, sig) = check_passes(
+        "local t = { a = {} } setmetatable(t.a :: any, { __index = { [1] = 5 } }) return t.a[1]",
+    );
+    assert!(sig.contains("5"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 5"),
+        "a type-asserted metatable was not applied:\n{code}"
+    );
+}
+
+#[test]
+fn a_type_asserted_insert_applies_to_the_nested_table() {
+    let (code, sig) = check_passes(
+        "local t = { a = { 1 } } table.insert(t.a :: any, 2) return t.a[2]",
+    );
+    assert!(sig.contains("2"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("return 2"),
+        "a type-asserted insert was not applied:\n{code}"
+    );
+}
+#[test]
 fn folds_rawget_and_rawlen_on_literal_tables() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }

@@ -193,7 +193,9 @@ makes its first-level cells unknown, because the result can expose an element.
 A read with a key the model cannot name, such as `u = t[k]`, can select any
 first-level cell, so every nested table there becomes unknown as well; literal
 cells keep folding, and a computed method receiver `t[k]:m()` is treated the
-same way.
+same way. A Luau type assertion (`t.a :: any`) is erased before execution, so
+a read, a store path, a `rawset`, a `setmetatable` receiver and an in-place
+mutation behind one name and update the same nested table.
 
 A table created by `setmetatable(<constructor>, { __index = prototype })`
 keeps its constructor cells and follows a table-valued `__index` prototype: a
