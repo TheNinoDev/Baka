@@ -153,12 +153,13 @@ impl LuaError {
 
     /// Rewrite a library argument diagnostic for Luau.
     ///
-    /// The library builds the Lua form. Luau words the same check as an
-    /// `invalid argument` when a value was supplied and as a `missing
-    /// argument` when it was not, names the function without its module
-    /// prefix, and omits the observed type of an absent argument. `argc` is
-    /// the number of arguments actually passed, which is the only record of
-    /// absence: an explicit nil is still an invalid argument.
+    /// The library builds the Lua form. Luau names the function without its
+    /// module prefix and words a type check as `missing argument` when the
+    /// checked slot was never filled, omitting the observed type; every other
+    /// check, including a range or option error on an absent slot, is an
+    /// `invalid argument` because Luau's plain argerror does not inspect the
+    /// slot. `argc` is the number of arguments actually passed, which is the
+    /// only record of absence: an explicit nil is still an invalid argument.
     pub(crate) fn luau_argument_error(&mut self, argc: usize) -> bool {
         if !self.argument {
             return false;
@@ -199,13 +200,12 @@ impl LuaError {
             // The diagnostic is already worded for Luau; only a qualified name
             // still has to lose its module prefix.
             format!("{kind} argument #{number} to '{short}' ({detail})")
-        } else if number > argc {
+        } else if number > argc && detail == "no value" {
+            // `string.format` reports a bare missing argument in the reference.
+            format!("missing argument #{number}")
+        } else if number > argc && detail.contains(" expected, got ") {
             let expected = detail.split_once(", got ").map_or(detail, |(e, _)| e);
-            if expected == "no value" {
-                format!("missing argument #{number}")
-            } else {
-                format!("missing argument #{number} to '{short}' ({expected})")
-            }
+            format!("missing argument #{number} to '{short}' ({expected})")
         } else {
             format!("invalid argument #{number} to '{short}' ({detail})")
         };

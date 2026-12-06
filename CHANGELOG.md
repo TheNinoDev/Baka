@@ -8,11 +8,12 @@ semantic versioning once the engine leaves 0.x.
 ### Fixed
 
 - **Luau library argument diagnostics**: a Luau-dialect argument error now
-  uses the reference wording. A supplied value reports
-  `invalid argument #N to '<short>' (X expected, got Y)`, an argument that was
-  never passed reports `missing argument #N to '<short>' (X expected)`, and
-  `string.format`, `tonumber`, `tostring` and `pcall` produce the bare
-  `missing argument #N` the reference omits a check from. The function is
+  uses the reference wording. A type check reports
+  `invalid argument #N to '<short>' (X expected, got Y)` for a value and
+  `missing argument #N to '<short>' (X expected)` for a slot that was never
+  filled; a plain range or option error stays `invalid` even then, as in the
+  reference. `string.format`, `tonumber`, `tostring` and `pcall` produce
+  the bare `missing argument #N` the reference omits a check from. The function is
   named without its library prefix (`sub`, not `string.sub`) and a method's
   receiver is counted, so `("x"):sub({})` reports #2. The remaining
   dialect-specific details match too: `string.format` reports

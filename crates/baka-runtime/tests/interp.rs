@@ -1166,12 +1166,12 @@ fn roblox_utf8_graphemes_and_normalization() {
     assert_eq!(r[11], false);
     assert_eq!(
         r[12],
-        "bad argument #2 to 'utf8.graphemes' (initial position out of bounds)"
+        "invalid argument #2 to 'graphemes' (initial position out of bounds)"
     );
     assert_eq!(r[13], false);
     assert_eq!(
         r[14],
-        "bad argument #3 to 'utf8.graphemes' (final position out of bounds)"
+        "invalid argument #3 to 'graphemes' (final position out of bounds)"
     );
     assert_eq!(r[15], false);
     assert_eq!(r[16], "invalid UTF-8 code");

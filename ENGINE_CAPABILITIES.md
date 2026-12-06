@@ -969,9 +969,10 @@ through `pcall`, the method name with the receiver excluded from the argument
 number and `calling '<method>' on bad self` for a bad receiver, and `no value`
 for an argument that was never passed. A Luau-dialect diagnostic uses the
 reference wording instead: `invalid argument #N to '<short>' (X expected, got
-Y)` when a value was supplied and `missing argument #N to '<short>' (X
-expected)` when the argument was never passed, with the receiver counted in
-the number and the function named without its library prefix. A bare
+Y)` for a value, and `missing argument #N to '<short>' (X expected)` when a
+type check hit a slot that was never filled, with the receiver counted in the
+number and the function named without its library prefix. A plain range or
+option error stays `invalid` even for an absent slot, as in the reference. A bare
 `missing argument #N` appears where the reference omits the check, as in
 `string.format`, `tonumber`, `tostring` and `pcall`. The details that differ
 between the dialects are also reproduced: Luau's `invalid option '<byte>' to
