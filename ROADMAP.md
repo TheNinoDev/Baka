@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.15.0)
+## Current state (v0.15.1)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ fixed.
 | Dynamic loader evidence | DONE | a bounded probe at the end of reconstruction executes the original and reports runtime-built chunks as `dynamic` evidence without changing the verified output |
 | Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
-| Reference-runtime differential fidelity | DONE | Lua: 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases. Luau: curated cases and the randomized family against the pinned 0.749 release, both run in CI (the reference binary is optional and the step warns when it cannot be fetched) |
+| Reference-runtime differential fidelity | DONE | Lua: 23 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases. Luau: 24 curated cases and the randomized family against the pinned 0.749 release, both run in CI (the reference binary is optional and the step warns when it cannot be fetched) |
 | Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
 | Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
 | CLI | DONE | 8 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
@@ -175,6 +175,26 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.15.1 patch release
+
+- A Luau-dialect library argument error now uses the reference wording: a type
+  check reports `invalid argument #N to '<short>' (X expected, got Y)` for a
+  value and `missing argument #N to '<short>' (X expected)` for a slot that
+  was never filled, while a plain range or option error stays `invalid` even
+  for an absent slot. The function is named without its library prefix, a
+  method's receiver is counted, and `string.format`, `tonumber`, `tostring`
+  and `pcall` produce the bare missing-argument form. The dialect's
+  `string.format` option text, `os.date` message, `utf8` ranges and
+  `math.random` numbering match too.
+- Missing-argument checks that were absent are modelled in both dialects:
+  `tonumber()`, `tostring()`, `setmetatable({})` and the coroutine thread
+  checks now raise the reference error.
+- `math.random` follows the reference shapes: a single zero is a full-width
+  integer under Lua and an empty interval under Luau, and a third argument is
+  `wrong number of arguments` in both.
+- Curated Lua and Luau reference cases compare the caught messages byte for
+  byte, and the Lua suite is now 23 programs.
 
 ### v0.15.0 capability release
 
