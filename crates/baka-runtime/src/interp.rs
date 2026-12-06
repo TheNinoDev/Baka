@@ -418,6 +418,14 @@ pub(crate) struct CallInfo {
     line: u32,
 }
 
+/// How a call expression spells its callee. The name is only materialised
+/// when a library argument error has to be reworded for the call site, so a
+/// successful call pays nothing but a pair of references.
+enum CallSite<'a> {
+    Expression(&'a Expr),
+    Method(&'a [u8]),
+}
+
 pub struct Interp<'a> {
     pub(crate) module: &'a Module,
     pub(crate) config: RuntimeConfig,
@@ -462,6 +470,10 @@ pub struct Interp<'a> {
     /// environment-log events so every entry carries the line the script is on.
     pub(crate) line: u32,
     pub(crate) depth: u32,
+    /// Monotone counter of native invocations. A library error records the
+    /// frame that raised it, so the call site can rename the diagnostic only
+    /// when its own callee produced it, not a callback deeper inside.
+    pub(crate) native_epoch: u64,
     pub(crate) call_stack: Vec<CallInfo>,
     pub(crate) trace: Trace,
     pub(crate) output: Vec<String>,
@@ -548,6 +560,7 @@ impl<'a> Interp<'a> {
             steps: 0,
             line: 0,
             depth: 0,
+            native_epoch: 0,
             call_stack: Vec::new(),
             trace,
             output: Vec::new(),
@@ -1756,7 +1769,7 @@ impl<'a> Interp<'a> {
             Expr::Call { func, args } => {
                 let f = self.eval(func)?;
                 let call_args = self.eval_list(args)?;
-                self.call_value(&f, call_args)
+                self.call_with_site(&f, call_args, CallSite::Expression(func.as_ref()))
             }
             Expr::MethodCall { obj, method, args } => {
                 let o = self.eval(obj)?;
@@ -1766,7 +1779,7 @@ impl<'a> Interp<'a> {
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 call_args.push(o);
                 call_args.extend(self.eval_list(args)?);
-                self.call_value(&f, call_args)
+                self.call_with_site(&f, call_args, CallSite::Method(method.as_slice()))
             }
             Expr::Vararg => Ok(self.frame.varargs.clone()),
             _ => Ok(vec![self.eval(e)?]),
@@ -1895,6 +1908,8 @@ impl<'a> Interp<'a> {
         match f {
             Value::Function(lf) => self.call_lua(lf, args),
             Value::Native(nf) => {
+                self.native_epoch += 1;
+                let epoch = self.native_epoch;
                 if self.depth >= self.config.max_depth {
                     return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
                 }
@@ -1914,6 +1929,9 @@ impl<'a> Interp<'a> {
                         Ok(v)
                     }
                     Err(Flow::Error(mut e)) => {
+                        if e.native_epoch == 0 {
+                            e.native_epoch = epoch;
+                        }
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
                         }
@@ -1923,6 +1941,8 @@ impl<'a> Interp<'a> {
                 }
             }
             Value::Builtin(bf) => {
+                self.native_epoch += 1;
+                let epoch = self.native_epoch;
                 if self.depth >= self.config.max_depth {
                     return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
                 }
@@ -1941,6 +1961,9 @@ impl<'a> Interp<'a> {
                 match result {
                     Ok(v) => Ok(v),
                     Err(Flow::Error(mut e)) => {
+                        if e.native_epoch == 0 {
+                            e.native_epoch = epoch;
+                        }
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
                         }
@@ -1975,6 +1998,98 @@ impl<'a> Interp<'a> {
             }
             _ => Err(lua_err(format!("attempt to call a {} value", self.obj_type_name(f)))),
         }
+    }
+
+
+    /// Invoke a call expression and, when the callee itself raised a library
+    /// argument error, rename it for the spelling the source used. A nested
+    /// error keeps its own call site because its epoch is newer.
+    fn call_with_site(
+        &mut self,
+        f: &Value,
+        args: Vec<Value>,
+        site: CallSite<'a>,
+    ) -> LuaResult<Vec<Value>> {
+        let epoch = self.native_epoch + 1;
+        let argc = args.len();
+        match self.call_value(f, args) {
+            Ok(values) => Ok(values),
+            Err(Flow::Error(mut e)) => {
+                // Lua's argument diagnostics name the call site and do not
+                // count a method's receiver. Luau words and numbers them
+                // differently, so only the Lua dialect is retargeted here.
+                if !self.luau
+                    && e.native_epoch == epoch
+                    && matches!(f, Value::Native(_) | Value::Builtin(_))
+                {
+                    let (label, method) = match site {
+                        CallSite::Expression(func) => (self.call_site_label(func), false),
+                        CallSite::Method(name) => (
+                            Some(String::from_utf8_lossy(name).into_owned()),
+                            true,
+                        ),
+                    };
+                    let name = label
+                        .or_else(|| self.global_func_name(f))
+                        .unwrap_or_else(|| "?".to_string());
+                    e.retarget_argument_error(&name, method, argc);
+                }
+                Err(Flow::Error(e))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The name Lua reports for a direct callee: a local or upvalue variable,
+    /// a global, or the literal field of an index expression. Any other
+    /// expression has no name, so the reference falls back to the function's
+    /// global name.
+    fn call_site_label(&self, func: &Expr) -> Option<String> {
+        match func {
+            Expr::Var(v) => Some(self.module.var(*v).name.clone()),
+            Expr::Global(name) => Some(name.clone()),
+            Expr::Index(_, key) => match key.as_ref() {
+                Expr::Const(Literal::Str(field)) => {
+                    Some(String::from_utf8_lossy(field).into_owned())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The name the reference finds for a C function called without a
+    /// call-site name: its entry in the global table, or a field of one of the
+    /// library tables. `pushglobalfuncname` searches the loaded module table,
+    /// so the lookup is one level deep and returns `module.function` for a
+    /// module, or the bare name for a base-library global.
+    pub(crate) fn global_func_name(&self, f: &Value) -> Option<String> {
+        let globals = self.globals.borrow();
+        let entries = globals.entries();
+        for (key, value) in &entries {
+            if let Value::Str(name) = key {
+                if value.raw_eq(f) {
+                    return Some(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+        }
+        for (key, value) in &entries {
+            let (Value::Str(name), Value::Table(library)) = (key, value) else {
+                continue;
+            };
+            for (field, member) in library.borrow().entries() {
+                if let Value::Str(field) = field {
+                    if member.raw_eq(f) {
+                        return Some(format!(
+                            "{}.{}",
+                            String::from_utf8_lossy(name),
+                            String::from_utf8_lossy(&field)
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Switch the interpreter to a module while a function call runs.

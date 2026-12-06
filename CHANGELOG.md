@@ -3,6 +3,20 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Fixed
+
+- **Library argument errors name the call site**: a Lua-dialect diagnostic now
+  reports the local or field name at a direct call site, the module-qualified
+  name (`string.find`) when a function is reached indirectly through `pcall`,
+  and the method name with the receiver excluded from the argument number, so
+  `("x"):sub({})` reports argument #1 and a bad receiver becomes
+  `calling 'sub' on bad self`. An argument that was never passed reads
+  `got no value` instead of `got nil`, while an explicit `nil` keeps its own
+  text, and `string.gsub` now validates its replacement type (including the
+  `got boolean` suffix) even when the pattern never matches.
+
 ## [0.14.1] - 2026-12-06
 
 This patch makes traversal and table results faithful to the reference.

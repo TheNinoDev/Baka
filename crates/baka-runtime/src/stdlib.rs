@@ -868,13 +868,25 @@ fn l_pcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     }
     let f = arg(&args, 0);
     let call_args = args.iter().skip(1).cloned().collect();
+    let epoch = i.native_epoch + 1;
+    let argc = call_args.len();
     match i.call_value(&f, call_args) {
         Ok(mut vals) => {
             let mut out = vec![Value::Bool(true)];
             out.append(&mut vals);
             Ok(out)
         }
-        Err(Flow::Error(e)) if !e.fatal => {
+        Err(Flow::Error(mut e)) if !e.fatal => {
+            // A protected call has no call-site name, so the reference names
+            // the function through the loaded module table (`string.find`).
+            if !i.luau
+                && e.native_epoch == epoch
+                && matches!(f, Value::Native(_) | Value::Builtin(_))
+            {
+                if let Some(name) = i.global_func_name(&f) {
+                    e.retarget_argument_error(&name, false, argc);
+                }
+            }
             // The message is the host runtime's diagnostic text, which Lua
             // and BAKA do not word identically.
             i.note_simulated("captured error message");
@@ -896,13 +908,23 @@ fn l_xpcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         )));
     }
     let call_args = args.iter().skip(2).cloned().collect();
+    let epoch = i.native_epoch + 1;
+    let argc = call_args.len();
     match i.call_value(&f, call_args) {
         Ok(mut vals) => {
             let mut out = vec![Value::Bool(true)];
             out.append(&mut vals);
             Ok(out)
         }
-        Err(Flow::Error(e)) if !e.fatal => {
+        Err(Flow::Error(mut e)) if !e.fatal => {
+            if !i.luau
+                && e.native_epoch == epoch
+                && matches!(f, Value::Native(_) | Value::Builtin(_))
+            {
+                if let Some(name) = i.global_func_name(&f) {
+                    e.retarget_argument_error(&name, false, argc);
+                }
+            }
             i.note_simulated("captured error message");
             match i.call_value(&handler, vec![e.value]) {
             Ok(mut vals) => {
@@ -2380,10 +2402,28 @@ fn s_gsub(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let s = arg_str(&args, 0, "gsub")?;
     let pat = arg_str(&args, 1, "gsub")?;
     let repl = arg(&args, 2);
+    // Lua reads the replacement type before the limit but reports a bad
+    // limit first, and it type-checks the replacement even when the pattern
+    // never matches.
     let max = match args.get(3) {
         None | Some(Value::Nil) => i64::MAX,
         Some(v) => i.check_int(v, "gsub", 4)?,
     };
+    match &repl {
+        Value::Str(_)
+        | Value::Int(_)
+        | Value::Num(_)
+        | Value::Table(_)
+        | Value::Function(_)
+        | Value::Native(_)
+        | Value::Builtin(_) => {}
+        _ => {
+            return Err(lua_err(format!(
+                "bad argument #3 to 'gsub' (string/function/table expected, got {})",
+                arg_description(&args, 2)
+            )))
+        }
+    }
     if max <= 0 {
         return Ok(vec![Value::Str(s), Value::Int(0)]);
     }

@@ -123,9 +123,13 @@ Dialect inference treats the `math` names Luau inherits from Lua 5.1/5.2
 (`atan2`, `frexp`, `ldexp`, `log10`, `cosh`, `sinh`, `tanh`, `pow`) as neutral
 evidence instead of proof of Luau. Differential probes of the reference
 interpreters also exposed the table-library, sort, gsub and fmod gaps that are
-now fixed. The remaining differences are documented host spellings (NaN text,
-timezone, addresses, the location prefix of a caught error message and the
-identity text of an object).
+now fixed. A Lua-dialect library argument error now names the function the way
+the reference does: the local or field at a direct call site, the
+module-qualified name for a call made indirectly through `pcall`, the method
+name with the receiver excluded from the argument number, and `no value` for an
+argument that was never passed. The remaining differences are documented host
+spellings (NaN text, timezone, addresses, the location prefix of a caught error
+message and the identity text of an object).
 
 The table library and `ipairs` in Lua mode now follow `__len`/`__index`/
 `__newindex`; Lua's `pairs` honours `__pairs` on every value type, reads it
@@ -143,6 +147,9 @@ Next:
 - Remaining Roblox surface: animation and physics beyond their documented
   deterministic results.
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.
+- Luau library argument diagnostics still use the Lua wording; reproducing
+  Luau's `invalid argument` form, its registered-function names and its
+  missing-argument message is open.
 - Optional deterministic seed control in the API for reproducibility.
 
 ### M5 - product polish (IN PROGRESS)

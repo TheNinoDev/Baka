@@ -24,6 +24,10 @@ impl From<LuaError> for Flow {
 pub struct LuaError {
     pub message: String,
     pub value: Value,
+    /// The native call frame that raised this error, when one did. A library
+    /// argument error is renamed for the call site that actually invoked the
+    /// function, and the epoch tells a direct callee apart from a nested one.
+    pub(crate) native_epoch: u64,
     pub line: u32,
     /// 1-based byte column of the operation that failed, when it is known.
     /// Minified programs put the whole script on one line, so the line alone
@@ -53,6 +57,7 @@ impl LuaError {
         Self {
             value: Value::str(message.clone()),
             message,
+            native_epoch: 0,
             line: 0,
             column: 0,
             traceback: Vec::new(),
@@ -69,6 +74,7 @@ impl LuaError {
         Self {
             value: Value::str(format!("'{}' is not available in the analysis runtime", api)),
             message: format!("'{}' is not available in the analysis runtime", api),
+            native_epoch: 0,
             line: 0,
             column: 0,
             traceback: Vec::new(),
@@ -84,12 +90,55 @@ impl LuaError {
         Self {
             value: Value::str(message.clone()),
             message,
+            native_epoch: 0,
             line: 0,
             column: 0,
             traceback: Vec::new(),
             fatal: true,
             kind,
         }
+    }
+
+    /// Rename a library argument error for the call site that raised it,
+    /// following `luaL_argerror`: an indirect call reports the function's
+    /// global name, and a method call does not count its receiver. A message
+    /// that is not a `bad argument` diagnostic is left untouched, so a user
+    /// error that happens to quote one is never rewritten.
+    pub(crate) fn retarget_argument_error(&mut self, name: &str, method: bool, argc: usize) -> bool {
+        let Some(rest) = self.message.strip_prefix("bad argument #") else {
+            return false;
+        };
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let Ok(number) = rest[..digits].parse::<usize>() else {
+            return false;
+        };
+        let Some(rest) = rest[digits..].strip_prefix(" to '") else {
+            return false;
+        };
+        let Some(end) = rest.find("' (") else {
+            return false;
+        };
+        // A missing argument and an explicit nil produce the same base text,
+        // but the reference calls the absent one "no value". The argument
+        // count is the only record of which one this was.
+        let detail = if number > argc {
+            rest[end + 2..].replace("got nil)", "got no value)")
+        } else {
+            rest[end + 2..].to_string()
+        };
+        let detail = detail.as_str();
+        let message = match number.checked_sub(1).filter(|_| method) {
+            Some(0) => format!("calling '{name}' on bad self {detail}"),
+            Some(n) => format!("bad argument #{n} to '{name}' {detail}"),
+            None => format!("bad argument #{number} to '{name}' {detail}"),
+        };
+        if let Value::Str(old) = &self.value {
+            if old.as_ref() == self.message.as_bytes() {
+                self.value = Value::str(message.clone());
+            }
+        }
+        self.message = message;
+        true
     }
 }
 
