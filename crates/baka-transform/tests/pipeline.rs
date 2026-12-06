@@ -7039,6 +7039,25 @@ fn a_table_move_overlap_reads_the_snapshot() {
 }
 
 #[test]
+fn a_prototype_source_blocks_the_move() {
+    // `table.move` reads its source through `__index`: the raw table lacks
+    // cell 3, but the prototype supplies it. Copying a nil would fold a wrong
+    // value for `t[2]`.
+    let (code, sig) = check_passes(
+        r#"local p = {}
+           p[3] = 9
+           local t = setmetatable({ 1 }, { __index = p })
+           table.move(t, 3, 3, 2)
+           return t[2]"#,
+    );
+    assert!(sig.contains("9"), "wrong runtime result: {sig}");
+    assert!(
+        code.contains("t[2]"),
+        "a move reading a prototype cell was folded:\n{code}"
+    );
+}
+
+#[test]
 fn refuses_a_table_move_with_a_fifth_destination_argument() {
     let (code, _sig) = check_passes(
         r#"local t = { 1, 2, 3 }

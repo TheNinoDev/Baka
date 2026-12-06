@@ -1132,11 +1132,11 @@ fn apply_table_move(
     let Some((receiver, from, to, target)) = table_move_target(expr, libs) else {
         return;
     };
-    let entries = {
+    let (entries, has_prototype) = {
         let Some(state) = table_state_mut(receiver, aliases, libs, env) else {
             return;
         };
-        state.entries.clone()
+        (state.entries.clone(), state.prototype.is_some())
     };
     let span = match to.checked_sub(from).and_then(|distance| distance.checked_add(1)) {
         Some(span) if span <= 0 => return,
@@ -1150,6 +1150,22 @@ fn apply_table_move(
             return;
         }
     };
+    // `table.move` reads its source through `__index`, so a source cell the
+    // raw table lacks can be supplied by the modelled prototype. The pair
+    // list cannot express that read against the raw destination, so the
+    // binding is dropped instead of copying a nil.
+    if has_prototype {
+        for offset in 0..span {
+            let Some(index) = from.checked_add(offset) else {
+                abandon_receiver(receiver, aliases, libs, env);
+                return;
+            };
+            if !entries.contains_key(&Key::Int(index)) {
+                abandon_receiver(receiver, aliases, libs, env);
+                return;
+            }
+        }
+    }
     // An outer None removes a key; a value is copied from the snapshot, so an
     // overlapping move never reads a cell it already overwrote.
     let mut moved: Vec<(Key, Option<FlowValue>)> = Vec::with_capacity(span as usize);

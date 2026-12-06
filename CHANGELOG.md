@@ -42,6 +42,10 @@ taints the first-level cells.
   identity. Every nested cell at that level becomes unknown, so a later write
   through the alias is never folded over; a computed method receiver
   `t[k]:m()` follows the same rule.
+- **`table.move` source through a prototype**: `table.move(t, from, to,
+  target)` reads its source through `__index`, but the model only copied raw
+  cells. A source range the raw table lacks now drops a table with a prototype
+  instead of copying nil over the destination.
 
 ## [0.13.0] - 2026-12-06
 

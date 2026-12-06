@@ -232,7 +232,10 @@ dense array `1..n` with an in-range literal position, `table.sort` only with
 the default comparator over a homogeneous number or string array,
 `table.move` only for the four-argument in-place form with literal integer
 bounds below 2^20, and `rawget`/`rawset` only with a key that resolves to a
-literal; `rawlen` requires the same clean dense array as `#t`.
+literal; `rawlen` requires the same clean dense array as `#t`. A
+`table.move` whose source range is not fully present in the raw cells drops a
+table with a modelled prototype, because the move reads that range through
+`__index`.
 
 ### Pure string/decoder evaluation - partial
 
