@@ -3402,6 +3402,28 @@ fn luau_format_width_and_precision_follow_c_printf() {
 }
 
 #[test]
+fn luau_format_c_uses_the_c_int_cast() {
+    // C converts the %c argument with (int) and prints its low byte. A value
+    // outside the int range, or NaN, gives the indefinite INT_MIN on the
+    // reference host; the reference is probed for each byte.
+    let r = luau_returns(
+        r#"local function f(...) return string.format(...) end
+           return #f("%c", 1e300), string.byte(f("%c", 1e300)),
+                  string.byte(f("%c", -1.5)), string.byte(f("%c", 4294967361)),
+                  #f("%c", 0/0), string.byte(f("%c", 0/0)),
+                  string.byte(f("%c", 65)), string.byte(f("%c", -2147483648.5))"#,
+    );
+    assert_eq!(r[0], 1);
+    assert_eq!(r[1], 0);
+    assert_eq!(r[2], 255);
+    assert_eq!(r[3], 0);
+    assert_eq!(r[4], 1);
+    assert_eq!(r[5], 0);
+    assert_eq!(r[6], 65);
+    assert_eq!(r[7], 0);
+}
+
+#[test]
 fn luau_format_reports_the_reference_diagnostics() {
     let source = r#"local function probe(...)
         local ok, err = pcall(string.format, ...)

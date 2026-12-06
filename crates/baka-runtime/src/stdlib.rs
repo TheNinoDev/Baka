@@ -2135,10 +2135,19 @@ fn format_values_luau(
         let alt = flags.contains(&b'#');
         let mut text = match spec {
             b'c' => {
-                // The C conversion takes an int and prints its low byte; the
+                // C converts the number with (int) and prints its low byte; the
                 // precision is not applicable, the width and the zero flag are.
-                let n = luau_format_integer_arg(&v, argno)?;
-                let mut bytes = vec![n as u8];
+                // A value outside the int range, or NaN, is the C conversion's
+                // indefinite value (INT_MIN on the reference host).
+                let n = luau_format_number_arg(&v, argno)?;
+                let t = n.trunc();
+                let in_range =
+                    t.is_finite() && (-2_147_483_648.0..2_147_483_648.0).contains(&t);
+                if !in_range {
+                    notes.push("text of an out-of-range C int".to_string());
+                }
+                let int = if in_range { t as i32 } else { i32::MIN };
+                let mut bytes = vec![int as u8];
                 pad_bytes(&mut bytes, width, left, if zero { b'0' } else { b' ' });
                 out.extend_from_slice(&bytes);
                 continue;
