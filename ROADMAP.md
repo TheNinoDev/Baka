@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.13.0)
+## Current state (v0.14.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ fixed.
 | Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, nested literal table paths and dense-array lengths, nested construction-prefix merges, `arith` benchmark |
+| Flow-sensitive table folding | PARTIAL | recursive nested tables from constructors, literal-key writes and mutating statements at any modelled depth, `__index` prototype reads, computed-key and type-asserted hand-out taint, pipeline flow tests |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results, stored factory table identity probe, protected `pcall` folds, fresh library table constructors with literal and constructor arguments, nested literal table arguments, deterministic `tostring`/`string.format` folds |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay; order-independent folds and table construction from a literal seed, named or inline |
 | Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction; jumps, live values and neutral locals are proven; `region` benchmark |
@@ -163,6 +164,28 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.14.0 capability release
+
+- A constructor held in a cell is tracked as a nested table at any literal-key
+  depth: a nested store, `table.insert`, `table.remove`, `table.sort`,
+  `table.move` and `rawset` update the nested cells, so a later read folds the
+  value they produced.
+- A nested table handed out as a value makes only its own cell unknown. A
+  computed-key read taints every nested first-level cell, a table holding a
+  nested table has its first-level cells tainted when passed to `table.unpack`,
+  and a member that retains its argument (`select`, `table.pack`,
+  `table.create`) escapes the binding.
+- A prototype provider keeps only literal cells, so a nested table reached
+  through an `__index` chain is never folded or written through, and a
+  prototype local reached through a proxy drops that owner instead of handing
+  out a second reference.
+- `table.move` drops a protected table whose source range is not fully raw and
+  a table whose moved cell holds a nested table, because the moved table is one
+  object at both cells.
+- A Luau type assertion names the same table, so a read, a store, `rawset` and
+  `setmetatable` behind `t.a :: any` update the nested model, and
+  `(t.a :: any)[1] = 9` parses as a valid assignment target.
 
 ### v0.13.0 capability release
 

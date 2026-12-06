@@ -3,14 +3,17 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.14.0] - 2026-12-06
 
-Table flow is recursive and identity-aware. A constructor held in a cell is
-tracked as a nested table at any literal-key path, so a write or a mutating
-statement on `t.a` updates the nested model and a later read folds the value
-it produced. A nested table handed out as a value makes only its own cell
-unknown; passing a table that holds one to a member that can expose an element
-taints the first-level cells.
+This release makes the table-flow model recursive and identity-aware. A
+constructor held in a cell is tracked as a nested table at any literal-key
+path, so a write or a mutating statement on `t.a` updates the nested model and
+a later read folds the value it produced. Every way the model could hand a
+nested table to code outside its view — a value read, a call argument, a
+computed key, a type assertion, `table.unpack`, `table.move`, an argument a
+member retains — now invalidates exactly the cells it can expose instead of
+leaving a stale fold behind. The parser also accepts a parenthesized type
+assertion as an index base, a form the reference Luau reads as valid.
 
 ### Added
 
@@ -1975,7 +1978,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.0
 [0.13.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.13.0
 [0.12.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.12.1
 [0.12.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.12.0
