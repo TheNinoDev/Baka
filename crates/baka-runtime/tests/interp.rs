@@ -2509,7 +2509,8 @@ fn luau_generalized_iteration_survives_clearing_the_current_key() {
            end
            return n, next(e), type(next(e))"#,
     );
-    assert_eq!(r[0], 3);
+    // Luau has one number type, so the counter is a double here.
+    assert_eq!(r[0].as_f64().unwrap(), 3.0);
     assert_eq!(r[1], "other");
     assert_eq!(r[2], "string");
 }
