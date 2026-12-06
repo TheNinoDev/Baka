@@ -311,7 +311,7 @@ fn collect_field_handler_tables(
             let Place::Index { obj, key } = &targets[0] else {
                 continue;
             };
-            let Expr::Var(root) = obj.as_ref() else {
+            let Expr::Var(root) = obj else {
                 continue;
             };
             if !roots.contains(root) || captured.contains(root) {
@@ -1190,7 +1190,7 @@ fn field_install_ref(
     let Place::Index { obj, key } = &targets[0] else {
         return None;
     };
-    let Expr::Var(root) = obj.as_ref() else {
+    let Expr::Var(root) = obj else {
         return None;
     };
     let reference = HandlerRef::Field(*root, cell_key(key)?);
