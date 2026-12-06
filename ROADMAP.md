@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.14.1)
+## Current state (v0.15.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -171,6 +171,27 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.15.0 capability release
+
+- A dispatch table of single-use closures installed into a literal-key field of
+  a fresh local table (`local env = {}; env.handlers = {...}; while state ~= 0
+  do env.handlers[state]() end`) is linearised in place. The install must be an
+  unconditional statement of the same body, the root an empty constructor with
+  a single write, the install and dispatch its only two mentions, and no jump
+  may skip the install; a conditional, repeated, aliased, escaped, computed-key
+  or root-mentioning shape is preserved.
+- Verification gained a per-profile wall-clock budget: `verify_case_ms` on the
+  engine options and the API, `--verify-case-ms` on the CLI, and a persisted
+  workspace field, so a heavy payload can be given more than the old fixed four
+  seconds without raising the step budget.
+- Lua-dialect library argument diagnostics name the direct local or field, the
+  module-qualified name reached through `pcall`, and the method name with the
+  receiver excluded from the argument number; a missing argument reads `no
+  value`, while user text raised through `error` or `assert` is never renamed.
+- Reference probes fixed `gsub` `%1` whole-match substitution, `__name` naming
+  in comparison and operator errors, `math.min`/`math.max` ordering through
+  the language's own `<`, and Luau's trailing empty `gmatch`/`gsub` match.
 
 ### v0.14.1 patch release
 
