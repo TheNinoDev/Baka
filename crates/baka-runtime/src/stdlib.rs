@@ -867,7 +867,7 @@ fn l_pcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         ));
     }
     let f = arg(&args, 0);
-    let call_args = args.iter().skip(1).cloned().collect();
+    let call_args: Vec<Value> = args.iter().skip(1).cloned().collect();
     let epoch = i.native_epoch + 1;
     let argc = call_args.len();
     match i.call_value(&f, call_args) {
@@ -907,7 +907,7 @@ fn l_xpcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             arg_description(&args, 1)
         )));
     }
-    let call_args = args.iter().skip(2).cloned().collect();
+    let call_args: Vec<Value> = args.iter().skip(2).cloned().collect();
     let epoch = i.native_epoch + 1;
     let argc = call_args.len();
     match i.call_value(&f, call_args) {
