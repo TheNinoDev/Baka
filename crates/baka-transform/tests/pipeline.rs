@@ -11210,21 +11210,23 @@ return type(compile), pc"#,
 
 #[test]
 fn refuses_a_dispatch_loop_over_a_captured_stream() {
-    // The stream is an upvalue, so a closure can replace its cell without a
-    // write in the loop; the literal proof does not hold.
+    // The arm creates a closure that reads the stream, so the stream is an
+    // upvalue and a write behind the closure's cell need not be visible in the
+    // loop; the literal proof does not hold.
     let (code, report) = check_lift(
         r#"local code = string.char(1)
-local function peek() return code end
+local box = {}
 local pc = 1
 while pc <= #code do
   local op = string.byte(code, pc)
   if op == 1 then
+    box[1] = function() return code end
     pc = pc + 1
   else
     break
   end
 end
-return peek(), pc"#,
+return box[1](), pc"#,
     );
     assert_eq!(report.lifted_vms, 0, "a captured stream was lifted: {report:?}");
     assert!(code.contains("while"), "the loop was rewritten:\n{code}");
