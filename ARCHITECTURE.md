@@ -149,7 +149,8 @@ list that no longer corresponds to a creation site.
 Whole-program evaluation runs once after the structural fixpoint. It re-proves
 purity on the final MIR, executes the closed main chunk in the sandbox and
 replaces the body with the literal returned values, including reconstructed
-tables, and one literal `print` per captured output line. Output that looks like
+tables with a literal metatable reattached as an explicit `setmetatable`, and
+one literal `print` per captured output line. Output that looks like
 an address or a runtime diagnostics marker, replay that would be larger than the
 program's own expression count, results containing functions or threads, errors,
 budget exhaustion and any simulated or unsupported call are refused, and the

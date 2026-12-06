@@ -272,8 +272,9 @@ A new pass must:
   free names, an implicit `_ENV = t` rebinds the shared chunk cell, and a loaded
   chunk keeps that cell as a real upvalue across calls. Luau has no implicit
   `_ENV`. Changing the environment of a C function is refused.
-- Whole-program evaluation refuses direct table iteration because Lua and Luau
-  leave iteration order unspecified.
+- Whole-program evaluation refuses uncertified direct table iteration because Lua
+  and Luau leave iteration order unspecified; a certified order-independent
+  reduction or construction loop is supported.
 - Verification is path-based evidence, not a formal proof.
 - Roblox raycasts, terrain and physics return documented empty results.
 - Luau `buffer` values use native byte order and truncating integer writes,
