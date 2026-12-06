@@ -78,37 +78,36 @@ and a regression test. Never upgrade a row because the report says `verified`.
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 7.82 ms | 7.31 ms | 9.19 ms | 2,002 | 1.47 MB/s | verified |
-| functions | 26.78 ms | 26.16 ms | 33.16 ms | 602 | 0.49 MB/s | verified |
-| decoder | 22.59 ms | 22.17 ms | 32.30 ms | 124 | 0.09 MB/s | verified |
-| dispatcher | 3.44 ms | 3.38 ms | 3.57 ms | 149 | 0.85 MB/s | verified |
-| mixed | 6.46 ms | 6.42 ms | 6.62 ms | 1,002 | 0.93 MB/s | verified |
-| closed | 7.83 ms | 7.64 ms | 7.89 ms | 2,403 | 0.01 MB/s | verified |
-| region | 3.10 ms | 3.05 ms | 3.11 ms | 3 | 0.03 MB/s | verified |
+| arith | 7.29 ms | 7.16 ms | 7.60 ms | 2,002 | 1.58 MB/s | verified |
+| functions | 26.00 ms | 25.20 ms | 26.71 ms | 602 | 0.50 MB/s | verified |
+| decoder | 22.32 ms | 22.06 ms | 23.55 ms | 124 | 0.09 MB/s | verified |
+| dispatcher | 3.45 ms | 3.37 ms | 5.06 ms | 149 | 0.85 MB/s | verified |
+| mixed | 7.19 ms | 6.55 ms | 7.81 ms | 1,002 | 0.84 MB/s | verified |
+| closed | 7.91 ms | 7.83 ms | 8.68 ms | 2,403 | 0.01 MB/s | verified |
+| region | 3.32 ms | 3.10 ms | 3.41 ms | 3 | 0.03 MB/s | verified |
 
-Aggregate: 35,836 bytes in 78.02 ms, 0.46 MB/s per full pipeline pass including
-verification. Every workload verified. The run started while the pull-request
-CI build was still executing on the same runner pool, and `arith` (7.31-9.19 ms)
-and `functions` (26.16-33.16 ms) both sit clearly above the v0.13.0 run, so the
-medians are not used for a speed claim. `decoder` spans 22.17 ms to 32.30 ms
-across its five repetitions, the widest spread of any workload, so its median
-carries that noise. The `closed` workload is bound by the unroller and constant
-propagation rather than whole-program execution, while `region` remains
-verification-bound: the sandbox runs the original loop and the literal output
-for every profile. Absolute numbers are only comparable within one run (see the
-regression history), never across runners.
+Aggregate: 35,836 bytes in 77.48 ms, 0.46 MB/s per full pipeline pass including
+verification. Every workload verified. This is within run-to-run noise of the
+v0.14.0 run (78.02 ms), which that record already treated as noisy, so the
+medians are not used for a speed claim. The spreads are narrower here: `decoder`
+spans 22.06-23.55 ms and `functions` 25.20-26.71 ms across five repetitions. The
+`closed` workload is bound by the unroller and constant propagation rather than
+whole-program execution, while `region` remains verification-bound: the sandbox
+runs the original loop and the literal output for every profile. Absolute
+numbers are only comparable within one run (see the regression history), never
+across runners.
 
-## Stage breakdown (run 47608460654, 5 runs)
+## Stage breakdown (run 47624154440, 5 runs)
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 1.11 | 0.04 | 2.37 | 0.02 | 2.88 | 6.90 |
-| functions | 0.98 | 0.07 | 11.68 | 2.48 | 9.54 | 25.42 |
-| decoder | 0.15 | 0.01 | 5.40 | 0.03 | 16.56 | 22.28 |
-| dispatcher | 0.13 | 0.01 | 0.46 | 0.02 | 2.46 | 3.20 |
-| mixed | 0.30 | 0.02 | 3.00 | 0.04 | 2.65 | 6.22 |
-| closed | 0.02 | 0.00 | 4.86 | 0.02 | 2.71 | 7.68 |
-| region | 0.02 | 0.00 | 0.50 | 0.02 | 2.32 | 2.92 |
+| arith | 1.18 | 0.04 | 2.35 | 0.01 | 2.81 | 6.92 |
+| functions | 0.80 | 0.04 | 11.81 | 2.40 | 10.05 | 25.56 |
+| decoder | 0.11 | 0.01 | 5.27 | 0.03 | 16.45 | 21.99 |
+| dispatcher | 0.13 | 0.01 | 0.47 | 0.01 | 4.13 | 4.87 |
+| mixed | 0.31 | 0.02 | 3.01 | 0.04 | 2.77 | 6.35 |
+| closed | 0.02 | 0.00 | 4.90 | 0.02 | 3.52 | 8.52 |
+| region | 0.02 | 0.00 | 0.51 | 0.02 | 2.33 | 2.96 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -119,6 +118,7 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-06 | v0.14.1 release: dead-slot traversal, ignored trailing arguments, literal metatable replay and metatable-aware verification; no benchmark workload changes shape | run 47624154440 on f4abcac: 5-run medians sum to 77.48 ms with every workload verified (arith 7.29, functions 26.00, decoder 22.32, dispatcher 3.45, mixed 7.19, closed 7.91, region 3.32). Within 0.7% of the v0.14.0 run, which was treated as noisy runner evidence; the narrower spreads here (decoder 22.06-23.55 ms, functions 25.20-26.71 ms) support that reading, and no speed claim is made |
 | 2026-12-06 | v0.14.0 release plus the prototype-escape fix on b74acd3: recursive table-flow model, nested hand-out taints and the dialect key-zero rule; no benchmark workload changes shape | run 47608460654 on b74acd3: 5-run medians sum to 78.02 ms with every workload verified (arith 7.82, functions 26.78, decoder 22.59, dispatcher 3.44, mixed 6.46, closed 7.83, region 3.10). The run overlapped a pull-request CI build on the same runner pool, and arith and functions both exceed their v0.13.0 ranges, so this is recorded as noisy evidence, not a 9% regression |
 | 2026-12-06 | v0.13.0 release commit: nested literal table folding, numeric and positional handler keys, dialect constructor field order and the Luau shortest-tie fix; the recursive table model reaches the immutable constructor path, not the flow pass | run 47586321792 on 0e3f835: 5-run medians sum to 71.38 ms with every workload verified (arith 5.74, functions 19.29, decoder 23.53, dispatcher 3.95, mixed 8.37, closed 7.10, region 3.41). 6.0% below the v0.12.0 run, but `decoder` alone spans 16.33-39.18 ms across its five repetitions and `mixed` 6.97-9.36 ms, so the spread is runner variance and no speed claim is made |
 | 2026-12-05 | v0.12.0 release commit: nested handler closures, verbatim return-site copies, protected decoder calls and the widened compile-time decoding surface; no benchmark workload enters these proofs | run 47536216419 on 713f1f5: 5-run medians sum to 75.92 ms with every workload verified (arith 7.67, functions 25.16, decoder 22.49, dispatcher 3.37, mixed 6.47, closed 7.71, region 3.04). Within 0.5% of the v0.11.0 run (76.28 ms); the spread is runner variance and no speed claim is made |
