@@ -544,10 +544,153 @@ fn fmod_missing_operands_raise_catchable_errors() {
 
     let luau = luau_returns(
         r#"local ok, err = pcall(math.fmod, 1)
-           return ok, string.find(err, "missing argument #2 to 'math.fmod'") ~= nil"#,
+           return ok, string.find(err, "missing argument #2 to 'fmod'") ~= nil"#,
     );
     assert_eq!(luau[0], false);
     assert_eq!(luau[1], true);
+}
+
+#[test]
+fn luau_argument_diagnostics_use_the_reference_wording() {
+    let r = luau_returns(
+        r#"local function err(f)
+             local ok, e = pcall(f)
+             return e
+           end
+           local cases = {
+             function() return ("x"):sub({}) end,
+             function() return ("x"):sub() end,
+             function() return string.sub() end,
+             function() return math.floor("x") end,
+             function() return table.insert(nil, 1) end,
+             function() return setmetatable(nil, {}) end,
+             function() return setmetatable({}) end,
+             function() return string.format("%d") end,
+             function() return string.format("%y", 1) end,
+             function() return string.format("%5", 1) end,
+             function() return tonumber() end,
+             function() return tostring() end,
+             function() return pcall() end,
+             function() return ipairs(nil) end,
+             function() return coroutine.resume() end,
+             function() return coroutine.status(1) end,
+             function() return utf8.codepoint("x", 5) end,
+             function() return string.char(300) end,
+           }
+           local out = {}
+           for _, f in ipairs(cases) do
+             out[#out + 1] = err(f)
+           end
+           return table.unpack(out)"#,
+    );
+    let expected = [
+        "invalid argument #2 to 'sub' (number expected, got table)",
+        "missing argument #2 to 'sub' (number expected)",
+        "missing argument #1 to 'sub' (string expected)",
+        "invalid argument #1 to 'floor' (number expected, got string)",
+        "invalid argument #1 to 'insert' (table expected, got nil)",
+        "invalid argument #1 to 'setmetatable' (table expected, got nil)",
+        "missing argument #2 to 'setmetatable' (nil or table expected)",
+        "missing argument #2",
+        "invalid option '%y' to 'format'",
+        "invalid option '%",
+        "missing argument #1",
+        "missing argument #1",
+        "missing argument #1",
+        "invalid argument #1 to 'ipairs' (table expected, got nil)",
+        "missing argument #1 to 'resume' (thread expected)",
+        "invalid argument #1 to 'status' (thread expected, got number)",
+        "invalid argument #3 to 'codepoint' (out of range)",
+        "invalid argument #1 to 'char' (invalid value)",
+    ];
+    assert_eq!(r.len(), expected.len());
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(r[i], *want, "case {i}");
+    }
+}
+
+#[test]
+fn lua_argument_diagnostics_keep_the_lua_wording() {
+    let r = lua_returns(
+        r#"local function err(f)
+             local ok, e = pcall(f)
+             return e
+           end
+           return err(function() return ("x"):sub({}) end),
+                  err(function() return string.sub() end),
+                  err(function() return string.format() end),
+                  err(function() return setmetatable({}) end),
+                  err(function() return math.random(5, 1) end),
+                  err(function() return coroutine.resume() end),
+                  err(function() return tonumber() end),
+                  err(function() return tostring() end),
+                  err(function() return pcall() end),
+                  err(function() return table.insert(nil, 1) end),
+                  err(function() return string.char(300) end),
+                  err(function() return os.date("%Q") end)"#,
+    );
+    let expected = [
+        "bad argument #1 to 'sub' (number expected, got table)",
+        "bad argument #1 to 'sub' (string expected, got no value)",
+        "bad argument #1 to 'format' (string expected, got no value)",
+        "bad argument #2 to 'setmetatable' (nil or table expected, got no value)",
+        "bad argument #1 to 'random' (interval is empty)",
+        "bad argument #1 to 'resume' (thread expected, got no value)",
+        "bad argument #1 to 'tonumber' (value expected)",
+        "bad argument #1 to 'tostring' (value expected)",
+        "bad argument #1 to 'pcall' (value expected)",
+        "bad argument #1 to 'insert' (table expected, got nil)",
+        "bad argument #1 to 'char' (value out of range)",
+        "bad argument #1 to 'date' (invalid conversion specifier '%Q')",
+    ];
+    assert_eq!(r.len(), expected.len());
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(r[i], *want, "case {i}");
+    }
+}
+
+#[test]
+fn dialect_specific_argument_checks_match_the_reference() {
+    let luau = luau_returns(
+        r#"local ok1, e1 = pcall(ipairs, nil)
+           local ok2, e2 = pcall(pairs, 1)
+           local ok3 = pcall(utf8.char, 0x110000)
+           local ok4, e4 = pcall(setmetatable, {})
+           local ok5 = pcall(setmetatable, {}, nil)
+           local ok6 = pcall(string.format, "%5q", "a")
+           local ok7 = pcall(table.remove, {}, 9)
+           return ok1, e1, ok2, e2, ok3, ok4, e4, ok5, ok6, ok7,
+                  string.format("%5q", "AB") == '"AB"', utf8.char(0x10FFFF):len()"#,
+    );
+    assert_eq!(luau[0], false);
+    assert_eq!(luau[1], "invalid argument #1 to 'ipairs' (table expected, got nil)");
+    assert_eq!(luau[2], false);
+    assert_eq!(luau[3], "invalid argument #1 to 'pairs' (table expected, got number)");
+    assert_eq!(luau[4], false);
+    assert_eq!(luau[5], false);
+    assert_eq!(luau[6], "missing argument #2 to 'setmetatable' (nil or table expected)");
+    assert_eq!(luau[7], true);
+    assert_eq!(luau[8], true);
+    assert_eq!(luau[9], true);
+    assert_eq!(luau[10], true);
+    assert_eq!(luau[11], 4);
+
+    let lua = lua_returns(
+        r#"local ok1 = pcall(ipairs, nil)
+           local ok2 = pcall(utf8.char, 0x110000)
+           local ok3, e3 = pcall(setmetatable, {})
+           local ok4 = pcall(setmetatable, {}, nil)
+           local ok5 = pcall(string.format, "%5q", "a")
+           local ok6 = pcall(table.remove, {}, 9)
+           return ok1, ok2, ok3, e3, ok4, ok5, ok6"#,
+    );
+    assert_eq!(lua[0], true);
+    assert_eq!(lua[1], true);
+    assert_eq!(lua[2], false);
+    assert_eq!(lua[3], "bad argument #2 to 'setmetatable' (nil or table expected, got no value)");
+    assert_eq!(lua[4], true);
+    assert_eq!(lua[5], false);
+    assert_eq!(lua[6], false);
 }
 
 #[test]

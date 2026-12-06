@@ -1910,6 +1910,7 @@ impl<'a> Interp<'a> {
             Value::Native(nf) => {
                 self.native_epoch += 1;
                 let epoch = self.native_epoch;
+                let argc = args.len();
                 if self.depth >= self.config.max_depth {
                     return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
                 }
@@ -1932,6 +1933,15 @@ impl<'a> Interp<'a> {
                         if e.native_epoch == 0 {
                             e.native_epoch = epoch;
                         }
+                        // A library diagnostic is finished at the native
+                        // boundary, where the argument count is still known.
+                        // Luau words the same check as an invalid or missing
+                        // argument and names the function without its module
+                        // prefix; the rewrite is idempotent, so a message that
+                        // already crossed an inner native is left alone.
+                        if self.luau {
+                            e.luau_argument_error(argc);
+                        }
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
                         }
@@ -1943,6 +1953,7 @@ impl<'a> Interp<'a> {
             Value::Builtin(bf) => {
                 self.native_epoch += 1;
                 let epoch = self.native_epoch;
+                let argc = args.len();
                 if self.depth >= self.config.max_depth {
                     return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
                 }
@@ -1963,6 +1974,11 @@ impl<'a> Interp<'a> {
                     Err(Flow::Error(mut e)) => {
                         if e.native_epoch == 0 {
                             e.native_epoch = epoch;
+                        }
+                        // Builtins produce argument diagnostics the same way
+                        // natives do, so Luau needs the same rewrite.
+                        if self.luau {
+                            e.luau_argument_error(argc);
                         }
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
@@ -2015,9 +2031,9 @@ impl<'a> Interp<'a> {
         match self.call_value(f, args) {
             Ok(values) => Ok(values),
             Err(Flow::Error(mut e)) => {
-                // Lua's argument diagnostics name the call site and do not
-                // count a method's receiver. Luau words and numbers them
-                // differently, so only the Lua dialect is retargeted here.
+                // Luau is already finished at the native boundary. Lua names
+                // the call site and does not count a method's receiver, and
+                // only this path knows how the callee was spelled.
                 if !self.luau
                     && e.native_epoch == epoch
                     && matches!(f, Value::Native(_) | Value::Builtin(_))

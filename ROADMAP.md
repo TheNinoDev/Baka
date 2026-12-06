@@ -127,7 +127,13 @@ now fixed. A Lua-dialect library argument error now names the function the way
 the reference does: the local or field at a direct call site, the
 module-qualified name for a call made indirectly through `pcall`, the method
 name with the receiver excluded from the argument number, and `no value` for an
-argument that was never passed. The remaining differences are documented host
+argument that was never passed. A Luau-dialect diagnostic follows its own
+reference instead: `invalid argument #N to '<short>' (X expected, got Y)` when
+a value was supplied and `missing argument #N to '<short>' (X expected)` when
+it was not, with the receiver counted, the library prefix dropped, a bare
+`missing argument #N` where the check is omitted, and the dialect's own
+`string.format` option text, `os.date` message, `utf8` range checks and
+`math.random` numbering. The remaining differences are documented host
 spellings (NaN text, timezone, addresses, the location prefix of a caught error
 message and the identity text of an object).
 
@@ -147,9 +153,6 @@ Next:
 - Remaining Roblox surface: animation and physics beyond their documented
   deterministic results.
 - Remaining string-library edge cases; `string.pack` / `string.unpack` are done.
-- Luau library argument diagnostics still use the Lua wording; reproducing
-  Luau's `invalid argument` form, its registered-function names and its
-  missing-argument message is open.
 - Optional deterministic seed control in the API for reproducibility.
 
 ### M5 - product polish (IN PROGRESS)
