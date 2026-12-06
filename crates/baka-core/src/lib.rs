@@ -69,6 +69,8 @@ pub struct EngineOptions {
     pub differential: bool,
     pub compare_profiles: usize,
     pub max_steps: u64,
+    /// Wall-clock limit in milliseconds for one differential verification run.
+    pub verify_case_ms: u64,
     pub max_source_bytes: usize,
     /// Return the faithful reprint instead of a rewrite when verification fails.
     pub fallback_on_mismatch: bool,
@@ -98,6 +100,7 @@ impl Default for EngineOptions {
             differential: true,
             compare_profiles: 5,
             max_steps: 5_000_000,
+            verify_case_ms: 4_000,
             max_source_bytes: 32 * 1024 * 1024,
             fallback_on_mismatch: true,
             analysis: true,
@@ -123,6 +126,7 @@ impl EngineOptions {
         VerifyConfig {
             differential: self.differential,
             max_steps: self.max_steps,
+            max_case_ms: self.verify_case_ms.clamp(100, 60_000),
             max_profiles: self.compare_profiles.max(1),
             codegen: self.codegen(),
             ..VerifyConfig::default()
@@ -1252,6 +1256,30 @@ fn value_text(v: &baka_runtime::Value) -> String {
         Value::UserData(u) => format!("userdata<{}>", u.type_name()),
         Value::Buffer(_) => "buffer".into(),
         Value::Thread(_) => "thread".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_case_budget_is_clamped_into_the_config() {
+        let exact = EngineOptions {
+            verify_case_ms: 9_000,
+            ..EngineOptions::default()
+        };
+        assert_eq!(exact.verify_config().max_case_ms, 9_000);
+        let high = EngineOptions {
+            verify_case_ms: 900_000,
+            ..EngineOptions::default()
+        };
+        assert_eq!(high.verify_config().max_case_ms, 60_000);
+        let low = EngineOptions {
+            verify_case_ms: 1,
+            ..EngineOptions::default()
+        };
+        assert_eq!(low.verify_config().max_case_ms, 100);
     }
 }
 

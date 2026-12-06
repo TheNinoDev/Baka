@@ -155,7 +155,8 @@ Request:
     "indent": 2,
     "max_rounds": 16,
     "compare_profiles": 5,
-    "max_steps": 5000000
+    "max_steps": 5000000,
+    "verify_case_ms": 4000
   }
 }
 ```
@@ -185,6 +186,7 @@ CLI.
 | `fallback_on_mismatch` | bool | true | return the reprint on mismatch |
 | `compare_profiles` | int | 5 | 1-16 |
 | `max_steps` | int | 5000000 | 1000-500000000; bounds each sandbox run, including the closed-program evaluation and every verification profile |
+| `verify_case_ms` | int | 4000 | 100-60000; wall-clock limit for each differential verification run, because a heavy program can spend the step budget in seconds |
 | `dynamic` | bool | true | probe `load`/`loadstring` in the sandbox when a loader survives and return the captured chunks as evidence |
 | `trace` | string | `off` | `off`, `summary` or `full`; `/run` only |
 | `trace_cap` | int | 20000 | 64-2000000 trace events kept |
