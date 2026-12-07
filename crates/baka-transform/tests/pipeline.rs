@@ -11251,10 +11251,10 @@ return type(compile), pc"#,
 }
 
 #[test]
-fn refuses_a_dispatch_loop_over_a_captured_stream() {
-    // The arm creates a closure that reads the stream, so the stream is an
-    // upvalue and a write behind the closure's cell need not be visible in the
-    // loop; the literal proof does not hold.
+fn refuses_a_dispatch_loop_over_a_reassigned_captured_stream() {
+    // A closure in the arm writes the stream. The write is syntactic and
+    // module-wide, so the captured local is not a single-write literal and
+    // the stream cannot be folded.
     let (code, report) = check_lift(
         r#"local code = string.char(1)
 local box = {}
@@ -11262,7 +11262,10 @@ local pc = 1
 while pc <= #code do
   local op = string.byte(code, pc)
   if op == 1 then
-    box[1] = function() return code end
+    box[1] = function()
+      code = code .. "x"
+      return code
+    end
     pc = pc + 1
   else
     break
@@ -11270,7 +11273,7 @@ while pc <= #code do
 end
 return box[1](), pc"#,
     );
-    assert_eq!(report.lifted_vms, 0, "a captured stream was lifted: {report:?}");
+    assert_eq!(report.lifted_vms, 0, "a reassigned captured stream was lifted: {report:?}");
     assert!(code.contains("while"), "the loop was rewritten:\n{code}");
 }
 
@@ -11655,6 +11658,368 @@ return regs[7], regs[9], st[1]"#,
     );
     assert!(report.lifted_vms > 0, "the guarded cell loop was not lifted: {report:?}");
     assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_table_dispatch_loop() {
+    // The arm is selected through a literal handler table, not an if chain.
+    // The opcode, the selected handler and its returned next counter are all
+    // literal, so the loop becomes straight-line code.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 7
+  return pc + 2
+end
+ops[2] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 9
+  return pc + 2
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_table_loop_that_repeats_one_handler() {
+    // The same handler is selected three times. Its local must be re-bound in
+    // every emitted copy, otherwise the three register values collapse into
+    // one when a later pass folds the declaration.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 1, 8, 1, 9)
+local regs = {}
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[pc] = r
+  return pc + 2
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[1], regs[3], regs[5], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the repeated handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 3, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains('7') && code.contains('8') && code.contains('9'), "the per-iteration values were lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_constructor_handler_table_loop() {
+    // The handlers live in the constructor itself instead of consecutive
+    // stores; the same dispatch proof applies.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 3)
+local regs = {}
+local ops = {
+  [1] = function(pc)
+    regs[string.byte(code, pc + 1)] = 5
+    return pc + 2
+  end,
+}
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return regs[3], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the constructor loop was not lifted: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains('5'), "the handler body was lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_table_loop_with_a_cell_counter() {
+    // A handler dispatch with the program counter kept in one cell of a
+    // confined table: the cell is copied to a loop-local and the one textual
+    // advance writes it back, while two handlers each become an arm.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 8)
+local regs = {}
+local st = { 1 }
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 7
+  return pc + 2
+end
+ops[2] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 8
+  return pc + 2
+end
+while st[1] <= #code do
+  local pc = st[1]
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  st[1] = handler(st[1])
+end
+return regs[7], regs[8], st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the cell handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("8"), "the handler bodies were lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_that_is_reassigned() {
+    // A whole-table reassignment is a second construction, even though it is
+    // not an expression occurrence, so the map proven at the loop would be
+    // stale.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = { [1] = function(pc) return pc + 1 end }
+ops = { [1] = function(pc) return pc + 2 end }
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a reassigned table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_that_escapes() {
+    // Another binding keeps the table reachable, so a later write could change
+    // the handler that a simulated opcode selects.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = {}
+ops[1] = function(pc) return pc + 1 end
+local alias = ops
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc, alias[1] ~= nil"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an escaping handler table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_that_writes_its_counter_parameter() {
+    // The returned value is the only counter update the simulation models; a
+    // handler that also writes its parameter has a second one.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  pc = pc + 10
+  return pc
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a self-writing handler was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_whose_result_is_not_literal() {
+    // The handler returns a live register value, so the next counter depends on
+    // state the pass does not model and the loop must stay.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local regs = { 1 }
+local ops = {}
+ops[1] = function(pc) return regs[1] end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a dynamic result was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_that_returns_a_local_literal() {
+    // The handler advances through a temporary. The returned local has one
+    // declaration, so the terminal value still folds to a literal.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7)
+local regs = {}
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 7
+  local npc = pc + 2
+  return npc
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the aliased handler was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains('7'), "the handler body was lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_form_two_handler_table_loop() {
+    // The opcode is read into its own local first and the handler is looked
+    // up in a constructor table keyed by that local.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local ops = {
+  [1] = function(pc)
+    regs[string.byte(code, pc + 1)] = 7
+    return pc + 2
+  end,
+  [2] = function(pc)
+    regs[string.byte(code, pc + 1)] = 9
+    return pc + 2
+  end,
+}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  local handler = ops[op]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the form-two handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_repeated_constructor_key() {
+    // Lua leaves the final value of a repeated constructor key
+    // implementation-defined, so the map is not proven and the loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = {
+  [1] = function(pc) return pc + 1 end,
+  [1] = function(pc) return pc + 2 end,
+}
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a repeated constructor key was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_missing_opcode() {
+    // The stream selects an opcode the map does not define. The guard would
+    // have aborted the original loop, so the lift must keep it.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 9)
+local ops = { [1] = function(pc) return pc + 1 end }
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a missing opcode was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_that_writes_a_shadowed_captured_local() {
+    // The handler writes the outer local "value", but a later local of the
+    // same name shadows it at the loop. The shadowing value is a global read,
+    // so constant propagation cannot eliminate the second binding before the
+    // lift. The copied body must not resolve the write to the wrong binding,
+    // so the loop stays.
+    let (code, report) = check_lift(
+        r#"local value = 0
+local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  value = 5
+  return pc + 1
+end
+local value = arg and 9 or 8
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return pc, value"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a shadowed captured write was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_that_writes_a_visible_upvalue() {
+    // The opposite side of the visibility rule: the handler writes a captured
+    // local the loop can see under the same name, so the copied statement
+    // resolves to the binding the original closure wrote.
+    let (code, report) = check_lift(
+        r#"local count = 0
+local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  count = count + 1
+  return pc + 1
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return count, pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the visible upvalue write was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
     assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
 }
 

@@ -38,6 +38,24 @@ semantic versioning once the engine leaves 0.x.
   `dofile`, `require`, `package`, `getmetatable` or `debug` stay a loop.
   The textual counter store and the library tables are only trusted when the
   execution order and the environment are provable from the source.
+- **Handler-table dispatch loops are lifted**: `local handler = ops[<key>]`,
+  an optional `if not handler then error(...) end` guard and
+  `pc = handler(pc)` become one copied arm per opcode when `ops` is a proven
+  literal handler table. The table must have exactly one constructor (or an
+  empty constructor followed by consecutive literal-key closure stores) and
+  must be referenced nowhere else in the module beyond that construction and
+  the one dynamic read, so nothing can replace a handler behind the loop. Each
+  handler must be a plain single-return closure of the loop's function whose
+  body does not create a closure, write the counter, opcode, stream or a
+  global; its return expression is evaluated with the loop's literal counter
+  and becomes the next counter value. The handler body is copied with its
+  locals re-homed, the guard is dropped because every executed key is proven
+  present, and the loop becomes straight-line code. A repeated constructor key
+  is refused because Lua leaves the final field implementation-defined, and a
+  handler that returns a local is followed to the single declaration that
+  writes it so its advance still folds. A captured single-write literal stream
+  is now accepted by the lift, so a handler table and its handlers can close
+  over the instruction bytes.
 
 ### Fixed
 
