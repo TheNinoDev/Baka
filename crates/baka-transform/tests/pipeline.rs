@@ -11484,8 +11484,9 @@ fn refuses_a_dispatch_loop_in_a_function_with_a_goto() {
     // A reachable goto means the textual order is not the execution order: the
     // nearest preceding store to pc is 'pc = 100', but when flag is true the
     // jump runs the loop with the value 1. Lifting from the textual store would
-    // execute zero iterations. The function has two call sites, so it is not
-    // inlined and the jump is still present when the loop is considered.
+    // execute zero iterations. The print makes the helper impure, so the two
+    // call sites are not evaluated away and the jump is still present when the
+    // loop is considered.
     let (code, report) = check_lift(
         r#"local code = string.char(1)
 local function run(flag)
@@ -11501,6 +11502,7 @@ local function run(flag)
       break
     end
   end
+  print("run", pc)
   return pc
 end
 return run(true), run(false)"#,
