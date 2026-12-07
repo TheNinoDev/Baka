@@ -6653,7 +6653,7 @@ local pc = 1
 while pc <= #code do
   local op = bit32.bxor(string.byte(code, pc), key)
   if op == 1 then
-    regs[bit32.bxor(string.byte(code, pc + 1), key)] = { "local Players = game:Get", "Service(\"Players\") ", "return Players" }[bit32.bxor(string.byte(code, pc + 2), key)]
+    regs[bit32.bxor(string.byte(code, pc + 1), key)] = ({ "local Players = game:Get", "Service(\"Players\") ", "return Players" })[bit32.bxor(string.byte(code, pc + 2), key)]
     pc = pc + 3
   elseif op == 3 then
     local r = bit32.bxor(string.byte(code, pc + 1), key)

@@ -52,6 +52,11 @@ is in [AI_USAGE.md](AI_USAGE.md).
 - `::` is ambiguous between a Luau type assertion and a Lua label. The parser
   looks ahead for the label shape `::name::` at statement boundaries before
   treating it as an assertion.
+- Only a name or a parenthesised expression (and a chain built from one) may
+  carry an index, field, method or call suffix; literals, table constructors,
+  closures and if-expressions must be parenthesised. A type assertion is the
+  exception and may follow any expression. Without this boundary a function
+  literal's `end` would swallow the next statement's assignment target.
 - Nesting depth is bounded; excessively deep input is rejected with a located
   error instead of overflowing the stack.
 - Dialect detection is heuristic and only affects the default output dialect.

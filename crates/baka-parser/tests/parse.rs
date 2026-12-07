@@ -190,3 +190,37 @@ fn luau_generic_type_packs_parse() {
     parse("type G<T...> = (T...) -> (T...)\nlocal x: G<number> = function(...) return ... end")
         .expect("type pack alias");
 }
+
+#[test]
+fn luau_if_expression_chains_elseif() {
+    let src = r#"
+local a, b, c = true, false, false
+local x = if a then 1 elseif b then 2 elseif c then 3 else 4
+return x
+"#;
+    let chunk = parse(src).expect("parse chained if-expression");
+    assert_eq!(chunk.language, Language::Luau);
+}
+
+#[test]
+fn a_function_literal_does_not_swallow_the_next_statement() {
+    // `end (x)[1] = 2` starts a new assignment, not a call on the closure.
+    // A suffix belongs only to a name or a parenthesised expression.
+    let src = "local x = {}\nlocal f = function() return {} end\n(x)[1] = 2\nreturn f, x";
+    parse(src).expect("parse a function literal followed by an assignment");
+}
+
+#[test]
+fn a_literal_cannot_be_suffixed_without_parentheses() {
+    // This is the same rule in both Lua and Luau, checked against the
+    // reference interpreter when the boundary was tightened.
+    assert!(parse("local x = {1}[1]").is_err());
+    assert!(parse("local x = 'a':upper()").is_err());
+    assert!(parse("local f = function() return 1 end()").is_err());
+    parse("local x = ({1})[1]").expect("parenthesised table index");
+    parse("local x = ('a'):upper()").expect("parenthesised string method");
+    parse("local f = function() return 1 end\nlocal x = f()").expect("call through a name");
+    // A type assertion is allowed on any expression, unlike a call or index.
+    parse("local x = 1 :: number\nlocal y = {} :: any\nlocal z = function() end :: any")
+        .expect("assertion on a literal, table and closure");
+}

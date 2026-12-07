@@ -240,7 +240,9 @@ fn precedence_roundtrips() {
         "return not (a and b or c)",
         "return (f())",
         "return f()",
-        "return {1, 2, 3}[2]",
+        // A table constructor is not a prefix expression: the suffix needs
+        // the parentheses in the input, and the printer must keep them.
+        "return ({1, 2, 3})[2]",
     ];
     for src in cases {
         let out = gen(src, CodegenConfig::default());
@@ -338,6 +340,29 @@ fn lua_if_expression_in_table_forces_multiline_and_is_stable() {
     assert!(first.contains("(function("), "{first}");
     let second = gen(&first, cfg.clone());
     assert_eq!(first, second);
+}
+
+#[test]
+fn closure_followed_by_parenthesized_assignment_roundtrips() {
+    let src = "local x = {}\nlocal f = function() return {} end\n(x)[1] = 2\nreturn f, x";
+    let out = roundtrip(src, CodegenConfig::default());
+    assert!(
+        out.contains("x[1] = 2") || out.contains("(x)[1] = 2"),
+        "{out}"
+    );
+}
+
+#[test]
+fn luau_if_expression_elseif_chain_roundtrips() {
+    let src = "--!strict\nlocal a, b, c = true, false, false\nlocal x = if a then 1 elseif b then 2 elseif c then 3 else 4\nreturn x";
+    let cfg = CodegenConfig {
+        dialect: Dialect::Luau,
+        mode: baka_codegen::OutputMode::Faithful,
+        ..Default::default()
+    };
+    let out = roundtrip(src, cfg);
+    assert!(out.contains("if a then 1"), "{out}");
+    assert!(out.contains("else"), "{out}");
 }
 
 #[test]

@@ -660,7 +660,31 @@ impl<'a> Parser<'a> {
 
     fn parse_suffixed(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary()?;
+        // Lua and Luau apply an index, field, method or call suffix only to a
+        // name or a parenthesised expression (and to a chain already built
+        // from one). A table constructor, function literal, string, number or
+        // if-expression has to be parenthesised first. Without this boundary a
+        // function literal's `end` swallowed the next statement:
+        // `end (x)[1] = 2` parsed as a call on the closure and failed at `=`.
+        let mut suffixable = matches!(&expr.kind, ExprKind::Name(_) | ExprKind::Paren(_));
         loop {
+            // A type assertion is not a suffix in the same sense: Luau allows
+            // it on an arbitrary expression (`{1} :: any`, `1 :: number`),
+            // while a call after it still needs parentheses.
+            if let TokenKind::Sym(Sym::DoubleColon) = self.peek().kind.clone() {
+                if self.newline_before_current() || self.looks_like_label_definition() {
+                    break;
+                }
+                self.advance();
+                let ty = self.take_type_text()?;
+                let span = Span::new(expr.span.start as usize, self.prev_end());
+                expr = Expr::new(ExprKind::TypeAssert { expr: Box::new(expr), ty }, span);
+                suffixable = false;
+                continue;
+            }
+            if !suffixable {
+                break;
+            }
             match self.peek().kind.clone() {
                 TokenKind::Sym(Sym::Dot) => {
                     self.advance();
@@ -689,15 +713,6 @@ impl<'a> Parser<'a> {
                     let args = self.parse_call_args()?;
                     let span = Span::new(expr.span.start as usize, self.prev_end());
                     expr = Expr::new(ExprKind::Call { func: Box::new(expr), args, method: None }, span);
-                }
-                TokenKind::Sym(Sym::DoubleColon) => {
-                    if self.newline_before_current() || self.looks_like_label_definition() {
-                        break;
-                    }
-                    self.advance();
-                    let ty = self.take_type_text()?;
-                    let span = Span::new(expr.span.start as usize, self.prev_end());
-                    expr = Expr::new(ExprKind::TypeAssert { expr: Box::new(expr), ty }, span);
                 }
                 _ => break,
             }
@@ -816,32 +831,33 @@ impl<'a> Parser<'a> {
 
     fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.advance().span.start;
+        self.parse_if_expr_tail(start)
+    }
+
+    /// Parse the part of an if-expression after `if`. An `elseif` branch has
+    /// the same shape, so the chain is built recursively; every nested node
+    /// keeps the span of the whole expression.
+    fn parse_if_expr_tail(&mut self, start: u32) -> Result<Expr, ParseError> {
+        // Every branch nests one level deeper, so the chain shares the
+        // general nesting budget instead of recursing without a bound.
+        self.enter()?;
         let cond = self.parse_expr()?;
         self.expect_kw(Keyword::Then)?;
         let then_body = self.parse_expr()?;
         let else_body = if self.eat_kw(Keyword::Elseif) {
-            // Reconstruct a nested if-expression from the elseif chain.
-            let cond2 = self.parse_expr()?;
-            self.expect_kw(Keyword::Then)?;
-            let then2 = self.parse_expr()?;
-            if self.eat_kw(Keyword::Else) {
-                let e3 = self.parse_expr()?;
-                Expr::new(
-                    ExprKind::IfExpr { cond: Box::new(cond2), then_body: Box::new(then2), else_body: Box::new(e3) },
-                    Span::new(start as usize, self.prev_end()),
-                )
-            } else if self.eat_kw(Keyword::Elseif) {
-                return Err(self.error_here("chained elseif in if-expression is not supported"));
-            } else {
-                return Err(self.error_here("expected 'else' in if-expression"));
-            }
+            self.parse_if_expr_tail(start)?
         } else {
             self.expect_kw(Keyword::Else)?;
             self.parse_expr()?
         };
+        self.leave();
         let span = Span::new(start as usize, self.prev_end());
         Ok(Expr::new(
-            ExprKind::IfExpr { cond: Box::new(cond), then_body: Box::new(then_body), else_body: Box::new(else_body) },
+            ExprKind::IfExpr {
+                cond: Box::new(cond),
+                then_body: Box::new(then_body),
+                else_body: Box::new(else_body),
+            },
             span,
         ))
     }
