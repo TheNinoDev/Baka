@@ -365,9 +365,9 @@ Recovery highlights:
 - **VM interpretation** — a closed interpreter that decodes a byte string and
   returns a primitive is executed and replaced by that primitive without an
   opcode table.
-- **VM instruction lifting** — a bounded `while` whose counter, bound and
-  opcode stream are literal is specialised into the arms the stream actually
-  selects. The counter may be a Lua integer or an integral Luau number, as a
+- **VM instruction lifting** — a bounded `while`, including a `while true`
+  body with a leading exit guard, whose counter, bound and opcode stream are
+  literal is specialised into the arms the stream actually selects. The counter may be a Lua integer or an integral Luau number, as a
   local or in one literal cell of a confined table (`while st[1] <= #code`
   with `local pc = st[1]` in the body). The instruction set is never named:
   the pass reads the program's own comparisons and copies each selected arm

@@ -10,8 +10,10 @@
 //! # Precondition
 //!
 //! The loop is a `while` whose condition compares one counter with a literal
-//! bound (`pc <= #code`). The counter is a local with an integer literal
-//! initial value in the same block, or one literal-key cell of a
+//! bound (`pc <= #code`), or the equivalent `while true` form that tests the
+//! same condition in a leading `if <exit> then break end` guard. The counter is
+//! a local with an integer literal initial value in the same block, or one
+//! literal-key cell of a
 //! single-definition literal table in that block (`local st = {1}`,
 //! `while st[1] <= #code`). A cell shape first copies the cell to a loop-local
 //! (`local pc = st[1]`); the read, the conditions and the advance use the
@@ -518,10 +520,11 @@ fn lift_block(
             continue;
         };
         let span = block.stmts[index].span;
+        let before = &block.stmts[..index];
         let lifted = lift_loop(
             module,
             fid,
-            &block.stmts[..index],
+            before,
             cond,
             body,
             span,
@@ -529,7 +532,25 @@ fn lift_block(
             captured,
             literals,
             cells,
-        );
+        )
+        .or_else(|| {
+            // A `while true` loop that tests the exit condition at the top of
+            // its body is the same condition-first loop with the guard
+            // removed; the test runs before the body on every iteration.
+            let (condition, rest) = guarded_condition(cond, body)?;
+            lift_loop(
+                module,
+                fid,
+                before,
+                &condition,
+                &rest,
+                span,
+                libs,
+                captured,
+                literals,
+                cells,
+            )
+        });
         let Some((replacement, instructions)) = lifted else {
             index += 1;
             continue;
@@ -543,6 +564,19 @@ fn lift_block(
         // empty replacement is not skipped).
         index += emitted;
     }
+}
+
+/// The condition-first form of a guarded loop. A `while true` loop whose first
+/// statement is `if <exit> then break end` runs its body only while the exit
+/// test is false, which is exactly `while not <exit> do ... end`. The guard must
+/// be first, must leave the loop only by `break`, and its negation must be a
+/// comparison the counter proof understands; anything else is refused.
+fn guarded_condition(cond: &Expr, body: &Block) -> Option<(Expr, Block)> {
+    if !matches!(cond.as_const(), Some(Literal::Bool(true))) {
+        return None;
+    }
+    let (exit, rest) = crate::unroll::leading_exit_guard(body)?;
+    Some((crate::unroll::negate_comparison(&exit)?, rest))
 }
 
 /// Recognise one dispatch loop. Everything is proven before a single statement

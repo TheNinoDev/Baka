@@ -771,7 +771,11 @@ requires a literal integer bound such as `#code` on a literal string, a body
 that is exactly that read followed by one dispatch chain, a read that folds to a
 literal for every executed instruction, conditions that are closed literal
 tests, and arms that each end in exactly one counter advance, a `break` or a
-`return`. A cell table may not escape, every index through it must name a
+`return`. The bound may be tested by the leading exit guard of a `while true`
+body instead of a condition-first loop: `if pc > #code then break end` at the
+top of the body runs the same test before every iteration, and the guard must be
+the first statement, break on a direct comparison, and admit the same literal
+negation. A cell table may not escape, every index through it must name a
 literal key, and every write to the cell must be one of the terminal advances.
 The counter is a Lua integer or, in Luau, an integral number exactly
 representable as one. The selected arm is copied, its counter and opcode reads
@@ -785,7 +789,9 @@ stay immutable inside the loop, and the executed instruction count is capped at
 512 with at most 4096 emitted statements. A cell counter whose table escapes or
 is written outside the terminal advances, a handler-table dispatch, a stream
 captured by a closure, a runtime-dependent opcode read, an arm with an
-unmodelled jump, or a loop that would exceed the instruction cap stays a loop. A
+unmodelled jump, or a loop that would exceed the instruction cap stays a loop.
+A guarded loop whose test is not the first statement, returns instead of
+breaking, or combines its comparison with another condition stays a loop. A
 module that mentions dynamic compilation or loading, a module loader, a
 primitive metatable or environment introspection is never lifted, and neither
 is a function that contains a goto or a label. The result is still
