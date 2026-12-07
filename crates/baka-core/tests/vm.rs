@@ -450,8 +450,13 @@ fn generated_closed_vms_fold_to_their_result() {
     }
 }
 
-/// Run the pipeline with the whole-chunk folds disabled, so `vm_lift` alone has
-/// to turn the dispatch loop into straight-line code.
+/// Run the pipeline with the whole-chunk folds and the loop unroller disabled,
+/// so `vm_lift` alone has to turn the dispatch loop into straight-line code.
+/// The unroller is off because it would expand the shared-tail shape first:
+/// its bound is `#code`, which constant propagation turns into an integer
+/// literal, and the unroller accepts any counter whose value and step are
+/// literal. The other conditions stay enabled, so the lift still has to work
+/// beside them.
 fn check_lift(seed: u64) {
     let mut rng = Rng::new(seed);
     let program = program(&mut rng);
@@ -470,6 +475,7 @@ fn check_lift(seed: u64) {
         let mut options = EngineOptions::default();
         options.transform.whole_program = false;
         options.transform.closed_region = false;
+        options.transform.unroll = false;
         let report = deobfuscate(&source, &options);
         assert_eq!(
             report.status,
