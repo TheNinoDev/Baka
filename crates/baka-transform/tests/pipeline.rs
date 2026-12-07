@@ -12265,3 +12265,103 @@ return pc"#,
     assert_eq!(report.lifted_vms, 0, "a compound guard loop was lifted: {report:?}");
     assert!(code.contains("while"), "the loop was rewritten:\n{code}");
 }
+
+#[test]
+fn lifts_a_range_tree_that_returns_from_a_leaf() {
+    // A hand-optimised interpreter tests the opcode in a binary range tree and
+    // pays for the counter advance once, after the dispatch. The loop has no
+    // bound of its own: one leaf returns, every other leaf falls through to
+    // the shared advance, and the trace ends at that return.
+    let (code, report) = check_lift(
+        r#"local code = string.char(65, 66, 67, 68, 69)
+local acc = 0
+local pc = 1
+while true do
+  local op = string.byte(code, pc)
+  if op >= 68 then
+    if op == 68 then
+      return acc, pc
+    else
+      acc = acc + 1000
+    end
+  else
+    if op == 66 then
+      acc = acc + 10
+    else
+      acc = acc + 1
+    end
+  end
+  pc = pc + 1
+end"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a range-tree loop with a shared tail was not lifted: {report:?}"
+    );
+    assert_eq!(
+        report.lifted_instructions, 4,
+        "the lift did not walk every instruction: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+    assert!(
+        code.contains("return"),
+        "the returning leaf was lost:\n{code}"
+    );
+}
+
+#[test]
+fn lifts_a_cell_counter_that_returns_from_a_leaf() {
+    // The same shared advance with the counter in one literal-key cell of a
+    // local table. The body starts by copying the cell for the iteration, the
+    // dispatch chooses work or the return, and the tail stores the next value.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 3)
+local st = { 1 }
+local acc = 0
+while true do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 3 then
+    return acc, pc
+  elseif op == 1 then
+    acc = acc + 5
+  else
+    acc = acc + 7
+  end
+  st[1] = pc + 1
+end"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a cell-counter loop with a shared tail was not lifted: {report:?}"
+    );
+    assert_eq!(
+        report.lifted_instructions, 3,
+        "the lift did not walk every instruction: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_tail_loop_whose_leaf_rewrites_the_stream() {
+    // The shared advance may not run beside a statement that rebinds the stream
+    // the read is decoded from: every later opcode would be different from the
+    // one the trace simulated.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local pc = 1
+while true do
+  local op = string.byte(code, pc)
+  if op == 2 then
+    return pc
+  end
+  code = string.char(2)
+  pc = pc + 1
+end"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a tail loop that rewrites its stream was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
