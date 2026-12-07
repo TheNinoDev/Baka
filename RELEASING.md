@@ -17,11 +17,11 @@ only when all of the following are true:
 
 1. the workspace version, changelog and documentation describe the same version;
 2. CI is green on the exact commit that is tagged, and the release workflow
-   builds all four archives from it;
+   builds all four archives and the three Android packages from it;
 3. the benchmark workflow was run for that release line and the numbers are
    recorded;
-4. four Windows archives are attached to the GitHub release, each with the
-   SHA-256 digest GitHub publishes for it;
+4. four Windows archives and three APKs are attached to the GitHub release, each
+   with the SHA-256 digest GitHub publishes for it;
 5. the source, tag and release notes are on GitHub.
 
 The four archives are:
@@ -36,9 +36,22 @@ The four archives are:
 The AI archives also carry `LICENSE-SmolLM2.txt` and `MODEL.md` because they
 distribute the model weights.
 
+The Android packages are:
+
+| Asset | Contents |
+| --- | --- |
+| `BAKA-vX.Y.Z-android.apk` | normal build, no model, universal APK |
+| `BAKA-vX.Y.Z-ai-android-arm64-v8a.apk` | AI build, embedded model, phones and tablets |
+| `BAKA-vX.Y.Z-ai-android-x86_64.apk` | AI build, embedded model, x86_64 emulators |
+
+Every APK is signed with the same release key, so a newer package installs over
+an older one. The AI packages are split per ABI because the embedded GGUF makes
+the library very large, and they run the naming model on the CPU.
+
 Only the normal archive is used by self-update. Developer and AI builds tell the
 user to install the matching archive manually, because the normal archive lacks
-their extra commands or model.
+their extra commands or model. Android packages refuse the in-app update routes
+and are updated by installing a newer APK.
 
 ## Checklist
 
@@ -74,6 +87,12 @@ ExternalProject because MSBuild runs its install step before configure; the
 workflow finishes that target serially and retries automatically. A local
 reproduction is diagnosis only.
 
+Its Android job cross-compiles the standard and AI packages on Ubuntu and
+requires four repository secrets: `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`,
+`KEY_ALIAS` and `KEY_PASSWORD`. The keystore is a PKCS12 file with a 2048-bit
+RSA key; the job fails rather than publish an unsigned APK when the secret is
+missing. The keystore is written outside the repository and never committed.
+
 The AI builds concatenate the model parts under
 `models/smollm2-360m-instruct-q4_k_m/` at compile time. The assembled
 `models/smollm2-360m-instruct-q4_k_m.gguf` is not required and is ignored by
@@ -82,8 +101,12 @@ git. If a part is missing, the build fails with the path it expected.
 ### 3. Package
 
 The release workflow builds and packages all four archives on a clean Windows
-runner. Local packaging is not part of the process; the workflow is the
-published artefact.
+runner and the three APKs on a clean Ubuntu runner. Local packaging is not part
+of the process; the workflow is the published artefact. The standard APK is
+built with `--apk`; the AI package is built with `--split-per-abi --features
+slm-embedded-cpu` and both ABI outputs are uploaded. The APKs are verified with
+`apksigner` and each AI package must exceed 200 MB, which catches a silently
+empty model before publication.
 
 ### 4. Tag and publish
 
@@ -97,12 +120,15 @@ gh release create "vX.Y.Z" --title "BAKA vX.Y.Z" `
 ```
 
 Publishing the GitHub release starts `.github/workflows/release.yml`, which
-builds the four variants on a clean Windows runner, extracts the matching
-CHANGELOG section with `scripts/release-notes.ps1`, packages the archives and
-uploads all four to the existing release. It then replaces the placeholder
-notes with the changelog section. No separate checksum files are uploaded:
-GitHub publishes a SHA-256 digest for every asset and the self-updater reads
-that digest from the release metadata.
+builds the four Windows variants on a clean Windows runner and the three APKs on
+a clean Ubuntu runner. Each build job uploads its packages as a workflow
+artifact; a final `publish` job runs only when both builds succeeded, downloads
+all seven assets together with the changelog section that
+`scripts/release-notes.ps1` extracted, uploads them to the existing release and
+then replaces the placeholder notes. A failed Android build therefore leaves
+the release without any new asset or notes, never a partial set. No separate
+checksum files are uploaded: GitHub publishes a SHA-256 digest for every asset
+and the self-updater reads that digest from the release metadata.
 
 The workflow needs the model parts committed under `models/`. They are split
 because GitHub rejects files larger than 100 MiB; see
@@ -113,6 +139,9 @@ script.
 
 - The release page contains all four archives; every archive shows a SHA-256
   digest next to it, and `BAKA update --check --json` reports the same digest.
+- The release page also contains the three APKs, each shows a SHA-256 digest,
+  and `apksigner verify --print-certs` on a downloaded APK prints the release
+  certificate.
 - The normal archive still contains `BAKA.exe`; self-update selects only that
   archive.
 - The AI archives contain `BAKA-ai.exe` and `BAKA-dev-ai.exe`, and

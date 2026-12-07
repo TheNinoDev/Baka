@@ -33,6 +33,7 @@
     renameBase: "",
     renaming: false,
     desktop: false,
+    mobile: false,
     maximized: false,
     aiModels: {},
     progressStart: 0,
@@ -2775,7 +2776,7 @@
       panes[j].classList.toggle("active", panes[j].id === "settings-" + name);
     }
     if (name === "ai") syncProviderFields();
-    if (name === "about") checkUpdate(false, false);
+    if (name === "about" && !state.mobile) checkUpdate(false, false);
   }
 
   function openSettings(tab) {
@@ -3080,6 +3081,18 @@
   }
 
   function downloadFile(name, text, type) {
+    // Android WebView has no download manager for Blob URLs, so the native
+    // launcher exposes a bridge that writes the export to Downloads.
+    if (window.BakaAndroid && typeof window.BakaAndroid.save === "function") {
+      var saved = false;
+      try {
+        saved = window.BakaAndroid.save(name, type || "application/octet-stream", text) === true;
+      } catch (e) {
+        saved = false;
+      }
+      toast(saved ? "Saved " + name + " to Downloads." : "Could not save " + name + ".", !saved);
+      return;
+    }
     var blob = new Blob([text], { type: type || "text/plain;charset=utf-8" });
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
@@ -3383,20 +3396,31 @@
     $("engine-version").textContent = "v" + health.version;
     $("about-version").textContent = "v" + health.version;
     $("about-engine").textContent = health.version;
-    $("about-channel").textContent = /-ai$/.test(health.version)
+    var aiBuild = !!(health.features && health.features.renamer);
+    var mobile = !!(health.features && health.features.mobile);
+    state.mobile = mobile;
+    $("about-channel").textContent = aiBuild
       ? "AI build"
       : (/-dev$/.test(health.version) ? "Developer build" : "Standard build");
-    var aiBuild = !!(health.features && health.features.renamer);
     $("tab-rename").hidden = !aiBuild;
     $("settings-ai-tab").hidden = !aiBuild;
     if (!aiBuild && state.settingsTab === "ai") showSettingsTab("general");
     if (aiBuild) {
       $("rename-sub").textContent = "This step runs only when you open this tab. Reconstruction never waits for it.";
     }
+    if (mobile) {
+      // The Android shell owns the system chrome and installs updates as a
+      // package, so the in-app updater must never run there.
+      document.body.classList.add("mobile");
+      $("about-update").textContent = "Android builds are updated by installing a newer APK.";
+      $("about-check").hidden = true;
+    }
     initWindowChrome(health);
-    // Check in the background at startup; About shows the result and a dot
-    // appears on the settings button when an update exists.
-    checkUpdate(false, true);
+    if (!mobile) {
+      // Check in the background at startup; About shows the result and a dot
+      // appears on the settings button when an update exists.
+      checkUpdate(false, true);
+    }
   }).catch(function () {
     $("engine-version").textContent = "offline";
     finishStatus("Engine unreachable", "warn");

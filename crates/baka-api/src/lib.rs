@@ -34,6 +34,11 @@ pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 
+/// The app is installed as a package, not started from a replaceable
+/// executable, so the in-app self-update routes are refused and the workspace
+/// hides their controls. The value is a compile-time constant.
+const PACKAGED_BUILD: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
 /// How many synchronous engine requests may run at once. Each one is a CPU
 /// bound blocking task with a step budget, so an unbounded number of concurrent
 /// requests would exhaust both the blocking pool and memory. Jobs have their
@@ -608,8 +613,9 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "auth_required": state.token.is_some(),
         "request_timeout_ms": state.request_timeout.map(|limit| limit.as_millis() as u64),
         "features": {
-            "renamer": cfg!(feature = "slm-embedded"),
+            "renamer": cfg!(any(feature = "slm-embedded", feature = "slm-embedded-cpu")),
             "desktop": state.window.is_some(),
+            "mobile": PACKAGED_BUILD,
         },
     }))
 }
@@ -640,6 +646,13 @@ struct UpdateQuery {
 async fn update_check(
     Query(query): Query<UpdateQuery>,
 ) -> Result<Json<baka_update::UpdateStatus>, ApiError> {
+    if PACKAGED_BUILD {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "update/unsupported",
+            "mobile builds are updated by installing a newer app package",
+        ));
+    }
     let force = query
         .force
         .as_deref()
@@ -741,6 +754,13 @@ async fn update_apply(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if PACKAGED_BUILD {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "update/unsupported",
+            "mobile builds are updated by installing a newer app package",
+        ));
+    }
     // A loopback Host header is not proof that the caller is local: any LAN
     // client can write it. The peer address is the actual boundary, and it
     // keeps `BAKA serve --bind 0.0.0.0:PORT` from accepting remote installs.

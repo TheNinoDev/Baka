@@ -49,6 +49,7 @@ fixed.
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
+| Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
 
 ## Next milestones
 
@@ -213,7 +214,7 @@ Next:
 
 - UI: full keyboard navigation for diagnostics, explicit capability badges,
   and a dedicated side-by-side diff mode.
-- Packaging: Linux and macOS release builds.
+- Packaging: Linux and macOS release builds (Android is done).
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones

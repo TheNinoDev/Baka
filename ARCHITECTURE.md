@@ -27,7 +27,9 @@ baka-diagnostics <──┴─────────────────�
 ```
 
 `baka-desktop` sits beside `baka-cli` above `baka-api`: it starts an ephemeral
-loopback server and hosts the same workspace in a native Tauri window.
+loopback server and hosts the same workspace in a native Tauri window on
+Windows or in the system Android WebView. The Android build compiles the crate
+as a shared library that the generated JNI launcher loads.
 `baka-update` is a leaf crate used by `baka-api` and `baka-cli`; it reads the
 fixed GitHub release channel and never touches the engine or the sandbox.
 `baka-rename` is an optional side crate used by `baka-core` only for the
@@ -291,6 +293,24 @@ rejects binary content.
   Tauri window pointed at the workspace. Embedded assets are served by
   `baka-api`, so the desktop build does not depend on a browser or an external
   frontend server. Closing the window ends the process.
+- On Android the server starts inside `setup`, once the application cache
+  directory is known. `BAKA_MODEL_CACHE` points the rename backend there,
+  because the process temporary directory is not writable on the platform; the
+  embedded model is extracted into the cache on the first naming request. The
+  page loads the workspace through `http://127.0.0.1:{port}/` and a network
+  security config permits cleartext only for `localhost` and `127.0.0.1`.
+  No window control host is attached, so `/health` reports
+  `features.desktop = false` and the workspace hides its title bar.
+- `/health` reports `features.renamer` from either embedded-model feature and
+  `features.mobile` is a compile-time constant for the Android and iOS targets.
+  On a packaged build `/update` and `/update/apply` return
+  `409 update/unsupported`; the workspace keeps its update controls hidden and
+  says that updates are installed as a newer package.
+- The Android launcher adds a `BakaAndroid.save` JavaScript bridge because the
+  WebView has no download manager for Blob URLs. It writes the workspace exports
+  to `Downloads/BAKA` through MediaStore on Android 10+ and to the app-specific
+  external directory on older releases; no storage permission is required.
+  The page still uses the anchor download everywhere else.
 
 ## CLI
 
@@ -331,7 +351,9 @@ the About dialog installs from the same API endpoint. The new process starts
 with the old command line, so a server rebinds its port and a double-clicked
 window reopens as `BAKA ui`. It reports that its command line parsed before the
 parent exits; a child that fails or never reports is killed, and the parent stays
-alive with an honest restart error.
+alive with an honest restart error. A packaged Android build refuses the update
+routes entirely: the only supported update is installing a newer APK, which the
+operating system verifies against the same signing key.
 
 ## Packaging
 
@@ -349,3 +371,18 @@ directory is involved; the CLI and headless API need no WebView at all. The
 binary is currently built and benchmarked on Windows; the source is
 platform-neutral and Linux/macOS builds are a packaging task, not an
 architectural one.
+
+The Android package is built by `cargo tauri android build` from the same crate
+with `crate-type = ["staticlib", "cdylib", "rlib"]`. The generated project under
+`crates/baka-desktop/gen/android` is tracked: the manifest, cleartext policy,
+launcher icons, edge-to-edge activity and Gradle signing configuration are
+source, and `tauri.build.gradle.kts` plus `tauri.properties` remain generated.
+Two Rust targets are produced, `aarch64-linux-android` and
+`x86_64-linux-android`; the standard APK is universal, the AI APK is split per
+ABI because the embedded GGUF makes the library very large. The AI flavour
+enables `slm-embedded-cpu`, which selects the same embedded model but builds
+llama.cpp on the CPU: Android has no Vulkan shader toolchain in the build image
+and no phone GPU can host the whole model. Windows AI builds keep the GPU
+feature unchanged. Release signing reads `keystore.properties` from the
+generated project root; without it the release APK is unsigned and CI uses a
+debug-signed build for the emulator smoke test.

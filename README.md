@@ -11,7 +11,7 @@ Parses. Proves. Rewrites. Prints. Verifies. — locally and deterministically. N
   <a href="https://github.com/TheNinoDev/Baka/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TheNinoDev/Baka/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/TheNinoDev/Baka?style=for-the-badge&label=license&color=blue" alt="MIT license"></a>
   <a href="https://github.com/TheNinoDev/Baka"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.85+"></a>
-  <a href="https://github.com/TheNinoDev/Baka/releases"><img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
+  <a href="https://github.com/TheNinoDev/Baka/releases"><img src="https://img.shields.io/badge/platform-Windows%20x64%20%C2%B7%20Android-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64 and Android"></a>
   <a href="AI_USAGE.md"><img src="https://img.shields.io/badge/AI-off%20by%20default-critical?style=for-the-badge" alt="No AI in reconstruction"></a>
 </p>
 
@@ -52,7 +52,7 @@ outputs.
 | **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
 | **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |
 | **Honest reporting** | `verified`, `unverified`, `rejected` and `error` are separate states. Only `verified` is success. |
-| **Single executable** | The CLI, HTTP API and workspace are embedded in one `BAKA.exe`; the optional desktop window uses the operating system WebView2. No Node, Python or JIT. |
+| **Single executable** | The CLI, HTTP API and workspace are embedded in one `BAKA.exe`; the optional desktop window uses the operating system WebView2. The Android package embeds the same engine and workspace. No Node, Python or JIT. |
 
 ## Demo
 
@@ -101,7 +101,7 @@ double-click `BAKA.exe` for the desktop workspace or run:
 .\BAKA.exe .\script.lua        # writes .\script.deobf.lua
 ```
 
-The same release ships four Windows archives:
+Every release ships four Windows archives:
 
 | Archive | Executable | Purpose |
 | --- | --- | --- |
@@ -115,6 +115,23 @@ Renamer tab and the AI settings section: naming is always an explicit action,
 never part of reconstruction. Developer and AI builds do not self-update -
 install the matching archive manually. See [AI_USAGE.md](AI_USAGE.md) for
 exactly what the model does.
+
+### Android APK
+
+Every release also ships the workspace as an Android package (Android 7.0 or
+newer):
+
+| Asset | Contents |
+| --- | --- |
+| `BAKA-vX.Y.Z-android.apk` | normal build, no model, one universal APK |
+| `BAKA-vX.Y.Z-ai-android-arm64-v8a.apk` | AI build with the embedded naming model, phones and tablets |
+| `BAKA-vX.Y.Z-ai-android-x86_64.apk` | AI build for x86_64 emulators and devices |
+
+The APK hosts the same HTML/CSS/JS workspace in the system Android WebView and
+runs the same engine on a loopback port. The AI package executes the naming
+model on the CPU; the GPU backend stays Windows-only. Install the APK with the
+system installer (it is not distributed through Google Play) and update by
+installing a newer package: the in-app updater refuses to run on Android.
 
 ### Build from source
 
@@ -132,6 +149,23 @@ llama.cpp. The AI build needs the Vulkan SDK when compiling (set `VULKAN_SDK`).
 The build produces one self-contained executable. The optional desktop window
 uses the WebView2 runtime that ships with Windows 11 (and current Windows 10);
 the CLI and headless API do not need it.
+
+The Android package is the same `baka-desktop` crate built as a shared library.
+It needs the Android SDK platform 37.0, build tools 37.0.0, NDK 29.0.13846066,
+both Rust Android targets and Tauri CLI 2.13.0:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+export ANDROID_HOME=$HOME/Android/Sdk NDK_HOME=$ANDROID_HOME/ndk/29.0.13846066
+cargo tauri android build --apk
+cargo tauri android build --apk --features slm-embedded-cpu --split-per-abi
+```
+
+The generated Android project is tracked under
+`crates/baka-desktop/gen/android`, so the manifest, launcher icons, network
+security policy and Gradle signing configuration are source rather than build
+output. Release signing reads `keystore.properties` beside the project; see
+[RELEASING.md](RELEASING.md).
 
 ## Front ends
 
@@ -231,6 +265,17 @@ opening and drag-and-drop, URL loading and local persistence. The workspace is e
 served from a loopback address that stops with the window. It checks for a newer
 release at startup; the About dialog shows the result and, when one exists, an
 Update now button that installs it and reopens the window.
+
+### Android workspace
+
+The APK opens the same workspace full screen in the Android WebView. The
+activity is edge-to-edge, the system bars and keyboard pad the page, the desktop
+title bar and window buttons are hidden, and the two editor panes stack
+vertically on a phone. Open and Load URL work through the system file picker
+and the engine fetcher; Copy uses the clipboard, and Download/Export writes the
+file to `Downloads/BAKA` through a small native bridge because Android WebView
+has no download manager for Blob URLs. The About dialog states that updates are
+installed as a newer APK.
 
 ## How it works
 
@@ -423,6 +468,8 @@ The suite contains over 900 test functions across 16 crates, including:
   and payloads from random opcode maps;
 - a printer round-trip fuzzer and a 20,000-case stress run;
 - HTTP integration tests for the API, jobs and SSE;
+- an Android workflow that builds both APK variants, verifies the packages and
+  launches the standard APK in an emulator;
 - an optional Lua 5.4 differential oracle (`crates/baka-runtime/tests/lua_oracle.rs`)
   that runs a conformance corpus against a real `lua` binary when one is
   available and skips honestly when it is not.
@@ -457,7 +504,8 @@ crates/
   baka-api/         HTTP API and embedded workspace
   baka-cli/         CLI and benchmarks
   baka-ui/          workspace assets
-  baka-desktop/     Tauri desktop window
+  baka-desktop/     Tauri desktop and Android window
+    gen/android/    tracked Android project (manifest, icons, Gradle signing)
 samples/
   README.md         known-obfuscator corpus rules, manifest and status
   luraph/15.2/      versioned sample, immutable test input

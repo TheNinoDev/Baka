@@ -294,9 +294,9 @@ pub fn local_namer(
         }
         let path = match model {
             Some(path) => path.to_path_buf(),
-            #[cfg(feature = "slm-embedded")]
+            #[cfg(any(feature = "slm-embedded", feature = "slm-embedded-cpu"))]
             None => baka_rename::slm::embedded_model_path()?,
-            #[cfg(not(feature = "slm-embedded"))]
+            #[cfg(not(any(feature = "slm-embedded", feature = "slm-embedded-cpu")))]
             None => {
                 return Err(
                     "this build has no embedded model; choose a local .gguf file".to_string(),

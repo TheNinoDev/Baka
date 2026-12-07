@@ -3,18 +3,28 @@ name = "baka-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Native desktop window for the BAKA workspace"
+description = "Native desktop and Android window for the BAKA workspace"
 
 [lib]
 name = "baka_desktop"
 path = "src/lib.rs"
+# The Android build loads this crate as a shared library through JNI; the
+# staticlib keeps the Windows desktop build unchanged.
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+# The Android AI variant: the embedded SmolLM2 model on the CPU backend.
+# Android has no Vulkan shader toolchain in the build image, and phone GPUs
+# cannot host the whole model, so the GPU feature stays Windows-only.
+slm-embedded-cpu = ["baka-api/slm-embedded-cpu"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 baka-api = { path = "../baka-api" }
-tauri = { version = "2" }
+tauri = { version = "2", features = [] }
 tokio = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

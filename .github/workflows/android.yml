@@ -1,0 +1,415 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "models/**"
+      - ".github/scripts/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "models/**"
+      - ".github/scripts/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The NDK and SDK the Tauri 2.13 Android toolchain is built against.
+  NDK_VERSION: "29.0.13846066"
+  SDK_PLATFORM: "37.0"
+  BUILD_TOOLS: "37.0.0"
+
+jobs:
+  apk:
+    name: build APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('crates/baka-desktop/gen/android/**/*.gradle', 'crates/baka-desktop/gen/android/**/*.gradle.kts', 'crates/baka-desktop/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Android SDK
+        run: |
+          # The ubuntu image ships the SDK and the command-line tools. Do not
+          # use android-actions/setup-android: it always installs the retired
+          # `tools` package and the job dies when sdkmanager cannot find it.
+          root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          test -d "$root"
+          sdkmanager="$root/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(find "$root/cmdline-tools" -type f -name sdkmanager | head -n 1)"
+          fi
+          test -x "$sdkmanager"
+          "$sdkmanager" --version
+          echo "ANDROID_SDK_ROOT=$root" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$root" >> "$GITHUB_ENV"
+          echo "$(dirname "$sdkmanager")" >> "$GITHUB_PATH"
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-$SDK_PLATFORM" \
+            "build-tools;36.0.0" \
+            "build-tools;$BUILD_TOOLS" \
+            "ndk;$NDK_VERSION"
+
+      - name: Expose the compile SDK path
+        run: |
+          # API 37 installs as platforms/android-37.0, while AGP 9.5 with
+          # compileSdk = 37 resolves platforms/android-37. Provide both names.
+          # The tauri-android module uses compileSdk = 36, so that platform is
+          # installed alongside.
+          if [ ! -e "$ANDROID_SDK_ROOT/platforms/android-37" ]; then
+            source="$(find "$ANDROID_SDK_ROOT/platforms" -maxdepth 1 -type d -name 'android-37*' | head -n 1)"
+            test -n "$source"
+            ln -s "$source" "$ANDROID_SDK_ROOT/platforms/android-37"
+          fi
+
+      - name: Bindgen dependency
+        run: |
+          # llama-cpp-sys generates its bindings with bindgen, which needs
+          # libclang; the runner image has clang but not the library.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          libclang="$(find /usr/lib/llvm-* -maxdepth 3 -name 'libclang.so*' 2>/dev/null | head -n 1)"
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tauri CLI
+        run: |
+          curl -fsSL -o /tmp/cargo-tauri.tgz \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+          tar -xzf /tmp/cargo-tauri.tgz -C "$HOME/.cargo/bin"
+          chmod +x "$HOME/.cargo/bin/cargo-tauri"
+          cargo tauri --version
+
+      - name: Android environment
+        run: |
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          chmod +x crates/baka-desktop/gen/android/gradlew
+
+      - name: Release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "No release keystore configured; the APKs stay unsigned."
+            exit 0
+          fi
+          store="$RUNNER_TEMP/baka-release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$store"
+          {
+            printf 'storeFile=%s\n' "$store"
+            printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+            printf 'storeType=PKCS12\n'
+          } > crates/baka-desktop/gen/android/keystore.properties
+          echo "BAKA_SIGNED=1" >> "$GITHUB_ENV"
+
+      - name: Build standard APK
+        working-directory: crates/baka-desktop
+        run: cargo tauri android build --apk --target aarch64 --target x86_64
+
+      - name: Build AI APKs
+        working-directory: crates/baka-desktop
+        run: cargo tauri android build --apk --split-per-abi --features slm-embedded-cpu --target aarch64 --target x86_64
+
+      - name: Verify packages
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import re
+          import subprocess
+          import zipfile
+
+          outputs = "crates/baka-desktop/gen/android/app/build/outputs/apk"
+
+          with open("crates/baka-desktop/tauri.conf.json", encoding="utf-8") as handle:
+              version = json.load(handle)["version"]
+          major, minor, patch = (int(part) for part in version.split("."))
+          version_code = major * 1000000 + minor * 1000 + patch
+          build_tools = os.path.join(
+              os.environ["ANDROID_SDK_ROOT"], "build-tools", os.environ["BUILD_TOOLS"]
+          )
+          aapt2 = os.path.join(build_tools, "aapt2")
+
+          def one(pattern):
+              found = glob.glob(f"{outputs}/{pattern}")
+              if len(found) != 1:
+                  raise SystemExit(f"expected exactly one {pattern}, got {found}")
+              return found[0]
+
+          def native_libs(apk):
+              with zipfile.ZipFile(apk) as archive:
+                  return sorted(
+                      name for name in archive.namelist()
+                      if name.startswith("lib/") and name.endswith("/libbaka_desktop.so")
+                  )
+
+          def compiled_xml(apk, marker):
+              # The release build optimizes resources and may rename compiled
+              # XML entries, so find the file by its string pool instead of by
+              # its path.
+              found = []
+              needle = marker.encode()
+              needle16 = marker.encode("utf-16-le")
+              with zipfile.ZipFile(apk) as archive:
+                  for name in archive.namelist():
+                      if not name.endswith(".xml"):
+                          continue
+                      data = archive.read(name)
+                      if needle in data or needle16 in data:
+                          found.append((name, data))
+              return found
+
+          def check_security_config(apk):
+              configs = compiled_xml(apk, "network-security-config")
+              if len(configs) != 1:
+                  raise SystemExit(
+                      f"{apk} has {len(configs)} network security configs: "
+                      f"{[name for name, _ in configs]}"
+                  )
+              _, data = configs[0]
+              for text in ("cleartextTrafficPermitted", "localhost", "127.0.0.1"):
+                  raw = text.encode()
+                  if raw not in data and text.encode("utf-16-le") not in data:
+                      raise SystemExit(f"{apk} security config lacks {text!r}")
+
+          def check_package(apk, expected_abis):
+              badging = subprocess.run(
+                  [aapt2, "dump", "badging", apk],
+                  check=True, capture_output=True, text=True,
+              ).stdout
+              if "package: name='dev.theninodev.baka'" not in badging:
+                  raise SystemExit(f"{apk} has the wrong package id")
+              if f"versionName='{version}'" not in badging:
+                  raise SystemExit(f"{apk} has the wrong versionName")
+              if f"versionCode='{version_code}'" not in badging:
+                  raise SystemExit(f"{apk} has the wrong versionCode")
+              declared = re.search(r"native-code: (.*)", badging)
+              abis = set(re.findall(r"'([^']+)'", declared.group(1))) if declared else set()
+              if abis != set(expected_abis):
+                  raise SystemExit(f"{apk} declares the wrong native ABIs: {sorted(abis)}")
+              manifest = subprocess.run(
+                  [aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", apk],
+                  check=True, capture_output=True, text=True,
+              ).stdout
+              if not re.search(r"usesCleartextTraffic[^\n]*=\"?false", manifest):
+                  raise SystemExit(f"{apk} does not disable general cleartext traffic")
+              if "networkSecurityConfig" not in manifest:
+                  raise SystemExit(f"{apk} does not reference its network security config")
+              check_security_config(apk)
+
+          standard = one("universal/release/*.apk")
+          libs = native_libs(standard)
+          if libs != ["lib/arm64-v8a/libbaka_desktop.so", "lib/x86_64/libbaka_desktop.so"]:
+              raise SystemExit(f"standard APK has unexpected native libraries: {libs}")
+          check_package(standard, ["arm64-v8a", "x86_64"])
+          print(f"standard APK: {standard} ({os.path.getsize(standard) / 1e6:.1f} MB)")
+
+          for flavor, abi in (("arm64", "arm64-v8a"), ("x86_64", "x86_64")):
+              apk = one(f"{flavor}/release/*.apk")
+              libs = native_libs(apk)
+              if libs != [f"lib/{abi}/libbaka_desktop.so"]:
+                  raise SystemExit(f"{flavor} APK has unexpected native libraries: {libs}")
+              # The AI build embeds the 270 MB GGUF in the shared library.
+              if os.path.getsize(apk) < 200_000_000:
+                  raise SystemExit(f"{flavor} AI APK is too small: {os.path.getsize(apk)} bytes")
+              check_package(apk, [abi])
+              print(f"AI APK {flavor}: {apk} ({os.path.getsize(apk) / 1e6:.1f} MB)")
+
+          if os.environ.get("BAKA_SIGNED"):
+              apksigner = os.path.join(build_tools, "apksigner")
+              for apk in glob.glob(f"{outputs}/*/release/*.apk"):
+                  subprocess.run([apksigner, "verify", "--print-certs", apk], check=True)
+          PY
+
+      - name: Upload standard APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: baka-android-standard
+          path: crates/baka-desktop/gen/android/app/build/outputs/apk/universal/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload AI APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: baka-android-ai
+          path: |
+            crates/baka-desktop/gen/android/app/build/outputs/apk/arm64/release/*.apk
+            crates/baka-desktop/gen/android/app/build/outputs/apk/x86_64/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    name: emulator smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('crates/baka-desktop/gen/android/**/*.gradle', 'crates/baka-desktop/gen/android/**/*.gradle.kts', 'crates/baka-desktop/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Android SDK
+        run: |
+          # The ubuntu image ships the SDK and the command-line tools. Do not
+          # use android-actions/setup-android: it always installs the retired
+          # `tools` package and the job dies when sdkmanager cannot find it.
+          root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          test -d "$root"
+          sdkmanager="$root/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(find "$root/cmdline-tools" -type f -name sdkmanager | head -n 1)"
+          fi
+          test -x "$sdkmanager"
+          "$sdkmanager" --version
+          echo "ANDROID_SDK_ROOT=$root" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$root" >> "$GITHUB_ENV"
+          echo "$(dirname "$sdkmanager")" >> "$GITHUB_PATH"
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-$SDK_PLATFORM" \
+            "build-tools;36.0.0" \
+            "build-tools;$BUILD_TOOLS" \
+            "ndk;$NDK_VERSION"
+
+      - name: Expose the compile SDK path
+        run: |
+          # API 37 installs as platforms/android-37.0, while AGP 9.5 with
+          # compileSdk = 37 resolves platforms/android-37. Provide both names.
+          # The tauri-android module uses compileSdk = 36, so that platform is
+          # installed alongside.
+          if [ ! -e "$ANDROID_SDK_ROOT/platforms/android-37" ]; then
+            source="$(find "$ANDROID_SDK_ROOT/platforms" -maxdepth 1 -type d -name 'android-37*' | head -n 1)"
+            test -n "$source"
+            ln -s "$source" "$ANDROID_SDK_ROOT/platforms/android-37"
+          fi
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tauri CLI
+        run: |
+          curl -fsSL -o /tmp/cargo-tauri.tgz \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+          tar -xzf /tmp/cargo-tauri.tgz -C "$HOME/.cargo/bin"
+          chmod +x "$HOME/.cargo/bin/cargo-tauri"
+          cargo tauri --version
+
+      - name: Android environment
+        run: |
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          chmod +x crates/baka-desktop/gen/android/gradlew
+
+      - name: Build debug APK
+        working-directory: crates/baka-desktop
+        run: cargo tauri android build --debug --apk --target x86_64
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install and launch on the emulator
+        uses: ReactiveCircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: >-
+            -no-snapshot-save -no-window -gpu swiftshader_indirect
+            -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: bash .github/scripts/android-smoke.sh
+
+      - name: Upload smoke test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baka-android-smoke
+          path: |
+            android-smoke.png
+            android-logcat.txt
+            android-sockets.txt
+          if-no-files-found: warn
+          retention-days: 14

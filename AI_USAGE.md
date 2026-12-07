@@ -43,13 +43,18 @@ per-local questions are the only data a model ever sees.
   the Renamer action. They do not rename automatically, and they do not
   self-update: the normal archive has no model, so `BAKA update` asks for the
   matching AI archive instead.
+- **Android AI package:** `BAKA-vX.Y.Z-ai-android-*.apk` embeds the same model
+  and exposes the Renamer tab. It always runs on the CPU, because Android builds
+  carry no Vulkan backend, and it updates by installing a newer APK.
 - **Source builds:** compile `slm-embedded` to embed the tracked model; it
   always includes the Vulkan backend, so the default AI build is GPU-capable.
   Use `slm` for a CPU-only build with a GGUF file from the machine, or add `gpu`
-  to that build for Vulkan.
+  to that build for Vulkan. The Android AI flavour uses `slm-embedded-cpu`,
+  the same embedded model without the GPU backend.
 - **Local:** the model file is opened read-only on the same machine. An embedded
-  model is written once to `%TEMP%\baka-naming-model` so llama.cpp can map it,
-  then reused.
+  model is written once to `%TEMP%\baka-naming-model` (the application cache on
+  Android, selected by `BAKA_MODEL_CACHE`) so llama.cpp can map it, then
+  reused.
 
 ## Providers
 
