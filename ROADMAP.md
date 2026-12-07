@@ -96,7 +96,10 @@ body may state the same bound as a leading `if <exit> then break end` guard, as
 a one-test choice between the dispatch and the exit, or as either spelling with
 a `return` exit; the lift re-emits that `return` after the copied arms because
 it leaves the enclosing function, while a `break` exit falls through to the
-statements after the loop. A function with a goto or label is never lifted, and
+statements after the loop. The advance may also be shared after the dispatch
+(`... if op < 3 then ... end; pc = pc + 1`), with the tree nested and a leaf
+that breaks or returns skipping the tail. A function with a goto or label is
+never lifted, and
 a module that indexes `_G` or `_ENV` or
 names `load`, `loadstring`, `loadfile`, `dofile`, `require` or
 `package` is refused because the literal libraries are no longer provable.

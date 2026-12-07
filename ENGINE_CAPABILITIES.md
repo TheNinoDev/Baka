@@ -811,7 +811,19 @@ the lift re-emits the same `return` after the copied arms when the counter
 leaves its range. A loop that returns on every path it simulates (through its
 exit arm or through one of its arms) always leaves the function, so the
 statements after it are unreachable and the lift drops them, because a
-`return` has to be the last statement of its block. Limit: the counter, its
+`return` has to be the last statement of its block.
+A dispatch may also pay for one shared advance after it instead of one per arm
+(`while pc <= #code do ... if op < 3 then ... else ... end; pc = pc + 1 end`).
+Every reached leaf of the tree is emitted with the shared tail appended, and a
+leaf that ends in `break` or `return` skips the tail, exactly like the
+original iteration. The tree may nest: a block whose only statement is another
+`if` is a further test, and branches are tried in source order, so the leaf the
+interpreter reaches is the one emitted. A `while true` loop may combine this
+with any exit spelling, and the trace ends at the first leaf that breaks or
+returns. A leaf that writes the counter, the stream, the opcode or any variable
+a test or the read depends on is refused, and so is a shared tail that does more
+than advance the counter.
+Limit: the counter, its
 cell, the stream and the handler table must be same-function locals that stay
 immutable inside the loop, and the
 executed instruction count is capped at 512 with at most 4096 emitted

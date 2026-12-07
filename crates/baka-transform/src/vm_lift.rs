@@ -799,39 +799,63 @@ fn lift_dispatch(
     cells: &CellFacts,
     handlers: &HandlerFacts,
 ) -> Option<(Vec<Statement>, u64, bool)> {
-    let plain = lift_loop(
+    if let Some((statements, instructions, stop)) = lift_loop(
         module, fid, before, cond, body, span, libs, captured, literals, cells, handlers,
-    );
-    if let Some((statements, instructions, stop)) = plain {
+    ) {
         // A condition-first loop has no exit arm of its own, but one of its
         // arms may still return from the function.
         return Some((statements, instructions, stop == LiftStop::Return));
     }
-    let (condition, rest, exit) = guarded_loop(cond, body)?;
-    let (mut statements, instructions, stop) = lift_loop(
-        module,
-        fid,
-        before,
-        &condition,
-        &rest,
-        span,
-        libs,
-        captured,
-        literals,
-        cells,
-        handlers,
-    )?;
-    // A `return` exit is not the loop's own, so the lifted code keeps it. An
-    // arm that returned already ends the function, so its exit arm never runs.
-    let terminates = match (stop, exit) {
-        (LiftStop::Return, _) => true,
-        (LiftStop::Bound, LoopExit::Return(statement)) => {
-            statements.push(statement);
-            true
+    // A guarded loop is the same loop once the guard becomes its condition. A
+    // guard can also precede a shared tail, so the tail recogniser is offered
+    // the same body.
+    if let Some((condition, rest, exit)) = guarded_loop(cond, body) {
+        let lifted = lift_loop(
+            module,
+            fid,
+            before,
+            &condition,
+            &rest,
+            span,
+            libs,
+            captured,
+            literals,
+            cells,
+            handlers,
+        )
+        .or_else(|| {
+            lift_tail_loop(
+                module,
+                fid,
+                before,
+                &condition,
+                &rest,
+                span,
+                libs,
+                captured,
+                literals,
+                cells,
+            )
+        });
+        if let Some((mut statements, instructions, stop)) = lifted {
+            // A `return` exit is not the loop's own, so the lifted code keeps
+            // it. An arm that returned already ends the function, so its exit
+            // arm never runs.
+            let terminates = match (stop, exit) {
+                (LiftStop::Return, _) => true,
+                (LiftStop::Bound, LoopExit::Return(statement)) => {
+                    statements.push(statement);
+                    true
+                }
+                _ => false,
+            };
+            return Some((statements, instructions, terminates));
         }
-        _ => false,
-    };
-    Some((statements, instructions, terminates))
+    }
+    let (statements, instructions, stop) = lift_tail_loop(
+        module, fid, before, cond, body, span, libs, captured, literals, cells,
+    )?;
+    Some((statements, instructions, stop == LiftStop::Return))
 }
 
 /// How a lifted loop stopped: its counter left the range, so the exit arm
@@ -1283,6 +1307,543 @@ fn lift_loop_inner(
         value = next;
     }
 
+    Some((emitted, instructions, stop))
+}
+
+/// One iteration's literal substitutions.
+struct Iteration<'a> {
+    counter: &'a Counter,
+    read_var: VarId,
+    value: i64,
+    op: VarId,
+    opcode: i64,
+    literals: &'a BTreeMap<VarId, Literal>,
+    libs: &'a LibraryKnowledge,
+}
+
+impl Iteration<'_> {
+    fn eval(&self, expr: &Expr) -> Option<Literal> {
+        eval_iteration(
+            expr,
+            self.counter,
+            self.read_var,
+            self.value,
+            self.op,
+            self.opcode,
+            self.literals,
+            self.libs,
+        )
+    }
+
+    fn substitute(&self, block: &mut Block) {
+        substitute_iteration(
+            block,
+            self.counter,
+            self.read_var,
+            self.value,
+            self.op,
+            self.opcode,
+        );
+    }
+}
+
+/// What a dispatch tree reaches. A block whose only statement is an `if` is
+/// another level of the tree; anything else is a leaf.
+enum Leaf<'a> {
+    Empty,
+    Block(&'a Block),
+}
+
+/// How a leaf ends: it falls through to the shared tail, leaves the loop, or
+/// leaves the function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafEnd {
+    Fall,
+    Break,
+    Return,
+}
+
+/// Walk one test of a dispatch tree. Branches are tried in source order, so the
+/// tree selects the same leaf the interpreter would. An `if` without a matching
+/// branch and without an `else` runs nothing.
+fn descend_choice<'a>(statement: &'a Statement, it: &Iteration<'_>) -> Option<Leaf<'a>> {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &statement.kind
+    else {
+        return None;
+    };
+    for (condition, body) in branches {
+        if it.eval(condition)?.truthy() {
+            return descend(body, it);
+        }
+    }
+    match else_block {
+        Some(body) => descend(body, it),
+        None => Some(Leaf::Empty),
+    }
+}
+
+fn descend<'a>(block: &'a Block, it: &Iteration<'_>) -> Option<Leaf<'a>> {
+    if let [only] = block.stmts.as_slice() {
+        if matches!(&only.kind, StmtKind::If { .. }) {
+            return descend_choice(only, it);
+        }
+    }
+    Some(Leaf::Block(block))
+}
+
+/// The counter named by a shared tail: its last statement stores one place.
+fn tail_counter(body: &Block) -> Option<Counter> {
+    let last = body.stmts.last()?;
+    let StmtKind::Assign { targets, values } = &last.kind else {
+        return None;
+    };
+    let [target] = targets.as_slice() else {
+        return None;
+    };
+    let [_] = values.as_slice() else {
+        return None;
+    };
+    match target {
+        Place::Var(var) => Some(Counter::Var(*var)),
+        Place::Index { obj, key } => {
+            let Expr::Var(table) = obj.as_ref() else {
+                return None;
+            };
+            let key = key.as_literal()?;
+            normalize_key(&key)?;
+            Some(Counter::Cell(Cell { table: *table, key }))
+        }
+        Place::Global(_) => None,
+    }
+}
+
+fn leaf_end(block: &Block) -> LeafEnd {
+    match block.stmts.last().map(|stmt| &stmt.kind) {
+        Some(StmtKind::Return { .. }) => LeafEnd::Return,
+        Some(StmtKind::Break) => LeafEnd::Break,
+        _ => LeafEnd::Fall,
+    }
+}
+
+fn collect_dispatch_conditions<'a>(statement: &'a Statement, out: &mut Vec<&'a Expr>) {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &statement.kind
+    else {
+        return;
+    };
+    for (condition, body) in branches {
+        out.push(condition);
+        collect_tree_conditions(body, out);
+    }
+    if let Some(body) = else_block {
+        collect_tree_conditions(body, out);
+    }
+}
+
+fn collect_tree_conditions<'a>(block: &'a Block, out: &mut Vec<&'a Expr>) {
+    if let [only] = block.stmts.as_slice() {
+        if matches!(&only.kind, StmtKind::If { .. }) {
+            collect_dispatch_conditions(only, out);
+        }
+    }
+}
+
+/// Check every leaf of a dispatch tree before anything is emitted.
+fn check_dispatch(
+    statement: &Statement,
+    relation: &BTreeSet<VarId>,
+    captured: &BTreeSet<VarId>,
+) -> Option<()> {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &statement.kind
+    else {
+        return None;
+    };
+    for (_, body) in branches {
+        check_tree(body, relation, captured)?;
+    }
+    if let Some(body) = else_block {
+        check_tree(body, relation, captured)?;
+    }
+    Some(())
+}
+
+fn check_tree(
+    block: &Block,
+    relation: &BTreeSet<VarId>,
+    captured: &BTreeSet<VarId>,
+) -> Option<()> {
+    if let [only] = block.stmts.as_slice() {
+        if matches!(&only.kind, StmtKind::If { .. }) {
+            return check_dispatch(only, relation, captured);
+        }
+    }
+    check_leaf(block, relation, captured)
+}
+
+/// A leaf falls through to the shared tail, so it may not carry a loop transfer
+/// before its end, and it may not write anything the simulation depends on. A
+/// trailing `return` or `break` is the leaf's own exit and is kept: it skips the
+/// tail, exactly like the original iteration.
+fn check_leaf(
+    block: &Block,
+    relation: &BTreeSet<VarId>,
+    captured: &BTreeSet<VarId>,
+) -> Option<()> {
+    let mut checked: &[Statement] = &block.stmts[..];
+    if matches!(
+        block.stmts.last().map(|stmt| &stmt.kind),
+        Some(StmtKind::Return { .. }) | Some(StmtKind::Break)
+    ) {
+        checked = &block.stmts[..block.stmts.len() - 1];
+    }
+    let checked_block = Block {
+        stmts: checked.to_vec(),
+    };
+    if assigns_any(&checked_block, relation) || has_loop_transfer(&checked_block) {
+        return None;
+    }
+    let mut arm_vars = BTreeSet::new();
+    crate::unroll::collect_body_vars(block, &mut arm_vars);
+    if arm_vars.iter().any(|var| captured.contains(var)) {
+        return None;
+    }
+    Some(())
+}
+
+/// Lift a dispatch loop whose arms fall through to one shared advance.
+///
+/// A hand-optimised interpreter pays for the counter advance once, after the
+/// dispatch, instead of repeating it in every arm:
+///
+/// ```text
+/// while pc <= #code do
+///   local op = string.byte(code, pc)
+///   if op < 3 then ... elseif op < 9 then ... else ... end
+///   pc = pc + 1
+/// end
+/// ```
+///
+/// The dispatch may also be a binary range tree (`if op >= 42 then if op < 63
+/// then ... end end`), and the loop may be written as `while true` whose leaves
+/// leave the function by returning or the loop by breaking. The executed order
+/// is still fully determined by the literal counter and the folded read, so
+/// every reached leaf is emitted with the tail appended. A leaf that returns
+/// ends the trace and the enclosing function; a leaf that breaks ends the trace
+/// and falls through to the statements after the loop.
+///
+/// Rejection is unchanged: a read that does not fold, a condition that is not
+/// closed, a leaf that writes the counter or the stream, and a tail that does
+/// more than advance the counter all refuse.
+fn lift_tail_loop(
+    module: &mut Module,
+    fid: FuncId,
+    before: &[Statement],
+    cond: &Expr,
+    body: &Block,
+    span: Span,
+    libs: &LibraryKnowledge,
+    captured: &BTreeSet<VarId>,
+    literals: &BTreeMap<VarId, Literal>,
+    cells: &CellFacts,
+) -> Option<(Vec<Statement>, u64, LiftStop)> {
+    let vars = module.vars.len();
+    let lifted = lift_tail_loop_inner(
+        module, fid, before, cond, body, span, libs, captured, literals, cells,
+    );
+    if lifted.is_none() {
+        module.vars.truncate(vars);
+    }
+    lifted
+}
+
+fn lift_tail_loop_inner(
+    module: &mut Module,
+    fid: FuncId,
+    before: &[Statement],
+    cond: &Expr,
+    body: &Block,
+    span: Span,
+    libs: &LibraryKnowledge,
+    captured: &BTreeSet<VarId>,
+    literals: &BTreeMap<VarId, Literal>,
+    cells: &CellFacts,
+) -> Option<(Vec<Statement>, u64, LiftStop)> {
+    // A shared tail is the whole point of this recogniser; the flat shape keeps
+    // its own proof.
+    if body.stmts.len() < 3 {
+        return None;
+    }
+    // The loop is bounded by its condition (`while pc <= #code`) or by one of
+    // its leaves (`while true do ... return ... end`).
+    let (counter, bound, bound_expr) = match counter_condition(cond) {
+        Some((counter, cmp, bound_expr)) => {
+            if !matches!(cmp, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                return None;
+            }
+            let limit = counter_int(&eval_static(bound_expr, literals, libs)?, libs.luau)?;
+            (counter, Some((cmp, limit)), Some(bound_expr))
+        }
+        None => {
+            if !matches!(cond.as_const(), Some(Literal::Bool(true))) {
+                return None;
+            }
+            (tail_counter(body)?, None, None)
+        }
+    };
+
+    let mut cell_initial = None;
+    let read_var = match &counter {
+        Counter::Var(var) => {
+            if module.var(*var).func != fid
+                || module.var(*var).is_param
+                || captured.contains(var)
+            {
+                return None;
+            }
+            *var
+        }
+        Counter::Cell(cell) => {
+            let table = module.var(cell.table);
+            if table.func != fid || table.is_param || captured.contains(&cell.table) {
+                return None;
+            }
+            let [copy, ..] = body.stmts.as_slice() else {
+                return None;
+            };
+            let StmtKind::Local { vars, values } = &copy.kind else {
+                return None;
+            };
+            let [copy_var] = vars.as_slice() else {
+                return None;
+            };
+            let [init] = values.as_slice() else {
+                return None;
+            };
+            if !cell.matches(init) || *copy_var == cell.table || captured.contains(copy_var) {
+                return None;
+            }
+            cell_initial = Some(initial_cell(before, cell, literals, libs)?);
+            *copy_var
+        }
+    };
+    if captured.contains(&read_var) {
+        return None;
+    }
+    let prefix = match &counter {
+        Counter::Var(_) => 0,
+        Counter::Cell(_) => 1,
+    };
+    let rest = body.stmts.get(prefix..)?;
+    // The read, the dispatch and at least the shared advance.
+    if rest.len() < 3 {
+        return None;
+    }
+    let read_stmt = rest.first()?;
+    let StmtKind::Local {
+        vars: op_vars,
+        values: read_values,
+    } = &read_stmt.kind
+    else {
+        return None;
+    };
+    let [op] = op_vars.as_slice() else {
+        return None;
+    };
+    let [read] = read_values.as_slice() else {
+        return None;
+    };
+    if *op == read_var || captured.contains(op) {
+        return None;
+    }
+    let dispatch = &rest[1];
+    let StmtKind::If { .. } = &dispatch.kind else {
+        return None;
+    };
+    let tail = &rest[2..];
+    let advance_place = match &counter {
+        Counter::Var(var) => Place::Var(*var),
+        Counter::Cell(cell) => cell.place(),
+    };
+    // The body's last statement is the one shared advance. It must store the
+    // place the counter proof reads, or the two describe different loops.
+    let advance = tail.last()?;
+    let StmtKind::Assign { targets, values } = &advance.kind else {
+        return None;
+    };
+    let [target] = targets.as_slice() else {
+        return None;
+    };
+    if !same_place(target, &advance_place) {
+        return None;
+    }
+    let [advance_expr] = values.as_slice() else {
+        return None;
+    };
+    let tail_prefix = &tail[..tail.len() - 1];
+
+    // Everything the simulation depends on. No leaf and no tail statement may
+    // change one of these, so the trace stays the loop's own.
+    let mut relation: BTreeSet<VarId> = BTreeSet::new();
+    collect_vars(read, &mut relation);
+    if let Some(bound_expr) = bound_expr {
+        collect_vars(bound_expr, &mut relation);
+    }
+    let mut conditions: Vec<&Expr> = Vec::new();
+    collect_dispatch_conditions(dispatch, &mut conditions);
+    for condition in &conditions {
+        collect_vars(condition, &mut relation);
+    }
+    relation.insert(read_var);
+    relation.insert(*op);
+    if let Counter::Cell(cell) = &counter {
+        relation.insert(cell.table);
+    }
+
+    check_dispatch(dispatch, &relation, captured)?;
+    let tail_prefix_block = Block {
+        stmts: tail_prefix.to_vec(),
+    };
+    if assigns_any(&tail_prefix_block, &relation) || has_loop_transfer(&tail_prefix_block) {
+        return None;
+    }
+    let mut tail_vars = BTreeSet::new();
+    crate::unroll::collect_body_vars(&tail_prefix_block, &mut tail_vars);
+    if tail_vars.iter().any(|var| captured.contains(var)) {
+        return None;
+    }
+
+    if let Counter::Cell(cell) = &counter {
+        // The cell must never escape and every store to it must be the single
+        // shared advance this lift reproduces.
+        if cells.escaped(cell.table)
+            || count_cell_writes(body, cell) != 1
+            || cells.writes(cell) != 1
+        {
+            return None;
+        }
+    }
+
+    let initial = match cell_initial {
+        Some(value) => value,
+        None => initial_counter(before, read_var, literals, libs)?,
+    };
+
+    let mut emitted: Vec<Statement> = Vec::new();
+    let mut stop = LiftStop::Bound;
+    let mut statements = 0usize;
+    let mut value = initial;
+    let mut instructions = 0u64;
+    loop {
+        if let Some((cmp, limit)) = bound {
+            let in_range = match cmp {
+                BinOp::Lt => value < limit,
+                BinOp::Le => value <= limit,
+                BinOp::Gt => value > limit,
+                BinOp::Ge => value >= limit,
+                _ => false,
+            };
+            if !in_range {
+                break;
+            }
+        }
+        if instructions as usize >= MAX_INSTRUCTIONS {
+            // An unbounded loop that has not left the function within the
+            // budget cannot be specialised: the remaining iterations are
+            // described by the loop itself.
+            return None;
+        }
+        let opcode = counter_int(
+            &eval_iteration(read, &counter, read_var, value, u32::MAX, 0, literals, libs)?,
+            libs.luau,
+        )?;
+        let iteration = Iteration {
+            counter: &counter,
+            read_var,
+            value,
+            op: *op,
+            opcode,
+            literals,
+            libs,
+        };
+        let leaf = descend_choice(dispatch, &iteration)?;
+        let (mut arm, end) = match leaf {
+            Leaf::Empty => (Block::default(), LeafEnd::Fall),
+            Leaf::Block(block) => (block.clone(), leaf_end(block)),
+        };
+        if matches!(end, LeafEnd::Fall) {
+            let next = counter_int(
+                &eval_iteration(
+                    advance_expr,
+                    &counter,
+                    read_var,
+                    value,
+                    *op,
+                    opcode,
+                    literals,
+                    libs,
+                )?,
+                libs.luau,
+            )?;
+            iteration.substitute(&mut arm);
+            let mut tail_copy = Block {
+                stmts: tail_prefix.to_vec(),
+            };
+            iteration.substitute(&mut tail_copy);
+            arm.stmts.extend(tail_copy.stmts);
+            arm.stmts.push(Statement::new(
+                StmtKind::Assign {
+                    targets: vec![advance_place.clone()],
+                    values: vec![Expr::int(next)],
+                },
+                span,
+            ));
+            value = next;
+        } else {
+            // A terminal leaf skips the tail. A `break` has no loop left to
+            // leave, so it becomes a fall-through to the statements after the
+            // replaced loop.
+            iteration.substitute(&mut arm);
+            if matches!(end, LeafEnd::Break) {
+                arm.stmts.pop();
+            }
+        }
+        // Every copy declares its own bindings; a shared `VarId` declared in
+        // two sibling blocks would let a later pass merge the values.
+        fresh_arm_vars(module, fid, &mut arm)?;
+
+        let mut arm_vars = BTreeSet::new();
+        crate::unroll::collect_body_vars(&arm, &mut arm_vars);
+        statements += crate::unroll::count_statements(&arm) + 1;
+        if statements > MAX_EMITTED_STATEMENTS {
+            return None;
+        }
+        let declares_locals = arm_vars.iter().any(|var| *var != read_var && *var != *op);
+        if declares_locals {
+            emitted.push(Statement::new(StmtKind::Do(arm), span));
+        } else {
+            emitted.extend(arm.stmts);
+        }
+        instructions += 1;
+        match end {
+            LeafEnd::Break => {
+                stop = LiftStop::Break;
+                break;
+            }
+            LeafEnd::Return => {
+                stop = LiftStop::Return;
+                break;
+            }
+            LeafEnd::Fall => {}
+        }
+    }
     Some((emitted, instructions, stop))
 }
 
