@@ -3551,11 +3551,16 @@ fn t_clone(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 // ---------------------------------------------------------------------------
 
 fn num_value(i: &Interp, n: f64) -> Value {
-    if !i.luau && n.fract() == 0.0 && n.abs() <= 9.007_199_254_740_992e15 {
-        Value::Int(n as i64)
-    } else {
-        Value::Num(n)
+    // Lua's pushnumint() converts an integral result whenever
+    // lua_numbertointeger() accepts it: the whole lua_Integer range
+    // [-2^63, 2^63), not only the range where an f64 is an exact decimal
+    // integer. 2^53 is a representation limit, not the subtype limit.
+    if !i.luau {
+        if let Some(n) = baka_ir::num::float_to_int(n) {
+            return Value::Int(n);
+        }
     }
+    Value::Num(n)
 }
 
 fn m_abs(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -3914,11 +3919,7 @@ fn m_tointeger(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn exact_integer(n: f64) -> Option<i64> {
-    if n.is_finite() && n.fract() == 0.0 && n >= -9_223_372_036_854_775_808.0 && n < 9_223_372_036_854_775_808.0 {
-        Some(n as i64)
-    } else {
-        None
-    }
+    baka_ir::num::float_to_int(n)
 }
 
 fn m_tofloat(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {

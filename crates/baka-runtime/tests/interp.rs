@@ -3013,6 +3013,46 @@ fn float_modulus_matches_lua_for_infinity() {
 }
 
 #[test]
+fn floor_and_ceil_push_integers_across_the_lua_integer_range() {
+    // Lua's pushnumint() accepts every integral result in [-2^63, 2^63), not
+    // only the values an f64 can spell exactly. 2^53 is not the subtype limit.
+    let r = returns(
+        r#"return math.type(math.floor(1e16)), math.floor(1e16),
+                  math.type(math.ceil(-1e16)), math.ceil(-1e16),
+                  math.type(math.floor(-2^63)), math.floor(-2^63),
+                  math.type(math.floor(9007199254740994.0)),
+                  math.floor(9007199254740994.0)"#,
+    );
+    assert_eq!(r[0], "integer");
+    assert_eq!(r[1], 10_000_000_000_000_000i64);
+    assert_eq!(r[2], "integer");
+    assert_eq!(r[3], -10_000_000_000_000_000i64);
+    assert_eq!(r[4], "integer");
+    assert_eq!(r[5], i64::MIN);
+    assert_eq!(r[6], "integer");
+    assert_eq!(r[7], 9_007_199_254_740_994i64);
+}
+
+#[test]
+fn results_outside_the_lua_integer_range_stay_floats() {
+    let r = returns(
+        r#"return math.type(math.floor(2^63)), math.floor(2^63) == 2^63,
+                  math.type(math.ceil(2^63)),
+                  math.type(math.floor(1e19)),
+                  math.type(math.floor(-1e19)),
+                  math.type(math.floor(math.huge)),
+                  math.type(math.floor(0/0))"#,
+    );
+    assert_eq!(r[0], "float");
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], "float");
+    assert_eq!(r[3], "float");
+    assert_eq!(r[4], "float");
+    assert_eq!(r[5], "float");
+    assert_eq!(r[6], "float");
+}
+
+#[test]
 fn a_float_key_of_two_pow_63_does_not_alias_max_integer() {
     let r = returns(
         r#"local t = {}

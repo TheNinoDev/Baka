@@ -5066,6 +5066,17 @@ fn unflattens_a_scalar_range_tree_with_a_break_arm() {
 }
 
 #[test]
+fn keeps_a_large_integral_math_result_an_integer() {
+    // Lua pushes every integral result below 2^63 as an integer. The sandbox
+    // oracle and const_eval must agree, or a correct fold is a mismatch.
+    let (_code, sig) = check_passes("return math.floor(1e16)");
+    assert_eq!(
+        sig, "Completed|[10000000000000000]|[]",
+        "the folded result is not an integer: {sig}"
+    );
+}
+
+#[test]
 fn unflattens_a_scalar_range_tree_with_a_prefix_statement() {
     // A statement before the tree runs once per iteration, so it is emitted
     // before the leaf the visit selects.
