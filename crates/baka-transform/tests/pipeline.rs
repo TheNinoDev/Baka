@@ -4729,13 +4729,20 @@ fn folds_iife_multiple_returns_only_where_observable() {
 }
 
 #[test]
-fn refuses_iife_with_a_mutable_capture() {
-    let (code, _) = check_passes(
-        r#"local k = 1
+fn refuses_to_execute_an_iife_with_a_mutable_capture() {
+    // `inline` may move the captured read to the call site because that runs
+    // nothing, so the old pipeline assertion no longer holds. `evalcalls` must
+    // still refuse to run the closure at compile time while the capture is
+    // written elsewhere.
+    let src = r#"local k = 1
            k = 2
-           return (function() return k end)()"#,
+           return (function() return k end)()"#;
+    let mut module = lower(src);
+    let stats = baka_transform::evalcalls::run(&mut module);
+    assert_eq!(
+        stats.evaluated, 0,
+        "a mutable capture was evaluated at compile time"
     );
-    assert!(code.contains("function"), "{code}");
 }
 
 #[test]
