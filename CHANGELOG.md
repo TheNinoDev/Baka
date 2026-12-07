@@ -16,6 +16,13 @@ semantic versioning once the engine leaves 0.x.
   comparisons, and a runtime-dependent read or an unmodelled jump leaves the
   loop untouched. The executed count is capped at 512 instructions and 4096
   emitted statements.
+- **A guarded dispatch loop is lifted**: `while true do if pc > #code then
+  break end ... end` runs the same bound test before every iteration as
+  `while pc <= #code do ... end`, and the lift treats it as that loop. The
+  guard must be the first statement of the body, leave the loop only by
+  `break`, and negate to a direct counter comparison; a read before the guard,
+  a guard that returns, or a compound exit test stays a loop. The guarded form
+  composes with both counter shapes.
 - **A program counter kept in a table cell is lifted**: `local st = {1}` with
   `while st[1] <= #code` and `local pc = st[1]` in the body is the same proof
   as a local counter. The table must be a single-definition literal constructor

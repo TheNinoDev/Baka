@@ -1389,7 +1389,7 @@ fn goto_region_ok(block: &Block) -> bool {
 }
 /// A leading exit guard (`if <cond> then break end`) in a while-true body,
 /// returning the exit condition and the rest of the body.
-fn leading_exit_guard(body: &Block) -> Option<(Expr, Block)> {
+pub(crate) fn leading_exit_guard(body: &Block) -> Option<(Expr, Block)> {
     let first = body.stmts.first()?;
     let StmtKind::If { branches, else_block } = &first.kind else {
         return None;
@@ -1407,7 +1407,7 @@ fn leading_exit_guard(body: &Block) -> Option<(Expr, Block)> {
 /// Negate a comparison, so an exit guard (if pc > n then break end) becomes
 /// the loop condition (pc <= n). Only comparisons that can be normalised to
 /// a literal bound are useful; everything else refuses downstream.
-fn negate_comparison(expr: &Expr) -> Option<Expr> {
+pub(crate) fn negate_comparison(expr: &Expr) -> Option<Expr> {
     let Expr::Binary { op, lhs, rhs } = expr else {
         return None;
     };

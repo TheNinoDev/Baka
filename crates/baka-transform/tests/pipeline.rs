@@ -11596,3 +11596,130 @@ return string_lib, pc"#,
     assert_eq!(report.lifted_vms, 0, "a require loop was lifted: {report:?}");
     let _ = code;
 }
+
+#[test]
+fn lifts_a_guarded_dispatch_loop() {
+    // 'while true do if pc > #code then break end ... end' tests the same
+    // counter condition before every iteration as a condition-first loop.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 2, 3)
+local regs = {}
+local pc = 1
+while true do
+  if pc > #code then break end
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the guarded loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_guarded_table_cell_dispatch_loop() {
+    // The guarded form composes with the confined-cell counter: the guard names
+    // the cell, and the body copies it before the read.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local st = { 1 }
+while true do
+  if st[1] > #code then break end
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    st[1] = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    st[1] = pc + 2
+  else
+    break
+  end
+end
+return regs[7], regs[9], st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the guarded cell loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_guarded_loop_whose_guard_is_not_first() {
+    // The read runs before the bound test, so the loop can read past the end
+    // of the stream; it is not the condition-first loop the proof covers.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+while true do
+  local op = string.byte(code, pc)
+  if pc > #code then break end
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a reordered guard loop was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_guarded_loop_that_returns_from_the_guard() {
+    // A guard that returns leaves the loop for the caller, which is not the
+    // loop condition; the statements after the loop would stop running.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+while true do
+  if pc > #code then return "done" end
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a returning guard loop was lifted: {report:?}");
+    let _ = code;
+}
+
+#[test]
+fn refuses_a_guarded_loop_with_a_compound_exit() {
+    // Only a direct comparison can be negated into a counter condition; an
+    // 'or' guard is not the same test as a plain loop condition.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+while true do
+  if pc > #code or pc > 100 then break end
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a compound guard loop was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
