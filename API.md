@@ -590,7 +590,8 @@ Stable codes include `options/mode`, `options/dialect`, `options/indent`,
 | `/` | workspace shell |
 | `/app.css` | monochrome stylesheet |
 | `/app.js` | client |
-| `/favicon.svg` | icon |
+| `/logo.svg` | Baka Sans colour mark; also served for `/favicon.svg` and `/favicon.ico` |
+| `/baka-sans.ttf` | bundled Baka Sans Regular used by the wordmark |
 
 Unknown non-API paths return the workspace shell (single-page behaviour).
 Unknown `/api/...` paths return the JSON 404 envelope.

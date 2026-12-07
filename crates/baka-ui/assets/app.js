@@ -1060,6 +1060,49 @@
     }
   }
 
+  var STEP_MIN = 1000;
+  var STEP_MAX = 500000000;
+  var STEP_POS_MAX = 1000;
+
+  // The slider is logarithmic: equal travel multiplies the budget by a
+  // constant, so the low end stays precise while the high end reaches the
+  // engine cap without a second control. 1,000 .. 500,000,000.
+  function stepsFromSlider(pos) {
+    pos = Math.max(0, Math.min(STEP_POS_MAX, Number(pos) || 0));
+    if (pos >= STEP_POS_MAX) return STEP_MAX;
+    var raw = STEP_MIN * Math.pow(STEP_MAX / STEP_MIN, pos / STEP_POS_MAX);
+    var unit = raw >= 1e8 ? 1e6 : raw >= 1e6 ? 1e5 : raw >= 1e4 ? 1e3 : 100;
+    return Math.max(STEP_MIN, Math.min(STEP_MAX, Math.round(raw / unit) * unit));
+  }
+
+  function sliderFromSteps(steps) {
+    var n = Math.max(STEP_MIN, Math.min(STEP_MAX, Number(steps) || STEP_MIN));
+    if (n >= STEP_MAX) return STEP_POS_MAX;
+    var pos = Math.log(n / STEP_MIN) / Math.log(STEP_MAX / STEP_MIN) * STEP_POS_MAX;
+    return Math.max(0, Math.min(STEP_POS_MAX, Math.round(pos)));
+  }
+
+  function formatSteps(steps) {
+    if (steps >= STEP_MAX) return "\u221e";
+    if (steps >= 1e6) return (steps / 1e6).toFixed(steps >= 1e7 ? 0 : 1).replace(/\.0$/, "") + "M";
+    if (steps >= 1e3) return (steps / 1e3).toFixed(steps >= 1e4 ? 0 : 1).replace(/\.0$/, "") + "K";
+    return String(steps);
+  }
+
+  function updateStepSlider() {
+    var pos = Number($("opt-steps").value) || 0;
+    var steps = stepsFromSlider(pos);
+    var value = $("opt-steps-value");
+    value.textContent = formatSteps(steps);
+    value.title = steps.toLocaleString("en-US") + " interpreted steps per sandbox run";
+    value.classList.toggle("inf", steps >= STEP_MAX);
+    var input = $("opt-steps");
+    input.style.setProperty("--heat", String(pos / STEP_POS_MAX));
+    var rail = input.parentNode;
+    rail.style.setProperty("--fill", (pos / STEP_POS_MAX * 100) + "%");
+    rail.classList.toggle("inf", steps >= STEP_MAX);
+  }
+
   function collectOptions() {
     return {
       mode: $("opt-mode").value,
@@ -1080,7 +1123,7 @@
       indent: Number($("opt-indent").value) || 2,
       max_rounds: Math.max(1, Math.min(64, Number($("opt-rounds").value) || 16)),
       compare_profiles: Math.max(1, Math.min(16, Number($("opt-profiles").value) || 5)),
-      max_steps: Math.max(1000, Math.min(500000000, Number($("opt-steps").value) || 5000000)),
+      max_steps: stepsFromSlider($("opt-steps").value),
       verify_case_ms: Math.max(100, Math.min(60000, Number($("opt-verify-ms").value) || 4000))
     };
   }
@@ -2602,7 +2645,7 @@
       if (typeof o.indent === "number") $("opt-indent").value = String(o.indent);
       if (typeof o.max_rounds === "number") $("opt-rounds").value = String(o.max_rounds);
       if (typeof o.compare_profiles === "number") $("opt-profiles").value = String(o.compare_profiles);
-      if (typeof o.max_steps === "number") $("opt-steps").value = String(o.max_steps);
+      if (typeof o.max_steps === "number") $("opt-steps").value = String(sliderFromSteps(o.max_steps));
       if (typeof o.verify_case_ms === "number") $("opt-verify-ms").value = String(o.verify_case_ms);
       return true;
     } catch (e) { return false; }
@@ -3562,6 +3605,8 @@
       saveState();
     });
   });
+  // The range control updates its label while the thumb is still moving.
+  $("opt-steps").addEventListener("input", updateStepSlider);
 
   function syncVerifyOptions() {
     $("opt-differential").disabled = !$("opt-verify").checked;
@@ -3618,6 +3663,7 @@
   initSelects();
   initSplitter();
   restoreState();
+  updateStepSlider();
   applyAiSettings();
   syncVerifyOptions();
   updateModeHint();
