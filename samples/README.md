@@ -48,12 +48,13 @@ technique and a regression test. Never upgrade a row because a report says
 
 ### Status notes
 
-- **Luraph 15.2 / None** - BAKA rewrites the loader to 6,605 lines (414,240
-  bytes) after 207 rewrites, but the payload remains an encoded VM blob rather
+- **Luraph 15.2 / None** - BAKA rewrites the loader to 6,571 lines (413,437
+  bytes) after 222 rewrites, but the payload remains an encoded VM blob rather
   than Lua source. The script probes the executor/host surface; the original and
   the output both exhaust the 5,000,000-step sandbox budget on all five profiles,
   so verification is inconclusive. An exhausted budget is not reconstruction.
-  Three of the 39 loops that survived v0.15.2 are now straight-line code.
+  The unflattener turns 8 dispatch loops into straight-line code (v0.15.2
+  flattened 3).
 - **Luraph 14.9 / None** - BAKA rewrites the loader to 35,335 lines (3,941,153
   bytes) with 1,898 rewrites, but a single 2.2 MB quoted string still holds the
   encoded payload and the VM bootstrap still runs it. Verification is
