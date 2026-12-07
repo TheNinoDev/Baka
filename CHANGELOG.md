@@ -3,7 +3,13 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.16.0] - 2026-12-07
+
+This release turns many of the dispatch loops that survived reconstruction into
+straight-line code: literal bytecode dispatch, handler tables, repeat loops,
+guarded exits and binary-search range dispatch over a scalar or a table cell are
+lifted by proofs over the program's own literals and comparisons.
+
 
 ### Added
 
@@ -2259,7 +2265,8 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.15.2...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.16.0
 [0.15.2]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.2
 [0.15.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.1
 [0.15.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.0

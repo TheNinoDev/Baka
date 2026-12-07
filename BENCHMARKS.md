@@ -13,7 +13,7 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 19.1 MiB (19,993,600 bytes, release v0.15.2) |
+| Binary | BAKA.exe, 19.2 MiB (20,146,176 bytes, release v0.16.0) |
 
 Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
 developer binary (the only one that ships `bench`), runs five repetitions and
@@ -59,8 +59,8 @@ known. The rules and manifest are in [samples/README.md](samples/README.md).
 
 | Obfuscator | Version | Sample | Status | Evidence |
 | --- | --- | --- | --- | --- |
-| Luraph | 15.2 | [sample.lua](samples/luraph/15.2/sample.lua), 283,581 B, SHA-256 `f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d` | **None** | Output is 6,626 lines / 414,670 bytes after 198 rewrites. The payload remains an encoded VM blob, not Lua source: the time slice is spent in the reconstructed VM before any payload becomes Lua. Verification is inconclusive on all five profiles, so the report is `unverified`, never `verified`. |
-| Luraph | 14.9 | [sample.lua](samples/luraph/14.9/sample.lua), 2,635,158 B, SHA-256 `65e32dd1afad0785c2f59a277c388ae3ed4dc14346afe44f176ae355c9c95da6` | **None** | Output is 35,346 lines / 3,941,338 bytes after 1,893 rewrites. A single 2.26 MB quoted string still holds the payload and the VM bootstrap still runs it. Verification is inconclusive, so the report is `unverified`. |
+| Luraph | 15.2 | [sample.lua](samples/luraph/15.2/sample.lua), 283,581 B, SHA-256 `f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d` | **None** | Output is 6,605 lines / 414,240 bytes after 207 rewrites, including 3 unflattened dispatch loops. The payload remains an encoded VM blob, not Lua source: the original and the output both exhaust the 5,000,000-step budget on all five profiles, so verification is inconclusive and the report is `unverified`, never `verified`. |
+| Luraph | 14.9 | [sample.lua](samples/luraph/14.9/sample.lua), 2,635,158 B, SHA-256 `65e32dd1afad0785c2f59a277c388ae3ed4dc14346afe44f176ae355c9c95da6` | **None** | Output is 35,335 lines / 3,941,153 bytes after 1,898 rewrites, including 1 unflattened dispatch loop. A single 2.2 MB quoted string still holds the encoded payload. Verification is inconclusive, so the report is `unverified`. |
 | MoonSec | V3 | - | Not tested | No sample in the corpus. |
 | IronBrew | 2 | - | Not tested | No sample in the corpus. |
 

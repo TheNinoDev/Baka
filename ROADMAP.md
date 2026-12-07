@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.15.2)
+## Current state (v0.16.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -217,6 +217,31 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.16.0 capability release
+
+- A literal bytecode dispatch loop is specialised into the arms it executes:
+  the counter, bound and opcode stream are read from the program's own literals,
+  the selected arm is copied with that iteration's counter and opcode reads
+  replaced, and the counter ends at the value the original loop would produce.
+  The instruction set is never named, and a runtime-dependent read or an
+  unmodelled jump leaves the loop alone.
+- Handler-table dispatch loops are linearised when the table is a proven literal
+  map with one construction and one dynamic read, and every handler is a plain
+  single-return closure whose advance folds. A captured literal stream, a guard
+  that is proven present and a handler that returns a local are covered.
+- A `repeat ... until pc > #code` VM is lifted as the negated comparison of a
+  `while`, including the one-body execution of a counter that already fails the
+  test, and a chunk whose only loop is a `repeat` is analysed at all.
+- A guarded `while true` loop whose leading guard or one-test choice exits by
+  `break` or `return` is lifted like a condition-first loop, including a
+  decreasing counter and an exit arm that returns from the enclosing function.
+- A dispatcher may reach its arms through a binary-search tree of ordered
+  comparisons over a scalar or a cell, and a range leaf resolves its next state
+  against the visit that reaches it; a leaf may end by storing, breaking or
+  returning. A state declared next to unrelated locals seeds from its own slot.
+- A closed region reads back a fresh literal metatable through `getmetatable`,
+  so a prototype read folds instead of ending the region.
 
 ### v0.15.2 patch release
 
