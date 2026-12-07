@@ -186,6 +186,9 @@ replayed value even indirectly.
 - Dialects: Lua or Luau. Choosing plain Lua rejects Luau-only constructs instead
   of printing invalid code. `MatchInput` resolves to the detected dialect.
 - Local names are sanitised against reserved words and collisions.
+- A newline is not a statement boundary in Lua. Before a statement whose first
+  token is `(`, the previous statement ends with `;`, so it cannot reparse as
+  a call continuation of the previous expression.
 - `continue` is emitted as a goto to a label at the end of the loop body.
 - Luau if-expressions are emitted as immediately invoked closures in Lua mode.
 

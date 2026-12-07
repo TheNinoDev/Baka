@@ -174,8 +174,49 @@ impl<'a> Emitter<'a> {
             if top_level && self.cfg.blank_lines && !prev_was_def && i > 0 && matches!(st.kind, StmtKind::TypeAlias { .. }) {
                 self.newline();
             }
+            if i > 0 && self.stmt_starts_with_paren(st) {
+                self.separate_paren_statement();
+            }
             self.emit_stmt(st, indent);
             prev_was_def = is_def;
+        }
+    }
+
+    /// Whether a statement's first emitted token is `(`.
+    ///
+    /// A newline is not a statement boundary: `f()` followed by
+    /// `(function() ... end)()` reparses as one call `f()(function() ... end)()`.
+    /// The emitter therefore needs a `;` between the two.
+    fn stmt_starts_with_paren(&self, st: &Statement) -> bool {
+        match &st.kind {
+            StmtKind::Expr(e) => expr_starts_with_paren(e, self.emit_types),
+            StmtKind::Assign { targets, values } => {
+                let function_decl = targets.len() == 1
+                    && values.len() == 1
+                    && matches!(values[0], Expr::Closure(_))
+                    && !matches!(targets[0], Place::Var(_))
+                    && place_path(&targets[0], &self.names).is_some();
+                !function_decl && targets.first().is_some_and(|t| place_starts_with_paren(t, self.emit_types))
+            }
+            _ => false,
+        }
+    }
+
+    /// Put a `;` at the end of the previous statement, before its newline, so a
+    /// following statement that begins with `(` cannot continue its last
+    /// expression as a call.
+    fn separate_paren_statement(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        let mut newlines = 0;
+        while self.out.ends_with('\n') {
+            self.out.pop();
+            newlines += 1;
+        }
+        self.out.push(';');
+        for _ in 0..newlines {
+            self.out.push('\n');
         }
     }
 
@@ -425,6 +466,7 @@ impl<'a> Emitter<'a> {
             self.newline();
         }
         let last = body.stmts.len().saturating_sub(1);
+        let mut wrote = !hoisted.is_empty();
         for (i, st) in body.stmts.iter().enumerate() {
             match &st.kind {
                 StmtKind::Local { vars, values } => {
@@ -437,8 +479,14 @@ impl<'a> Emitter<'a> {
                 StmtKind::Return { values } if i == last => {
                     self.emit_wrapped_return(values, indent);
                 }
-                _ => self.emit_stmt(st, indent),
+                _ => {
+                    if wrote && self.stmt_starts_with_paren(st) {
+                        self.separate_paren_statement();
+                    }
+                    self.emit_stmt(st, indent);
+                }
             }
+            wrote = true;
         }
     }
 
@@ -1105,6 +1153,30 @@ impl<'a> Emitter<'a> {
             }
         }
         self.push(&quoted);
+    }
+}
+
+/// Whether the first emitted token of an expression is `(`.
+///
+/// Only prefix positions matter here: a name or a chain built on one starts
+/// with that name, a parenthesised call or a truncated call starts with `(`,
+/// and every other expression is wrapped in parentheses by `emit_prefix`.
+fn expr_starts_with_paren(e: &Expr, emit_types: bool) -> bool {
+    match e {
+        Expr::Var(_) | Expr::Global(_) => false,
+        Expr::Index(obj, _) => expr_starts_with_paren(obj, emit_types),
+        Expr::Call { func, .. } => expr_starts_with_paren(func, emit_types),
+        Expr::MethodCall { obj, .. } => expr_starts_with_paren(obj, emit_types),
+        Expr::Truncate(_) => true,
+        Expr::TypeAssert(inner, _) => emit_types || expr_starts_with_paren(inner, emit_types),
+        _ => true,
+    }
+}
+
+fn place_starts_with_paren(p: &Place, emit_types: bool) -> bool {
+    match p {
+        Place::Var(_) | Place::Global(_) => false,
+        Place::Index { obj, .. } => expr_starts_with_paren(obj, emit_types),
     }
 }
 
