@@ -9,7 +9,7 @@ description = "Native desktop and Android window for the BAKA workspace"
 name = "baka_desktop"
 path = "src/lib.rs"
 # The Android build loads this crate as a shared library through JNI; the
-# staticlib keeps the Windows desktop build unchanged.
+# desktop build keeps the plain rlib.
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
@@ -22,10 +22,21 @@ slm-embedded-cpu = ["baka-api/slm-embedded-cpu"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
-[dependencies]
+[target.'cfg(target_os = "android")'.dependencies]
 baka-api = { path = "../baka-api" }
 tauri = { version = "2", features = [] }
 tokio = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+[target.'cfg(not(target_os = "android"))'.dependencies]
+baka-core = { path = "../baka-core" }
+baka-codegen = { path = "../baka-codegen" }
+baka-analysis = { path = "../baka-analysis" }
+baka-verify = { path = "../baka-verify" }
+baka-runtime = { path = "../baka-runtime" }
+baka-diagnostics = { path = "../baka-diagnostics" }
+baka-fetch = { path = "../baka-fetch" }
+baka-update = { path = "../baka-update" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb", features = ["native-file-dialog"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
