@@ -212,7 +212,10 @@ captured chunks; the Renamer is a separate explicit action in AI builds; the
 fetch dialog extracts a URL from pasted text and always cancels; the API has
 cooperative job cancellation, a 600-second default request limit, and an
 optional bearer token (the workspace prompts once and keeps it in
-`sessionStorage`).
+`sessionStorage`). The workspace can upload the visible input or output to
+pastefy.app as an unlisted paste, and Report opens the GitHub obfuscation form
+prefilled with the run summary, diagnostics and optional input/output paste
+links.
 
 Next:
 

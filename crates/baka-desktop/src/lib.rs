@@ -6,6 +6,9 @@
 //! drift apart. The engine API is started on an ephemeral loopback port and the
 //! webview is pointed at it; nothing is written to disk except through the
 //! explicit export actions in the workspace and the extracted naming model.
+//! Only two explicit actions leave the machine: "Upload" sends the visible text
+//! to pastefy.app, and "Create issue" opens a prefilled GitHub form in the
+//! system browser. Neither runs during reconstruction.
 //!
 //! The desktop window has no native decorations. The workspace draws its own
 //! title bar and asks the loopback API for minimize, maximize, drag and close,
@@ -98,6 +101,42 @@ impl baka_api::WindowHost for DesktopWindow {
         #[cfg(not(windows))]
         {
             None
+        }
+    }
+
+    fn open_external(&self, url: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+            const SW_SHOWNORMAL: i32 = 1;
+            fn wide(value: &str) -> Vec<u16> {
+                std::ffi::OsStr::new(value)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            }
+            let operation = wide("open");
+            let file = wide(url);
+            // ShellExecuteW returns a value greater than 32 on success. The URL
+            // was validated by the API route before it reached this method.
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    operation.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            result as isize > 32
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            false
         }
     }
 }

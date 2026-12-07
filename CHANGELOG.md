@@ -25,6 +25,17 @@ semantic versioning once the engine leaves 0.x.
   for variable is not visible after the loop. A non-integral, non-finite or
   overflowing bound, a zero step, a captured variable or an arm that writes the
   variable refuses and leaves the loop untouched.
+- **One-click sharing and issue reports**: the workspace can upload the visible
+  input or the reconstructed output to `pastefy.app` as an unlisted paste and
+  shows the link, and a Report action opens the repository's
+  obfuscation issue form already filled with the BAKA version, detected
+  language, report status, diagnostic codes and engine notes. The input and
+  output can be attached as unlisted paste links, with the upload and its
+  privacy stated in the dialog. Neither action runs during reconstruction: text
+  leaves the machine only when the user presses Upload or Create on GitHub. The
+  desktop shell opens the link through `ShellExecuteW` behind a fixed host
+  allowlist, the Android package uses a browser intent, and a plain browser
+  workspace keeps the link copyable when a popup is blocked.
 
 ## [0.16.0] - 2026-12-07
 

@@ -47,7 +47,7 @@ outputs.
 
 | Principle | What it means in practice |
 | --- | --- |
-| **No AI in reconstruction** | Recovery is deterministic analysis; nothing is uploaded and no model decides what a script means. The normal archives contain no model. Separate AI archives embed SmolLM2 and can suggest readable names for already-reconstructed locals — cosmetic, local, and verified like any other output ([AI_USAGE.md](AI_USAGE.md)). |
+| **No AI in reconstruction** | Recovery is deterministic analysis; nothing is uploaded during recovery and no model decides what a script means. The normal archives contain no model. Separate AI archives embed SmolLM2 and can suggest readable names for already-reconstructed locals — cosmetic, local, and verified like any other output ([AI_USAGE.md](AI_USAGE.md)). An Upload or Report action sends text only when you press it. |
 | **No obfuscator signatures** | There are no string fingerprints, name heuristics or per-family rules. Recovery comes from syntax, data flow and literal values. |
 | **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
 | **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |
@@ -244,8 +244,9 @@ curl -X POST http://127.0.0.1:8787/api/v1/deobfuscate `
 ```
 
 The server exposes `/health`, `/api/v1/capabilities`, `/deobfuscate`,
-`/analyze`, `/verify`, `/run`, `/fetch`, background jobs with cancellation
-and server-sent progress events. Requests are bounded by fixed worker pools
+`/analyze`, `/verify`, `/run`, `/fetch`, `/share` for an explicit
+`pastefy.app` upload, background jobs with cancellation and server-sent
+progress events. Requests are bounded by fixed worker pools
 and a 600-second default limit; `--token` requires
 `Authorization: Bearer <token>` on everything except `/health`. See
 [API.md](API.md) for the full schema.
@@ -261,8 +262,13 @@ BAKA.exe ui
 The bundled monochrome workspace opens in its own native window (Tauri hosting
 the system WebView2), never in a browser tab: live progress, diagnostics with
 jump-to-line, analysis tables, a verification view, the capability matrix, file
-opening and drag-and-drop, URL loading and local persistence. The workspace is embedded in the binary and
-served from a loopback address that stops with the window. It checks for a newer
+opening and drag-and-drop, URL loading and local persistence. The Upload button
+in either pane header sends the visible input or output to `pastefy.app` as an
+unlisted paste, and Report opens the obfuscation issue form already filled with
+the run's version, language, status and diagnostics, with optional input and
+output paste links attached. Both are explicit actions; reconstruction itself
+never leaves the machine. The workspace is embedded in the binary and served
+from a loopback address that stops with the window. It checks for a newer
 release at startup; the About dialog shows the result and, when one exists, an
 Update now button that installs it and reopens the window.
 
@@ -274,7 +280,8 @@ title bar and window buttons are hidden, and the two editor panes stack
 vertically on a phone. Open and Load URL work through the system file picker
 and the engine fetcher; Copy uses the clipboard, and Download/Export writes the
 file to `Downloads/BAKA` through a small native bridge because Android WebView
-has no download manager for Blob URLs. The About dialog states that updates are
+has no download manager for Blob URLs. Upload and the GitHub report open their
+links through a browser intent. The About dialog states that updates are
 installed as a newer APK.
 
 ## How it works

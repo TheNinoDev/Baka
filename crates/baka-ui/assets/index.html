@@ -27,6 +27,8 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.2 4.2L19 7.5"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4M5 4h11l-2 3 2 3H5"/></symbol>
   </svg>
 
   <div class="app">
@@ -56,6 +58,7 @@
         <input id="file-input" type="file" accept=".lua,.luau,.txt,text/plain,application/octet-stream,text/x-lua" hidden />
         <button id="btn-open" class="btn ghost" title="Open a Lua or Luau file (Ctrl+O)"><svg class="ico"><use href="#i-file"/></svg><span class="t">Open</span></button>
         <button id="btn-fetch" class="btn ghost" title="Fetch source from a URL"><svg class="ico"><use href="#i-link"/></svg><span class="t">Load URL</span></button>
+        <button id="btn-report" class="btn ghost" title="Open a prefilled GitHub issue for an obfuscation gap"><svg class="ico"><use href="#i-flag"/></svg><span class="t">Report</span></button>
         <button id="btn-analyze" class="btn" title="Analyze without rewriting (Ctrl+Shift+Enter)"><svg class="ico"><use href="#i-search"/></svg><span class="t">Analyze</span></button>
         <button id="btn-run" class="btn primary" title="Reconstruct (Ctrl+Enter)"><svg class="ico"><use href="#i-bolt"/></svg><span class="btn-label t">Reconstruct</span><kbd>Ctrl ↵</kbd></button>
         <span class="vr"></span>
@@ -69,7 +72,10 @@
       <section class="pane input-pane">
         <div class="pane-head">
           <span class="label">Input</span>
-          <span class="meta" id="input-meta">0 B · 0 lines</span>
+          <div class="pane-actions">
+            <span class="meta" id="input-meta">0 B · 0 lines</span>
+            <button class="icon-btn" id="btn-share-input" title="Upload the input to pastefy.app as an unlisted paste" aria-label="Upload the input to pastefy.app"><svg class="ico"><use href="#i-upload"/></svg><span class="t">Upload</span></button>
+          </div>
         </div>
         <div class="editor">
           <div class="gutter" id="gutter"></div>
@@ -106,6 +112,7 @@
             </div>
           </div>
           <div class="pane-tools">
+            <button class="icon-btn" id="btn-share-output" title="Upload the output to pastefy.app as an unlisted paste" aria-label="Upload the output to pastefy.app"><svg class="ico"><use href="#i-upload"/></svg><span class="t">Upload</span></button>
             <button class="icon-btn" id="btn-copy" title="Copy output"><svg class="ico"><use href="#i-copy"/></svg>Copy</button>
             <button class="icon-btn" id="btn-json" title="Download the raw JSON report"><svg class="ico"><use href="#i-down"/></svg>JSON</button>
             <button class="icon-btn" id="btn-download" title="Download output"><svg class="ico"><use href="#i-down"/></svg>Save</button>
@@ -405,6 +412,61 @@
     </div>
   </dialog>
 
+  <dialog id="share-dialog" class="dialog">
+    <div class="dialog-body">
+      <span class="label">Pastefy</span>
+      <h2 id="share-title">Paste uploaded</h2>
+      <p class="dim" id="share-sub">Anyone with this link can read the text. Unlisted pastes are not shown in public listings.</p>
+      <input id="share-url" type="text" readonly spellcheck="false" aria-label="Paste link" />
+      <div class="dialog-actions">
+        <button class="btn ghost" id="share-copy">Copy link</button>
+        <button class="btn" id="share-open"><svg class="ico"><use href="#i-link"/></svg>Open</button>
+        <button class="btn primary" id="share-done">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="report-dialog" class="dialog report-dialog">
+    <div class="dialog-body">
+      <span class="label">GitHub</span>
+      <h2>Report an obfuscation issue</h2>
+      <p class="dim">BAKA fills the repository's issue form with this run and opens it in your browser. You review it and press Submit there.</p>
+      <label class="field"><span>Title</span><input id="report-title" type="text" spellcheck="true" /></label>
+      <div class="report-grid">
+        <label class="field"><span>Obfuscator (optional)</span><input id="report-obfuscator" type="text" spellcheck="false" placeholder="Luraph, MoonSec, private" /></label>
+        <label class="field"><span>Obfuscator version (optional)</span><input id="report-obf-version" type="text" spellcheck="false" placeholder="14.6.2" /></label>
+      </div>
+      <div class="report-grid">
+        <label class="field"><span>Problem type</span>
+          <select id="report-type">
+            <option value="wrong">Wrong output</option>
+            <option value="error">Error or fallback</option>
+          </select>
+        </label>
+        <label class="field"><span>Dialect</span>
+          <select id="report-dialect">
+            <option value="Luau">Luau</option>
+            <option value="Lua 5.1">Lua 5.1</option>
+            <option value="Lua 5.2">Lua 5.2</option>
+            <option value="Lua 5.3">Lua 5.3</option>
+            <option value="Lua 5.4">Lua 5.4</option>
+            <option value="Unknown">Unknown</option>
+          </select>
+        </label>
+      </div>
+      <label class="field"><span>What is wrong? (optional)</span><textarea id="report-notes" rows="3" spellcheck="true" placeholder="What did you expect, and what did BAKA do?"></textarea></label>
+      <div class="report-attach">
+        <div class="settings-group-title">Attachments</div>
+        <label class="check"><span>Input file<small id="report-input-note">No input yet</small></span><input type="checkbox" id="report-attach-input" /></label>
+        <label class="check"><span>Output file<small id="report-output-note">No output yet</small></span><input type="checkbox" id="report-attach-output" /></label>
+        <p class="settings-note">Checked files are uploaded to pastefy.app as unlisted pastes and linked in the issue. Anyone with the link can read them. Never upload credentials or private data.</p>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn ghost" id="report-cancel">Cancel</button>
+        <button class="btn primary" id="report-create"><svg class="ico"><use href="#i-flag"/></svg>Create on GitHub</button>
+      </div>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status"></div>
   <script src="/app.js" defer></script>
 </body>

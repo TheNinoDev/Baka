@@ -3109,6 +3109,246 @@
     return name.replace(/\.[a-z0-9]+$/i, "") || "recovered";
   }
 
+  /* ---------- sharing and issue reports ---------- */
+
+  function savePref(key, value) {
+    try { localStorage.setItem(key, value); } catch (e) { /* storage may be disabled */ }
+  }
+
+  function loadPref(key) {
+    try { return localStorage.getItem(key) || ""; } catch (e) { return ""; }
+  }
+
+  function utf8Bytes(text) {
+    try { return new TextEncoder().encode(text).length; } catch (e) { return text.length; }
+  }
+
+  /* Open a link in the system browser. The desktop shell and the Android
+     package each expose their own bridge; a plain browser tab is the fallback.
+     Every target was validated by the local engine before it reaches here. */
+  async function openExternal(url) {
+    if (window.BakaAndroid && typeof window.BakaAndroid.open === "function") {
+      try {
+        if (window.BakaAndroid.open(url) === true) return true;
+      } catch (e) { /* fall through to the desktop path */ }
+    }
+    if (state.desktop) {
+      try {
+        var result = await api("/window/open", { url: url }, 15000);
+        return !!(result && result.opened);
+      } catch (e) {
+        return false;
+      }
+    }
+    var opened = null;
+    try { opened = window.open(url, "_blank", "noopener"); } catch (e) { opened = null; }
+    return !!opened;
+  }
+
+  function showPasteDialog(title, sub, url) {
+    $("share-title").textContent = title;
+    $("share-sub").textContent = sub;
+    $("share-url").value = url;
+    if (!$("share-dialog").open) $("share-dialog").showModal();
+    setTimeout(function () { $("share-url").select(); }, 30);
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {
+      // Older webviews and non-secure origins lack the async clipboard API.
+      try {
+        var field = $("share-url");
+        field.value = text;
+        field.focus();
+        field.select();
+        return document.execCommand("copy");
+      } catch (e2) { return false; }
+    }
+  }
+
+  async function uploadPaste(text, title) {
+    return await api("/share", { content: text, title: title }, 120000);
+  }
+
+  async function uploadVisible(button, text, title) {
+    if (!text) { toast("There is nothing to upload.", true); return; }
+    button.disabled = true;
+    toast("Uploading to pastefy.app…");
+    try {
+      var paste = await uploadPaste(text, title);
+      showPasteDialog(
+        "Paste uploaded",
+        "Anyone with this link can read the text. Unlisted pastes are not shown in public listings.",
+        paste.url
+      );
+      toast("Uploaded to pastefy.app.");
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function reportTypeFor(report) {
+    if (report && (report.status === "error" || report.status === "rejected")) return "error";
+    return "wrong";
+  }
+
+  function reportDialectFor(report) {
+    var value = String((report && (report.language || report.output_dialect)) || "").toLowerCase();
+    return value === "luau" ? "Luau" : "Unknown";
+  }
+
+  function defaultReportTitle(report) {
+    var name = (els.filename.value || "sample.lua").trim() || "sample.lua";
+    return "[Obfuscation] " + name + (report ? " — " + (report.status || "unknown") : " — reconstruction report");
+  }
+
+  function reportInputText(report) {
+    // The exact bytes behind the displayed report, not the current editor text,
+    // which may have been edited after the run.
+    return report ? (state.reportInput || "") : (els.source.value || "");
+  }
+
+  function buildReportDetails(report, input, output, notes) {
+    var lines = [];
+    var version = state.health ? state.health.version : "unknown";
+    var aiBuild = !!(state.health && state.health.features && state.health.features.renamer);
+    lines.push("BAKA " + version + " (" + (aiBuild ? "AI build" : "standard build") + ")");
+    if (report) {
+      lines.push("Status: " + (report.status || "unknown") + (report.ok ? "" : " (not verified)"));
+      lines.push("Language: " + (report.language || "unknown") + " → output " + (report.output_dialect || "unknown"));
+      lines.push("Input: " + report.input_bytes + " bytes, " + report.input_lines + " lines");
+      lines.push("Output: " + report.output_bytes + " bytes, " + report.output_lines + " lines");
+      if (report.timings) lines.push("Time: " + Math.round(report.timings.total_ms || 0) + " ms");
+      if (report.transform) lines.push("Changes: " + report.transform.total_changes);
+      lines.push("Verification: " + (report.verification && report.verification.status ? report.verification.status : "not run"));
+      var diagnostics = (report.diagnostics && report.diagnostics.items) || [];
+      if (diagnostics.length) {
+        lines.push("Diagnostics:");
+        diagnostics.slice(0, 10).forEach(function (d) {
+          lines.push("- " + (d.code || "diagnostic") + " (" + (d.severity || "info") + "): " + (d.message || ""));
+        });
+        if (diagnostics.length > 10) lines.push("- … and " + (diagnostics.length - 10) + " more");
+      }
+      var engineNotes = report.notes || [];
+      if (engineNotes.length) {
+        lines.push("Engine notes:");
+        engineNotes.slice(0, 6).forEach(function (note) { lines.push("- " + note); });
+        if (engineNotes.length > 6) lines.push("- … and " + (engineNotes.length - 6) + " more");
+      }
+    } else {
+      lines.push("Status: no reconstruction report");
+      lines.push("Input: " + utf8Bytes(input) + " bytes, " + (input ? input.split("\n").length : 0) + " lines");
+    }
+    var userNotes = String(notes || "").trim();
+    if (userNotes) {
+      lines.push("");
+      lines.push("Expected / actual:");
+      lines.push(userNotes);
+    }
+    var text = lines.join("\n");
+    // The form is prefilled through the URL; keep the query bounded.
+    return text.length > 3500 ? text.slice(0, 3500) + "\n…" : text;
+  }
+
+  function buildIssueUrl(fields) {
+    var query = [];
+    ["title", "version", "obfuscator", "obfuscator_version", "dialect", "symptom", "details", "attachments"].forEach(function (key) {
+      var value = fields[key];
+      if (value == null || value === "") return;
+      query.push(encodeURIComponent(key) + "=" + encodeURIComponent(value));
+    });
+    return "https://github.com/TheNinoDev/Baka/issues/new?template=obfuscation.yml" +
+      (query.length ? "&" + query.join("&") : "");
+  }
+
+  function openReportDialog() {
+    var report = state.report;
+    var input = reportInputText(report);
+    var output = report ? (report.code || "") : "";
+    $("report-title").value = defaultReportTitle(report);
+    $("report-obfuscator").value = loadPref("baka.report.obfuscator");
+    $("report-obf-version").value = loadPref("baka.report.obfuscator-version");
+    $("report-type").value = reportTypeFor(report);
+    $("report-dialect").value = reportDialectFor(report);
+    $("report-notes").value = "";
+    $("report-attach-input").checked = !!input;
+    $("report-attach-input").disabled = !input;
+    $("report-input-note").textContent = input
+      ? (fmtBytes(utf8Bytes(input)) + " · " + input.split("\n").length + " lines")
+      : "No input available";
+    $("report-attach-output").checked = !!output;
+    $("report-attach-output").disabled = !output;
+    $("report-output-note").textContent = output
+      ? (fmtBytes(utf8Bytes(output)) + " · " + output.split("\n").length + " lines")
+      : "No output yet";
+    $("report-dialog").showModal();
+    setTimeout(function () { $("report-title").focus(); }, 30);
+  }
+
+  async function createIssue(button) {
+    var report = state.report;
+    var input = reportInputText(report);
+    var output = report ? (report.code || "") : "";
+    var title = $("report-title").value.trim() || defaultReportTitle(report);
+    if (title.length > 240) title = title.slice(0, 240);
+    var obfuscator = $("report-obfuscator").value.trim();
+    var obfuscatorVersion = $("report-obf-version").value.trim();
+    savePref("baka.report.obfuscator", obfuscator);
+    savePref("baka.report.obfuscator-version", obfuscatorVersion);
+    var attachments = [];
+    button.disabled = true;
+    button.classList.add("busy");
+    $("report-cancel").disabled = true;
+    toast("Preparing the issue form…");
+    try {
+      if ($("report-attach-input").checked && input) {
+        var inputPaste = await uploadPaste(input, "BAKA input — " + (els.filename.value || "script"));
+        attachments.push("- Input: " + inputPaste.raw_url);
+      }
+      if ($("report-attach-output").checked && output) {
+        var outputPaste = await uploadPaste(output, "BAKA output — " + baseFilename());
+        attachments.push("- Output: " + outputPaste.raw_url);
+      }
+      var details = buildReportDetails(report, input, output, $("report-notes").value);
+      var url = buildIssueUrl({
+        title: title,
+        version: state.health ? state.health.version : "unknown",
+        obfuscator: obfuscator,
+        obfuscator_version: obfuscatorVersion,
+        dialect: $("report-dialect").value,
+        symptom: $("report-type").value === "error"
+          ? "Deobfuscation reports a failure or a fallback"
+          : "The output is readable but behaves differently",
+        details: details,
+        attachments: attachments.length
+          ? "Unlisted paste links:\n" + attachments.join("\n")
+          : "No files were attached by the workspace; describe the sample in Details."
+      });
+      $("report-dialog").close();
+      var opened = await openExternal(url);
+      if (opened) {
+        toast("The prefilled GitHub issue is open in your browser.");
+      } else {
+        showPasteDialog(
+          "Open the issue form",
+          "The browser did not open. Copy this link into your browser, review the prefilled form and submit it.",
+          url
+        );
+      }
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      button.disabled = false;
+      button.classList.remove("busy");
+      $("report-cancel").disabled = false;
+    }
+  }
+
   async function runManualVerify() {
     if (!state.report || !state.report.code) { toast("Reconstruct a script first.", true); return; }
     var target = state.report;
@@ -3180,6 +3420,39 @@
 
   $("btn-verify").addEventListener("click", runManualVerify);
 
+  $("btn-share-input").addEventListener("click", function () {
+    uploadVisible(this, els.source.value || "", "BAKA input — " + (els.filename.value || "script"));
+  });
+
+  $("btn-share-output").addEventListener("click", function () {
+    var code = state.report ? state.report.code : "";
+    if (!code) { toast("Nothing to upload yet.", true); return; }
+    uploadVisible(this, code, "BAKA output — " + baseFilename());
+  });
+
+  $("btn-report").addEventListener("click", openReportDialog);
+
+  $("share-copy").addEventListener("click", async function () {
+    var url = $("share-url").value;
+    if (!url) return;
+    var copied = await copyText(url);
+    toast(copied ? "Link copied." : "Could not copy the link.", !copied);
+  });
+
+  $("share-open").addEventListener("click", async function () {
+    var url = $("share-url").value;
+    if (!url) return;
+    var opened = await openExternal(url);
+    if (!opened) toast("The browser did not open; copy the link instead.", true);
+  });
+
+  $("share-done").addEventListener("click", function () { $("share-dialog").close(); });
+  $("report-cancel").addEventListener("click", function () { $("report-dialog").close(); });
+  $("report-create").addEventListener("click", function () { createIssue(this); });
+  $("report-dialog").addEventListener("cancel", function (ev) {
+    // Escape must not hide the dialog while the uploads are still running.
+    if ($("report-create").disabled) ev.preventDefault();
+  });
   $("btn-fetch").addEventListener("click", function () {
     var dialog = $("url-dialog");
     dialog.showModal();

@@ -450,6 +450,48 @@ Errors: `fetch/invalid-url`, `fetch/unsupported-scheme`, `fetch/blocked-host`,
 `fetch/too-large`, `fetch/too-many-redirects`, `fetch/http-error`,
 `fetch/network`, `fetch/decode`.
 
+## POST /api/v1/share
+
+```json
+{ "content": "local x = 1", "title": "sample.lua (input)" }
+```
+
+Uploads the text to `https://pastefy.app/api/v2/paste` as an **unlisted** paste
+and returns its links. This is the only route that sends request text to a third
+party, and it runs only when the user presses Upload or confirms an issue
+report; the engine never calls it. The host is fixed, the connection uses HTTPS
+and the response is bounded to 256 KiB.
+
+`content` is limited to 8 MiB; a larger body is `413 share/content`. `title` is
+optional, flattened to one line and cut at 200 characters.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | paste identifier |
+| `url` | `https://pastefy.app/<id>` |
+| `raw_url` | `https://pastefy.app/<id>/raw` |
+| `title` | title stored by pastefy.app |
+
+Errors: `share/content` for empty or oversized text, and `share/upload` when the
+service refuses the paste, times out or returns a payload without a usable
+identifier. No retry is attempted.
+
+## POST /api/v1/window/open
+
+```json
+{ "url": "https://github.com/TheNinoDev/Baka/issues/new?template=obfuscation.yml" }
+```
+
+Opens a link in the system browser through the desktop window host. Only an
+`https` link on `github.com` whose path names this repository's issues, or a
+pastefy paste/raw link, is accepted; credentials, a non-default port and every
+other host are refused. Returns `{"opened": true}`.
+
+Errors: `window/unavailable` when the workspace is not running in the desktop
+window, `window/url` for a link outside the allowlist, and `internal/error` when
+the shell cannot start a browser. Android uses its own bridge instead of this
+route; a plain browser workspace opens a tab and, if the popup is blocked,
+shows the link for copying.
 ## Jobs
 
 For long inputs, create a background job. Jobs are executed by a fixed pool of
@@ -565,7 +607,12 @@ Unknown `/api/...` paths return the JSON 404 envelope.
   answer that changes between the check and the dial cannot reach a blocked
   network (DNS rebinding).
 - `/run` executes with step and time limits and captures output.
-- The server has no shell, file-write or process endpoint.
+- `/share` is the only route that sends request text to a third party. It is a
+  fixed pastefy.app endpoint, it is called only by an explicit workspace action,
+  and it never runs during reconstruction, analysis, verification or a job.
+- `/window/open` starts the system browser only for an allowlisted GitHub issue
+  or pastefy link, and only when the desktop window host is attached.
+- The server has no shell, file-write or arbitrary process endpoint.
 - The workspace document is served with `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a
   `Content-Security-Policy` that allows only same-origin script, style and
