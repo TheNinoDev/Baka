@@ -16,7 +16,10 @@
 //! dispatch loop. Every liftable shape must then be specialised by
 //! `vm_lift` alone: the printed output reparses, it contains no loop, the
 //! instruction count the pass reports equals the program's length, and running
-//! the lifted source returns the value the generator computed in Rust.
+//! the lifted source returns the value the generator computed in Rust. The
+//! shapes include a condition-first loop, a table-cell counter, a repeat loop
+//! whose exit test follows the body, a reverse slot stream and a nested range
+//! tree with one shared advance.
 
 use baka_core::{deobfuscate, EngineOptions, Status};
 
@@ -118,6 +121,11 @@ fn program(rng: &mut Rng) -> Program {
         }
     }
 
+    // The shared-tail shape selects an executor with a nested range test, so
+    // the three ids are sorted. The mapping from id to operation is arbitrary,
+    // and every shape reads the same array.
+    opcodes.sort_unstable();
+
     Program {
         expected: regs[1].unwrap(),
         opcodes,
@@ -165,10 +173,9 @@ impl Program {
         )
     }
 
-    /// Encode every instruction into a fixed four-byte slot, in reverse order,
-    /// so a loop that starts at the last slot and steps back by four runs the
-    /// program from its first instruction.
-    fn reverse_code_literal(&self) -> String {
+    /// One instruction in a fixed four-byte slot, so a dispatch loop can
+    /// advance the counter by a constant instead of a per-opcode width.
+    fn fixed_slots(&self) -> Vec<[u8; 4]> {
         let mut slots: Vec<[u8; 4]> = Vec::with_capacity(self.instructions.len());
         for instruction in &self.instructions {
             let opcode = match instruction.op {
@@ -190,14 +197,32 @@ impl Program {
             }
             slots.push(slot);
         }
+        slots
+    }
+
+    fn slot_literal(&self, slots: &[[u8; 4]]) -> String {
         let mut out = String::from("\"");
-        for slot in slots.iter().rev() {
+        for slot in slots {
             for byte in slot {
                 out.push_str(&format!("\\{:03}", byte ^ self.key));
             }
         }
         out.push('"');
         out
+    }
+
+    /// Every instruction in a fixed slot, in program order, so a loop that
+    /// steps the counter forward by four runs the program.
+    fn forward_code_literal(&self) -> String {
+        self.slot_literal(&self.fixed_slots())
+    }
+
+    /// The same slots in reverse order, so a loop that starts at the last slot
+    /// and steps back by four runs the program forwards.
+    fn reverse_code_literal(&self) -> String {
+        let mut slots = self.fixed_slots();
+        slots.reverse();
+        self.slot_literal(&slots)
     }
 
     /// Decode one byte expression with this program's key.
@@ -207,6 +232,41 @@ impl Program {
         } else {
             format!("bit32.bxor({expr}, {})", self.key)
         }
+    }
+
+    /// The same work as `body`, but selected by a nested range test and
+    /// followed by one shared advance, the shape a hand-optimised interpreter
+    /// uses to pay for the counter update once instead of in every arm.
+    fn tail_body(&self) -> String {
+        let read = |offset: usize| self.decode(&format!("string.byte(code, pc + {offset})"));
+        let work = |operator: Option<&str>| match operator {
+            None => format!(
+                "local r = {}\nlocal k = {}\nregs[r] = consts[k]",
+                read(1),
+                read(2)
+            ),
+            Some(operator) => format!(
+                "local r = {}\nlocal a = {}\nlocal b = {}\nregs[r] = regs[a] {operator} regs[b]",
+                read(1),
+                read(2),
+                read(3)
+            ),
+        };
+        format!(
+            "  local op = {op}\n  \
+             if op >= {add_op} then\n    \
+               if op >= {sub_op} then\n{sub_body}\n    \
+               else\n{add_body}\n    \
+               end\n  \
+             else\n{load_body}\n  \
+             end",
+            op = self.decode("string.byte(code, pc)"),
+            add_op = self.opcodes[1],
+            sub_op = self.opcodes[2],
+            sub_body = work(Some("-")),
+            add_body = work(Some("+")),
+            load_body = work(None),
+        )
     }
 
     fn body(&self, advance: &dyn Fn(usize) -> String) -> String {
@@ -263,6 +323,9 @@ enum Shape {
     Nested,
     /// pc starts at the last fixed four-byte slot and steps back to the first.
     Reverse,
+    /// fixed four-byte slots walked forward, one range tree per iteration and
+    /// one shared advance after it.
+    Tail,
 }
 
 fn chunk(program: &Program, shape: Shape) -> String {
@@ -325,6 +388,18 @@ fn chunk(program: &Program, shape: Shape) -> String {
                 program.body(&advance)
             )
         }
+        Shape::Tail => {
+            // The dispatch is a binary range tree over the sorted opcodes and
+            // the counter advance is paid once after it, so every leaf falls
+            // through to the same tail. The stream uses the fixed four-byte
+            // slots the shared advance assumes.
+            format!(
+                "local code = {}\nlocal consts = {}\nlocal regs = {{}}\nlocal pc = 1\nwhile pc <= #code do\n{}\n  pc = pc + 4\nend\nreturn regs[1]\n",
+                program.forward_code_literal(),
+                program.constants(),
+                program.tail_body()
+            )
+        }
         Shape::Nested => {
             let advance = |n: usize| format!("pc = pc + {n}");
             format!(
@@ -347,6 +422,7 @@ fn check(seed: u64) {
         ("handlers", Shape::Handlers),
         ("nested", Shape::Nested),
         ("reverse", Shape::Reverse),
+        ("tail", Shape::Tail),
     ];
     for (name, shape) in shapes {
         let source = chunk(&program, shape);
@@ -374,25 +450,32 @@ fn generated_closed_vms_fold_to_their_result() {
     }
 }
 
-/// Run the pipeline with the whole-chunk folds disabled, so `vm_lift` alone has
-/// to turn the dispatch loop into straight-line code.
+/// Run the pipeline with the whole-chunk folds and the loop unroller disabled,
+/// so `vm_lift` alone has to turn the dispatch loop into straight-line code.
+/// The unroller is off because it would expand the shared-tail shape first:
+/// its bound is `#code`, which constant propagation turns into an integer
+/// literal, and the unroller accepts any counter whose value and step are
+/// literal. The other conditions stay enabled, so the lift still has to work
+/// beside them.
 fn check_lift(seed: u64) {
     let mut rng = Rng::new(seed);
     let program = program(&mut rng);
-    // A repeat loop is only reached through the body walk, a handler table is
-    // expanded by a different pass, and the nested shape needs a helper that
-    // inlining refuses (its body is not a single return), so those three stay
-    // in the closed-fold matrix above.
+    // A handler table is expanded by a different pass and the nested shape
+    // needs a helper that inlining refuses (its body is not a single return),
+    // so those two stay in the closed-fold matrix above.
     let shapes = [
         ("while", Shape::WhileLocal),
         ("cell", Shape::WhileCell),
+        ("repeat", Shape::RepeatLocal),
         ("reverse", Shape::Reverse),
+        ("tail", Shape::Tail),
     ];
     for (name, shape) in shapes {
         let source = chunk(&program, shape);
         let mut options = EngineOptions::default();
         options.transform.whole_program = false;
         options.transform.closed_region = false;
+        options.transform.unroll = false;
         let report = deobfuscate(&source, &options);
         assert_eq!(
             report.status,

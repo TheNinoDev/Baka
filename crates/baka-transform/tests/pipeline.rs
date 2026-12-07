@@ -12365,3 +12365,62 @@ end"#,
     );
     assert!(code.contains("while"), "the loop was rewritten:\n{code}");
 }
+
+#[test]
+fn lifts_a_repeat_dispatcher_whose_first_iteration_is_in_range() {
+    // A repeat loop tests its exit after the body, so the lift negates the test
+    // and simulates a condition-first loop. The initial counter is in the
+    // continuation range, so the first body run the trace emits is the run the
+    // original performs.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 3)
+local acc = 0
+local pc = 1
+repeat
+  local op = string.byte(code, pc)
+  if op == 1 then
+    acc = acc + 10
+    pc = pc + 1
+  elseif op == 2 then
+    acc = acc + 20
+    pc = pc + 1
+  else
+    acc = acc + 30
+    pc = pc + 1
+  end
+until pc > #code
+return acc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a repeat dispatcher was not lifted: {report:?}"
+    );
+    assert_eq!(
+        report.lifted_instructions, 3,
+        "the lift did not walk every instruction: {report:?}"
+    );
+    assert!(!code.contains("repeat"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_repeat_whose_first_iteration_is_out_of_range() {
+    // The exit test already holds when the loop is entered, so the body runs
+    // exactly once. A condition-first trace would emit no iteration, so the
+    // loop must stay: negating the test is only sound when the first run is
+    // provably in range.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local acc = 0
+local pc = 9
+repeat
+  local op = string.byte(code, 1)
+  acc = acc + op
+  pc = pc + 1
+until pc > #code
+return acc"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a repeat entered outside its range was lifted: {report:?}"
+    );
+}

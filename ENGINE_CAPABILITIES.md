@@ -783,7 +783,11 @@ or one test that chooses between the dispatch and the exit
 `if pc > #code then return else <dispatch> end`). The test runs before every
 iteration in every spelling, must be the first statement of the body, must
 compare the counter directly with a literal, and the chosen exit arm must be
-exactly one `break` or `return`. A cell table may not escape, every
+exactly one `break` or `return`. A `repeat ... until <exit>` loop carries the
+same bound in its trailing test; because it runs the body before that test, the
+exit comparison is negated and the lift also proves the initial counter lies in
+the continuation range, so the first iteration the trace emits really runs.
+A cell table may not escape, every
 index through it must name a literal key, and every write to the cell must be
 one of the terminal advances.
 The counter is a Lua integer or, in Luau, an integral number exactly
