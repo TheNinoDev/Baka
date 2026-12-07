@@ -11972,8 +11972,10 @@ return pc"#,
 #[test]
 fn refuses_a_handler_that_writes_a_shadowed_captured_local() {
     // The handler writes the outer local "value", but a later local of the
-    // same name shadows it at the loop. The copied body must not resolve the
-    // write to the wrong binding, so the loop stays.
+    // same name shadows it at the loop. The shadowing value is a global read,
+    // so constant propagation cannot eliminate the second binding before the
+    // lift. The copied body must not resolve the write to the wrong binding,
+    // so the loop stays.
     let (code, report) = check_lift(
         r#"local value = 0
 local code = string.char(1)
@@ -11982,7 +11984,7 @@ ops[1] = function(pc)
   value = 5
   return pc + 1
 end
-local value = 9
+local value = arg and 9 or 8
 local pc = 1
 while pc <= #code do
   local handler = ops[string.byte(code, pc)]
@@ -11993,6 +11995,32 @@ return pc, value"#,
     );
     assert_eq!(report.lifted_vms, 0, "a shadowed captured write was lifted: {report:?}");
     assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_that_writes_a_visible_upvalue() {
+    // The opposite side of the visibility rule: the handler writes a captured
+    // local the loop can see under the same name, so the copied statement
+    // resolves to the binding the original closure wrote.
+    let (code, report) = check_lift(
+        r#"local count = 0
+local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  count = count + 1
+  return pc + 1
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return count, pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the visible upvalue write was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
 }
 
 #[test]
