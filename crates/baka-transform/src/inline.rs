@@ -19,6 +19,12 @@
 //! across the returned list, because the argument expression would otherwise be
 //! duplicated.
 //!
+//! A closure invoked in place is inlined even when it captures: a body of
+//! exactly one `return` with no parameters and no vararg is the identity at
+//! that position, so its expression replaces the call and keeps the same
+//! evaluation order, the same visible bindings and the same number of values.
+//! This does not execute anything; it only removes the frame.
+//!
 //! Call arguments must be non-throwing values whose evaluation can move from
 //! the argument list to the substituted expression: literals, closures, tables
 //! of those, unary operators over those, or a local that no closure writes. A
@@ -93,6 +99,12 @@ struct Candidates {
     /// Locals whose single definition is a closure literal. Such a read always
     /// yields a function, so it is safe at a substituted call target.
     callable_vars: BTreeSet<VarId>,
+    /// Bodies of immediately invoked closures that reduce to a single return.
+    /// A call whose callee is exactly such a closure is the expression the
+    /// body returns: the closure value is pure, nothing runs before the body,
+    /// and the body declares no local, so moving the return expression to the
+    /// call site keeps evaluation order and the number of values.
+    iife: BTreeMap<FuncId, Expr>,
 }
 
 impl Candidates {
@@ -134,6 +146,7 @@ pub fn run(module: &mut Module) -> InlineStats {
         by_var: BTreeMap::new(),
         stable_vars,
         callable_vars,
+        iife: immediately_invoked_bodies(module),
     };
     for (v, gid) in &facts.closure_of_var {
         let g = &module.functions[*gid as usize];
@@ -185,7 +198,7 @@ pub fn run(module: &mut Module) -> InlineStats {
             },
         );
     }
-    if candidates.is_empty() {
+    if candidates.is_empty() && candidates.iife.is_empty() {
         return InlineStats::default();
     }
     let mut stats = InlineStats::default();
@@ -320,6 +333,72 @@ fn count_direct_calls(b: &Block, out: &mut BTreeMap<VarId, u32>) {
         }
     }
     block(b, out);
+}
+
+/// Every closure whose body is exactly one `return` of one expression, with
+/// no parameters and no vararg, keyed by its id.
+///
+/// Such a closure is the identity when invoked in place:
+/// `(function() return e end)()` evaluates `e` at the same point with the same
+/// visible bindings. The body declares nothing, so the expression can move to
+/// the call site; a parameter, a vararg or a second statement would each make
+/// the move observable or need substitution, so they are refused.
+fn immediately_invoked_bodies(module: &Module) -> BTreeMap<FuncId, Expr> {
+    let mut bodies = BTreeMap::new();
+    for (index, function) in module.functions.iter().enumerate() {
+        if function.vararg || !function.params.is_empty() {
+            continue;
+        }
+        let [stmt] = function.body.stmts.as_slice() else {
+            continue;
+        };
+        let StmtKind::Return { values } = &stmt.kind else {
+            continue;
+        };
+        let [value] = values.as_slice() else {
+            continue;
+        };
+        // `...` in the returned expression names a different list at the call
+        // site. A nested closure keeps its own varargs, so the scan does not
+        // descend into closure bodies.
+        if contains_vararg(value) {
+            continue;
+        }
+        bodies.insert(index as FuncId, value.clone());
+    }
+    bodies
+}
+
+fn contains_vararg(e: &Expr) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_expr(e, &mut |x| {
+        if matches!(x, Expr::Vararg) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The replacement for an in-place call of a single-return closure. `origin`
+/// marks a position whose failure names the expression: the call carried no
+/// origin, so a replacement that did would change the message.
+fn iife_body<'a>(
+    func: &Expr,
+    args: &[Expr],
+    cands: &'a Candidates,
+    origin: bool,
+) -> Option<&'a Expr> {
+    if !args.is_empty() {
+        return None;
+    }
+    let Expr::Closure(fid) = func else {
+        return None;
+    };
+    let value = cands.iife.get(fid)?;
+    if origin && has_printable_origin(value) {
+        return None;
+    }
+    Some(value)
 }
 
 fn block_contains_closure(b: &Block) -> bool {
@@ -528,7 +607,9 @@ fn inline_statement(e: &mut Expr, cands: &Candidates, stats: &mut InlineStats) {
         Expr::Call { func, args } => {
             inline_args(args, cands, stats);
             inline_expr(func, cands, stats, true);
-            let Some(mut replaced) = candidate_call(func, args, cands, true, false) else {
+            let replacement = candidate_call(func, args, cands, true, false)
+                .or_else(|| iife_body(func, args, cands, false).cloned());
+            let Some(mut replaced) = replacement else {
                 return;
             };
             // The substitution may itself contain calls. Rewriting it can turn
@@ -576,6 +657,13 @@ fn inline_expr_at(
                 *e = replacement;
                 stats.sites += 1;
                 // The substituted expression may itself contain calls.
+                inline_expr_at(e, cands, stats, single, origin);
+                return;
+            }
+            if let Some(body) = iife_body(func, args, cands, origin) {
+                *e = body.clone();
+                stats.sites += 1;
+                // The moved expression may itself hold an in-place call.
                 inline_expr_at(e, cands, stats, single, origin);
                 return;
             }

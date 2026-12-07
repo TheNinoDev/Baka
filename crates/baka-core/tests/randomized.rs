@@ -2992,3 +2992,71 @@ fn randomized_mixed_dialect_round_trip() {
         );
     }
 }
+
+#[test]
+fn randomized_invoked_closures_round_trip() {
+    // A guard literal wrapped in a closure invoked in place. The library write
+    // disables whole-call evaluation, and region and whole-program folding stay
+    // off, so only the position-local inlining rule can expose the value.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(40) {
+        let seed = 0x51ED_270B_9C3A_D4F1u64
+            .wrapping_mul(case + 1)
+            .rotate_left(23)
+            ^ 0x0BAD_5EED;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let first = rng.range(-90, 90);
+        let second = rng.range(1, 50);
+        let third = rng.range(1, 30);
+        let source = format!(
+            "string.custom = {}\nlocal a = (function() return {} end)()\nlocal b = (function() return a + {} end)()\nlocal c = (function() return b * {} end)()\nreturn tostring(c)\n",
+            rng.range(1, 9),
+            obf_int(&mut rng, first),
+            obf_int(&mut rng, second),
+            obf_int(&mut rng, third),
+        );
+        let expected = ((first + second) * third).to_string();
+
+        let before = run(&source);
+        assert_eq!(
+            before, expected,
+            "seed {seed}: the generator itself produced the wrong value\n{source}"
+        );
+
+        let report = baka_core::deobfuscate(&source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("function"),
+            "seed {seed}: the invoked closure survived\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.transform.inlined_sites >= 1,
+            "seed {seed}: nothing was inlined\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}

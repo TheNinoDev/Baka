@@ -25,6 +25,13 @@ semantic versioning once the engine leaves 0.x.
   for variable is not visible after the loop. A non-integral, non-finite or
   overflowing bound, a zero step, a captured variable or an arm that writes the
   variable refuses and leaves the loop untouched.
+- **A closure invoked in place is inlined**: `(function() return 62005 end)()`
+  becomes `62005` even in a module whose library writes disable whole-call
+  evaluation. The rule moves the single returned expression to the call site
+  without executing anything: the closure must have no parameter and no vararg
+  and a body of exactly one return, a capturing closure reads the same bindings
+  there, evaluation order is unchanged and the number of values is preserved.
+  This exposes dispatcher guards whose literal lives in a wrapper closure.
 - **A literal table stream is decoded during a VM lift**: an interpreter whose
   instruction stream is a constructor in the loop's own block
   (`local code = {2, 1, 0}; local op = code[pc]`) now lifts when the table is

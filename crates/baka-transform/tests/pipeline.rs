@@ -181,6 +181,60 @@ fn inlines_single_return_helper() {
 }
 
 #[test]
+fn inlines_a_closure_invoked_in_place() {
+    // The write to a library member disables whole-call evaluation, so the
+    // closure can only disappear through the position-local inlining rule.
+    let src = r#"string.custom = 1
+local a = (function() return 41 end)()
+local b = (function() return a + 1 end)()
+return b"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("42"), "{sig}: {code}");
+    assert!(!code.contains("function"), "the invoked closure survived:\n{code}");
+
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    assert!(stats.sites >= 1, "the invoked closure was not inlined");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("function"), "the invoked closure survived:\n{code}");
+}
+
+#[test]
+fn inlines_an_invoked_closure_that_returns_a_multi_value_call() {
+    // The closure adds no truncation of its own: 'return two()' passes both
+    // values through, so replacing the call by 'two()' keeps the same count.
+    let src = "local function two() return 1, 2 end local a, b = (function() return two() end)() return a + b";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("3"), "{sig}: {code}");
+    assert!(!code.contains("function"), "a closure survived:\n{code}");
+}
+
+#[test]
+fn keeps_an_invoked_closure_that_would_gain_an_error_origin() {
+    // Indexing the call result names nothing; moving the local into that
+    // position would name it in the failure message.
+    let src = "local x = nil local y = (function() return x end)().k return y";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    assert_eq!(stats.sites, 0, "the closure in an origin position was inlined");
+}
+
+#[test]
+fn keeps_an_invoked_closure_with_a_parameter_or_vararg() {
+    // A parameter needs substitution and a vararg names a different list at
+    // the call site, so neither may move.
+    for src in [
+        "local x = (function(v) return v end)(41) return x",
+        "local x = (function(...) return ... end)(41) return x",
+        "local x = (function() return 1, 2 end)() return x",
+    ] {
+        let mut module = lower(src);
+        let stats = baka_transform::inline::run(&mut module);
+        assert_eq!(stats.sites, 0, "a non-identity closure was inlined: {src}");
+    }
+}
+
+#[test]
 fn inlines_the_first_value_of_a_multi_return_helper() {
     // The helper also returns a decoy; the single local target truncates the
     // call, so only the first returned value reaches the assignment.
