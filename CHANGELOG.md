@@ -117,6 +117,12 @@ lifted by proofs over the program's own literals and comparisons.
 
 ### Fixed
 
+- **`math.floor` and `math.ceil` above 2^53 stayed floats**: the sandbox pushed
+  an integer only up to 2^53, while Lua converts every integral result in
+  `[-2^63, 2^63)` to an integer. The oracle now agrees with `math.type`,
+  `tostring` and integer arithmetic above 2^53, so a correct fold is no longer
+  rejected as a mismatch and a float rewrite is no longer accepted. `math.modf`
+  shares the same conversion.
 - **Closed regions read back a fresh metatable**: `getmetatable(t)` on a table
   the region built with a proven literal metatable is now a deterministic read,
   so `print(getmetatable(t).__index.y)` folds to the prototype value instead of
