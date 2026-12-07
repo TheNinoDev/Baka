@@ -449,7 +449,7 @@ pub fn run(module: &mut Module) -> VmLiftStats {
     let mut stats = VmLiftStats::default();
     // Most modules contain no dispatch loop at all; skip the library analysis
     // and definition map in that case.
-    if !module.functions.iter().any(|f| has_while(&f.body)) {
+    if !module.functions.iter().any(|f| has_bounded_loop(&f.body)) {
         return stats;
     }
     // Environment introspection can rebind a cell or a library without a
@@ -541,10 +541,19 @@ fn has_unstructured_jump(block: &Block) -> bool {
     found
 }
 
-fn has_while(block: &Block) -> bool {
+/// Whether any block in the function holds a loop the lift can recognise: a
+/// condition-first `while` or a condition-last `repeat`. The scan only
+/// decides whether the module is worth analysing; a miss just means the pass
+/// finds nothing.
+fn has_bounded_loop(block: &Block) -> bool {
     let mut found = false;
     baka_analysis::walk::each_block(block, &mut |b| {
-        if b.stmts.iter().any(|st| matches!(&st.kind, StmtKind::While { .. })) {
+        if b.stmts.iter().any(|st| {
+            matches!(
+                &st.kind,
+                StmtKind::While { .. } | StmtKind::Repeat { .. }
+            )
+        }) {
             found = true;
         }
     });
