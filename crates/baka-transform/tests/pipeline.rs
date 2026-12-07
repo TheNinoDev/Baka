@@ -11529,6 +11529,143 @@ return regs[2], regs[3], pc"#,
     assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
 }
 
+/// Run only the VM-lift pass, so an earlier fold cannot hide its decision.
+fn lift_only(src: &str) -> baka_transform::vm_lift::VmLiftStats {
+    let mut module = lower(src);
+    baka_transform::vm_lift::run(&mut module)
+}
+
+#[test]
+fn lifts_a_dispatch_loop_over_a_literal_table_stream() {
+    // The instruction stream is a literal constructor in the loop's own block.
+    // Its portable length, the opcode and the operand reads all fold, so the
+    // loop becomes the straight-line arms it executes without naming an
+    // instruction set.
+    let src = r#"local code = {1, 2, 2, 3}
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = code[pc]
+  if op == 1 then
+    local r = code[pc + 1]
+    regs[r] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    local r = code[pc + 1]
+    regs[r] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], pc"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 1, "the table stream loop was not lifted: {stats:?}");
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(!code.contains("code["), "a stream read survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_over_a_written_stream_table() {
+    // A field write anywhere can change a later stream read, so the map is not
+    // fixed. The loop itself stays a clean dispatch shape: only the stream
+    // proof rejects it.
+    let src = r#"local code = {1, 2, 2, 3}
+local regs = {}
+code[1] = 9
+local pc = 1
+while pc <= #code do
+  local op = code[pc]
+  if op == 1 then
+    regs[2] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    regs[3] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3]"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "a written stream was lifted: {stats:?}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_over_an_aliased_stream_table() {
+    // The alias is a second reference through which the table could be
+    // rewritten, so every read stops being a fixed map.
+    let src = r#"local code = {1, 2, 2, 3}
+local alias = code
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = code[pc]
+  if op == 1 then
+    regs[2] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    regs[3] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], alias[1]"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "an aliased stream was lifted: {stats:?}");
+}
+
+#[test]
+fn refuses_a_stream_table_whose_length_is_not_portable() {
+    // A hole makes `#code` implementation-defined, so the bound cannot fold
+    // even though every value the loop reads is a literal.
+    let src = r#"local code = {1, 2, nil, 3}
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = code[pc]
+  if op == 1 then
+    regs[2] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    regs[3] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3]"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "a sparse stream was lifted: {stats:?}");
+}
+
+#[test]
+fn refuses_a_stream_table_with_a_repeated_key() {
+    // Lua leaves a repeated constructor key implementation-defined, so the map
+    // does not name one portable value.
+    let src = r#"local code = {[1] = 1, [2] = 2, [1] = 3}
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = code[pc]
+  if op == 1 then
+    regs[2] = 7
+    pc = pc + 1
+  elseif op == 2 then
+    regs[3] = 9
+    pc = pc + 1
+  else
+    break
+  end
+end
+return regs[2], regs[3]"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "a repeated constructor key was lifted: {stats:?}");
+}
 #[test]
 fn lifts_range_dispatch_with_an_else_arm() {
     // Range conditions (`op <= 10`) and a final else arm are evaluated the

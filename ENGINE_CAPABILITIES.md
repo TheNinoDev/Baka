@@ -812,6 +812,17 @@ that is captured or written inside the body.
 A cell table may not escape, every
 index through it must name a literal key, and every write to the cell must be
 one of the terminal advances.
+
+The opcode stream may itself be a literal table in the loop's own block
+(`local code = {2, 1, 0}; local op = code[pc]`). It is accepted only when its
+single declaration is a constructor whose every key and value is a literal and
+whose keys do not repeat, when the variable is never rebound or written through
+any index, when every reference to it in the module is the base of an index read
+or the operand of `#`, and when a `#stream` bound names a dense array; a read
+at a key that folds to a literal becomes the stored value, or nil when the key
+is absent, and `#stream` becomes its border. A written, aliased, sparse or
+repeated-key stream stays a table and the loop is left as written.
+
 The counter is a Lua integer or, in Luau, an integral number exactly
 representable as one. The dispatch may also be a literal handler table: the
 selected local is read from a table whose one constructor (or an empty
