@@ -2,7 +2,9 @@ package dev.theninodev.baka
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -93,6 +95,33 @@ class BakaExports(private val context: Context) {
       }
       true
     } catch (error: Exception) {
+      false
+    }
+  }
+
+  /**
+   * Open a validated workspace link in the system browser. The page calls this
+   * only for a pastefy.app paste or a prefilled GitHub issue, never during
+   * reconstruction. The return value says whether a browser could be started;
+   * the page falls back to a copyable link when it is false.
+   */
+  @JavascriptInterface
+  fun open(url: String): Boolean {
+    val parsed = try {
+      Uri.parse(url)
+    } catch (error: Exception) {
+      return false
+    }
+    if (parsed.scheme != "https" || (parsed.host != "github.com" && parsed.host != "pastefy.app")) {
+      return false
+    }
+    return try {
+      context.startActivity(
+        Intent(Intent.ACTION_VIEW, parsed).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      )
+      true
+    } catch (error: Exception) {
+      // No browser is installed; the link stays visible in the share dialog.
       false
     }
   }

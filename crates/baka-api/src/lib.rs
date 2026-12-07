@@ -8,6 +8,7 @@
 mod jobs;
 #[cfg(feature = "slm")]
 mod rename;
+mod share;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -67,6 +68,12 @@ pub trait WindowHost: Send + Sync {
     /// cancelled; the selected path must still name a `.gguf` file.
     fn pick_gguf(&self) -> Option<String> {
         None
+    }
+    /// Open an `https` link in the system browser. The caller has already
+    /// restricted the host (see `external_url_allowed`); an implementation
+    /// returns `false` when no browser could be started.
+    fn open_external(&self, _url: &str) -> bool {
+        false
     }
 }
 
@@ -289,6 +296,8 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/window/close", post(window_close))
         .route("/window/drag", post(window_drag))
         .route("/window/pick-model", post(window_pick_model))
+        .route("/window/open", post(window_open))
+        .route("/share", post(share_paste))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(job_status))
         .route("/jobs/{id}/events", get(job_events))
@@ -1068,6 +1077,111 @@ async fn window_pick_model(
     Ok(Json(json!({ "path": path })))
 }
 
+#[derive(Debug, Deserialize)]
+struct OpenExternalRequest {
+    url: String,
+}
+
+/// Only links this workspace itself builds may reach the system browser. The
+/// API is reachable from the loopback interface, so this is also the boundary
+/// that keeps a local caller from turning it into a generic URL launcher.
+fn external_url_allowed(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return false;
+    }
+    match url.host_str() {
+        Some("github.com") => url.path().starts_with("/TheNinoDev/Baka/issues/"),
+        Some("pastefy.app") => pastefy_path_allowed(url.path()),
+        _ => false,
+    }
+}
+
+/// A paste link is `/<id>` or `/<id>/raw`; the identifier is what pastefy.app
+/// returns, so anything else is not a link this workspace built.
+fn pastefy_path_allowed(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(id) = parts.next() else {
+        return false;
+    };
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    matches!(
+        (parts.next(), parts.next()),
+        (None, None) | (Some("raw"), None)
+    )
+}
+
+async fn window_open(
+    State(state): State<AppState>,
+    Json(request): Json<OpenExternalRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !external_url_allowed(&request.url) {
+        return Err(ApiError::bad_request(
+            "window/url",
+            "only a GitHub issue link or a pastefy.app paste can be opened",
+        ));
+    }
+    let opened = window_host(&state)?.open_external(&request.url);
+    if !opened {
+        return Err(ApiError::internal(
+            "the desktop shell could not start the system browser",
+        ));
+    }
+    Ok(Json(json!({ "opened": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareRequest {
+    content: String,
+    #[serde(default)]
+    title: String,
+}
+
+async fn share_paste(
+    Json(request): Json<ShareRequest>,
+) -> Result<Json<share::SharedPaste>, ApiError> {
+    if request.content.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "share/content",
+            "there is nothing to upload",
+        ));
+    }
+    if request.content.len() > share::MAX_PASTE_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "share/content",
+            format!(
+                "the text is {} bytes; the upload limit is {} bytes",
+                request.content.len(),
+                share::MAX_PASTE_BYTES
+            ),
+        ));
+    }
+    let title = request.title;
+    let content = request.content;
+    tokio::task::spawn_blocking(move || share::create(&title, &content))
+        .await
+        .map_err(|e| ApiError::internal(format!("share task failed: {e}")))?
+        .map(Json)
+        .map_err(|message| ApiError::new(StatusCode::BAD_GATEWAY, "share/upload", message))
+}
+
 // -- explicit AI renaming ----------------------------------------------------
 
 #[cfg(feature = "slm")]
@@ -1331,5 +1445,26 @@ mod tests {
         .unwrap();
         let options = request.to_engine().unwrap();
         assert_eq!(options.verify_case_ms, 100);
+    }
+
+    #[test]
+    fn only_workspace_links_can_be_opened_externally() {
+        assert!(external_url_allowed(
+            "https://github.com/TheNinoDev/Baka/issues/new?template=obfuscation.yml&version=0.16.0"
+        ));
+        assert!(external_url_allowed("https://pastefy.app/TV2oNfpq"));
+        assert!(external_url_allowed("https://pastefy.app/TV2oNfpq/raw"));
+        assert!(!external_url_allowed("https://pastefy.app/TV2oNfpq/raw/extra"));
+        assert!(!external_url_allowed("https://pastefy.app/api/v2/paste"));
+        assert!(!external_url_allowed("https://pastefy.app/"));
+        assert!(!external_url_allowed("http://github.com/TheNinoDev/Baka/issues/new"));
+        assert!(!external_url_allowed("https://github.com/other/repo/issues/new"));
+        assert!(!external_url_allowed("https://github.com/TheNinoDev/Baka"));
+        assert!(!external_url_allowed("https://evil.test/TheNinoDev/Baka/issues/new"));
+        assert!(!external_url_allowed("https://pastefy.app.evil.test/TV2oNfpq"));
+        assert!(!external_url_allowed("https://user:pass@pastefy.app/TV2oNfpq"));
+        assert!(!external_url_allowed("https://pastefy.app:8443/TV2oNfpq"));
+        assert!(!external_url_allowed("file:///C:/Windows/System32"));
+        assert!(!external_url_allowed(""));
     }
 }
