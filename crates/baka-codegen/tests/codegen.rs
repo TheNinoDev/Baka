@@ -240,7 +240,9 @@ fn precedence_roundtrips() {
         "return not (a and b or c)",
         "return (f())",
         "return f()",
-        "return {1, 2, 3}[2]",
+        // A table constructor is not a prefix expression: the suffix needs
+        // the parentheses in the input, and the printer must keep them.
+        "return ({1, 2, 3})[2]",
     ];
     for src in cases {
         let out = gen(src, CodegenConfig::default());
