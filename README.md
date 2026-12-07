@@ -101,7 +101,7 @@ double-click `BAKA.exe` for the desktop workspace or run:
 .\BAKA.exe .\script.lua        # writes .\script.deobf.lua
 ```
 
-The same release ships four Windows archives:
+Every release ships four Windows archives:
 
 | Archive | Executable | Purpose |
 | --- | --- | --- |
@@ -123,9 +123,9 @@ newer):
 
 | Asset | Contents |
 | --- | --- |
-| `BAKA-v0.14.1-android.apk` | normal build, no model, one universal APK |
-| `BAKA-v0.14.1-ai-android-arm64-v8a.apk` | AI build with the embedded naming model, phones and tablets |
-| `BAKA-v0.14.1-ai-android-x86_64.apk` | AI build for x86_64 emulators and devices |
+| `BAKA-vX.Y.Z-android.apk` | normal build, no model, one universal APK |
+| `BAKA-vX.Y.Z-ai-android-arm64-v8a.apk` | AI build with the embedded naming model, phones and tablets |
+| `BAKA-vX.Y.Z-ai-android-x86_64.apk` | AI build for x86_64 emulators and devices |
 
 The APK hosts the same HTML/CSS/JS workspace in the system Android WebView and
 runs the same engine on a loopback port. The AI package executes the naming

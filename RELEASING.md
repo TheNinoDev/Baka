@@ -121,12 +121,14 @@ gh release create "vX.Y.Z" --title "BAKA vX.Y.Z" `
 
 Publishing the GitHub release starts `.github/workflows/release.yml`, which
 builds the four Windows variants on a clean Windows runner and the three APKs on
-a clean Ubuntu runner, extracts the matching CHANGELOG section with
-`scripts/release-notes.ps1`, packages everything and uploads all seven assets
-to the existing release. It then replaces the placeholder notes with the
-changelog section. No separate checksum files are uploaded:
-GitHub publishes a SHA-256 digest for every asset and the self-updater reads
-that digest from the release metadata.
+a clean Ubuntu runner. Each build job uploads its packages as a workflow
+artifact; a final `publish` job runs only when both builds succeeded, downloads
+all seven assets together with the changelog section that
+`scripts/release-notes.ps1` extracted, uploads them to the existing release and
+then replaces the placeholder notes. A failed Android build therefore leaves
+the release without any new asset or notes, never a partial set. No separate
+checksum files are uploaded: GitHub publishes a SHA-256 digest for every asset
+and the self-updater reads that digest from the release metadata.
 
 The workflow needs the model parts committed under `models/`. They are split
 because GitHub rejects files larger than 100 MiB; see

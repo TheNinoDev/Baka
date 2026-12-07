@@ -242,8 +242,9 @@ public issue, development, release and security guides live in the wiki:
   capabilities, libraries or schema changes.
 - **Major (`X.0.0`)** releases are reserved for breaking or architectural
   changes, or a product-level milestone.
-- Every published state is a GitHub release with all four archives built by the
-  release workflow. A release is never just a tag.
+- Every published state is a GitHub release with all seven assets (four Windows
+  archives and three Android packages) built by the release workflow. A release
+  is never just a tag.
 - After every release, sweep every document for drift and commit the fixes.
   Update affected documents alongside a change whenever possible.
 

@@ -8,8 +8,8 @@ permissions:
   contents: write
 
 jobs:
-  publish:
-    name: build and publish
+  windows:
+    name: windows archives
     runs-on: windows-latest
     env:
       TAG: ${{ github.event.release.tag_name }}
@@ -116,16 +116,14 @@ jobs:
             Compress-Archive -Path "$stage/*" -DestinationPath "dist/$($entry.Key).zip" -Force
           }
 
-      - name: Publish GitHub release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $version = $env:TAG
-          $assets = Get-ChildItem dist -Filter "BAKA-$version-*.zip" | Select-Object -ExpandProperty FullName
-          gh release upload $version @assets --clobber
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release edit $version --title "BAKA $version" --notes-file dist/release-notes.md
+      - name: Upload archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-archives
+          path: |
+            dist/BAKA-*.zip
+            dist/release-notes.md
+          if-no-files-found: error
 
   android:
     name: android release APKs
@@ -290,10 +288,37 @@ jobs:
             fi
           done
 
-          sha256sum "$stage"/*.apk | tee "$stage/SHA256SUMS.txt"
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: dist/android/*.apk
+          if-no-files-found: error
 
-      - name: Publish Android assets
+  publish:
+    name: publish release
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Download Windows archives
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-archives
+          path: assets
+
+      - name: Download Android APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apks
+          path: assets/android
+
+      - name: Publish assets and notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$TAG" dist/android/*.apk --clobber
+          set -euo pipefail
+          ls -l assets assets/android
+          gh release upload "$TAG" assets/*.zip assets/android/*.apk --clobber
+          gh release edit "$TAG" --title "BAKA $TAG" --notes-file assets/release-notes.md
