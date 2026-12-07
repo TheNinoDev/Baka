@@ -262,6 +262,39 @@ async fn workspace_is_served_from_the_binary() {
 }
 
 #[tokio::test]
+async fn workspace_brand_assets_are_served_from_the_binary() {
+    let base = spawn().await;
+    let logo = reqwest::get(format!("{base}/logo.svg")).await.expect("logo");
+    assert_eq!(
+        logo.headers()["content-type"].to_str().expect("logo type"),
+        "image/svg+xml"
+    );
+    let logo = logo.text().await.expect("logo body");
+    assert!(logo.starts_with("<svg"), "{logo}");
+    assert!(logo.contains("#ec6a10"), "the brand arrow colour is missing");
+
+    // favicon.ico is the same brand mark, so a browser that skips the SVG link
+    // does not fall back to the single-page index.
+    let favicon = reqwest::get(format!("{base}/favicon.ico")).await.expect("favicon");
+    assert_eq!(
+        favicon.headers()["content-type"].to_str().expect("favicon type"),
+        "image/svg+xml"
+    );
+
+    let font = reqwest::get(format!("{base}/baka-sans.ttf")).await.expect("font");
+    assert_eq!(
+        font.headers()["content-type"].to_str().expect("font type"),
+        "font/ttf"
+    );
+    let font = font.bytes().await.expect("font body");
+    assert!(
+        font.starts_with(&[0x00, 0x01, 0x00, 0x00]),
+        "the served brand font is not a TrueType file"
+    );
+    assert!(font.len() > 10_000, "the served brand font is truncated");
+}
+
+#[tokio::test]
 async fn job_reports_progress_and_result() {
     let base = spawn().await;
     let (status, created) = post(

@@ -10,7 +10,7 @@ mod jobs;
 mod rename;
 mod share;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -405,7 +405,7 @@ async fn asset(Path(path): Path<String>) -> Response {
 }
 
 fn asset_response(asset: &baka_ui::Asset) -> Response {
-    let mut response = asset.body.into_response();
+    let mut response = Body::from(Bytes::from_static(asset.body)).into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.mime));

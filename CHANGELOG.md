@@ -36,6 +36,15 @@ semantic versioning once the engine leaves 0.x.
   desktop shell opens the link through `ShellExecuteW` behind a fixed host
   allowlist, the Android package uses a browser intent, and a plain browser
   workspace keeps the link copyable when a popup is blocked.
+- **The Baka Sans brand and a logarithmic step-budget slider**: the title bar
+  now renders the real Baka Sans colour logo (extracted from the font's
+  `U+E000` glyph into `logo.svg`) and sets the wordmark in the bundled
+  typeface; the same mark is the page icon. The sandbox step limit is a slider
+  from 1,000 to the 500,000,000-step engine cap. Travel is logarithmic, so the
+  low end stays precise and the high end reaches the cap, shown as unbounded.
+  The track and thumb glow hotter toward the cap. The range control updates the
+  label while the thumb moves and still persists the chosen budget across a
+  reload.
 
 ### Fixed
 
