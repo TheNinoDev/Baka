@@ -2512,6 +2512,92 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
     }
 }
 
+/// A next-state expression that only reads the state itself. When another
+/// target survives the split, the remaining assignment runs before the trace
+/// resolves the update, so the update may not observe anything that
+/// assignment could change: a table cell the target writes, a local it
+/// reassigns, a call it makes. Literals, the traced state and the state
+/// snapshot are safe, and a closed operator over them cannot fail.
+fn state_value_is_closed(e: &Expr, source: StateSource) -> bool {
+    match e {
+        Expr::Const(_) => true,
+        Expr::Var(v) => match source {
+            StateSource::Var(pc) => *v == pc,
+            StateSource::Cell(_, snapshot) => Some(*v) == snapshot,
+        },
+        Expr::Unary { operand, .. } => state_value_is_closed(operand, source),
+        Expr::Binary { lhs, rhs, .. } => {
+            state_value_is_closed(lhs, source) && state_value_is_closed(rhs, source)
+        }
+        _ => false,
+    }
+}
+
+/// Split a multiple assignment that writes the dispatcher state into the
+/// next-state expression the trace consumes and the assignment the remaining
+/// targets still need.
+///
+/// `s, x = next, value` evaluates every value first and assigns each target
+/// once, so removing the state target leaves `x = value` unchanged. A read of
+/// the state in that remainder is replaced with the visit's literal before the
+/// arm is emitted. A target with no value is nil; an extra value is refused
+/// because dropping it could skip a call the original evaluated, two targets
+/// that both write the state are ambiguous, and an update that reads anything
+/// but the state is refused when another target survives because it would be
+/// resolved after that assignment.
+fn split_state_assign(
+    targets: Vec<Place>,
+    values: Vec<Expr>,
+    source: StateSource,
+) -> Option<(Expr, Option<(Vec<Place>, Vec<Expr>)>)> {
+    if values.len() > targets.len() {
+        return None;
+    }
+    let mut state_index: Option<usize> = None;
+    for (index, target) in targets.iter().enumerate() {
+        if place_writes_state(target, source) {
+            if state_index.is_some() {
+                return None;
+            }
+            state_index = Some(index);
+        }
+    }
+    let index = state_index?;
+    let next = values.get(index).cloned().unwrap_or_else(Expr::nil);
+    let mut rest_targets = targets;
+    let mut rest_values = values;
+    rest_targets.remove(index);
+    if index < rest_values.len() {
+        rest_values.remove(index);
+    }
+    while rest_values.len() < rest_targets.len() {
+        rest_values.push(Expr::nil());
+    }
+    let rest = if rest_targets.is_empty() {
+        None
+    } else {
+        Some((rest_targets, rest_values))
+    };
+    if let Some((targets, _)) = &rest {
+        if !state_value_is_closed(&next, source) {
+            return None;
+        }
+        // A cell dispatcher declares its snapshot local in the loop body and
+        // drops the declaration with the loop. A surviving target that writes
+        // that local would be emitted without its declaration, so the loop is
+        // kept instead.
+        if let StateSource::Cell(_, Some(snapshot)) = source {
+            if targets
+                .iter()
+                .any(|target| matches!(target, Place::Var(v) if *v == snapshot))
+            {
+                return None;
+            }
+        }
+    }
+    Some((next, rest))
+}
+
 /// Replace reads of the dispatcher state in an expression with the state value
 /// this iteration is known to hold. Every pure, closed operator is substituted
 /// and the exact constant evaluator decides the result, so bitwise, logical
@@ -3402,16 +3488,30 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
         Some(StmtKind::Return { .. }) => ArmEnd::Return,
         _ => {
             let last = seq.last()?;
+            let span = last.span;
             let (residual, targets, values) = split_state_update(last)?;
-            if targets.len() != 1 || values.len() != 1 || !place_writes_state(&targets[0], source) {
-                return None;
-            }
+            let (next, rest) = split_state_assign(targets, values, source)?;
             let index = seq.len() - 1;
             seq.remove(index);
+            let mut residual = residual;
+            if let Some((targets, values)) = rest {
+                let assign = Statement::new(StmtKind::Assign { targets, values }, span);
+                // A surviving target keeps the scope of the wrapper its
+                // assignment was written in, so it is appended to the residual
+                // block instead of being lifted to the outer level.
+                match &mut residual {
+                    Some(Statement {
+                        kind: StmtKind::Do(block),
+                        ..
+                    }) => block.stmts.push(assign),
+                    Some(_) => return None,
+                    None => seq.push(assign),
+                }
+            }
             if let Some(residual) = residual {
                 seq.insert(index, residual);
             }
-            ArmEnd::Update(values[0].clone())
+            ArmEnd::Update(next)
         }
     };
     // The arm's own termination is settled above; nothing else may jump out of

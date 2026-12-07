@@ -5118,6 +5118,234 @@ fn keeps_a_range_tree_over_a_non_integer_state() {
     assert!(code.contains("while"), "the string range was lifted:\n{code}");
 }
 #[test]
+fn unflattens_a_multi_target_state_update() {
+    // Lua evaluates every value before it assigns any target, so the tag keeps
+    // its own value while the state target is consumed by the trace. The update
+    // is the last statement of the arm, as the reader requires.
+    let (code, sig) = check_passes(
+        r#"local pc, tag = 0, "a"
+           local out = ""
+           while true do
+             if pc == 0 then
+               out = out .. tag
+               pc, tag = 1, "b"
+             elseif pc == 1 then
+               out = out .. tag
+               pc, tag = 2, tag .. "c"
+             else
+               break
+             end
+           end
+           return out .. tag"#,
+    );
+    assert_eq!(sig, "Completed|[\"abbc\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the multi-target dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_range_tree_with_a_multi_target_update() {
+    // The state is the second target and the first one reads it. The read must
+    // see the value of the visit, not the live local, which the recovered block
+    // no longer writes.
+    let (code, sig) = check_passes(
+        r#"local pc = 0
+           local seen = -1
+           while true do
+             if pc <= 0 then
+               pc = 1
+             elseif pc <= 1 then
+               seen, pc = pc, 2
+             else
+               break
+             end
+           end
+           return seen"#,
+    );
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_cell_multi_target_state_update() {
+    // The state cell and another local are written in one multiple assignment;
+    // the cell store is consumed and the other target survives at the same
+    // position.
+    let (code, sig) = check_passes(
+        r#"local st = {0}
+           local tag = "a"
+           local out = ""
+           while true do
+             local s = st[1]
+             if s == 0 then
+               out = out .. tag
+               st[1], tag = 1, "b"
+             elseif s == 1 then
+               out = out .. tag
+               st[1], tag = 2, tag .. "c"
+             else
+               break
+             end
+           end
+           return out .. tag"#,
+    );
+    assert_eq!(sig, "Completed|[\"abbc\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the cell dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_state_update_with_an_extra_value() {
+    // `pc = 1, note()` evaluates the extra value and discards its result.
+    // Dropping it would skip the call, so the loop stays.
+    let (code, _) = check_passes(
+        r#"local pc = 0
+           local out = ""
+           local function note() out = out .. "n" end
+           while true do
+             if pc == 0 then
+               pc = 1, note()
+             else
+               break
+             end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "the extra value was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_discarded_call_value_outside_a_state_update() {
+    // The surplus value of `pc = 1, note()` is never stored, but Lua still
+    // evaluates it, so constant evaluation may not truncate the list and skip
+    // the call.
+    let (code, sig) = check_passes(
+        r#"local out = ""
+           local function note() out = out .. "n" end
+           local pc = 0
+           pc = 1, note()
+           return out, pc"#,
+    );
+    assert_eq!(sig, "Completed|[\"n\", 1]|[]", "the extra call was dropped: {sig}\n{code}");
+    assert!(code.contains("note()"), "the extra call vanished:\n{code}");
+}
+
+#[test]
+fn keeps_a_discarded_expression_that_can_raise() {
+    // The second value is discarded, but evaluating it raises. Removing it
+    // would turn a failing program into a successful one.
+    let (code, _) = check_passes(
+        r#"local x = 1
+           local y = 2, nil + 1
+           return x"#,
+    );
+    assert!(code.contains("nil + 1"), "the raising value was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_state_update_with_two_state_targets() {
+    // Two targets write the same state, so the final value is the second one;
+    // the trace cannot pick a single next state and preserves the loop.
+    let (code, _) = check_passes(
+        r#"local pc = 0
+           while true do
+             if pc == 0 then
+               pc, pc = 1, 2
+             else
+               break
+             end
+           end
+           return pc"#,
+    );
+    assert!(code.contains("while"), "an ambiguous state write was traced:\n{code}");
+}
+
+#[test]
+fn unflattens_a_state_update_that_reads_the_state() {
+    // The update reads the state and the surviving target keeps its own value.
+    // The trace resolves the arithmetic against the visit, so the loop folds.
+    let (code, sig) = check_passes(
+        r#"local pc, acc = 0, 0
+           while true do
+             if pc == 0 then
+               pc, acc = pc + 1, acc + 10
+             elseif pc == 1 then
+               pc, acc = pc + 1, acc + 10
+             else
+               break
+             end
+           end
+           return pc, acc"#,
+    );
+    assert_eq!(sig, "Completed|[2, 20]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the arithmetic dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_the_scope_of_a_surviving_target() {
+    // The local tag lives inside the do block. Lifting the surviving assignment
+    // out of the block would write a global instead, so it stays inside and the
+    // global stays nil.
+    let (code, sig) = check_passes(
+        r#"local pc = 0
+           local out = ""
+           while true do
+             if pc == 0 then
+               do
+                 local tag = "a"
+                 out = out .. tag
+                 pc, tag = 1, "b"
+               end
+             else
+               break
+             end
+           end
+           return out, tag"#,
+    );
+    assert_eq!(sig, "Completed|[\"a\", nil]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the do-wrapped dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_state_update_fed_by_another_value() {
+    // The update reads a global that the surviving assignment could change. The
+    // trace resolves the update after that assignment would have run, so it
+    // refuses instead of assuming the value is still the same.
+    let (code, _) = check_passes(
+        r#"local pc = 0
+           local out = ""
+           while true do
+             if pc == 0 then
+               out, pc = out .. "a", marker
+             else
+               break
+             end
+           end
+           return out, pc"#,
+    );
+    assert!(code.contains("while"), "a non-state update was traced:\n{code}");
+}
+
+#[test]
+fn keeps_a_cell_update_that_rewrites_its_snapshot() {
+    // The snapshot local is declared and dropped with the loop body, so a
+    // surviving write to it would have no declaration. The loop stays.
+    let (code, _) = check_passes(
+        r#"local st = {0}
+           local out = ""
+           while true do
+             local s = st[1]
+             if s == 0 then
+               out = out .. "a"
+               st[1], s = s + 1, 9
+             else
+               break
+             end
+           end
+           return out, s"#,
+    );
+    assert!(code.contains("while"), "a snapshot-rewriting update was traced:\n{code}");
+}
+
+#[test]
 fn unflattens_a_scalar_dispatcher_that_returns_from_a_leaf() {
     // The second arm returns from the enclosing function instead of storing
     // another state. The return is emitted and the trace stops at it, so the
