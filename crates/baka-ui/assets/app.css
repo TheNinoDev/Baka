@@ -5,7 +5,7 @@
 :root{
   --bg:#09090b;--s1:#0e0e11;--s2:#141417;--s3:#1b1b20;
   --hair:rgba(255,255,255,.07);--hair2:rgba(255,255,255,.14);
-  --ink:#ececef;--ink2:#9a9aa4;--ink3:#62626c;
+  --ink:#ececef;--ink2:#9a9aa4;--ink3:#7f7f8b;
   --red:#e5334b;--red2:#ff6176;--ok:#34d399;--amber:#f5b942;
   --mono:"Cascadia Mono","Cascadia Code","JetBrains Mono",Consolas,monospace;
   --sans:"Segoe UI Variable Text","Segoe UI Variable","Inter","Segoe UI",system-ui,sans-serif;
@@ -137,7 +137,7 @@ body.resizing{cursor:col-resize;user-select:none}
 .pane-head{display:flex;align-items:center;justify-content:space-between;gap:12px;height:42px;padding:0 12px 0 16px;border-bottom:1px solid var(--hair);flex:none}
 .meta{font:11px var(--mono);color:var(--ink3);white-space:nowrap}
 .editor{position:relative;flex:1;min-height:0;display:grid;grid-template-columns:54px minmax(0,1fr)}
-.gutter{padding:14px 12px 14px 0;border-right:1px solid var(--hair);background:rgba(0,0,0,.2);font:12.5px/20px var(--mono);color:#55555f;text-align:right;overflow:hidden;user-select:none;white-space:pre;font-variant-numeric:tabular-nums}
+.gutter{padding:14px 12px 14px 0;border-right:1px solid var(--hair);background:rgba(0,0,0,.2);font:12.5px/20px var(--mono);color:var(--ink3);text-align:right;overflow:hidden;user-select:none;white-space:pre;font-variant-numeric:tabular-nums}
 textarea#source{width:100%;height:100%;resize:none;border:0;outline:none;background:transparent;padding:14px 18px;font:12.5px/20px var(--mono);color:var(--ink);tab-size:2;white-space:pre;overflow:auto;caret-color:var(--red2)}
 .hint{position:absolute;inset:0 0 0 54px;display:none;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:30px;text-align:center;pointer-events:none}
 textarea#source:placeholder-shown~.hint{display:flex}
@@ -195,6 +195,7 @@ textarea#source:placeholder-shown~.hint{display:flex}
 .views{position:relative;flex:1;min-height:0}
 .view{position:absolute;inset:0;display:none;overflow:auto}
 .view.active{display:block;animation:fade .2s var(--ease)}
+.view:focus-visible{outline:2px solid rgba(229,51,75,.7);outline-offset:-2px}
 @keyframes fade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
 .code-wrap{display:grid;grid-template-columns:54px minmax(0,1fr);min-height:100%}
 .code-gutter{position:sticky;left:0;z-index:1;overflow:visible;background:var(--bg)}
@@ -257,14 +258,14 @@ td.verdict{font-weight:700}td.verdict.match{color:var(--ok)}td.verdict.mismatch{
 /* diff */
 .diff{padding:0 0 18px;min-height:100%;font:12.5px/20px var(--mono)}
 .diff-row{display:grid;grid-template-columns:46px 46px 20px minmax(0,1fr);align-items:baseline;border-left:3px solid transparent}
-.diff-row .n{padding-right:10px;text-align:right;color:#484852;user-select:none;font-size:11.5px}
+.diff-row .n{padding-right:10px;text-align:right;color:var(--ink3);user-select:none;font-size:11.5px}
 .diff-row .sign{text-align:center;color:var(--ink3);user-select:none}
 .diff-row .line{white-space:pre-wrap;overflow-wrap:anywhere;padding-right:16px}
 .diff-row.same .line{color:var(--ink2)}
 .diff-row.add{background:rgba(52,211,153,.07);border-left-color:var(--ok)}.diff-row.add .sign{color:var(--ok)}
 .diff-row.del{background:rgba(229,51,75,.09);border-left-color:var(--red)}.diff-row.del .sign{color:var(--red2)}
 .diff-row.gap .line{padding:5px 16px;color:var(--ink3);font-style:italic}
-.diff-row.jump{cursor:pointer}.diff-row.jump:hover{background-color:rgba(255,255,255,.03)}
+.diff-row.jump{cursor:pointer}.diff-row.jump:hover{background-color:rgba(255,255,255,.03)}.diff-row.jump:focus-visible{outline:2px solid rgba(229,51,75,.7);outline-offset:-2px}
 .diff-summary{position:sticky;top:0;z-index:1;display:flex;gap:18px;padding:11px 18px;border-bottom:1px solid var(--hair);background:rgba(9,9,11,.92);backdrop-filter:blur(8px);font:12px var(--sans);color:var(--ink2)}
 .diff-summary b{color:var(--ink)}.diff-summary span:nth-child(1) b{color:var(--ok)}.diff-summary span:nth-child(2) b{color:var(--red2)}
 body.dropping .input-pane{position:relative}
@@ -291,7 +292,7 @@ body.dropping .input-pane::after{content:"Drop a Lua or Luau file";position:abso
 .dialog-body{display:flex;flex-direction:column;gap:12px;padding:24px}
 .dialog-body h2{margin:0;font-size:18px;font-weight:650;letter-spacing:-.01em}.dialog-body p{margin:0}
 #url-input,.dialog-body input[type=url]{width:100%;height:40px;padding:0 12px;border:1px solid var(--hair2);border-radius:9px;background:var(--s2);color:var(--ink);font:12.5px var(--mono);transition:border-color .15s,box-shadow .15s}
-#url-input::placeholder,.dialog-body input[type=url]::placeholder{color:#53535c}
+#url-input::placeholder,.dialog-body input[type=url]::placeholder{color:var(--ink3)}
 #url-input:hover,.dialog-body input[type=url]:hover{border-color:rgba(255,255,255,.22)}
 #url-input:focus,.dialog-body input[type=url]:focus{outline:none;border-color:var(--red);box-shadow:0 0 0 3px rgba(229,51,75,.18)}
 .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
@@ -417,6 +418,7 @@ body.dropping .input-pane::after{content:"Drop a Lua or Luau file";position:abso
 @media(max-width:1180px){.result{grid-template-columns:minmax(150px,1fr) minmax(0,1fr) auto auto;gap:18px}}
 @media(max-width:1040px){.t,.btn kbd{display:none}.btn{padding:0 10px}}
 @media(max-width:900px){.work{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,.8fr) minmax(0,1.2fr)}.splitter{display:none}.output-pane{border-top:1px solid var(--hair)}.badge,.vr{display:none}.file-group{width:auto;max-width:none}}
+@media(max-width:440px){.bar{padding:0 8px;gap:8px}.bar-r{gap:4px}.bar .btn:not(.icon){padding:0 7px}.titlebar-sub{display:none}.window-controls .win-btn{width:40px}}
 @media(prefers-reduced-motion:reduce){*{animation-duration:.001ms!important;transition-duration:.001ms!important}}
 
 /* ---------- motion ---------- */
@@ -449,7 +451,7 @@ textarea#source:placeholder-shown~.hint{animation:fade .45s var(--ease)}
 .verdict>div.swap{animation:swap .45s var(--ease)}
 .result[data-state=verified] .vdot{animation:ring .9s var(--ease)}
 .result[data-state=running] .bar-track i{width:38%!important;animation:indet 1.1s var(--ease) infinite}
-.code-wrap{position:relative;overflow:hidden}
+.code-wrap{position:relative}
 .code-wrap.reveal pre.code{animation:codein .6s var(--ease)}
 .code-wrap.reveal::after{content:"";position:absolute;left:54px;right:0;top:0;height:90px;pointer-events:none;background:linear-gradient(180deg,transparent,rgba(229,51,75,.14) 70%,rgba(229,51,75,.42));border-bottom:1px solid rgba(255,97,118,.75);animation:scan .85s cubic-bezier(.5,0,.3,1) both}
 .st{animation:rise .3s var(--ease) both;animation-delay:calc(var(--i,0)*14ms)}
