@@ -123,24 +123,28 @@ after the branch chain instead of repeated in every branch. A tree of ordered
 comparisons is walked against the traced state, and a range leaf resolves its
 next state against the visit that reaches it; a leaf may instead return from
 the enclosing function, which ends the recovered sequence. The initial state may
-be one literal target of a declaration that also defines unrelated locals. It may also come from an effect helper collected from the
-module: a closure that maps its first
-parameter to a literal state through a flat comparison chain, but may write
-captured locals, call functions and contain nested control flow. The recovered
-sequence keeps the call with the literal state as its first argument and passes
-every other argument unchanged, so its effects run in the original iteration
-position; a helper that captures the dispatcher state is refused. A dispatch table of
-closures is linearised when every handler is a fresh closure stored only in that
-table and called only by the dispatcher, so no closure identity escapes.
+be one literal target of a declaration that also defines unrelated locals, and a
+state update may share its multiple assignment with other targets (`pc, x =
+next, value`), which are emitted at the same position with state reads
+substituted; such an update may then only read the state or its snapshot. It may
+also come from an effect helper collected from the module: a closure that maps
+its first parameter to a literal state through a flat comparison chain, but may
+write captured locals, call functions and contain nested control flow. The
+recovered sequence keeps the call with the literal state as its first argument
+and passes every other argument unchanged, so its effects run in the original
+iteration position; a helper that captures the dispatcher state is refused. A
+dispatch table of closures is linearised when every handler is a fresh closure
+stored only in that table and called only by the dispatcher, so no closure
+identity escapes.
 A closure supplied as an argument to a pure library call (for example a
 `string.gsub` replacement function) can be materialised as a runtime callback
 when it passes the decoder purity proof; its literal captures are installed in a
-fresh root frame. A
-backward goto whose only edges leave the body or return to its label becomes a
-`while true` loop with a `break`, and a while-true dispatcher whose exit test
-trails the branch chain is treated as a guarded loop. A transition map is
-refused when it is captured, mutated, or read anywhere except the consumed
-updates; a missing key is `nil`, which ends a truthiness loop. The pass inherits provably-initialised state into do/if blocks but not
+fresh root frame. A backward goto whose only edges leave the body or return to
+its label becomes a `while true` loop with a `break`, and a while-true
+dispatcher whose exit test trails the branch chain is treated as a guarded
+loop. A transition map is refused when it is captured, mutated, or read anywhere
+except the consumed updates; a missing key is `nil`, which ends a truthiness
+loop. The pass inherits provably-initialised state into do/if blocks but not
 into loop bodies, where the initialisation may be stale on the next iteration.
 
 A dispatcher rewrite removes the handler table but leaves the handler closures

@@ -610,7 +610,12 @@ storing a next state; the return is emitted and the trace stops. A scalar
 dispatcher uses the same selector, and its initial value may be one target of a
 declaration that also defines unrelated locals (`local marker, state, name =
 "m", 3, "n"`): the seed is taken from the state's own position, and a target
-fed by a call, a table or another variable is never assumed. A statement before
+fed by a call, a table or another variable is never assumed. An arm's state
+update may share its multiple assignment with other targets (`pc, x = next,
+value`): the state target is consumed and the remaining assignment is emitted
+at the same position, inside the wrapper it was written in, with a read of the
+state replaced by the visit's value. The update may then only read the state (or
+its snapshot), because it is resolved after that assignment. A statement before
 the tree runs once per iteration and is emitted once per visited state.
 
 Two recovered loops may share one scalar state or state table: reads are

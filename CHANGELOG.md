@@ -114,6 +114,16 @@ lifted by proofs over the program's own literals and comparisons.
   is a candidate now, because Lua assigns each value to one target in order and
   the literal in the state's slot is proof of its value. A target fed by a call,
   a table or another variable is skipped rather than assumed.
+- **A state update may share its statement with other targets**: `pc, x = next,
+  value` is one Lua multiple assignment, so the trace consumes the state target
+  and emits the remaining assignment at the same position, inside the `do ...
+  end` block it was written in. A read of the state in that remainder is
+  replaced with the visit's value, which is what the original evaluated. A
+  discarded extra value would skip a call, a second state target makes the
+  final value ambiguous, and a state value that reads anything but the state
+  (or its snapshot) would be resolved after the surviving assignment; so does a
+  surviving target that writes the cell snapshot, whose declaration is dropped
+  with the loop. All of those keep the loop.
 
 ### Fixed
 
