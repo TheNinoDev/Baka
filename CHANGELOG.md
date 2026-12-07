@@ -37,6 +37,17 @@ semantic versioning once the engine leaves 0.x.
   allowlist, the Android package uses a browser intent, and a plain browser
   workspace keeps the link copyable when a popup is blocked.
 
+### Fixed
+
+- **A Luau if-expression with a chained `elseif` parses now**: the branch tail
+  is parsed recursively instead of rejecting the second `elseif`, so the chain
+  becomes nested if-expressions and every branch keeps lazy evaluation.
+- **A suffix no longer crosses a statement boundary**: an index, field, method
+  or call suffix applies only to a name, a parenthesised expression or a chain
+  built from one. A function literal followed by `(x)[1] = 2` starts a new
+  assignment instead of calling the closure and failing at `=`. A type
+  assertion remains valid on any expression.
+
 ## [0.16.0] - 2026-12-07
 
 This release turns many of the dispatch loops that survived reconstruction into
