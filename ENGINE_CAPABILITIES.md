@@ -778,18 +778,30 @@ the first statement, break on a direct comparison, and admit the same literal
 negation. A cell table may not escape, every index through it must name a
 literal key, and every write to the cell must be one of the terminal advances.
 The counter is a Lua integer or, in Luau, an integral number exactly
-representable as one. The selected arm is copied, its counter and opcode reads
-are replaced by that iteration's literals, the counter is left at the value the
-original loop would produce, and the later constant and table passes fold the
-register effects the arms expose. The instruction set is never named and no
-opcode map is assumed.
+representable as one. The dispatch may also be a literal handler table: the
+selected local is read from a table whose one constructor (or an empty
+constructor followed by consecutive literal-key closure stores) is proven,
+whose variable is referenced nowhere else in the module beyond that
+construction and the one dynamic read, and whose optional
+`if not handler then error(...) end` guard is removed because every executed
+key is proven present. Each handler is copied into the arm its opcode selects,
+and its single-return expression becomes the next counter value when it folds
+to a literal; a handler that creates a closure, writes the counter, opcode,
+stream or a global is refused. The selected arm is copied, its counter and
+opcode reads are replaced by that iteration's literals, the counter is left at
+the value the original loop would produce, and the later constant and table
+passes fold the register effects the arms expose. The instruction set is never
+named and no opcode map is assumed.
 
-Limit: the counter, its cell and the stream must be same-function locals that
-stay immutable inside the loop, and the executed instruction count is capped at
-512 with at most 4096 emitted statements. A cell counter whose table escapes or
-is written outside the terminal advances, a handler-table dispatch, a stream
-captured by a closure, a runtime-dependent opcode read, an arm with an
-unmodelled jump, or a loop that would exceed the instruction cap stays a loop.
+Limit: the counter, its cell, the stream and the handler table must be
+same-function locals that stay immutable inside the loop, and the executed
+instruction count is capped at 512 with at most 4096 emitted statements. A cell
+counter whose table escapes or is written outside the terminal advances, a
+handler table that escapes, is reassigned or has any reference beyond its
+construction and the one dispatch read, a handler whose returned next counter
+does not fold to a literal, a runtime-dependent opcode read or stream, an arm
+with an unmodelled jump, or a loop that would exceed the instruction cap stays
+a loop.
 A guarded loop whose test is not the first statement, returns instead of
 breaking, or combines its comparison with another condition stays a loop. A
 module that mentions dynamic compilation or loading, a module loader, a
