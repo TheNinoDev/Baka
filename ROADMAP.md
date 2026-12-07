@@ -114,9 +114,11 @@ Separately, a method call through a provably stable literal handler table is
 expanded to the exact handler body (the `vm-handler-summary` capability),
 which exposes a dispatch loop's steps without decoding them; a handler with its
 own loops is copied with an early-return flag. The randomized suite builds a
-random opcode map and embeds it in while, repeat, table-cell, handler-table and
-nested-function shapes, so the recovery does not depend on a known instruction
-set.
+random opcode map and embeds it in while, repeat, table-cell, handler-table,
+nested-function and reverse-slot shapes, so the recovery does not depend on a
+known instruction set. A second half of the suite disables the whole-chunk and
+closed-region folds, so the lift alone has to remove the loop, report exactly
+the program's instruction count and return the value computed in Rust.
 
 Remaining work:
 
