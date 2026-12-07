@@ -147,6 +147,11 @@
     if (select.getAttribute("data-enhanced") === "custom") return;
     select.setAttribute("data-enhanced", "custom");
     select.classList.add("native-select");
+    // The trigger is the combobox the user sees and drives. The native select
+    // only carries the value, so it must leave the tab order and the
+    // accessibility tree instead of appearing as a second, invisible control.
+    select.tabIndex = -1;
+    select.setAttribute("aria-hidden", "true");
 
     var fieldLabel = "";
     var labelEl = select.closest("label.field");
@@ -750,7 +755,15 @@
     el.appendChild(line);
     if (row.old && container === els.diffBody) {
       el.title = "Show input line " + row.old;
+      el.setAttribute("role", "button");
+      el.setAttribute("aria-label", "Show input line " + row.old + " in the source editor");
+      el.tabIndex = 0;
       el.addEventListener("click", function () {
+        jumpTo(row.old, 1);
+      });
+      el.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        ev.preventDefault();
         jumpTo(row.old, 1);
       });
     }
@@ -804,7 +817,10 @@
     state.tab = name;
     var tabs = document.querySelectorAll(".tab");
     for (var i = 0; i < tabs.length; i += 1) {
-      tabs[i].classList.toggle("active", tabs[i].getAttribute("data-tab") === name);
+      var on = tabs[i].getAttribute("data-tab") === name;
+      tabs[i].classList.toggle("active", on);
+      tabs[i].setAttribute("aria-selected", on ? "true" : "false");
+      tabs[i].tabIndex = on ? 0 : -1;
     }
     var views = document.querySelectorAll(".view");
     for (var j = 0; j < views.length; j += 1) {
@@ -1097,6 +1113,9 @@
     value.title = steps.toLocaleString("en-US") + " interpreted steps per sandbox run";
     value.classList.toggle("inf", steps >= STEP_MAX);
     var input = $("opt-steps");
+    input.setAttribute("aria-valuetext", steps >= STEP_MAX
+      ? "unbounded, the 500,000,000-step engine cap"
+      : steps.toLocaleString("en-US") + " steps per sandbox run");
     input.style.setProperty("--heat", String(pos / STEP_POS_MAX));
     var rail = input.parentNode;
     rail.style.setProperty("--fill", (pos / STEP_POS_MAX * 100) + "%");
@@ -1263,6 +1282,9 @@
      never be read against an old reconstruction's verification tab. */
   function prepareRun(kind) {
     state.verification = null;
+    // Diagnostics describe one run. Keeping the previous run's list visible
+    // while the next one executes presents stale errors as if they were current.
+    renderDiagnostics(null);
     els.verifyBody.innerHTML = "";
     els.verifyEmpty.style.display = "flex";
     els.verifyEmpty.innerHTML = "<p>No verification yet</p>";
@@ -2174,29 +2196,6 @@
       els.verifyBody.appendChild(evidence);
     }
 
-    if (v.findings && v.findings.length) {
-      var f = section("Findings");
-      v.findings.forEach(function (finding) {
-        var item = document.createElement("div");
-        item.className = "finding";
-        var sev = document.createElement("span");
-        sev.className = "sev " + (finding.severity === "error" ? "error" : "warning");
-        sev.textContent = finding.severity;
-        item.appendChild(sev);
-        var body = document.createElement("div");
-        var title = document.createElement("div");
-        title.className = "finding-title";
-        title.textContent = finding.kind;
-        body.appendChild(title);
-        var detail = document.createElement("div");
-        detail.className = "finding-detail";
-        detail.textContent = finding.message;
-        body.appendChild(detail);
-        item.appendChild(body);
-        f.appendChild(item);
-      });
-      els.verifyBody.appendChild(f);
-    }
   }
 
   /* ---------- runtime environment log ---------- */
@@ -3006,8 +3005,9 @@
 
   function setMaxIcon() {
     var icon = $("win-max-icon");
-    if (!icon) return;
-    icon.setAttribute("href", state.maximized ? "#i-restore" : "#i-max");
+    var use = icon ? icon.querySelector("use") : null;
+    if (!use) return;
+    use.setAttribute("href", state.maximized ? "#i-restore" : "#i-max");
     $("win-max").title = state.maximized ? "Restore" : "Maximize";
     $("win-max").setAttribute("aria-label", $("win-max").title);
   }

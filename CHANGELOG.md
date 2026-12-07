@@ -48,6 +48,15 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Workspace UI defects**: long reconstructed lines scroll horizontally
+  instead of being clipped, a new run clears the previous run's diagnostics,
+  the Settings gear stays reachable below a 440-pixel viewport, maximize
+  switches the `<use>` reference of its icon, and the Verification tab no
+  longer renders the same findings twice. The source editor, output tabs,
+  dialogs, diff rows and the step slider now expose names and state to
+  assistive technology, every output panel is focusable for keyboard
+  scrolling, muted labels and line numbers meet AA contrast, and the hidden
+  native select is no longer a second, invisible tab stop.
 - **A Luau if-expression with a chained `elseif` parses now**: the branch tail
   is parsed recursively instead of rejecting the second `elseif`, so the chain
   becomes nested if-expressions and every branch keeps lazy evaluation.

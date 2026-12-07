@@ -79,7 +79,7 @@
         </div>
         <div class="editor">
           <div class="gutter" id="gutter"></div>
-          <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder=" "></textarea>
+          <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder=" " aria-label="Lua or Luau source"></textarea>
           <div class="hint">
             <div class="hint-mark"><svg class="ico"><use href="#i-file"/></svg></div>
             <h2>Drop a script to begin</h2>
@@ -100,14 +100,14 @@
       <section class="pane output-pane">
         <div class="pane-head tabbar">
           <div class="tabs-wrap" id="tabs-wrap">
-            <div class="tabs" id="tabs" role="tablist">
-              <button class="tab active" data-tab="code" role="tab">Result</button>
-              <button class="tab" data-tab="diff" role="tab">Diff</button>
-              <button class="tab" data-tab="diagnostics" role="tab">Diagnostics <span class="count" id="count-diagnostics"></span></button>
-              <button class="tab" data-tab="analysis" role="tab">Analysis</button>
-              <button class="tab" data-tab="verify" role="tab">Verification</button>
-              <button class="tab" data-tab="rename" role="tab" id="tab-rename" hidden>Renamer</button>
-              <button class="tab" data-tab="runtime" role="tab">Runtime <span class="count" id="count-runtime"></span></button>
+            <div class="tabs" id="tabs" role="tablist" aria-label="Output views">
+              <button class="tab active" id="tab-code" data-tab="code" role="tab" aria-selected="true" aria-controls="view-code" tabindex="0">Result</button>
+              <button class="tab" id="tab-diff" data-tab="diff" role="tab" aria-selected="false" aria-controls="view-diff" tabindex="-1">Diff</button>
+              <button class="tab" id="tab-diagnostics" data-tab="diagnostics" role="tab" aria-selected="false" aria-controls="view-diagnostics" tabindex="-1">Diagnostics <span class="count" id="count-diagnostics"></span></button>
+              <button class="tab" id="tab-analysis" data-tab="analysis" role="tab" aria-selected="false" aria-controls="view-analysis" tabindex="-1">Analysis</button>
+              <button class="tab" id="tab-verify" data-tab="verify" role="tab" aria-selected="false" aria-controls="view-verify" tabindex="-1">Verification</button>
+              <button class="tab" id="tab-rename" data-tab="rename" role="tab" aria-selected="false" aria-controls="view-rename" tabindex="-1" hidden>Renamer</button>
+              <button class="tab" id="tab-runtime" data-tab="runtime" role="tab" aria-selected="false" aria-controls="view-runtime" tabindex="-1">Runtime <span class="count" id="count-runtime"></span></button>
               <i class="tab-ink" id="tab-ink"></i>
             </div>
           </div>
@@ -130,26 +130,26 @@
         </div>
 
         <div class="views">
-          <div class="view active" id="view-code" role="tabpanel">
+          <div class="view active" id="view-code" role="tabpanel" aria-labelledby="tab-code" tabindex="0">
             <div class="code-wrap">
               <div class="gutter code-gutter" id="code-gutter"></div>
               <pre class="code" id="code"><code id="code-body"></code></pre>
             </div>
             <div class="empty" id="code-empty"><div class="empty-mark"><svg class="ico"><use href="#i-bolt"/></svg></div><p>No reconstruction yet</p><p class="dim">Press Reconstruct or Ctrl + Enter.</p></div>
           </div>
-          <div class="view" id="view-diff" role="tabpanel">
+          <div class="view" id="view-diff" role="tabpanel" aria-labelledby="tab-diff" tabindex="0">
             <div class="empty" id="diff-empty"><p>No differences to show</p><p class="dim">Reconstruct a script to compare it with the input.</p></div>
             <div class="diff" id="diff-body"></div>
           </div>
-          <div class="view" id="view-diagnostics" role="tabpanel">
+          <div class="view" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" tabindex="0">
             <div class="empty" id="diag-empty"><p>No diagnostics</p></div>
             <div class="list" id="diag-list"></div>
           </div>
-          <div class="view" id="view-analysis" role="tabpanel">
+          <div class="view" id="view-analysis" role="tabpanel" aria-labelledby="tab-analysis" tabindex="0">
             <div class="empty" id="analysis-empty"><p>No analysis yet</p><p class="dim">Run Analyze or Reconstruct.</p></div>
             <div id="analysis-body" class="analysis-body"></div>
           </div>
-          <div class="view" id="view-verify" role="tabpanel">
+          <div class="view" id="view-verify" role="tabpanel" aria-labelledby="tab-verify" tabindex="0">
             <div class="rename-head">
               <div class="rename-copy">
                 <span class="label">Differential check</span>
@@ -161,7 +161,7 @@
             <div class="empty" id="verify-empty"><p>No verification yet</p></div>
             <div id="verify-body" class="analysis-body"></div>
           </div>
-          <div class="view" id="view-runtime" role="tabpanel">
+          <div class="view" id="view-runtime" role="tabpanel" aria-labelledby="tab-runtime" tabindex="0">
             <div class="rename-head">
               <div class="rename-copy">
                 <span class="label">Environment log</span>
@@ -185,7 +185,7 @@
             </div>
             <div id="runtime-body" class="analysis-body" hidden></div>
           </div>
-          <div class="view" id="view-rename" role="tabpanel">
+          <div class="view" id="view-rename" role="tabpanel" aria-labelledby="tab-rename" tabindex="0">
             <div class="rename-head">
               <div class="rename-copy">
                 <span class="label">AI renamer</span>
@@ -234,12 +234,12 @@
   </div>
   <div hidden><span id="rail-dot" class="dot"></span><span id="rail-status"></span></div>
 
-  <dialog id="url-dialog" class="dialog">
+  <dialog id="url-dialog" class="dialog" aria-labelledby="url-title">
     <form method="dialog" class="dialog-body">
       <span class="label">Load source</span>
-      <h2>Fetch a script</h2>
+      <h2 id="url-title">Fetch a script</h2>
       <p class="dim">Public HTTP(S) only. Private and loopback addresses are refused. The body is never executed during fetch.</p>
-      <input id="url-input" type="text" inputmode="url" autocomplete="off" placeholder="Paste a URL or any text that contains one" spellcheck="false" />
+      <input id="url-input" type="text" inputmode="url" autocomplete="off" placeholder="Paste a URL or any text that contains one" spellcheck="false" aria-label="Script URL" />
       <div class="dialog-actions">
         <button class="btn ghost" type="button" id="url-cancel">Cancel</button>
         <button class="btn primary" type="button" id="url-confirm">Fetch</button>
@@ -247,10 +247,10 @@
     </form>
   </dialog>
 
-  <dialog id="settings-dialog" class="dialog settings-dialog">
+  <dialog id="settings-dialog" class="dialog settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-body settings-body" tabindex="-1">
       <div class="settings-head">
-        <div><span class="label">BAKA</span><h2>Settings</h2></div>
+        <div><span class="label">BAKA</span><h2 id="settings-title">Settings</h2></div>
         <button class="icon-btn settings-x" id="settings-x" aria-label="Close settings"><svg class="ico"><use href="#i-close"/></svg></button>
       </div>
       <div class="settings-tabs" role="tablist" aria-label="Settings sections">
@@ -405,10 +405,10 @@
     </div>
   </dialog>
 
-  <dialog id="cap-dialog" class="dialog wide">
+  <dialog id="cap-dialog" class="dialog wide" aria-labelledby="cap-title">
     <div class="dialog-body">
       <span class="label">Capability matrix</span>
-      <h2>What the engine does</h2>
+      <h2 id="cap-title">What the engine does</h2>
       <p class="dim">Generated from the engine's own constants. Nothing here is a marketing claim.</p>
       <div id="cap-meta" class="cap-meta"></div>
       <div id="cap-list" class="cap-list"></div>
@@ -416,7 +416,7 @@
     </div>
   </dialog>
 
-  <dialog id="share-dialog" class="dialog">
+  <dialog id="share-dialog" class="dialog" aria-labelledby="share-title">
     <div class="dialog-body">
       <span class="label">Pastefy</span>
       <h2 id="share-title">Paste uploaded</h2>
@@ -430,10 +430,10 @@
     </div>
   </dialog>
 
-  <dialog id="report-dialog" class="dialog report-dialog">
+  <dialog id="report-dialog" class="dialog report-dialog" aria-labelledby="report-heading">
     <div class="dialog-body">
       <span class="label">GitHub</span>
-      <h2>Report an obfuscation issue</h2>
+      <h2 id="report-heading">Report an obfuscation issue</h2>
       <p class="dim">BAKA fills the repository's issue form with this run and opens it in your browser. You review it and press Submit there.</p>
       <label class="field"><span>Title</span><input id="report-title" type="text" spellcheck="true" /></label>
       <div class="report-grid">
