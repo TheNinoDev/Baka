@@ -46,7 +46,7 @@ fixed.
 | Randomized obfuscation regression suite | DONE | eighteen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables, explicit-self handler chains and mixed Lua/Luau syntax), default 531 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
-| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream is specialised into the arms it executes (`vm-lifting`), while table-cell counters, handler dispatch and runtime-dependent state remain planned |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter, as a local or in one literal cell of a confined table, while handler dispatch and runtime-dependent state remain planned |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
 
@@ -86,7 +86,15 @@ primitive. A bounded `while` loop whose counter, bound and opcode stream are
 literal is specialised into the arms it actually executes: the opcode read folds
 for every iteration, the selected arm is copied with its counter and opcode reads
 replaced by that iteration's literals, and the counter is left at the value the
-loop would produce. Separately, a method call through a provably stable literal
+loop would produce. The counter may live in one literal cell of a confined table
+(`local st = {1}; while st[1] <= #code` with `local pc = st[1]` in the body);
+the table may not escape, every index through it must name a literal key, and
+every store to the cell must be a terminal advance the lift reproduces. The
+counter may be a Lua integer or an integral Luau number. A function with a
+goto or label is never lifted, and a module that indexes `_G` or `_ENV` or
+names `load`, `loadstring`, `loadfile`, `dofile`, `require` or
+`package` is refused because the literal libraries are no longer provable.
+Separately, a method call through a provably stable literal
 handler table is expanded to the exact handler body (the `vm-handler-summary`
 capability), which exposes a dispatch loop's steps without decoding them; a
 handler with its own loops is copied with an early-return flag. The randomized
@@ -96,7 +104,7 @@ recovery does not depend on a known instruction set.
 
 Remaining work:
 
-1. Lift a table-cell counter and a handler-table dispatch loop.
+1. Lift a handler-table dispatch loop.
 2. Lift an interpreter whose opcode read or state depends on runtime input.
 3. Verify the lifted program against the interpreter on generated inputs beyond
    the differential profiles.
@@ -583,7 +591,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
 | F-008 | `yield` does not suspend | open (planned: M4): `yield` returns its arguments, the first `resume` runs the body to completion, `status` is then `dead` and a second `resume` answers `cannot resume dead coroutine`; the run is marked simulated |
-| F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms; table-cell counters, handler dispatch and runtime-dependent opcode reads remain planned |
+| F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms, with a local counter or one literal cell of a confined table; handler dispatch and runtime-dependent opcode reads remain planned |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |
 | F-011 | Direct table iteration refuses whole-program folding | open by design: iteration order is unspecified; an order-independent integer fold over a confined table is certified by its `Int` result in whole-program, prefix and helper-call evaluation, including `pairs`, `next` and Luau generalized iteration, while every other direct-iteration shape stays refused |

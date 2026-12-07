@@ -367,10 +367,14 @@ Recovery highlights:
   opcode table.
 - **VM instruction lifting** — a bounded `while` whose counter, bound and
   opcode stream are literal is specialised into the arms the stream actually
-  selects. The instruction set is never named: the pass reads the program's own
-  comparisons and copies each selected arm with that iteration's counter and
-  opcode literals. A runtime-dependent read, a table-cell counter or an
-  unmodelled jump leaves the loop untouched.
+  selects. The counter may be a Lua integer or an integral Luau number, as a
+  local or in one literal cell of a confined table (`while st[1] <= #code`
+  with `local pc = st[1]` in the body). The instruction set is never named:
+  the pass reads the program's own comparisons and copies each selected arm
+  with that iteration's counter and opcode literals. A runtime-dependent read,
+  a cell table that escapes or a store to the cell outside the terminal
+  advances, a function with a goto or label, or a module that loads code or
+  indexes `_G` or `_ENV` leaves the loop untouched.
 - **Dispatch-table handlers** - a call through a provably stable literal
   handler table is replaced by the exact handler body, preserving visible
   upvalues, handler-to-handler chains, loop early returns, the handler's

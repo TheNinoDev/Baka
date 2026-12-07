@@ -818,7 +818,7 @@ fn entry_is_closure(entry: &TableEntry, aliases: &BTreeMap<VarId, FuncId>) -> bo
 /// True when any expression indexes the global table. `_G.debug`,
 /// `_ENV.debug`, `_G.getfenv` and `_G.setfenv` reach the same introspection
 /// the direct names do, and a computed key may select one at run time.
-fn global_table_indexed(module: &Module) -> bool {
+pub(crate) fn global_table_indexed(module: &Module) -> bool {
     module.functions.iter().any(|function| {
         let mut found = false;
         walk::each_block_expr(&function.body, &mut |e| {
