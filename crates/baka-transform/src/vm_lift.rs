@@ -1409,7 +1409,7 @@ fn tail_counter(body: &Block) -> Option<Counter> {
     match target {
         Place::Var(var) => Some(Counter::Var(*var)),
         Place::Index { obj, key } => {
-            let Expr::Var(table) = obj.as_ref() else {
+            let Expr::Var(table) = obj else {
                 return None;
             };
             let key = key.as_literal()?;
