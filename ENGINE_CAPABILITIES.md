@@ -771,12 +771,19 @@ requires a literal integer bound such as `#code` on a literal string, a body
 that is exactly that read followed by one dispatch chain, a read that folds to a
 literal for every executed instruction, conditions that are closed literal
 tests, and arms that each end in exactly one counter advance, a `break` or a
-`return`. The bound may be tested by the leading exit guard of a `while true`
-body instead of a condition-first loop: `if pc > #code then break end` at the
-top of the body runs the same test before every iteration, and the guard must be
-the first statement, break on a direct comparison, and admit the same literal
-negation. A cell table may not escape, every index through it must name a
-literal key, and every write to the cell must be one of the terminal advances.
+`return`. The comparison may bound an increasing counter above (`pc <= #code`)
+or a decreasing one below (`state > 0`); the simulation walks the counter value
+by value in either direction. The bound may also be tested inside the body of a
+`while true` loop instead of a condition-first loop, in two shapes: a leading
+guard (`if pc > #code then break end` at the top, before the rest of the body)
+or one test that chooses between the dispatch and the exit
+(`if pc <= #code then <dispatch> else return end`, or the mirrored
+`if pc > #code then return else <dispatch> end`). The test runs before every
+iteration in every spelling, must be the first statement of the body, must
+compare the counter directly with a literal, and the chosen exit arm must be
+exactly one `break` or `return`. A cell table may not escape, every
+index through it must name a literal key, and every write to the cell must be
+one of the terminal advances.
 The counter is a Lua integer or, in Luau, an integral number exactly
 representable as one. The dispatch may also be a literal handler table: the
 selected local is read from a table whose one constructor (or an empty
@@ -796,20 +803,28 @@ the value the original loop would produce, and the later constant and table
 passes fold the register effects the arms expose. The instruction set is never
 named and no opcode map is assumed.
 
-Limit: the counter, its cell, the stream and the handler table must be
-same-function locals that stay immutable inside the loop, and the executed
-instruction count is capped at 512 with at most 4096 emitted statements. A cell
-counter whose table escapes or is written outside the terminal advances, a
-handler table that escapes, is reassigned, repeats a constructor key or has
-any reference beyond its construction and the one dispatch read, a handler whose returned next counter
-does not fold to a literal, a runtime-dependent opcode read or stream, an arm
-with an unmodelled jump, or a loop that would exceed the instruction cap stays
-a loop.
-A guarded loop whose test is not the first statement, returns instead of
-breaking, or combines its comparison with another condition stays a loop. A
-module that mentions dynamic compilation or loading, a module loader, a
-primitive metatable or environment introspection is never lifted, and neither
-is a function that contains a goto or a label. The result is still
+A `break` exit is the loop's own termination: the copied arms fall through to
+whatever followed the loop. A `return` exit leaves the enclosing function, so
+the lift re-emits the same `return` after the copied arms when the counter
+leaves its range. A loop that returns on every path it simulates (through its
+exit arm or through one of its arms) always leaves the function, so the
+statements after it are unreachable and the lift drops them, because a
+`return` has to be the last statement of its block. Limit: the counter, its
+cell, the stream and the handler table must be same-function locals that stay
+immutable inside the loop, and the
+executed instruction count is capped at 512 with at most 4096 emitted
+statements. A cell counter whose table escapes or is written outside the
+terminal advances, a handler table that escapes, is reassigned, repeats a
+constructor key or has any reference beyond its construction and the one
+dispatch read, a handler whose returned next counter does not fold to a
+literal, a runtime-dependent opcode read or stream, an arm with an unmodelled
+jump, or a loop that would exceed the instruction cap stays a loop. A guarded
+loop whose test is not the first statement, whose exit arm is not exactly one
+`break` or `return` (a statement before the jump would run in a position the
+original never executes) or that combines its comparison with another condition
+stays a loop. A module that mentions dynamic compilation or loading, a module
+loader, a primitive metatable or environment introspection is never lifted, and
+neither is a function that contains a goto or a label. The result is still
 differentially verified.
 
 ### Pure helper inlining - partial

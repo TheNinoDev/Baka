@@ -7,6 +7,21 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A guarded dispatch loop can exit by returning**: a `while true` body that
+  states its bound as a one-test choice between the dispatch and the exit
+  (`if pc <= #code then <dispatch> else return end`, or the mirrored
+  `if pc < #code then return else <dispatch> end`) is lifted like a
+  condition-first loop. The same applies to a leading guard that returns
+  instead of breaking. A `return` exit leaves the enclosing function, so the
+  lift re-emits it after the copied arms when the counter leaves its range; a
+  `break` exit is the loop's own and the copied arms fall through. The exit arm
+  must be exactly one `break` or `return`; a statement before the jump refuses
+  the lift because the original never runs it there. A loop whose exit arm (or
+  one of its arms) returns always leaves the function, so the statements after
+  it are unreachable and are dropped: a `return` has to be the last statement
+  of its block. The loop comparison may also bound a decreasing counter below
+  (`state > 0`), so a state machine that counts down is lifted in the same
+  proof.
 - **Literal bytecode dispatch loops are lifted**: a `while` whose counter,
   bound and opcode stream are literal is specialised into the arms it actually
   executes. The opcode read is evaluated for every iteration, the selected arm

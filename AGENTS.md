@@ -262,15 +262,16 @@ A new pass must:
 ## Known limitations (kept current)
 
 - VM bytecode interpretation is detected and partially lifted: a bounded
-  `while`, including the `while true` leading-guard form, over a literal
-  instruction stream is specialised into the arms it executes, whether its
-  counter is a Lua integer or an integral Luau number, as a local or in one
-  literal cell of a confined table. A dispatch through a proven literal
-  handler table is copied one handler per opcode when its table has a single
-  construction and one read, every handler has a single tail return and the
-  returned next counter folds to a literal. A function with a goto or label, a
-  handler table that escapes or is referenced elsewhere, or runtime-dependent
-  state is preserved. See `ROADMAP.md`.
+  `while`, including a `while true` body whose leading guard or one-test
+  choice breaks or returns, over a literal instruction stream is specialised
+  into the arms it executes, whether its counter is a Lua integer or an
+  integral Luau number, as a local or in one literal cell of a confined table.
+  A dispatch through a proven literal handler table is copied one handler per
+  opcode when its table has a single construction and one read, every handler
+  has a single tail return and the returned next counter folds to a literal.
+  A function with a goto or label, a handler table that escapes or is
+  referenced elsewhere, or runtime-dependent state is preserved. See
+  `ROADMAP.md`.
 - Coroutines are eager: `yield` records a simulation note instead of suspending.
 - `load`/`loadstring` accept UTF-8 text only. `load` also accepts a reader
   function (pieces are concatenated until nil or an empty string) and the
