@@ -46,7 +46,7 @@ fixed.
 | Randomized obfuscation regression suite | DONE | eighteen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables, explicit-self handler chains and mixed Lua/Luau syntax), default 531 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
-| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, a numeric `for` header with literal start, limit and step, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
 | Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
@@ -105,7 +105,11 @@ a `return` exit; the lift re-emits that `return` after the copied arms because
 it leaves the enclosing function, while a `break` exit falls through to the
 statements after the loop. A `repeat ... until <exit>` loop binds the same
 bound in its trailing test, so that comparison is negated and the lift proves
-the first iteration is in range. The advance may also be shared after the
+the first iteration is in range. A numeric `for pc = 1, #code, 4 do ... end`
+loop states the bound and the advance in its header: with a literal start, limit
+and step (negative steps count down) the lift reconstructs the comparison and
+the implicit advance, and emits the selected arms without a counter store
+because the loop variable is not visible after the loop. The advance may also be shared after the
 dispatch (`... if op < 3 then ... end; pc = pc + 1`), with the tree nested and
 a leaf that breaks or returns skipping the tail. A function with a goto or
 label is never lifted, and

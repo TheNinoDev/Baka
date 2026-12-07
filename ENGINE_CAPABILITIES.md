@@ -802,6 +802,13 @@ exactly one `break` or `return`. A `repeat ... until <exit>` loop carries the
 same bound in its trailing test; because it runs the body before that test, the
 exit comparison is negated and the lift also proves the initial counter lies in
 the continuation range, so the first iteration the trace emits really runs.
+A numeric `for pc = 1, #code, 4 do ... end` states the bound, the step and the
+advance in its header; once the start, limit and step are literal integers the
+lift reconstructs the condition (`<=` for a positive step, `>=` for a negative
+one) and the implicit advance, and emits the selected arms without a counter
+store because the loop variable is not visible after the loop. A non-integral,
+non-finite or overflowing bound refuses, as does a zero step or a loop variable
+that is captured or written inside the body.
 A cell table may not escape, every
 index through it must name a literal key, and every write to the cell must be
 one of the terminal advances.

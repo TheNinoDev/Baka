@@ -275,6 +275,8 @@ A new pass must:
   choice breaks or returns, over a literal instruction stream is specialised
   into the arms it executes, whether its counter is a Lua integer or an
   integral Luau number, as a local or in one literal cell of a confined table.
+  A numeric `for` header with literal start, limit and step is lifted the same
+  way, without an emitted counter store.
   A dispatch through a proven literal handler table is copied one handler per
   opcode when its table has a single construction and one read, every handler
   has a single tail return and the returned next counter folds to a literal.

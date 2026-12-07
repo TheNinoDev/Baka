@@ -12841,3 +12841,148 @@ return acc"#,
         "a repeat entered outside its range was lifted: {report:?}"
     );
 }
+
+#[test]
+fn lifts_a_numeric_for_dispatch_loop() {
+    // A `for pc = 1, #code do` interpreter states its advance implicitly: the
+    // loop variable is re-bound by the runtime on every iteration and is not
+    // visible after the loop. The lift simulates the same sequence and emits
+    // the selected arms without an advance. The call keeps the unroller at its
+    // small budget so the trace, not an expansion, is what removes the loop.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1)
+local n = 0
+local function bump() n = n + 1 end
+for pc = 1, #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    bump()
+  end
+end
+return n"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a numeric-for dispatcher was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 17, "{report:?}");
+    assert!(!code.contains("for"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_reverse_numeric_for_dispatch_loop() {
+    // A negative step counts down; the bound is a lower limit, not an upper
+    // one. The implicit advance subtracts the step.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1)
+local n = 0
+local function bump() n = n + 1 end
+for pc = #code, 1, -1 do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    bump()
+  end
+end
+return n"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a reverse numeric-for dispatcher was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 17, "{report:?}");
+    assert!(!code.contains("for"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_numeric_for_with_a_literal_start_and_bound() {
+    // A literal start and bound instead of `#code`, with the opcode stream
+    // switching between both arms so the trace follows each of them. The call
+    // keeps the unroller at its small budget; the bound is a plain integer, not
+    // a length that only the constant folder knows.
+    let (code, report) = check_lift(
+        r#"local code = string.char(2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1)
+local n = 0
+local function bump() n = n + 1 end
+for pc = 1, 20 do
+  local op = string.byte(code, pc)
+  if op == 2 then
+    bump()
+  elseif op == 1 then
+    bump()
+  end
+end
+return n"#,
+    );
+    assert!(report.lifted_vms > 0, "the loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 20, "{report:?}");
+    assert!(!code.contains("for"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_numeric_for_with_a_fractional_bound() {
+    // Lua floors a fractional limit of an integer loop, so `#code - 0.5` runs
+    // sixteen iterations. The lift models integer counters only and leaves the
+    // loop alone rather than guessing the conversion.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1)
+local n = 0
+local function bump() n = n + 1 end
+for pc = 1, #code - 0.5 do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    bump()
+  end
+end
+return n"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a fractional numeric-for bound was lifted: {report:?}"
+    );
+    assert!(code.contains("for"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_numeric_for_whose_variable_is_captured() {
+    // A closure reads the loop variable, so a substituted literal would not be
+    // the value the closure sees. The binding escapes and the loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local last
+for pc = 1, #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    last = function() return pc end
+  end
+end
+return last()"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a numeric-for with a captured variable was lifted: {report:?}"
+    );
+    assert!(code.contains("for"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_numeric_for_whose_var_is_written_in_an_arm() {
+    // Writing the loop variable inside the body does not steer the original
+    // iteration, so the trace and the source would describe different loops.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1)
+local acc = 0
+for pc = 1, #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    acc = acc + pc
+    pc = 9
+  end
+end
+return acc"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a numeric-for that writes its variable was lifted: {report:?}"
+    );
+    assert!(code.contains("for"), "the loop was rewritten:\n{code}");
+}
