@@ -453,25 +453,71 @@ fn render_value(v: &Value, depth: u32, seen: &mut Vec<usize>, luau: bool) -> Str
         Value::Str(s) => format!("str:{}", string_text(s)),
         Value::Table(t) => render_table(t, depth, seen, luau),
         Value::Function(_) | Value::Native(_) | Value::Builtin(_) => "function".into(),
-        Value::UserData(u) => format!("userdata:{}", u.type_name()),
-        Value::Buffer(_) => "buffer".into(),
+        Value::UserData(u) => render_userdata(u),
+        Value::Buffer(b) => render_buffer(b),
         Value::Thread(_) => "thread".into(),
     }
 }
 
-fn string_text(bytes: &[u8]) -> String {
-    let shown = String::from_utf8_lossy(bytes);
-    if shown.len() == bytes.len() && !shown.contains(char::REPLACEMENT_CHARACTER) {
-        if shown.len() <= 2048 {
-            return format!("{shown:?}");
-        }
-        return format!("{}... ({} bytes)", &shown[..2048], shown.len());
+/// Stable, dependency-free fingerprint for byte content. The comparison needs
+/// equality, not cryptographic strength; FNV-1a spreads a one-byte difference
+/// into a different value.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let head: Vec<String> = bytes.iter().take(256).map(|b| format!("{b:02x}")).collect();
-    if bytes.len() > 256 {
-        format!("x{}({} bytes)", head.join(""), bytes.len())
-    } else {
-        format!("x{}", head.join(""))
+    hash
+}
+
+/// A buffer is mutable byte storage whose contents are observable through
+/// `buffer.read*`, so its length and every byte take part in the comparison
+/// instead of the bare word `buffer`.
+fn render_buffer(buffer: &std::rc::Rc<std::cell::RefCell<Vec<u8>>>) -> String {
+    let bytes = buffer.borrow();
+    format!("buffer:{}b:{:016x}", bytes.len(), content_hash(bytes.as_slice()))
+}
+
+/// Userdata is compared by content when its kind is deterministic. A handle
+/// that carries identity (an Instance, a signal, a connection, an opaque field
+/// bag, an upvalue address) cannot be equal across two runs, so it keeps the
+/// coarse type name instead of reporting a guaranteed false mismatch.
+fn render_userdata(u: &baka_runtime::UserData) -> String {
+    use baka_runtime::UserDataKind;
+    match &u.kind {
+        UserDataKind::Instance(_)
+        | UserDataKind::Signal(_)
+        | UserDataKind::Connection { .. }
+        | UserDataKind::Opaque { .. }
+        | UserDataKind::Upvalue(_) => format!("userdata:{}", u.type_name()),
+        other => format!("userdata:{:?}", other),
+    }
+}
+
+fn string_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(shown) if shown.len() <= 2048 => format!("{shown:?}"),
+        Ok(shown) => {
+            // Show whole characters: slicing bytes at 2048 can split a
+            // multi-byte character and panic. The hash covers the whole string,
+            // so a same-length tail difference is still visible.
+            let head: String = shown.chars().take(1024).collect();
+            format!(
+                "{head:?}... ({} bytes, {:016x})",
+                bytes.len(),
+                content_hash(bytes)
+            )
+        }
+        Err(_) => {
+            let head: Vec<String> = bytes.iter().take(256).map(|b| format!("{b:02x}")).collect();
+            format!(
+                "x{}... ({} bytes, {:016x})",
+                head.join(""),
+                bytes.len(),
+                content_hash(bytes)
+            )
+        }
     }
 }
 
@@ -707,4 +753,58 @@ pub fn structural_counts(module: &Module) -> (u64, u64) {
         count_block(&f.body, &mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baka_runtime::{UserData, UserDataKind};
+
+    #[test]
+    fn buffer_content_is_compared() {
+        let render = |bytes: Vec<u8>| value_text(&Value::buffer(bytes), false);
+        assert_eq!(render(vec![1, 2, 3]), render(vec![1, 2, 3]));
+        assert_ne!(render(vec![1, 2, 3]), render(vec![1, 2, 4]));
+        assert_ne!(render(vec![1, 2, 3]), render(vec![1, 2, 3, 0]));
+    }
+
+    #[test]
+    fn deterministic_userdata_content_is_compared() {
+        let render = |kind| value_text(&UserData::new(kind), false);
+        assert_eq!(
+            render(UserDataKind::Vector3(1.0, 2.0, 3.0)),
+            render(UserDataKind::Vector3(1.0, 2.0, 3.0))
+        );
+        assert_ne!(
+            render(UserDataKind::Vector3(1.0, 2.0, 3.0)),
+            render(UserDataKind::Vector3(1.0, 2.0, 4.0))
+        );
+    }
+
+    #[test]
+    fn identity_userdata_keeps_the_coarse_form() {
+        let a = UserData::new(UserDataKind::Upvalue(1));
+        let b = UserData::new(UserDataKind::Upvalue(2));
+        assert_eq!(value_text(&a, false), value_text(&b, false));
+    }
+
+    #[test]
+    fn a_long_string_preview_stops_on_a_character_boundary() {
+        // 2048 is the middle of a two-byte character here; slicing bytes at
+        // that offset used to panic.
+        let mut bytes = vec![b'a'];
+        bytes.extend_from_slice("ä".repeat(2000).as_bytes());
+        let text = value_text(&Value::str(bytes), false);
+        assert!(text.contains("4001 bytes"), "{text}");
+    }
+
+    #[test]
+    fn a_long_string_tail_difference_is_visible() {
+        let first = b"x".repeat(3000);
+        let mut second = first.clone();
+        second[2999] = b'y';
+        let a = value_text(&Value::str(first), false);
+        let b = value_text(&Value::str(second), false);
+        assert_ne!(a, b);
+    }
 }

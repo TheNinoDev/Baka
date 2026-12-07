@@ -127,6 +127,16 @@ lifted by proofs over the program's own literals and comparisons.
 
 ### Fixed
 
+- **Verification compared buffers and math userdata by name only**: a buffer
+  rendered as the bare word `buffer` and a `Vector3`, `CFrame`, `UDim2` or
+  `NumberRange` as its type name, so a rewrite that changed their contents
+  still matched. Buffers now render their length and an FNV-1a hash of every
+  byte, and deterministic userdata kinds render their components; identity
+  handles (Instance, signal, connection, opaque bag, upvalue address) stay
+  coarse because they cannot be equal across two runs. A long string preview
+  stops on a character boundary and hashes the whole content, so a same-length
+  tail difference is visible and a multi-byte string can no longer panic the
+  verifier.
 - **A surplus assignment value is no longer dropped**: `pc = 1, note()` still
   evaluates the call even though its result is discarded, and
   `local y = 2, nil + 1` still raises. Constant evaluation used to truncate the
