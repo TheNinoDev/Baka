@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
   <title>BAKA — Semantic Recovery</title>
-  <link rel="icon" href="/favicon.svg" />
+  <link rel="icon" href="/logo.svg" />
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
@@ -35,7 +35,7 @@
     <header class="titlebar" id="titlebar">
       <div class="titlebar-drag" id="titlebar-drag">
         <div class="brand">
-          <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#141416"/><path d="M16 50V14h16c7 0 12 4 12 10 0 4-2 7-5 9 4 2 6 5 6 9 0 6-5 8-12 8H16zm8-21h7c3 0 5-1 5-4s-2-4-5-4h-7v8zm0 14h8c3 0 5-1 5-4s-2-4-5-4h-8v8z" fill="#f2f2f2"/><rect x="47" y="14" width="4" height="36" fill="#e5334b"/></svg>
+          <img class="brand-logo" src="/logo.svg" alt="" width="24" height="24" />
           <span class="brand-mark">BAKA</span>
         </div>
         <span class="titlebar-sub">Semantic Lua/Luau recovery</span>
@@ -305,8 +305,12 @@
               <label class="field"><span>Compare profiles</span>
                 <input type="number" id="opt-profiles" min="1" max="16" step="1" value="5" />
               </label>
-              <label class="field"><span>Max sandbox steps</span>
-                <input type="number" id="opt-steps" min="1000" max="500000000" step="100000" value="5000000" />
+              <label class="field step-field"><span>Sandbox step budget <output class="step-value" id="opt-steps-value" for="opt-steps">5M</output></span>
+                <div class="step-rail">
+                  <input type="range" class="step-slider" id="opt-steps" min="0" max="1000" step="1" value="649"
+                    aria-label="Maximum sandbox steps, from 1,000 to the 500,000,000-step engine cap" />
+                </div>
+                <small>Raises the per-run interpreter budget for every sandbox probe and verification profile. The top is the engine cap, shown as unbounded; a longer budget lets an expensive decoder finish instead of timing out.</small>
               </label>
               <label class="field"><span>Verification time (ms)</span>
                 <input type="number" id="opt-verify-ms" min="100" max="60000" step="1000" value="4000" />

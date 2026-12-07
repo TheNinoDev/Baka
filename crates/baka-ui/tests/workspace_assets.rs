@@ -4,7 +4,7 @@
 
 #[test]
 fn runtime_tab_renders_failure_location_and_traceback() {
-    let js = baka_ui::JS.body;
+    let js = baka_ui::JS.text();
     assert!(
         js.contains("trace.error_line"),
         "the Runtime tab does not render the 1-based error line"
@@ -29,8 +29,8 @@ fn runtime_tab_renders_failure_location_and_traceback() {
 
 #[test]
 fn workspace_can_share_pastes_and_report_obfuscation() {
-    let js = baka_ui::JS.body;
-    let html = baka_ui::INDEX.body;
+    let js = baka_ui::JS.text();
+    let html = baka_ui::INDEX.text();
     assert!(
         js.contains("\"/share\""),
         "the workspace no longer uploads a paste through the local engine"
@@ -92,4 +92,73 @@ fn workspace_can_share_pastes_and_report_obfuscation() {
             "the report dialog sends a dialect value the form does not list: {dialect}"
         );
     }
+}
+
+#[test]
+fn the_brand_font_and_logo_ship_inside_the_binary() {
+    // TrueType outlines start with the sfnt version 1.0.
+    assert!(
+        baka_ui::FONT.body.starts_with(&[0x00, 0x01, 0x00, 0x00]),
+        "the embedded brand font is not a TrueType file"
+    );
+    assert_eq!(baka_ui::FONT.mime, "font/ttf");
+    assert_eq!(
+        baka_ui::find("baka-sans.ttf").map(|a| a.path),
+        Some("baka-sans.ttf"),
+        "the workspace font is not routed from the embedded assets"
+    );
+    let logo = baka_ui::LOGO.text();
+    assert!(logo.starts_with("<svg"), "the brand logo must be an SVG");
+    assert!(logo.contains("#ec6a10"), "the brand logo lost its orange arrow");
+    assert_eq!(
+        baka_ui::find("favicon.ico").map(|a| a.path),
+        Some("logo.svg"),
+        "favicon.ico no longer resolves to the brand mark"
+    );
+    let css = baka_ui::CSS.text();
+    assert!(
+        css.contains("@font-face") && css.contains("baka-sans.ttf"),
+        "the workspace no longer loads Baka Sans"
+    );
+    assert!(
+        css.contains(".brand-logo"),
+        "the title bar no longer renders the brand logo"
+    );
+    let html = baka_ui::INDEX.text();
+    assert!(
+        html.contains("src=\"/logo.svg\""),
+        "the title bar does not show the brand mark"
+    );
+    assert!(
+        html.contains("rel=\"icon\" href=\"/logo.svg\""),
+        "the page does not use the brand mark as its icon"
+    );
+}
+
+#[test]
+fn the_sandbox_step_budget_is_a_logarithmic_slider() {
+    let html = baka_ui::INDEX.text();
+    let js = baka_ui::JS.text();
+    assert!(
+        html.contains("type=\"range\" class=\"step-slider\" id=\"opt-steps\""),
+        "the sandbox step budget is not a slider"
+    );
+    assert!(
+        html.contains("id=\"opt-steps-value\""),
+        "the slider does not expose its formatted value"
+    );
+    for helper in ["stepsFromSlider", "sliderFromSteps", "formatSteps"] {
+        assert!(
+            js.contains(helper),
+            "the step slider lost its {helper} helper"
+        );
+    }
+    assert!(
+        js.contains("500000000"),
+        "the step slider does not reach the engine's documented cap"
+    );
+    assert!(
+        js.contains("max_steps"),
+        "the step slider no longer feeds the engine option"
+    );
 }
