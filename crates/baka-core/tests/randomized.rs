@@ -353,9 +353,68 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             payload(&mut source, rng, "    ");
             source.push_str("    state = false\n  else\n    break\n  end\nend\n");
         }
+        5 => {
+            // A binary-search jump table: the dispatch state is split into
+            // ranges by `<=` tests and every leaf stores the next state. This
+            // is how a compiled switch lowers when it is not an equality chain.
+            let mut states: Vec<usize> = (1..=count).collect();
+            rng.shuffle(&mut states);
+            let entry = states.iter().position(|s| *s == 1).expect("state 1");
+            states.swap(0, entry);
+            let mut next_of = vec![0usize; count + 1];
+            for (index, state) in states.iter().enumerate() {
+                next_of[*state] = states.get(index + 1).copied().unwrap_or(0);
+            }
+            // Payloads are generated in visit order so the recorded text is
+            // appended in the order the loop appends it.
+            let mut payloads: Vec<String> = vec![String::new(); count + 1];
+            for state in &states {
+                let mut text = String::new();
+                payload(&mut text, rng, "");
+                payloads[*state] = text;
+            }
+            source.push_str(&format!(
+                "local state = {{ {} }}\nlocal acc = 0\nlocal text = \"\"\n",
+                states[0]
+            ));
+            source.push_str("while state[1] ~= 0 do\n  local s = state[1]\n");
+            let keys: Vec<usize> = (1..=count).collect();
+            emit_range_tree(&keys, 1, &mut source, "s", "state[1]", &payloads, &next_of);
+            source.push_str("end\n");
+        }
+        6 => {
+            // The same binary-search jump table over a scalar state that is
+            // declared next to unrelated locals, so the reader has to take the
+            // seed from its own position in the declaration. The state leaves
+            // through an explicit zero arm instead of a loop condition.
+            let mut states: Vec<usize> = (1..=count).collect();
+            rng.shuffle(&mut states);
+            let entry = states.iter().position(|s| *s == 1).expect("state 1");
+            states.swap(0, entry);
+            let mut next_of = vec![0usize; count + 1];
+            for (index, state) in states.iter().enumerate() {
+                next_of[*state] = states.get(index + 1).copied().unwrap_or(0);
+            }
+            let mut payloads: Vec<String> = vec![String::new(); count + 1];
+            for state in &states {
+                let mut text = String::new();
+                payload(&mut text, rng, "");
+                payloads[*state] = text;
+            }
+            source.push_str(&format!(
+                "local marker, state, name = \"m\", {}, \"n\"\nlocal acc = 0\nlocal text = \"\"\n",
+                states[0]
+            ));
+            source.push_str("while true do\n  if state <= 0 then\n    break\n  else\n");
+            let keys: Vec<usize> = (1..=count).collect();
+            emit_range_tree(&keys, 2, &mut source, "state", "state", &payloads, &next_of);
+            source.push_str("  end\nend\n");
+        }
         _ => {
-            // A fresh literal table holds the state; the loop condition reads
-            // the cell directly, its snapshot local, or the repeat condition.
+            // Variants 2, 3 and 4 share this generator, and it is the fallback
+            // for any other value: a fresh literal table holds the state, and
+            // the loop condition reads the cell directly, its snapshot local,
+            // or the repeat condition.
             let mut states: Vec<usize> = (1..=count).collect();
             rng.shuffle(&mut states);
             let entry = states.iter().position(|s| *s == 1).expect("state 1");
@@ -406,6 +465,38 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
         source,
         expected: format!("{expected_acc}|{expected_text}"),
     }
+}
+
+/// Emit a balanced binary-search dispatch over `keys`, the sorted state
+/// values. `test` is the expression the comparisons read and `target` is the
+/// place the successor is stored; they differ when the loop keeps the state in
+/// a snapshot local but the table cell is the real cell.
+fn emit_range_tree(
+    keys: &[usize],
+    depth: usize,
+    out: &mut String,
+    test: &str,
+    target: &str,
+    payloads: &[String],
+    next_of: &[usize],
+) {
+    let indent = "  ".repeat(depth);
+    if keys.len() == 1 {
+        let state = keys[0];
+        for line in payloads[state].lines() {
+            out.push_str(&indent);
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&format!("{indent}{target} = {}\n", next_of[state]));
+        return;
+    }
+    let mid = keys.len() / 2;
+    out.push_str(&format!("{indent}if {test} <= {} then\n", keys[mid - 1]));
+    emit_range_tree(&keys[..mid], depth + 1, out, test, target, payloads, next_of);
+    out.push_str(&format!("{indent}else\n"));
+    emit_range_tree(&keys[mid..], depth + 1, out, test, target, payloads, next_of);
+    out.push_str(&format!("{indent}end\n"));
 }
 
 /// Structural obfuscation shapes: goto loops, guard dispatchers, nested
@@ -483,6 +574,25 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
                 ));
             }
             source.push_str("}\nwhile state ~= 0 do handlers[state]() end\nreturn tostring(acc)\n");
+            expected = acc.to_string();
+        }
+        21 => {
+            // A dispatch table of closures installed into a field of a fresh
+            // local table, the shape a VM environment object takes.
+            let count = 2 + rng.below(4) as usize;
+            let mut acc = 0i64;
+            source.push_str("local acc = 0\nlocal state = 1\nlocal env = {}\nenv.handlers = {\n");
+            for i in 0..count {
+                let add = rng.range(1, 50);
+                acc += add;
+                let next = if i + 1 == count { 0 } else { i + 2 };
+                source.push_str(&format!(
+                    "  [{}] = function() acc = acc + {} state = {next} end,\n",
+                    i + 1,
+                    obf_int(rng, add)
+                ));
+            }
+            source.push_str("}\nwhile state ~= 0 do env.handlers[state]() end\nreturn tostring(acc)\n");
             expected = acc.to_string();
         }
         4 => {
@@ -1802,7 +1912,7 @@ fn randomized_state_families_round_trip() {
             ^ 0x5EED_1234;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let program = build_state_family(&mut rng, case as usize % 5);
+        let program = build_state_family(&mut rng, case as usize % 7);
 
         let before = run(&program.source);
         assert_eq!(
@@ -1864,7 +1974,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 21;
+        let variant = case as usize % 22;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -1903,7 +2013,7 @@ fn randomized_structural_families_round_trip() {
             12 => {
                 assert!(!report.code.contains("ipairs"), "seed {seed}: ipairs survived\n{}", report.code);
             }
-            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 | 20 => {
+            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 | 20 | 21 => {
                 assert!(
                     !report.code.contains("while") && !report.code.contains("repeat"),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",

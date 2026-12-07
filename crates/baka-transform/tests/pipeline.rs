@@ -5021,6 +5021,423 @@ fn unflattens_a_snapshot_cell_dispatcher_with_a_loop_exit_test() {
 }
 
 #[test]
+fn unflattens_a_scalar_range_tree_dispatcher() {
+    // A compiled switch keys its arms through ordered comparisons instead of
+    // one equality test per state. The state is declared next to an unrelated
+    // local, so the seed has to come from its own position in the declaration.
+    let (code, sig) = check_passes(
+        r#"local state, label = 0, "x"
+           local acc = 0
+           while true do
+             if state <= 0 then
+               acc = acc + 10
+               state = 1
+             else
+               return acc + 1
+             end
+           end"#,
+    );
+    assert_eq!(sig, "Completed|[11]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_scalar_range_tree_with_a_break_arm() {
+    // Three ranges, one of which leaves the loop. The trace selects the leaf
+    // the visit state reaches, so the recovered code is the visit order.
+    let (code, sig) = check_passes(
+        r#"local pc = 3
+           local out = ""
+           while true do
+             if pc <= 2 then
+               out = out .. "a"
+               pc = 5
+             elseif pc <= 4 then
+               out = out .. "b"
+               pc = 0
+             else
+               break
+             end
+           end
+           return out"#,
+    );
+    assert_eq!(sig, "Completed|[\"ba\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_large_integral_math_result_an_integer() {
+    // Lua pushes every integral result below 2^63 as an integer. The sandbox
+    // oracle and const_eval must agree, or a correct fold is a mismatch.
+    let (_code, sig) = check_passes("return math.floor(1e16)");
+    assert_eq!(
+        sig, "Completed|[10000000000000000]|[]",
+        "the folded result is not an integer: {sig}"
+    );
+}
+
+#[test]
+fn unflattens_a_scalar_range_tree_with_a_prefix_statement() {
+    // A statement before the tree runs once per iteration, so it is emitted
+    // before the leaf the visit selects.
+    let (code, sig) = check_passes(
+        r#"local flag = 0
+           local acc = 1
+           while true do
+             acc = acc * 2
+             if flag <= 0 then
+               acc = acc + 1
+               flag = 1
+             else
+               break
+             end
+           end
+           return acc"#,
+    );
+    assert_eq!(sig, "Completed|[6]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_range_tree_over_a_non_integer_state() {
+    // Ordering is only defined for integer states: a string state would need
+    // the reference collation, so the loop is preserved instead of guessed.
+    let (code, _) = check_passes(
+        r#"local pc = "a"
+           local out = ""
+           while true do
+             if pc <= "b" then
+               out = out .. "a"
+               pc = "z"
+             else
+               break
+             end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "the string range was lifted:\n{code}");
+}
+#[test]
+fn unflattens_a_multi_target_state_update() {
+    // Lua evaluates every value before it assigns any target, so the tag keeps
+    // its own value while the state target is consumed by the trace. The update
+    // is the last statement of the arm, as the reader requires.
+    let (code, sig) = check_passes(
+        r#"local pc, tag = 0, "a"
+           local out = ""
+           while true do
+             if pc == 0 then
+               out = out .. tag
+               pc, tag = 1, "b"
+             elseif pc == 1 then
+               out = out .. tag
+               pc, tag = 2, tag .. "c"
+             else
+               break
+             end
+           end
+           return out .. tag"#,
+    );
+    assert_eq!(sig, "Completed|[\"abbc\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the multi-target dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_range_tree_with_a_multi_target_update() {
+    // The state is the second target and the first one reads it. The read must
+    // see the value of the visit, not the live local, which the recovered block
+    // no longer writes.
+    let (code, sig) = check_passes(
+        r#"local pc = 0
+           local seen = -1
+           while true do
+             if pc <= 0 then
+               pc = 1
+             elseif pc <= 1 then
+               seen, pc = pc, 2
+             else
+               break
+             end
+           end
+           return seen"#,
+    );
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_cell_multi_target_state_update() {
+    // The state cell and another local are written in one multiple assignment;
+    // the cell store is consumed and the other target survives at the same
+    // position.
+    let (code, sig) = check_passes(
+        r#"local st = {0}
+           local tag = "a"
+           local out = ""
+           while true do
+             local s = st[1]
+             if s == 0 then
+               out = out .. tag
+               st[1], tag = 1, "b"
+             elseif s == 1 then
+               out = out .. tag
+               st[1], tag = 2, tag .. "c"
+             else
+               break
+             end
+           end
+           return out .. tag"#,
+    );
+    assert_eq!(sig, "Completed|[\"abbc\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the cell dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_state_update_with_an_extra_value() {
+    // `pc = 1, note()` evaluates the extra value and discards its result.
+    // Dropping it would skip the call, so the loop stays.
+    let (code, _) = check_passes(
+        r#"local pc = 0
+           local out = ""
+           local function note() out = out .. "n" end
+           while true do
+             if pc == 0 then
+               pc = 1, note()
+             else
+               break
+             end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "the extra value was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_discarded_call_value_outside_a_state_update() {
+    // The surplus value of `pc = 1, note()` is never stored, but Lua still
+    // evaluates it, so constant evaluation may not truncate the list and skip
+    // the call.
+    let (code, sig) = check_passes(
+        r#"local out = ""
+           local function note() out = out .. "n" end
+           local pc = 0
+           pc = 1, note()
+           return out, pc"#,
+    );
+    assert_eq!(sig, "Completed|[\"n\", 1]|[]", "the extra call was dropped: {sig}\n{code}");
+    assert!(code.contains("note()"), "the extra call vanished:\n{code}");
+}
+
+#[test]
+fn keeps_a_discarded_expression_that_can_raise() {
+    // The second value is discarded, but evaluating it raises. Removing it
+    // would turn a failing program into a successful one.
+    let (code, _) = check_passes(
+        r#"local x = 1
+           local y = 2, nil + 1
+           return x"#,
+    );
+    assert!(code.contains("nil + 1"), "the raising value was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_state_update_with_two_state_targets() {
+    // Two targets write the same state, so the final value is the second one;
+    // the trace cannot pick a single next state and preserves the loop.
+    let (code, _) = check_passes(
+        r#"local pc = 0
+           while true do
+             if pc == 0 then
+               pc, pc = 1, 2
+             else
+               break
+             end
+           end
+           return pc"#,
+    );
+    assert!(code.contains("while"), "an ambiguous state write was traced:\n{code}");
+}
+
+#[test]
+fn unflattens_a_state_update_that_reads_the_state() {
+    // The update reads the state and the surviving target keeps its own value.
+    // The trace resolves the arithmetic against the visit, so the loop folds.
+    let (code, sig) = check_passes(
+        r#"local pc, acc = 0, 0
+           while true do
+             if pc == 0 then
+               pc, acc = pc + 1, acc + 10
+             elseif pc == 1 then
+               pc, acc = pc + 1, acc + 10
+             else
+               break
+             end
+           end
+           return pc, acc"#,
+    );
+    assert_eq!(sig, "Completed|[2, 20]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the arithmetic dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_the_scope_of_a_surviving_target() {
+    // The local tag lives inside the do block. Lifting the surviving assignment
+    // out of the block would write a global instead, so it stays inside and the
+    // global stays nil.
+    let (code, sig) = check_passes(
+        r#"local pc = 0
+           local out = ""
+           while true do
+             if pc == 0 then
+               do
+                 local tag = "a"
+                 out = out .. tag
+                 pc, tag = 1, "b"
+               end
+             else
+               break
+             end
+           end
+           return out, tag"#,
+    );
+    assert_eq!(sig, "Completed|[\"a\", nil]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the do-wrapped dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_state_update_fed_by_another_value() {
+    // The update reads a global that the surviving assignment could change. The
+    // trace resolves the update after that assignment would have run, so it
+    // refuses instead of assuming the value is still the same.
+    let (code, _) = check_passes(
+        r#"local pc = 0
+           local out = ""
+           while true do
+             if pc == 0 then
+               out, pc = out .. "a", marker
+             else
+               break
+             end
+           end
+           return out, pc"#,
+    );
+    assert!(code.contains("while"), "a non-state update was traced:\n{code}");
+}
+
+#[test]
+fn keeps_a_cell_update_that_rewrites_its_snapshot() {
+    // The snapshot local is declared and dropped with the loop body, so a
+    // surviving write to it would have no declaration. The loop stays.
+    let (code, _) = check_passes(
+        r#"local st = {0}
+           local out = ""
+           while true do
+             local s = st[1]
+             if s == 0 then
+               out = out .. "a"
+               st[1], s = s + 1, 9
+             else
+               break
+             end
+           end
+           return out, s"#,
+    );
+    assert!(code.contains("while"), "a snapshot-rewriting update was traced:\n{code}");
+}
+
+#[test]
+fn unflattens_a_scalar_dispatcher_that_returns_from_a_leaf() {
+    // The second arm returns from the enclosing function instead of storing
+    // another state. The return is emitted and the trace stops at it, so the
+    // loop disappears instead of being preserved.
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local acc = 0
+           while true do
+             if state == 1 then
+               acc = acc + 10
+               state = 2
+             elseif state == 2 then
+               return acc + 1
+             end
+           end"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "the returning dispatcher survived:\n{code}"
+    );
+    assert!(
+        sig.starts_with("Completed|[11]"),
+        "wrong result: {sig}\n{code}"
+    );
+}
+#[test]
+fn unflattens_a_range_tree_cell_dispatcher() {
+    // A compiled switch is often lowered to a binary search over the state
+    // value instead of one equality test per arm. The trace selects the leaf
+    // the current state reaches, so ranges are just another way of keying the
+    // same dispatcher.
+    let (code, sig) = check_passes(
+        r#"local state = {1}
+           local acc = 0
+           while state[1] ~= 0 do
+             if state[1] <= 4 then
+               if state[1] <= 2 then
+                 acc = acc + 10
+                 state[1] = 3
+               else
+                 acc = acc + 20
+                 state[1] = 6
+               end
+             else
+               acc = acc + 30
+               state[1] = 0
+             end
+           end
+           return acc"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "the range dispatcher survived:\n{code}"
+    );
+    assert!(
+        sig.starts_with("Completed|[60]"),
+        "wrong result: {sig}\n{code}"
+    );
+}
+
+#[test]
+fn unflattens_a_snapshot_range_tree_with_a_returning_leaf() {
+    // The search tree reads a per-iteration snapshot and ends in a leaf that
+    // returns from the enclosing function instead of storing another state.
+    // The trace emits the return and stops; the ranges are resolved against the
+    // state the leaf is entered with.
+    let (code, sig) = check_passes(
+        r#"local state = {1}
+           local acc = 0
+           while true do
+             local s = state[1]
+             if s <= 2 then
+               acc = acc + 10
+               state[1] = 3
+             elseif s <= 4 then
+               acc = acc + 20
+               state[1] = 6
+             else
+               return acc + 1
+             end
+           end"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "the returning range dispatcher survived:\n{code}"
+    );
+    assert!(
+        sig.starts_with("Completed|[31]"),
+        "wrong result: {sig}\n{code}"
+    );
+}
+#[test]
 fn unflattens_a_repeat_cell_dispatcher() {
     let (code, _) = check_passes(
         r#"local state = {1}
@@ -5297,6 +5714,220 @@ fn unflattens_a_handler_table_with_string_states_and_residual_locals() {
     assert!(!code.contains("handlers["), "{code}");
     // The linearised handler bodies are fully constant folded afterwards.
     assert!(code.contains("return \"ab\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_field_installed_handler_table_dispatcher() {
+    let src = r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = {
+             [1] = function() out = out .. "a" state = 2 end,
+             [2] = function() out = out .. "b" state = 0 end,
+           }
+           while state ~= 0 do
+             env.handlers[state]()
+           end
+           return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the install was not recovered:\n{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    // The full pipeline must preserve the recovered program.
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("while"), "{code}");
+}
+
+#[test]
+fn unflattens_a_string_state_field_handler_table() {
+    let src = r#"local out = ""
+           local state = "start"
+           local env = {}
+           env["handlers"] = {
+             start = function() out = out .. "A" state = "middle" end,
+             middle = function() out = out .. "B" state = "done" end,
+           }
+           while state ~= "done" do
+             env["handlers"][state]()
+           end
+           return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the string-keyed field was not recovered:\n{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("while"), "{code}");
+}
+
+#[test]
+fn unflattens_an_integer_keyed_field_handler_table() {
+    let src = r#"local acc = 0
+           local state = 1
+           local env = {}
+           env[7] = {
+             [1] = function() acc = acc + 2 state = 2 end,
+             [2] = function() acc = acc + 3 state = 0 end,
+           }
+           while state ~= 0 do
+             env[7][state]()
+           end
+           return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the integer-keyed field was not recovered:\n{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(!code.contains("handlers["), "{code}");
+    let (code, _) = check_passes(src);
+    assert!(!code.contains("while"), "{code}");
+}
+
+/// A field-installed handler table may only be recovered when every guard
+/// holds; the dispatcher pass alone has to leave the loop in place.
+fn assert_field_handler_refused(src: &str) {
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "recovered a refused shape:\n{code}\n{src}");
+    assert!(code.contains("while"), "{code}");
+}
+
+#[test]
+fn refuses_a_field_handler_table_with_an_alias() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           local alias = env
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_handler_table_that_escapes() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           print(env)
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_second_field_on_the_handler_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.other = 1
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_conditional_field_install() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           if true then
+             env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           end
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_install_after_the_dispatch_loop() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           while state ~= 0 do env.handlers[state]() end
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_computed_field_key() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           local key = "handlers"
+           env[key] = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_handler_that_mentions_the_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = {
+             [1] = function() env.marker = 1 out = out .. "a" state = 0 end,
+           }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_handler_table_in_a_function_with_a_label() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           ::done::
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_non_empty_handler_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = { marker = 1 }
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_second_install_on_the_same_handler_root() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = function() out = out .. "a" state = 0 end }
+           env.handlers = { [1] = function() out = out .. "b" state = 0 end }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
+}
+
+#[test]
+fn refuses_a_field_install_with_a_non_closure_entry() {
+    assert_field_handler_refused(
+        r#"local out = ""
+           local state = 1
+           local env = {}
+           env.handlers = { [1] = 1 }
+           while state ~= 0 do env.handlers[state]() end
+           return out"#,
+    );
 }
 
 #[test]
@@ -6091,6 +6722,82 @@ return t.x, t.y"#,
         "the metatable was not replayed:\n{code}"
     );
     assert!(sig.contains("2"), "the prototype read was lost: {sig}");
+}
+
+#[test]
+fn folds_a_region_that_reads_a_fresh_metatable() {
+    // The probe installs a literal metatable on a table it built itself, then
+    // reads it back. No shared table is exposed: the metatable is unreachable
+    // outside the region, so getmetatable is a deterministic read here.
+    let (code, sig) = check_prefix(
+        r#"local t = setmetatable({ x = 1 }, { __index = { y = 2 } })
+print(getmetatable(t).__index.y)
+local z = game
+return z"#,
+    );
+    assert!(sig.contains("2"), "the prototype read was lost: {sig}");
+    assert!(
+        !code.contains("getmetatable"),
+        "the metatable read survived:\n{code}"
+    );
+}
+
+#[test]
+fn reads_the_metatable_of_a_setmetatable_call_result() {
+    // `local t = setmetatable(...)` returns the target table, so the call
+    // result is still a fresh table this module owns.
+    let (code, sig) = check_prefix(
+        r#"local base = {}
+local t = setmetatable(base, { __index = { y = 2 } })
+print(t.y, getmetatable(t).__index.y)
+local z = game
+return z"#,
+    );
+    assert!(sig.contains("2"), "the prototype read was lost: {sig}");
+    assert!(
+        !code.contains("getmetatable"),
+        "the metatable read survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_region_whose_metatable_escapes_through_two_bindings() {
+    // `t` and `m` name the same metatable object. Rebuilding both would
+    // create two distinct tables, which the suffix can observe with ==.
+    let mut module = lower(
+        r#"local t = setmetatable({}, { __index = { y = 2 } })
+local m = getmetatable(t)
+local z = game
+return t, m, z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_regions, 0,
+        "a shared metatable was replayed twice: {report:?}"
+    );
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("getmetatable"), "{out}");
+}
+
+#[test]
+fn refuses_a_region_that_reads_a_library_metatable() {
+    // A library table is shared with the whole program and its metatable may
+    // be protected or mutated elsewhere, so the read is not local.
+    let mut module = lower(
+        r#"local s = string
+print(getmetatable(s) == nil)
+local z = game
+return z"#,
+    );
+    let config = TransformConfig { whole_program: false, ..TransformConfig::default() };
+    let report = transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_regions, 0,
+        "a library metatable was read: {report:?}"
+    );
+    let out = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(out.contains("getmetatable"), "{out}");
 }
 
 #[test]
@@ -10155,6 +10862,48 @@ return vm:step(5)"#;
 }
 
 #[test]
+fn expands_a_handler_whose_nested_closure_calls_a_handler_through_the_receiver() {
+    // The returned closure carries the receiver as an upvalue. The copy
+    // rebinds that upvalue to the same table instance, so a receiver use that
+    // is safe in the handler frame is safe in the closure too.
+    let src = r#"local vm = {
+  new = function(self, n)
+    local state = { n = n }
+    return function()
+      state.n = state.n + self:step()
+      return state.n
+    end
+  end,
+  step = function(self) return 1 end,
+}
+local run = vm:new(41)
+return run()"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "a closure that calls a handler through the receiver was not expanded: {report:?}\n{code}"
+    );
+    assert!(!code.contains(":new("), "the dispatch call survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_handler_whose_nested_closure_calls_an_unknown_method_on_the_receiver() {
+    let src = r#"local vm = {
+  step = function(self, n)
+    return function() return self:nope() end
+  end,
+}
+local f = vm:step(1)
+return f()"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an unknown receiver method was copied: {report:?}\n{code}"
+    );
+    assert!(code.contains(":step("), "the dispatch call was removed:\n{code}");
+}
+
+#[test]
 fn expands_a_handler_whose_closure_reads_a_visible_upvalue() {
     let src = r#"local offset = 10
 local vm = {
@@ -10717,5 +11466,1378 @@ return a, b"#;
     assert!(
         !code.contains(":step("),
         "the dispatch call survived:\n{code}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// VM instruction lifting
+// ---------------------------------------------------------------------------
+
+fn check_lift(src: &str) -> (String, baka_transform::TransformReport) {
+    let config = TransformConfig {
+        whole_program: false,
+        closed_region: false,
+        ..TransformConfig::default()
+    };
+    let original = run(src);
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    let transformed = run_module(&module, src);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {:?}\nsource:\n{}\noutput:\n{}",
+        report,
+        src,
+        code
+    );
+    (code, report)
+}
+
+#[test]
+fn lifts_a_literal_bytecode_dispatch_loop() {
+    // A two-instruction program: store 7 in register 2, then 9 in register 3.
+    // The opcode stream, the counter and every selected arm are literal, so
+    // the loop is straight-line code and the register reads fold.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 2, 3)
+local regs = {}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the loop was not lifted: {report:?}");
+    assert!(
+        report.lifted_instructions >= 2,
+        "the instructions were not counted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn lifts_range_dispatch_with_an_else_arm() {
+    // Range conditions (`op <= 10`) and a final else arm are evaluated the
+    // same way; the interpreter state after four instructions is literal.
+    let (code, report) = check_lift(
+        r#"local code = string.char(20, 1, 33, 2)
+local acc = 0
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op <= 10 then
+    acc = acc + op
+    pc = pc + 1
+  elseif op <= 30 then
+    acc = acc * 2
+    pc = pc + 1
+  else
+    acc = acc - 1
+    pc = pc + 1
+  end
+end
+return acc"#,
+    );
+    assert!(report.lifted_vms > 0, "the range loop was not lifted: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("2"), "the accumulated value was lost:\n{code}");
+}
+
+#[test]
+fn lifts_an_arm_that_returns_from_the_function() {
+    // The highest opcode is a HALT arm: selecting it ends the function. The
+    // copy keeps the return and drops every later iteration.
+    let (code, report) = check_lift(
+        r#"local code = string.char(2)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    return "halted"
+  end
+end
+return "done""#,
+    );
+    assert!(report.lifted_vms > 0, "the halt loop was not lifted: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("halted"), "the halt arm was lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_that_never_runs() {
+    // The condition is false at entry, so only the pure condition evaluation
+    // is removed and the counter keeps its initial value.
+    let (code, report) = check_lift(
+        r#"local code = "abc"
+local pc = 10
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the empty loop was not removed: {report:?}");
+    assert_eq!(report.lifted_instructions, 0, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_loop_whose_opcode_read_is_not_literal() {
+    // Two-byte string.byte returns two values, so the assigned first value is
+    // not a proven literal (const_eval refuses a multi-byte read), and the
+    // arm can never be selected statically.
+    let (code, report) = check_lift(
+        r#"local code = "abc"
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc, pc + 1)
+  if op == 97 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an unproven opcode was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_an_arm_that_writes_the_counter_twice() {
+    // Two advances in one arm mean the loop has an internal counter write the
+    // simulation does not model; the whole loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a double advance was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_module_that_loads_code() {
+    // A loaded chunk can replace a library member behind a string the pass
+    // cannot read, so no folded read in the module is trustworthy.
+    let (code, report) = check_lift(
+        r#"local compile = load
+local code = string.char(1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return type(compile), pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a loop beside dynamic code was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_over_a_reassigned_captured_stream() {
+    // A closure in the arm writes the stream. The write is syntactic and
+    // module-wide, so the captured local is not a single-write literal and
+    // the stream cannot be folded.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local box = {}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    box[1] = function()
+      code = code .. "x"
+      return code
+    end
+    pc = pc + 1
+  else
+    break
+  end
+end
+return box[1](), pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a reassigned captured stream was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_table_cell_dispatch_loop() {
+    // The program counter lives in a literal table cell; the loop body copies
+    // it to a local and every arm advances the cell. The stream, the counter
+    // and every selected arm are literal, so the loop is straight-line code.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    st[1] = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    st[1] = pc + 2
+  else
+    break
+  end
+end
+return regs[7], regs[9], st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the cell loop was not lifted: {report:?}");
+    assert!(
+        report.lifted_instructions >= 2,
+        "the instructions were not counted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_keyed_table_cell_counter() {
+    // The cell comes from an explicit constructor key instead of a positional
+    // entry, and the loop ends through a false condition rather than break.
+    let (code, report) = check_lift(
+        r#"local code = string.char(2)
+local st = { [1] = 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 2 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the keyed cell loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_named_table_cell_counter() {
+    // A named field is a literal string key; the table model normalizes both
+    // spellings, so the same proof applies.
+    let (code, report) = check_lift(
+        r#"local code = string.char(3, 3)
+local st = { pc = 1 }
+while st.pc <= #code do
+  local pc = st.pc
+  local op = string.byte(code, pc)
+  if op == 3 then
+    st.pc = pc + 1
+  else
+    break
+  end
+end
+return st.pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the named cell loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_table_cell_loop_with_an_error_fallback() {
+    // The else is an error call, not a clean arm, so it is left out of the
+    // simulation. Every opcode in the stream has a branch, so the fallback is
+    // never reached and the counts still balance; the loop is lifted.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    error("bad opcode")
+  end
+end
+return st[1]"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "the error-fallback cell loop was not lifted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_written_outside_the_loop() {
+    // A store before the loop moves the counter without an advance the pass
+    // reproduces, so the constructor value is not the entry value.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1, 1)
+local st = { 1 }
+st[1] = 2
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return st[1]"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an outside store was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_whose_table_escapes() {
+    // Keeping the table in another binding lets code the pass cannot follow
+    // write the cell without an advance it reproduces.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+local keep = st
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return keep[1]"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an escaping cell table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_with_two_advances() {
+    // Two stores to the cell in one arm mean the simulation does not describe
+    // the loop; the whole loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1)
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return st[1]"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a double cell advance was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_read_with_a_computed_key() {
+    // st[pc] is the same cell at runtime, but the key is not a literal the
+    // proof can name; the table could be reached through an index the pass
+    // does not model.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local seen = st[pc]
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return #code"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a computed cell key was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_table_cell_counter_captured_by_a_closure() {
+    // The closure can observe and eventually change the cell through its
+    // upvalue, so the literal proof does not hold.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local st = { 1 }
+local peek = function() return st[1] end
+while st[1] <= #code do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    st[1] = pc + 1
+  else
+    break
+  end
+end
+return peek(), #code"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a captured cell table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_luau_dispatch_loop_with_a_number_counter() {
+    // Luau has one number type, so the literal counter is an integral double.
+    // It is the same closed simulation as the Lua integer counter.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 1, 9)
+local regs = {}
+local pc: number = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the Luau loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_function_with_a_goto() {
+    // A reachable goto means the textual order is not the execution order: the
+    // nearest preceding store to pc is 'pc = 100', but when flag is true the
+    // jump runs the loop with the value 1. Lifting from the textual store would
+    // execute zero iterations. The print makes the helper impure, so the two
+    // call sites are not evaluated away and the jump is still present when the
+    // loop is considered.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local function run(flag)
+  local pc = 1
+  if flag then goto skip end
+  pc = 100
+  ::skip::
+  while pc <= #code do
+    local op = string.byte(code, pc)
+    if op == 1 then
+      pc = pc + 5
+    else
+      break
+    end
+  end
+  print("run", pc)
+  return pc
+end
+return run(true), run(false)"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a goto loop was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_module_that_indexes_the_global_table() {
+    // _G.load and _G.getmetatable reach the same dynamic environment a direct
+    // name does; the index must disqualify the literals just like the name.
+    let (code, report) = check_lift(
+        r#"local loader = _G["load"]
+local code = string.char(1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return type(loader), pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an indexed _G loop was lifted: {report:?}");
+    let _ = code;
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_module_that_requires_a_library() {
+    // The sandbox cannot see what require returns, so a module that uses it
+    // has no pristine library facts and no literal dispatch.
+    let (code, report) = check_lift(
+        r#"local string_lib = require("string")
+local code = string.char(1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return string_lib, pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a require loop was lifted: {report:?}");
+    let _ = code;
+}
+
+#[test]
+fn lifts_a_guarded_dispatch_loop() {
+    // 'while true do if pc > #code then break end ... end' tests the same
+    // counter condition before every iteration as a condition-first loop.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 2, 3)
+local regs = {}
+local pc = 1
+while true do
+  if pc > #code then break end
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the guarded loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_guarded_table_cell_dispatch_loop() {
+    // The guarded form composes with the confined-cell counter: the guard names
+    // the cell, and the body copies it before the read.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local st = { 1 }
+while true do
+  if st[1] > #code then break end
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    st[1] = pc + 2
+  elseif op == 2 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 9
+    st[1] = pc + 2
+  else
+    break
+  end
+end
+return regs[7], regs[9], st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the guarded cell loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_table_dispatch_loop() {
+    // The arm is selected through a literal handler table, not an if chain.
+    // The opcode, the selected handler and its returned next counter are all
+    // literal, so the loop becomes straight-line code.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 7
+  return pc + 2
+end
+ops[2] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 9
+  return pc + 2
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_table_loop_that_repeats_one_handler() {
+    // The same handler is selected three times. Its local must be re-bound in
+    // every emitted copy, otherwise the three register values collapse into
+    // one when a later pass folds the declaration.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 1, 8, 1, 9)
+local regs = {}
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[pc] = r
+  return pc + 2
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[1], regs[3], regs[5], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the repeated handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 3, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains('7') && code.contains('8') && code.contains('9'), "the per-iteration values were lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_constructor_handler_table_loop() {
+    // The handlers live in the constructor itself instead of consecutive
+    // stores; the same dispatch proof applies.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 3)
+local regs = {}
+local ops = {
+  [1] = function(pc)
+    regs[string.byte(code, pc + 1)] = 5
+    return pc + 2
+  end,
+}
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return regs[3], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the constructor loop was not lifted: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains('5'), "the handler body was lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_table_loop_with_a_cell_counter() {
+    // A handler dispatch with the program counter kept in one cell of a
+    // confined table: the cell is copied to a loop-local and the one textual
+    // advance writes it back, while two handlers each become an arm.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 8)
+local regs = {}
+local st = { 1 }
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 7
+  return pc + 2
+end
+ops[2] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 8
+  return pc + 2
+end
+while st[1] <= #code do
+  local pc = st[1]
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  st[1] = handler(st[1])
+end
+return regs[7], regs[8], st[1]"#,
+    );
+    assert!(report.lifted_vms > 0, "the cell handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("8"), "the handler bodies were lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_that_is_reassigned() {
+    // A whole-table reassignment is a second construction, even though it is
+    // not an expression occurrence, so the map proven at the loop would be
+    // stale.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = { [1] = function(pc) return pc + 1 end }
+ops = { [1] = function(pc) return pc + 2 end }
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a reassigned table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_that_escapes() {
+    // Another binding keeps the table reachable, so a later write could change
+    // the handler that a simulated opcode selects.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = {}
+ops[1] = function(pc) return pc + 1 end
+local alias = ops
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc, alias[1] ~= nil"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an escaping handler table was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_that_writes_its_counter_parameter() {
+    // The returned value is the only counter update the simulation models; a
+    // handler that also writes its parameter has a second one.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  pc = pc + 10
+  return pc
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a self-writing handler was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_whose_result_is_not_literal() {
+    // The handler returns a live register value, so the next counter depends on
+    // state the pass does not model and the loop must stay.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local regs = { 1 }
+local ops = {}
+ops[1] = function(pc) return regs[1] end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a dynamic result was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_that_returns_a_local_literal() {
+    // The handler advances through a temporary. The returned local has one
+    // declaration, so the terminal value still folds to a literal.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7)
+local regs = {}
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 7
+  local npc = pc + 2
+  return npc
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the aliased handler was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains('7'), "the handler body was lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_form_two_handler_table_loop() {
+    // The opcode is read into its own local first and the handler is looked
+    // up in a constructor table keyed by that local.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local ops = {
+  [1] = function(pc)
+    regs[string.byte(code, pc + 1)] = 7
+    return pc + 2
+  end,
+  [2] = function(pc)
+    regs[string.byte(code, pc + 1)] = 9
+    return pc + 2
+  end,
+}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  local handler = ops[op]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the form-two handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_repeated_constructor_key() {
+    // Lua leaves the final value of a repeated constructor key
+    // implementation-defined, so the map is not proven and the loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = {
+  [1] = function(pc) return pc + 1 end,
+  [1] = function(pc) return pc + 2 end,
+}
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a repeated constructor key was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_missing_opcode() {
+    // The stream selects an opcode the map does not define. The guard would
+    // have aborted the original loop, so the lift must keep it.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 9)
+local ops = { [1] = function(pc) return pc + 1 end }
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a missing opcode was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_that_writes_a_shadowed_captured_local() {
+    // The handler writes the outer local "value", but a later local of the
+    // same name shadows it at the loop. The shadowing value is a global read,
+    // so constant propagation cannot eliminate the second binding before the
+    // lift. The copied body must not resolve the write to the wrong binding,
+    // so the loop stays.
+    let (code, report) = check_lift(
+        r#"local value = 0
+local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  value = 5
+  return pc + 1
+end
+local value = arg and 9 or 8
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return pc, value"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a shadowed captured write was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_that_writes_a_visible_upvalue() {
+    // The opposite side of the visibility rule: the handler writes a captured
+    // local the loop can see under the same name, so the copied statement
+    // resolves to the binding the original closure wrote.
+    let (code, report) = check_lift(
+        r#"local count = 0
+local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  count = count + 1
+  return pc + 1
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return count, pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the visible upvalue write was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_guarded_loop_whose_guard_is_not_first() {
+    // The read runs before the bound test, so the loop can read past the end
+    // of the stream; it is not the condition-first loop the proof covers.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+while true do
+  local op = string.byte(code, pc)
+  if pc > #code then break end
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a reordered guard loop was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_guarded_loop_that_returns_from_the_guard() {
+    // A guard that returns leaves the enclosing function, not the loop, so the
+    // lifted code keeps the same `return` after the copied arms and the
+    // statements after the loop stop running exactly as before.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+while true do
+  if pc > #code then return "done" end
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a returning guard loop was not lifted: {report:?}"
+    );
+    assert!(
+        !code.contains("while"),
+        "the guard loop was not rewritten:\n{code}"
+    );
+    assert!(
+        code.contains("done"),
+        "the exit return was lost:\n{code}"
+    );
+}
+
+#[test]
+fn lifts_a_loop_whose_exit_arm_returns() {
+    // 'while true do if pc <= #code then <body> else return end end' chooses
+    // between the body and the exit. The body runs while the counter is in
+    // range and the exit arm returns the value the lifted tail must keep.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local function run()
+  local regs = {}
+  local pc = 1
+  while true do
+    if pc <= #code then
+      local op = string.byte(code, pc)
+      if op == 1 then
+        regs[1] = 7
+        pc = pc + 1
+      elseif op == 2 then
+        regs[2] = 9
+        pc = pc + 1
+      else
+        return "bad opcode"
+      end
+    else
+      return regs[1] + regs[2], pc
+    end
+  end
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop with a returning exit arm was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_whose_then_arm_returns() {
+    // The mirrored choice: 'if <exit> then return else <body> end' runs the
+    // body while the exit test is false. This counter decreases, so its bound
+    // is the '>' orientation the loop proof walks in the other direction.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1)
+local function run()
+  local regs = {}
+  local step = 2
+  while true do
+    if step <= 0 then
+      return regs[1], regs[2], step
+    else
+      local op = string.byte(code, step)
+      if op == 1 then
+        regs[1] = 10
+        step = step - 1
+      else
+        return "bad opcode", step
+      end
+    end
+  end
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop whose then arm returns was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_whose_exit_arm_breaks() {
+    // A 'break' exit belongs to the loop: the copied arms fall through to the
+    // statements after the loop, so no trailing statement is emitted and the
+    // statements after the loop still run.
+    let (code, report) = check_lift(
+        r#"local code = string.char(5)
+local function run()
+  local seen = 0
+  local pc = 1
+  while true do
+    if pc <= #code then
+      local op = string.byte(code, pc)
+      if op == 5 then
+        seen = op
+        pc = pc + 1
+      else
+        break
+      end
+    else
+      break
+    end
+  end
+  return seen, pc
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop with a breaking exit arm was not lifted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_whose_arm_returns() {
+    // An arm that returns ends the function on that iteration, so the loop
+    // always returns and the statements after it are unreachable: the lift
+    // drops them, because a `return` must be the last statement of its block.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local function run()
+  local seen = 0
+  local pc = 1
+  while pc <= #code do
+    local op = string.byte(code, pc)
+    if op == 1 then
+      seen = 1
+      pc = pc + 1
+    else
+      return "stop", pc
+    end
+  end
+  return seen, pc
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop with a returning arm was not lifted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+    assert!(code.contains("stop"), "the returning arm was lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_loop_whose_exit_arm_has_a_side_effect() {
+    // The exit arm must be exactly the jump. A statement before it would run
+    // once per refused iteration in the lift, which the original never does.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+local extra = 0
+while true do
+  if pc <= #code then
+    local op = string.byte(code, pc)
+    if op == 1 then
+      pc = pc + 1
+    else
+      break
+    end
+  else
+    extra = extra + 1
+    return extra
+  end
+end
+return pc, extra"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a loop with a side-effecting exit arm was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_guarded_loop_with_a_compound_exit() {
+    // Only a direct comparison can be negated into a counter condition; an
+    // 'or' guard is not the same test as a plain loop condition.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+while true do
+  if pc > #code or pc > 100 then break end
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a compound guard loop was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_range_tree_that_returns_from_a_leaf() {
+    // A hand-optimised interpreter tests the opcode in a binary range tree and
+    // pays for the counter advance once, after the dispatch. The loop has no
+    // bound of its own: one leaf returns, every other leaf falls through to
+    // the shared advance, and the trace ends at that return.
+    let (code, report) = check_lift(
+        r#"local code = string.char(65, 66, 67, 68, 69)
+local acc = 0
+local pc = 1
+while true do
+  local op = string.byte(code, pc)
+  if op >= 68 then
+    if op == 68 then
+      return acc, pc
+    else
+      acc = acc + 1000
+    end
+  else
+    if op == 66 then
+      acc = acc + 10
+    else
+      acc = acc + 1
+    end
+  end
+  pc = pc + 1
+end"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a range-tree loop with a shared tail was not lifted: {report:?}"
+    );
+    assert_eq!(
+        report.lifted_instructions, 4,
+        "the lift did not walk every instruction: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+    assert!(
+        code.contains("return"),
+        "the returning leaf was lost:\n{code}"
+    );
+}
+
+#[test]
+fn lifts_a_cell_counter_that_returns_from_a_leaf() {
+    // The same shared advance with the counter in one literal-key cell of a
+    // local table. The body starts by copying the cell for the iteration, the
+    // dispatch chooses work or the return, and the tail stores the next value.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 3)
+local st = { 1 }
+local acc = 0
+while true do
+  local pc = st[1]
+  local op = string.byte(code, pc)
+  if op == 3 then
+    return acc, pc
+  elseif op == 1 then
+    acc = acc + 5
+  else
+    acc = acc + 7
+  end
+  st[1] = pc + 1
+end"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a cell-counter loop with a shared tail was not lifted: {report:?}"
+    );
+    assert_eq!(
+        report.lifted_instructions, 3,
+        "the lift did not walk every instruction: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_tail_loop_whose_leaf_rewrites_the_stream() {
+    // The shared advance may not run beside a statement that rebinds the stream
+    // the read is decoded from: every later opcode would be different from the
+    // one the trace simulated.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local pc = 1
+while true do
+  local op = string.byte(code, pc)
+  if op == 2 then
+    return pc
+  end
+  code = string.char(2)
+  pc = pc + 1
+end"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a tail loop that rewrites its stream was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn lifts_a_repeat_dispatcher_whose_first_iteration_is_in_range() {
+    // A repeat loop tests its exit after the body, so the lift negates the test
+    // and simulates a condition-first loop. The initial counter is in the
+    // continuation range, so the first body run the trace emits is the run the
+    // original performs.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 3)
+local acc = 0
+local pc = 1
+repeat
+  local op = string.byte(code, pc)
+  if op == 1 then
+    acc = acc + 10
+    pc = pc + 1
+  elseif op == 2 then
+    acc = acc + 20
+    pc = pc + 1
+  else
+    acc = acc + 30
+    pc = pc + 1
+  end
+until pc > #code
+return acc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a repeat dispatcher was not lifted: {report:?}"
+    );
+    assert_eq!(
+        report.lifted_instructions, 3,
+        "the lift did not walk every instruction: {report:?}"
+    );
+    assert!(!code.contains("repeat"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_repeat_whose_first_iteration_is_out_of_range() {
+    // The exit test already holds when the loop is entered, so the body runs
+    // exactly once. A condition-first trace would emit no iteration, so the
+    // loop must stay: negating the test is only sound when the first run is
+    // provably in range.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local acc = 0
+local pc = 9
+repeat
+  local op = string.byte(code, 1)
+  acc = acc + op
+  pc = pc + 1
+until pc > #code
+return acc"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a repeat entered outside its range was lifted: {report:?}"
     );
 }

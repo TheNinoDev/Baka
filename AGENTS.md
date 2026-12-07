@@ -176,8 +176,13 @@ change.
 - Never review a bare branch: a branch is reviewed through its pull request.
 - Review every pull request completely: read the full diff, every changed file,
   the checks and the discussion. Never skim the description.
-- Do not merge with a red or missing CI run, an unresolved review thread or an
-  unexplained benchmark regression. Delete the branch after merge.
+- Do not merge an unreviewed pull request, or one with a red or missing CI run,
+  an unresolved review thread or an unexplained benchmark regression. Delete
+  the branch after merge.
+- A pull request that has been reviewed completely and has a green required
+  check is merged without waiting for a separate request from the maintainer.
+  The review is the gate, not a later instruction: never merge what has not
+  been read and checked in full.
 - `wip/*` branches may contain unfinished, unverified work. They are not
   supported trees and must never be merged without completing and testing them.
 
@@ -264,7 +269,17 @@ A new pass must:
 
 ## Known limitations (kept current)
 
-- VM bytecode interpretation is detected, not lifted. See `ROADMAP.md`.
+- VM bytecode interpretation is detected and partially lifted: a bounded
+  `while`, including a `while true` body whose leading guard or one-test
+  choice breaks or returns, over a literal instruction stream is specialised
+  into the arms it executes, whether its counter is a Lua integer or an
+  integral Luau number, as a local or in one literal cell of a confined table.
+  A dispatch through a proven literal handler table is copied one handler per
+  opcode when its table has a single construction and one read, every handler
+  has a single tail return and the returned next counter folds to a literal.
+  A function with a goto or label, a handler table that escapes or is
+  referenced elsewhere, or runtime-dependent state is preserved. See
+  `ROADMAP.md`.
 - Coroutines are eager: `yield` records a simulation note instead of suspending.
 - `load`/`loadstring` accept UTF-8 text only. `load` also accepts a reader
   function (pieces are concatenated until nil or an empty string) and the

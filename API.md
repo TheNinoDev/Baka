@@ -51,7 +51,7 @@ stage boundary, while a stage that has already started is allowed to finish.
 ```json
 {
   "status": "ok",
-  "version": "0.14.1",
+  "version": "0.16.0",
   "engine": "baka",
   "uptime_ms": 1234,
   "requests": 7,
@@ -90,17 +90,17 @@ an explicit `?force=1` still checks. A packaged Android build returns
 ```json
 {
   "current": "0.6.0",
-  "latest": "0.14.1",
+  "latest": "0.16.0",
   "available": true,
   "release": {
-    "tag": "v0.14.1",
-    "version": "0.14.1",
-    "name": "BAKA 0.14.1",
+    "tag": "v0.16.0",
+    "version": "0.16.0",
+    "name": "BAKA 0.16.0",
     "notes": "...",
-    "url": "https://github.com/TheNinoDev/Baka/releases/tag/v0.14.1",
+    "url": "https://github.com/TheNinoDev/Baka/releases/tag/v0.16.0",
     "publishedAt": "2026-12-05T00:00:00Z",
-    "assetName": "BAKA-v0.14.1-win64.zip",
-    "assetUrl": "https://github.com/.../BAKA-v0.14.1-win64.zip",
+    "assetName": "BAKA-v0.16.0-win64.zip",
+    "assetUrl": "https://github.com/.../BAKA-v0.16.0-win64.zip",
     "assetSize": 12345678,
     "assetSha256": "d0f4cfeac4b3bccf538e08252dcd5361bc011a57f7d69c6a59ca42cbac853042"
   }
@@ -127,7 +127,7 @@ image that lacks their commands, and packaged Android builds return
 `409 update/unsupported`.
 
 ```json
-{ "installed": "0.14.1", "restarting": true }
+{ "installed": "0.16.0", "restarting": true }
 ```
 
 Failures return `409 update/up-to-date`, `update/in-progress`,

@@ -816,7 +816,8 @@ fn unroll_gmatch(
     } else {
         MAX_PLAIN_ITERATIONS
     };
-    let matches = baka_runtime::pattern::gmatch_all(source, pattern, cap as usize + 1).ok()?;
+    let matches =
+        baka_runtime::pattern::gmatch_all(source, pattern, cap as usize + 1, libraries.luau).ok()?;
     if matches.len() as i128 > cap {
         return None;
     }
@@ -1388,7 +1389,7 @@ fn goto_region_ok(block: &Block) -> bool {
 }
 /// A leading exit guard (`if <cond> then break end`) in a while-true body,
 /// returning the exit condition and the rest of the body.
-fn leading_exit_guard(body: &Block) -> Option<(Expr, Block)> {
+pub(crate) fn leading_exit_guard(body: &Block) -> Option<(Expr, Block)> {
     let first = body.stmts.first()?;
     let StmtKind::If { branches, else_block } = &first.kind else {
         return None;
@@ -1406,7 +1407,7 @@ fn leading_exit_guard(body: &Block) -> Option<(Expr, Block)> {
 /// Negate a comparison, so an exit guard (if pc > n then break end) becomes
 /// the loop condition (pc <= n). Only comparisons that can be normalised to
 /// a literal bound are useful; everything else refuses downstream.
-fn negate_comparison(expr: &Expr) -> Option<Expr> {
+pub(crate) fn negate_comparison(expr: &Expr) -> Option<Expr> {
     let Expr::Binary { op, lhs, rhs } = expr else {
         return None;
     };
@@ -1746,7 +1747,7 @@ fn collect_written_fields_block(
     }
 }
 
-fn count_statements(block: &Block) -> usize {
+pub(crate) fn count_statements(block: &Block) -> usize {
     block
         .stmts
         .iter()
@@ -1836,7 +1837,7 @@ fn place_destroys_cell(place: &Place, cell: &Cell) -> bool {
 
 /// Locals declared by the body itself, including inner loop variables. Vars
 /// declared inside a closure body are not part of this frame and are ignored.
-fn collect_body_vars(block: &Block, out: &mut BTreeSet<VarId>) {
+pub(crate) fn collect_body_vars(block: &Block, out: &mut BTreeSet<VarId>) {
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Local { vars, .. } => out.extend(vars.iter().copied()),

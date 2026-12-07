@@ -93,7 +93,7 @@ decoder or its strings.
 
 ### Prebuilt binary
 
-Download `BAKA-v0.14.1-win64.zip` from
+Download `BAKA-v0.16.0-win64.zip` from
 [Releases](https://github.com/TheNinoDev/Baka/releases), extract it, and either
 double-click `BAKA.exe` for the desktop workspace or run:
 
@@ -105,10 +105,10 @@ The same release ships four Windows archives:
 
 | Archive | Executable | Purpose |
 | --- | --- | --- |
-| `BAKA-v0.14.1-win64.zip` | `BAKA.exe` | normal build, no model |
-| `BAKA-v0.14.1-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
-| `BAKA-v0.14.1-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
-| `BAKA-v0.14.1-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
+| `BAKA-v0.16.0-win64.zip` | `BAKA.exe` | normal build, no model |
+| `BAKA-v0.16.0-dev-win64.zip` | `BAKA-dev.exe` | adds `verify`, `serve`, `capabilities` and `bench` |
+| `BAKA-v0.16.0-ai-win64.zip` | `BAKA-ai.exe` | normal build plus the embedded SmolLM2 naming model |
+| `BAKA-v0.16.0-dev-ai-win64.zip` | `BAKA-dev-ai.exe` | developer commands plus the embedded naming model |
 
 The AI archives embed the model, so they are much larger. They unlock the
 Renamer tab and the AI settings section: naming is always an explicit action,
@@ -354,8 +354,8 @@ still an encoded VM blob.
 
 | Obfuscator | Version | Reconstructed | What actually happens |
 | --- | --- | --- | --- |
-| Luraph | 15.2 | **None** | BAKA rewrites the loader to 6,626 lines (419,163 bytes), but the payload stays an encoded VM blob rather than Lua source. The script probes the executor/host surface and stops there; verification reproduces the original failure at 272 steps. No readable Luau is recovered. |
-| Luraph | 14.9 | **None** | BAKA rewrites the loader to 35,346 lines (3,941,338 bytes) with 1,893 rewrites, but a single 2.26 MB quoted string still holds the encoded payload and the VM bootstrap still runs it. Verification is inconclusive, so the report is `unverified`. No readable Luau is recovered. |
+| Luraph | 15.2 | **None** | BAKA rewrites the loader to 6,571 lines (413,437 bytes) after 222 rewrites, but the payload stays an encoded VM blob rather than Lua source. Both the original and the output exhaust the sandbox's 5,000,000-step budget on every profile, so verification is inconclusive and the report is `unverified`. The unflattener turns 8 dispatch loops into straight-line code (v0.15.2 flattened 3). No readable Luau is recovered. |
+| Luraph | 14.9 | **None** | BAKA rewrites the loader to 35,335 lines (3,941,153 bytes) with 1,898 rewrites, but a single 2.2 MB quoted string still holds the encoded payload and the VM bootstrap still runs it. Verification is inconclusive, so the report is `unverified`. No readable Luau is recovered. |
 | MoonSec | V3 | Not tested | No sample in the corpus yet. |
 | IronBrew | 2 | Not tested | No sample in the corpus yet. |
 
@@ -374,8 +374,8 @@ Corpus rules and update policy are in
 
 The authoritative matrix lives in
 [ENGINE_CAPABILITIES.md](ENGINE_CAPABILITIES.md) and is printed by
-`BAKA-dev.exe capabilities`. It tracks 26 capabilities with explicit limits
-(10 supported, 14 partial, 1 planned, 1 unsupported) across parsing, MIR,
+`BAKA-dev.exe capabilities`. It tracks 28 capabilities with explicit limits
+(10 supported, 17 partial, 1 unsupported) across parsing, MIR,
 analysis, transforms, runtime fidelity, verification, fetching and the front
 ends. Planned means specified in the roadmap and not implemented yet; the input
 is preserved until it is.
@@ -410,6 +410,19 @@ Recovery highlights:
 - **VM interpretation** — a closed interpreter that decodes a byte string and
   returns a primitive is executed and replaced by that primitive without an
   opcode table.
+- **VM instruction lifting** — a bounded `while` or `repeat`, including a
+  `while true` body with a leading exit guard or a one-test choice that breaks
+  or returns, whose counter, bound and opcode stream are literal is specialised
+  into the arms the stream actually selects. A handler-table dispatch whose
+  table and handlers are proven literal is replaced by the copied handler
+  bodies. The counter may be a Lua integer or an integral Luau number, as a
+  local, in one literal cell of a confined table (`while st[1] <= #code` with
+  `local pc = st[1]` in the body), or as a decreasing counter. The instruction set is never named:
+  the pass reads the program's own comparisons and copies each selected arm
+  with that iteration's counter and opcode literals. A runtime-dependent read,
+  a cell table that escapes or a store to the cell outside the terminal
+  advances, a function with a goto or label, or a module that loads code or
+  indexes `_G` or `_ENV` leaves the loop untouched.
 - **Dispatch-table handlers** - a call through a provably stable literal
   handler table is replaced by the exact handler body, preserving visible
   upvalues, handler-to-handler chains, loop early returns, the handler's
@@ -422,7 +435,8 @@ Recovery highlights:
 
 What BAKA does **not** claim:
 
-- VM bytecode is executed and folded, not lifted back to readable instructions.
+- A VM whose counter, bound or opcode read depends on runtime input is executed
+  and folded, not lifted back to readable instructions.
 - Coroutines are eager; `yield` records a simulation note.
 - Roblox geometry (raycasts, terrain, physics) returns documented empty results.
 - Verification is path-based evidence on deterministic inputs, not a formal proof.

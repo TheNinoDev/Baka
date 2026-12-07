@@ -1517,6 +1517,10 @@
       addKv(kv, "Folded table reads", fmtNum(report.transform.folded_table_reads));
       addKv(kv, "Unrolled loops", fmtNum(report.transform.unrolled_loops));
       addKv(kv, "Unrolled iterations", fmtNum(report.transform.unrolled_iterations));
+      if (report.transform.lifted_vms > 0) {
+        addKv(kv, "Lifted VMs", fmtNum(report.transform.lifted_vms));
+        addKv(kv, "Lifted instructions", fmtNum(report.transform.lifted_instructions));
+      }
       if (report.transform.evaluated_regions > 0) {
         addKv(kv, "Folded regions", fmtNum(report.transform.evaluated_regions));
       }

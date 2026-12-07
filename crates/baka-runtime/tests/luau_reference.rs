@@ -184,6 +184,42 @@ const CASES: &[(&str, &str)] = &[
          print(pcall(string.format, \"%d\", \"3.9\"))",
     ),
     (
+        "format scanner and flags",
+        "local function f(...) return string.format(...) end\n\
+         print(f(\"%+u\", 7), f(\"%#c\", 65), f(\"%+s\", \"x\"))\n\
+         print(f(\"%05c\", 65), f(\"%05s\", \"x\"), f(\"%5s\", \"a\\0b\"))\n\
+         print(f(\"%s\", \"a\\0b\"), #f(\"%5s\", string.rep(\"y\", 100)), f(\"%.5s\", string.rep(\"y\", 100)))\n\
+         print(f(\"%05.3d\", 7), f(\"%05.0d\", 0), f(\"%#05x\", 10), f(\"%#05o\", 8))\n\
+         print(f(\"%+05d\", 42), f(\"%-05d\", 42), f(\"% 05d\", 42), f(\"%5.2d\", -7))\n\
+         print(f(\"%6.2s\", \"a\\0b\"), f(\"%5c\", 65), f(\"%-5c\", 65), f(\"%5s\", \"\\195\\169\"))\n\
+         print(f(\"%#.0f\", 3), f(\"%#.0e\", 1), f(\"%#.0g\", 1), f(\"%#.3g\", 1))\n\
+         print(f(\"%.0d\", 0), f(\"%+.0d\", 0), f(\"%#.0o\", 0), f(\"%#.0x\", 0))\n\
+         print(f(\"%u\", -1), f(\"%.4x\", 255), f(\"%c\", 300.7), f(\"%d\", -3.9))\n\
+         print(#f(\"%c\", 1e300), string.byte(f(\"%c\", 1e300)), string.byte(f(\"%c\", -1.5)), string.byte(f(\"%c\", 4294967361)))\n\
+         print(f(\"%d\", 1e300), f(\"%f\", 1/0), f(\"%+f\", 1/0), f(\"% f\", 1/0))\n\
+         print(f(\"%e\", 1234.5), f(\"%g\", 0.0001), f(\"%g\", 1000000.0), f(\"%.17g\", 0.1))\n\
+         print(f(\"%q\", \"\\0\\1\"), f(\"%q\", \"a\\rb\"), f(\"%5q\", \"a\"), f(\"%q\", 3.5))\n\
+         local function probe(fmt, ...)\n\
+           local ok, err = pcall(string.format, fmt, ...)\n\
+           print(fmt, ok, ok and \"\" or err)\n\
+         end\n\
+         probe(\"%000000d\", 1)\n\
+         probe(\"%100d\", 1)\n\
+         probe(\"%.100d\", 1)\n\
+         probe(\"%..d\", 1)\n\
+         probe(\"%5.\", 1)\n\
+         probe(\"%p\", 1)\n\
+         probe(\"%a\", 1.5)\n\
+         probe(\"%q\", true)\n\
+         probe(\"%d\", \"x\")\n\
+         probe(\"%s\", true)\n\
+         probe(\"%5*\", 3)\n\
+         probe(\"%*\")\n\
+         probe(\"%d\")\n\
+         probe(\"%100d\")\n\
+         probe(\"%..d\")",
+    ),
+    (
         "tables",
         "local t = {5, 2, 8, 1}\n\
          table.sort(t)\n\
@@ -407,6 +443,59 @@ const CASES: &[(&str, &str)] = &[
          end\n\
          print(n, next(e), type(next(e)))\n\
          print(pcall(next, e, 9))",
+    ),
+    (
+        "os time and week numbers",
+        "print(os.time({year=2021, month=13, day=1}))\n\
+         print(os.time({year=2021, month=0, day=1}), os.time({year=2021, month=1, day=32}), os.time({year=2021, month=1, day=1, hour=25}))\n\
+         print(os.time({year=1971, month=-10, day=1}), os.time({year=2021, month=1, day=1, min=1.9}))\n\
+         print(os.time({year=1969, month=12, day=31}), os.time({year=1970, month=1, day=1, hour=0}))\n\
+         print(os.date(\"!%U-%W\", 1767225600), os.date(\"!%U %W\", 1767484800), os.date(\"!%U %W\", 1767571200))",
+    ),
+    (
+        "library argument diagnostics",
+        "local function strip(e)\n\
+           local s = tostring(e)\n\
+           return (s:gsub(\"^.*:%d+: \", \"\", 1))\n\
+         end\n\
+         local function show(label, f, ...)\n\
+           local ok, e = pcall(f, ...)\n\
+           print(label, ok, ok and \"\" or strip(e))\n\
+         end\n\
+         show(\"sub-none\", string.sub)\n\
+         show(\"sub-table\", string.sub, \"x\", {})\n\
+         show(\"method-none\", function() return (\"x\"):sub() end)\n\
+         show(\"method-table\", function() return (\"x\"):sub({}) end)\n\
+         show(\"floor-string\", math.floor, \"x\")\n\
+         show(\"insert-nil\", table.insert, nil, 1)\n\
+         show(\"setmt-one\", setmetatable, {})\n\
+         show(\"setmt-none\", setmetatable)\n\
+         show(\"fmt-none\", string.format)\n\
+         show(\"fmt-missing\", string.format, \"%d\")\n\
+         show(\"fmt-option\", string.format, \"%y\", 1)\n\
+         show(\"fmt-trunc\", string.format, \"%5\", 1)\n\
+         show(\"fmt-number\", string.format, \"%d\", \"x\")\n\
+         show(\"tonumber-none\", tonumber)\n\
+         show(\"tostring-none\", tostring)\n\
+         show(\"pcall-none\", pcall)\n\
+         show(\"ipairs-nil\", ipairs, nil)\n\
+         show(\"ipairs-none\", ipairs)\n\
+         show(\"pairs-nil\", pairs, nil)\n\
+         show(\"resume-none\", coroutine.resume)\n\
+         show(\"status-number\", coroutine.status, 1)\n\
+         show(\"codepoint-high\", utf8.codepoint, \"x\", 5)\n\
+         show(\"codepoint-low\", utf8.codepoint, \"x\", 0)\n\
+         show(\"char-invalid\", string.char, 300)\n\
+         show(\"date-bad\", os.date, \"%Q\")\n\
+         show(\"seed-none\", math.randomseed)\n\
+         show(\"seed-nil\", math.randomseed, nil)\n\
+         show(\"time-missing\", os.time, {month=1})\n\
+         show(\"time-month\", os.time, {year=2021, day=1})\n\
+         show(\"time-text\", os.time, {year=2021, month=\"x\", day=1})\n\
+         show(\"time-type\", os.time, 5)\n\
+         show(\"random-two\", math.random, 5, 1)\n\
+         show(\"random-zero\", math.random, 0)\n\
+         show(\"utf8char-high\", utf8.char, 0x110000)",
     ),
 ];
 

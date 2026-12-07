@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.14.1)
+## Current state (v0.16.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -20,11 +20,11 @@ fixed.
 | Flow-sensitive table folding | PARTIAL | recursive nested tables from constructors, literal-key writes and mutating statements at any modelled depth, `__index` prototype reads, computed-key and type-asserted hand-out taint, pipeline flow tests |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results, stored factory table identity probe, protected `pcall` folds, fresh library table constructors with literal and constructor arguments, nested literal table arguments, deterministic `tostring`/`string.format` folds |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay, including a literal metatable on a returned table; order-independent folds and table construction from a literal seed, named or inline |
-| Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction, including a fresh literal metatable; jumps, live values and neutral locals are proven; `region` benchmark |
+| Closed-region evaluation | DONE | every deterministic region between host dependencies folds to literal locals and replays table construction, including a fresh literal metatable and reading it back with `getmetatable`; jumps, live values and neutral locals are proven; `region` benchmark |
 | Dynamic text loading (`load`/`loadstring`) | PARTIAL | closures, globals, recursion, cross-chunk callbacks, reader functions, mode and environment selection |
 | Function environments (`getfenv`/`setfenv`, `_ENV`) | PARTIAL | live closures, levels with native call frames, thread environment, `__index` chains, Lua 5.2+ lexical `_ENV` and implicit chunk-cell rebinding with loaded-chunk upvalue persistence; C-function environments refused |
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
-| Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, state reads inside recovered arms, cell loop tests, handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, effectful transition helpers for scalar and cell dispatchers with preserved extra arguments, helper dispatchers |
+| Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, state reads inside recovered arms, cell loop tests, binary-search range dispatch trees over a scalar or a cell, multi-target state seeds, returning leaves, handler tables, field-installed handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, effectful transition helpers for scalar and cell dispatchers with preserved extra arguments, helper dispatchers |
 | VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, name, integer and positional handler keys, plain `t[key](...)` dispatch without a self argument, nested handler chains with a depth bound, uniform return arity or a verbatim body copy at a direct return site, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites, tables filled by consecutive function-sugar stores, captured tables in modules without environment/debug introspection or `_G`/`_ENV` indexing, handler fields installed from a single-definition local function, a `continue` inside a handler loop, `goto`/labels in a handler with one tail return, and handler upvalues that name an enclosing local the call-site closure does not capture |
 | Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
 | Dead code elimination | DONE | pipeline tests |
@@ -35,7 +35,7 @@ fixed.
 | Dynamic loader evidence | DONE | a bounded probe at the end of reconstruction executes the original and reports runtime-built chunks as `dynamic` evidence without changing the verified output |
 | Differential verification | DONE | `baka-verify` tests, fixed-point printer check, simulation-aware verdicts |
 | Sandboxed runtime | DONE | `baka-runtime` tests, limits |
-| Reference-runtime differential fidelity | DONE | Lua: 19 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases. Luau: curated cases and the randomized family against the pinned 0.749 release, both run in CI (the reference binary is optional and the step warns when it cannot be fetched) |
+| Reference-runtime differential fidelity | DONE | Lua: 23 curated programs and a grammar-directed randomized generator over 16 families, byte-identical output against Lua 5.4.5 and 5.4.6, stress-verified at 3000 cases. Luau: 24 curated cases and the randomized family against the pinned 0.749 release, both run in CI (the reference binary is optional and the step warns when it cannot be fetched) |
 | Luau `buffer` library | DONE | 53 runtime tests, buffer pipeline and randomized cases |
 | Roblox simulation | PARTIAL | instances/signals/tasks/vectors, empty geometry |
 | CLI | DONE | 8 user commands and 4 developer commands, file output, aliases, exit codes, benchmark suite |
@@ -46,7 +46,7 @@ fixed.
 | Randomized obfuscation regression suite | DONE | eighteen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables, explicit-self handler chains and mixed Lua/Luau syntax), default 531 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
-| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; lifting the instruction semantics to readable source is the planned `vm-lifting` capability in M3 |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
 | Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
 | Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
@@ -73,37 +73,72 @@ fixed.
   coexist with type annotations, compound assignment, `continue`,
   if-expressions and interpolated strings, and the closed chunk folds as one
   unit. Still open: coroutine scheduling in the generated programs.
+- The random state families also generate a binary-search jump table: the
+  dispatch state is split by `<=` tests and every leaf stores its successor, so
+  the range-tree reader is exercised by the same end-to-end round trip as the
+  equality chains, with a randomized visit order per seed. A second variant
+  keeps that state in a scalar local declared next to unrelated locals and
+  leaves through an explicit zero arm.
 - Track a per-capability score in `BENCHMARKS.md` so regressions are visible.
 
-### M3 - VM instruction lifting (PLANNED)
+### M3 - VM instruction lifting (IN PROGRESS)
 
 Goal: recover the semantics of a bytecode interpreter without an opcode table and
-emit equivalent readable source. Lifting is a planned capability, not an
-exclusion: the `vm-lifting` entry in the capability matrix says `planned` until it
-lands.
+emit equivalent readable source. The `vm-lifting` capability is partial, not an
+exclusion: the matrix states exactly which loop shapes are specialised today.
 
 Implemented today: a closed interpreter that decodes a byte string and returns a
 primitive is executed once by whole-program evaluation and replaced by that
-primitive. Separately, a method call through a provably stable literal handler
-table is expanded to the exact handler body (the `vm-handler-summary`
-capability), which exposes a dispatch loop's steps without decoding them; a
-handler with its own loops is copied with an early-return flag. The randomized
-suite builds a random opcode map and embeds it in
-while, repeat, table-cell, handler-table and nested-function shapes, so the
-recovery does not depend on a known instruction set. A decoder call inside a
-larger program is folded to the literal payload it produces even when the loaded
-chunk itself reads the host environment.
+primitive. A bounded `while` loop whose counter, bound and opcode stream are
+literal is specialised into the arms it actually executes: the opcode read folds
+for every iteration, the selected arm is copied with its counter and opcode reads
+replaced by that iteration's literals, and the counter is left at the value the
+loop would produce. The counter may live in one literal cell of a confined table
+(`local st = {1}; while st[1] <= #code` with `local pc = st[1]` in the body);
+the table may not escape, every index through it must name a literal key, and
+every store to the cell must be a terminal advance the lift reproduces. The
+counter may be a Lua integer or an integral Luau number, and the comparison may
+bound an increasing counter above or a decreasing one below. A `while true`
+body may state the same bound as a leading `if <exit> then break end` guard, as
+a one-test choice between the dispatch and the exit, or as either spelling with
+a `return` exit; the lift re-emits that `return` after the copied arms because
+it leaves the enclosing function, while a `break` exit falls through to the
+statements after the loop. A `repeat ... until <exit>` loop binds the same
+bound in its trailing test, so that comparison is negated and the lift proves
+the first iteration is in range. The advance may also be shared after the
+dispatch (`... if op < 3 then ... end; pc = pc + 1`), with the tree nested and
+a leaf that breaks or returns skipping the tail. A function with a goto or
+label is never lifted, and
+a module that indexes `_G` or `_ENV` or
+names `load`, `loadstring`, `loadfile`, `dofile`, `require` or
+`package` is refused because the literal libraries are no longer provable.
+The dispatch may also go through a proven literal handler table,
+`local handler = ops[<key>]`: the table has one constructor (or an empty
+constructor followed by consecutive literal-key closure stores), the variable is
+referenced nowhere else in the module beyond that construction and the one
+read, and the optional nil guard is removed because every executed key is
+proven present. A repeated constructor key is refused because Lua leaves its
+final value implementation-defined. Each handler is copied into the arm its
+opcode selects and its single tail return becomes the next counter value when
+it folds to a literal; a returned local is followed to its single declaration,
+so a handler that advances through a temporary still folds.
+Separately, a method call through a provably stable literal handler table is
+expanded to the exact handler body (the `vm-handler-summary` capability),
+which exposes a dispatch loop's steps without decoding them; a handler with its
+own loops is copied with an early-return flag. The randomized suite builds a
+random opcode map and embeds it in while, repeat, table-cell, handler-table,
+nested-function and reverse-slot shapes, so the recovery does not depend on a
+known instruction set. A second half of the suite disables the whole-chunk and
+closed-region folds, so the lift alone has to remove the loop, report exactly
+the program's instruction count and return the value computed in Rust.
 
-Planned work:
+Remaining work:
 
-1. Lift the decoded instruction stream to readable MIR instead of its result.
-2. Recover opcode effects when the VM's state depends on runtime input.
-3. Verify the lifted program against the interpreter on generated inputs.
+1. Lift an interpreter whose opcode read or state depends on runtime input.
+2. Verify the lifted program against the interpreter on generated inputs beyond
+   the differential profiles.
 
-The open research questions are how to prove a handler's effect from the
-interpreter's own data flow and how to bound that proof. Until the milestone
-lands, BAKA preserves such scripts rather than guessing, and the capability
-matrix says exactly which subset is covered today.
+Rejection is always safe: a loop whose proof fails stays exactly as written.
 
 ### M4 - runtime fidelity (IN PROGRESS)
 
@@ -115,8 +150,15 @@ Lua or Luau position rules. `debug.getmetatable`/`debug.setmetatable` read and
 replace the per-type metatable of any value, `math.noise` reproduces Luau's
 Perlin field bit for bit, `math.frexp`/`ldexp` are portable and exact across
 the subnormal range, `math.clamp` matches Luau's NaN behaviour, `string.format`
-implements Luau's `%*`, and Roblox `utf8.graphemes`/`nfcnormalize`/
-`nfdnormalize` use real grapheme clusters and canonical normalization.
+implements Luau's `%*` and the reference's C-library scan (an unused flag is
+ignored, `%s` is a C string once a modifier is present, a string of 100 bytes
+or more is appended whole without a precision, width and precision take at most
+two digits, and a precision suppresses zero padding), `os.time` validates and
+normalizes a date table per dialect (including Luau's own `os_timegm` and its
+pre-epoch `nil`), `math.randomseed` follows the dialect's arity and return
+values, `os.date` zero-pads `%U` and `%W`, and Roblox
+`utf8.graphemes`/nfcnormalize/`nfdnormalize` use real grapheme clusters and
+canonical normalization.
 Closures expose their shared upvalue cells through `debug.getupvalue`,
 `debug.setupvalue`, `debug.upvalueid` and `debug.upvaluejoin`; the Lua surface
 gains the four entry points while Luau keeps its smaller `debug` library.
@@ -124,9 +166,20 @@ Dialect inference treats the `math` names Luau inherits from Lua 5.1/5.2
 (`atan2`, `frexp`, `ldexp`, `log10`, `cosh`, `sinh`, `tanh`, `pow`) as neutral
 evidence instead of proof of Luau. Differential probes of the reference
 interpreters also exposed the table-library, sort, gsub and fmod gaps that are
-now fixed. The remaining differences are documented host spellings (NaN text,
-timezone, addresses, the location prefix of a caught error message and the
-identity text of an object).
+now fixed. A Lua-dialect library argument error now names the function the way
+the reference does: the local or field at a direct call site, the
+module-qualified name for a call made indirectly through `pcall`, the method
+name with the receiver excluded from the argument number, and `no value` for an
+argument that was never passed. A Luau-dialect diagnostic follows its own
+reference instead: `invalid argument #N to '<short>' (X expected, got Y)` for
+a value and `missing argument #N to '<short>' (X expected)` when a type check
+hit a slot that was never filled, with the receiver counted, the library prefix
+dropped, a plain range or option error kept `invalid` for an absent slot, a
+bare `missing argument #N` where the check is omitted, and the dialect's own
+`string.format` option text, `os.date` message, `utf8` range checks and
+`math.random` numbering. The remaining differences are documented host
+spellings (NaN text, timezone, addresses, the host `mktime` range, the location
+prefix of a caught error message and the identity text of an object).
 
 The table library and `ipairs` in Lua mode now follow `__len`/`__index`/
 `__newindex`; Lua's `pairs` honours `__pairs` on every value type, reads it
@@ -165,6 +218,88 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.16.0 capability release
+
+- A literal bytecode dispatch loop is specialised into the arms it executes:
+  the counter, bound and opcode stream are read from the program's own literals,
+  the selected arm is copied with that iteration's counter and opcode reads
+  replaced, and the counter ends at the value the original loop would produce.
+  The instruction set is never named, and a runtime-dependent read or an
+  unmodelled jump leaves the loop alone.
+- Handler-table dispatch loops are linearised when the table is a proven literal
+  map with one construction and one dynamic read, and every handler is a plain
+  single-return closure whose advance folds. A captured literal stream, a guard
+  that is proven present and a handler that returns a local are covered.
+- A `repeat ... until pc > #code` VM is lifted as the negated comparison of a
+  `while`, including the one-body execution of a counter that already fails the
+  test, and a chunk whose only loop is a `repeat` is analysed at all.
+- A guarded `while true` loop whose leading guard or one-test choice exits by
+  `break` or `return` is lifted like a condition-first loop, including a
+  decreasing counter and an exit arm that returns from the enclosing function.
+- A dispatcher may reach its arms through a binary-search tree of ordered
+  comparisons over a scalar or a cell, and a range leaf resolves its next state
+  against the visit that reaches it; a leaf may end by storing, breaking or
+  returning. A state declared next to unrelated locals seeds from its own slot.
+- A closed region reads back a fresh literal metatable through `getmetatable`,
+  so a prototype read folds instead of ending the region.
+
+### v0.15.2 patch release
+
+- `os.time` now validates and normalizes its date table per dialect. Lua reads
+  `year`, `month`, `day`, `hour`, `min` and `sec` through `__index`,
+  requires the first three, reports a non-integral field and an out-of-bound
+  field with the reference wording, and writes the normalized fields back
+  through `__newindex`. Luau reads `sec` through `year`, truncates with a
+  C `int` cast, and reproduces its own `os_timegm`, including the `nil`
+  result for a day before the epoch.
+- `math.randomseed` follows the dialect: Lua returns both seed halves and
+  rejects a value without an exact integer representation; Luau takes one
+  integer and returns nothing.
+- `os.date` zero-pads `%U` and `%W`, and the Luau `string.format` scanner
+  follows the reference C-library pass for flags, C-string `%s`, long strings,
+  digit limits and zero padding under a precision.
+
+### v0.15.1 patch release
+
+- A Luau-dialect library argument error now uses the reference wording: a type
+  check reports `invalid argument #N to '<short>' (X expected, got Y)` for a
+  value and `missing argument #N to '<short>' (X expected)` for a slot that
+  was never filled, while a plain range or option error stays `invalid` even
+  for an absent slot. The function is named without its library prefix, a
+  method's receiver is counted, and `string.format`, `tonumber`, `tostring`
+  and `pcall` produce the bare missing-argument form. The dialect's
+  `string.format` option text, `os.date` message, `utf8` ranges and
+  `math.random` numbering match too.
+- Missing-argument checks that were absent are modelled in both dialects:
+  `tonumber()`, `tostring()`, `setmetatable({})` and the coroutine thread
+  checks now raise the reference error.
+- `math.random` follows the reference shapes: a single zero is a full-width
+  integer under Lua and an empty interval under Luau, and a third argument is
+  `wrong number of arguments` in both.
+- Curated Lua and Luau reference cases compare the caught messages byte for
+  byte, and the Lua suite is now 23 programs.
+
+### v0.15.0 capability release
+
+- A dispatch table of single-use closures installed into a literal-key field of
+  a fresh local table (`local env = {}; env.handlers = {...}; while state ~= 0
+  do env.handlers[state]() end`) is linearised in place. The install must be an
+  unconditional statement of the same body, the root an empty constructor with
+  a single write, the install and dispatch its only two mentions, and no jump
+  may skip the install; a conditional, repeated, aliased, escaped, computed-key
+  or root-mentioning shape is preserved.
+- Verification gained a per-profile wall-clock budget: `verify_case_ms` on the
+  engine options and the API, `--verify-case-ms` on the CLI, and a persisted
+  workspace field, so a heavy payload can be given more than the old fixed four
+  seconds without raising the step budget.
+- Lua-dialect library argument diagnostics name the direct local or field, the
+  module-qualified name reached through `pcall`, and the method name with the
+  receiver excluded from the argument number; a missing argument reads `no
+  value`, while user text raised through `error` or `assert` is never renamed.
+- Reference probes fixed `gsub` `%1` whole-match substitution, `__name` naming
+  in comparison and operator errors, `math.min`/`math.max` ordering through
+  the language's own `<`, and Luau's trailing empty `gmatch`/`gsub` match.
 
 ### v0.14.1 patch release
 
@@ -510,7 +645,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
 | F-008 | `yield` does not suspend | open (planned: M4): `yield` returns its arguments, the first `resume` runs the body to completion, `status` is then `dead` and a second `resume` answers `cannot resume dead coroutine`; the run is marked simulated |
-| F-009 | VM bytecode is not lifted | open (planned: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result; recovering opcode semantics as readable source is the planned next step |
+| F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms, with a local counter or one literal cell of a confined table, including a dispatch through a proven literal handler table; runtime-dependent opcode reads remain planned |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |
 | F-011 | Direct table iteration refuses whole-program folding | open by design: iteration order is unspecified; an order-independent integer fold over a confined table is certified by its `Int` result in whole-program, prefix and helper-call evaluation, including `pairs`, `next` and Luau generalized iteration, while every other direct-iteration shape stays refused |
@@ -568,6 +703,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-065 | Simplifying a folded block that always exits spliced its statements into the enclosing block even when more statements followed, leaving a return in the middle of a block and unparsable source | fixed: an exiting block is unwrapped only when it is the last statement of its enclosing block, and the unreachable tail is left to dead-code removal |
 | F-062 | A handler table captured by a dispatch loop closure was refused outright, so a VM whose interpreter ran through a local function stayed unexpanded | fixed: a captured table is tracked when the module uses no environment or debug introspection and never indexes `_G` or `_ENV`; the reachable closure bodies are scanned like every other function, and a `debug`, `getfenv`, `setfenv`, `_G` or `_ENV` reference (including `_G.debug`, `_ENV.debug`, `_G.getfenv` and `_G.setfenv`) keeps the refusal because `debug.setupvalue` or `debug.upvaluejoin` could rebind the upvalue cell without a visible write |
 | F-066 | A nested table built by flow (`local vm = {}; vm.code = { ... }`) is not folded, so a VM that fills its code vector after declaring its state table keeps every later read | partial: a straight-line prefix of literal-key stores of literal-only values merges into the constructor at any literal-key path whose intermediate cells are constructors, so both `vm.code = { ... }` and `vm.code[1] = ...` are recognised; a computed key, a call value, a path through a missing or non-table cell or an intervening statement stops the merge, and the flow-sensitive pass still keeps a flat cell model, so a nested table mutated after a non-literal build stays opaque |
+| F-067 | A state update written as a multiple assignment (`pc, x = 5, value`) was refused, so a dispatcher that kept a payload in the same statement stayed a loop | fixed: the state target is consumed, the remaining targets are emitted at the same position inside their `do ... end` wrapper with state reads substituted, and an extra discarded value, a duplicate state target or a state value fed by anything but the state keeps the loop |
 
 ## How to use this file
 

@@ -17,6 +17,269 @@ semantic versioning once the engine leaves 0.x.
   release signing reads repository secrets, and a new workflow builds both
   variants and launches the standard APK in an emulator.
 
+## [0.16.0] - 2026-12-07
+
+This release turns many of the dispatch loops that survived reconstruction into
+straight-line code: literal bytecode dispatch, handler tables, repeat loops,
+guarded exits and binary-search range dispatch over a scalar or a table cell are
+lifted by proofs over the program's own literals and comparisons.
+
+
+### Added
+
+- **A guarded dispatch loop can exit by returning**: a `while true` body that
+  states its bound as a one-test choice between the dispatch and the exit
+  (`if pc <= #code then <dispatch> else return end`, or the mirrored
+  `if pc < #code then return else <dispatch> end`) is lifted like a
+  condition-first loop. The same applies to a leading guard that returns
+  instead of breaking. A `return` exit leaves the enclosing function, so the
+  lift re-emits it after the copied arms when the counter leaves its range; a
+  `break` exit is the loop's own and the copied arms fall through. The exit arm
+  must be exactly one `break` or `return`; a statement before the jump refuses
+  the lift because the original never runs it there. A loop whose exit arm (or
+  one of its arms) returns always leaves the function, so the statements after
+  it are unreachable and are dropped: a `return` has to be the last statement
+  of its block. The loop comparison may also bound a decreasing counter below
+  (`state > 0`), so a state machine that counts down is lifted in the same
+  proof.
+- **Literal bytecode dispatch loops are lifted**: a `while` whose counter,
+  bound and opcode stream are literal is specialised into the arms it actually
+  executes. The opcode read is evaluated for every iteration, the selected arm
+  is copied with its counter and opcode reads replaced by that iteration's
+  literals, and the counter is left at the value the original loop would
+  produce. The instruction set is never named: the pass reads the program's own
+  comparisons, and a runtime-dependent read or an unmodelled jump leaves the
+  loop untouched. The executed count is capped at 512 instructions and 4096
+  emitted statements.
+- **A guarded dispatch loop is lifted**: `while true do if pc > #code then
+  break end ... end` runs the same bound test before every iteration as
+  `while pc <= #code do ... end`, and the lift treats it as that loop. The
+  guard must be the first statement of the body, leave the loop only by
+  `break`, and negate to a direct counter comparison; a read before the guard,
+  a guard that returns, or a compound exit test stays a loop. The guarded form
+  composes with both counter shapes.
+- **A program counter kept in a table cell is lifted**: `local st = {1}` with
+  `while st[1] <= #code` and `local pc = st[1]` in the body is the same proof
+  as a local counter. The table must be a single-definition literal constructor
+  in the same block, may never escape, every index through it must name a
+  literal key, and every store to the cell in the module must be one of the
+  terminal advances the lift reproduces. The emitted arms leave the cell at the
+  value the original loop would produce, so a later read still sees the exact
+  counter. Both counter forms work for Lua integers and for an integral Luau
+  number, which is the same double in that dialect.
+- **Unsafe literal environments are refused by the loop lift**: a function with
+  a goto or label, a module that indexes `_G` or `_ENV` (including through a
+  computed key), and a module that names `load`, `loadstring`, `loadfile`,
+  `dofile`, `require`, `package`, `getmetatable` or `debug` stay a loop.
+  The textual counter store and the library tables are only trusted when the
+  execution order and the environment are provable from the source.
+- **Handler-table dispatch loops are lifted**: `local handler = ops[<key>]`,
+  an optional `if not handler then error(...) end` guard and
+  `pc = handler(pc)` become one copied arm per opcode when `ops` is a proven
+  literal handler table. The table must have exactly one constructor (or an
+  empty constructor followed by consecutive literal-key closure stores) and
+  must be referenced nowhere else in the module beyond that construction and
+  the one dynamic read, so nothing can replace a handler behind the loop. Each
+  handler must be a plain single-return closure of the loop's function whose
+  body does not create a closure, write the counter, opcode, stream or a
+  global; its return expression is evaluated with the loop's literal counter
+  and becomes the next counter value. The handler body is copied with its
+  locals re-homed, the guard is dropped because every executed key is proven
+  present, and the loop becomes straight-line code. A repeated constructor key
+  is refused because Lua leaves the final field implementation-defined, and a
+  handler that returns a local is followed to the single declaration that
+  writes it so its advance still folds. A captured single-write literal stream
+  is now accepted by the lift, so a handler table and its handlers can close
+  over the instruction bytes.
+- **A `repeat` dispatch loop is lifted**: a VM whose fetch follows the body
+  (`repeat ... until pc > #code`) is the same proof as a `while` loop with the
+  comparison negated, so the exit test is flipped and the initial counter must
+  be proven inside the continuation range; a counter that already fails it makes
+  the original run one body execution that a condition-first trace would drop,
+  so that loop stays. A module whose only loop is a `repeat` is analysed at all
+  now: the scan that decides whether the pass has work to do accepted only
+  `while`, so the recogniser never saw such a chunk and the repeat lift was
+  unreachable outside a chunk that also held a `while`.
+- **A cell dispatcher may be keyed by a binary-search tree**: a compiled switch
+  is often lowered to an ordered search over the state (`if s <= 4 then ... else
+  ... end`) instead of one `==` test per arm. Every condition of the tree must
+  be a pure comparison of the state cell, or of its snapshot local, with a
+  literal, so the leaf the tree reaches is the leaf the interpreter would. A
+  range leaf can be entered with any state in its interval, so its next state is
+  resolved against the state the visit carries instead of a static branch key,
+  and only the selected leaf is emitted. A test whose state or bound is not an
+  integer stays a loop.
+- **A dispatcher leaf may return instead of storing a state**: a trailing
+  `return` in an arm is the arm's own exit, so it is emitted, the trace stops
+  after it and the loop disappears. Both the scalar and the cell reader share
+  the no-jumps-out-of-the-region check, which now exempts exactly the last
+  statement of an arm; a `return` nested inside a branch of the arm still
+  refuses, because it would leave the recovered region from a place the trace
+  does not model.
+- **A scalar state may be keyed by a range tree too**: the arm selector is no
+  longer limited to a table cell. A `while true` whose body is one binary-search
+  tree over a local state (`if state <= 4 then ... else ... end`) is traced the
+  same way the cell reader traces its tree: the leaf is chosen per visit and its
+  next state is resolved against the state the visit carries. A statement before
+  the tree runs once per iteration and is emitted once per visited state, and a
+  leaf may end in a store, a break or a return.
+- **A dispatcher seed is read from its own position in a declaration**: a state
+  declared next to unrelated locals (`local marker, state, name = "m", 3, "n"`)
+  is a candidate now, because Lua assigns each value to one target in order and
+  the literal in the state's slot is proof of its value. A target fed by a call,
+  a table or another variable is skipped rather than assumed.
+- **A state update may share its statement with other targets**: `pc, x = next,
+  value` is one Lua multiple assignment, so the trace consumes the state target
+  and emits the remaining assignment at the same position, inside the `do ...
+  end` block it was written in. A read of the state in that remainder is
+  replaced with the visit's value, which is what the original evaluated. A
+  discarded extra value would skip a call, a second state target makes the
+  final value ambiguous, and a state value that reads anything but the state
+  (or its snapshot) would be resolved after the surviving assignment; so does a
+  surviving target that writes the cell snapshot, whose declaration is dropped
+  with the loop. All of those keep the loop.
+
+### Fixed
+
+- **Verification compared buffers and math userdata by name only**: a buffer
+  rendered as the bare word `buffer` and a `Vector3`, `CFrame`, `UDim2` or
+  `NumberRange` as its type name, so a rewrite that changed their contents
+  still matched. Buffers now render their length and an FNV-1a hash of every
+  byte, and deterministic userdata kinds render their components; identity
+  handles (Instance, signal, connection, opaque bag, upvalue address) stay
+  coarse because they cannot be equal across two runs. A long string preview
+  stops on a character boundary and hashes the whole content, so a same-length
+  tail difference is visible and a multi-byte string can no longer panic the
+  verifier.
+- **A surplus assignment value is no longer dropped**: `pc = 1, note()` still
+  evaluates the call even though its result is discarded, and
+  `local y = 2, nil + 1` still raises. Constant evaluation used to truncate the
+  value list to the target count, which skipped a call or an error the original
+  performed; it now removes a surplus value only when it can neither take effect
+  nor raise. A state update with an extra value therefore stays a loop instead
+  of losing the call.
+- **`math.floor` and `math.ceil` above 2^53 stayed floats**: the sandbox pushed
+  an integer only up to 2^53, while Lua converts every integral result in
+  `[-2^63, 2^63)` to an integer. The oracle now agrees with `math.type`,
+  `tostring` and integer arithmetic above 2^53, so a correct fold is no longer
+  rejected as a mismatch and a float rewrite is no longer accepted. `math.modf`
+  shares the same conversion.
+- **Closed regions read back a fresh metatable**: `getmetatable(t)` on a table
+  the region built with a proven literal metatable is now a deterministic read,
+  so `print(getmetatable(t).__index.y)` folds to the prototype value instead of
+  ending the region. A library table, a table built outside the region, and a
+  metatable that stays shared with another live local still refuse: rebuilding
+  two bindings would duplicate an identity the suffix can observe with `==`.
+
+## [0.15.2] - 2026-12-06
+
+This patch makes the reference interpreter's time, seed and format-scanning
+behaviour the only behaviour the sandbox models.
+
+### Fixed
+
+- **Luau `string.format` scanner**: a Luau-dialect format now follows the
+  reference's C-library pass instead of Lua 5.4's strict per-conversion
+  validator. Any of the five flags is accepted for every conversion and an
+  unused one is ignored (`%+u`, `%#c`, `%+s`, `%#d`), `%s` becomes a C
+  string as soon as the form carries a modifier (so an embedded zero truncates
+  it and `%05s` zero-pads it), a string of 100 bytes or more is appended
+  whole when no precision is given, width and precision are limited to two
+  digits, and zero padding is dropped under a precision for the integer
+  conversions. A missing argument still wins over an invalid conversion,
+  `%q` still ignores modifiers, and a bare `%*` remains the tostring
+  conversion.
+- **Runtime time and seed fidelity**: `os.time` now validates and
+  normalizes its date table for each dialect. Lua reads
+  `year`, `month`, `day`, `hour`, `min` and `sec` in that order, requires
+  the first three, reports `field 'X' is not an integer` for a non-integral
+  value and `field 'X' is out-of-bound` outside a C int, and writes the
+  normalized fields back through `__newindex` (reading each field through
+  `__index`). Luau reads `sec` through `year`, treats a non-number as absent,
+  truncates with a C `int` cast, and returns `nil` when its own `os_timegm`
+  refuses the date, including every day before the epoch. `os.date` zero-pads
+  `%U` and `%W` to two digits. `math.randomseed` returns both seed halves in
+  Lua and rejects a value without an exact integer representation, while the
+  Luau form takes one integer and returns nothing.
+
+## [0.15.1] - 2026-12-06
+
+This patch makes a library argument diagnostic speak the dialect that raised it
+and matches the reference shapes around `math.random`.
+
+### Fixed
+
+- **Luau library argument diagnostics**: a Luau-dialect argument error now
+  uses the reference wording. A type check reports
+  `invalid argument #N to '<short>' (X expected, got Y)` for a value and
+  `missing argument #N to '<short>' (X expected)` for a slot that was never
+  filled; a plain range or option error stays `invalid` even then, as in the
+  reference. `string.format`, `tonumber`, `tostring` and `pcall` produce
+  the bare `missing argument #N` the reference omits a check from. The function is
+  named without its library prefix (`sub`, not `string.sub`) and a method's
+  receiver is counted, so `("x"):sub({})` reports #2. The remaining
+  dialect-specific details match too: `string.format` reports
+  `invalid option '%y' to 'format'` and truncates the message when the
+  conversion byte is missing, `%q` accepts modifiers, `os.date` omits the
+  offending specifier, `utf8.char` caps at U+10FFFF and still accepts
+  surrogates, `string.char` reports `invalid value`, `utf8.codepoint`
+  reports `out of range`, `math.random(5, 1)` numbers the interval error #2,
+  `ipairs`/`pairs` validate their table up front, and `setmetatable`
+  requires its second argument. A user error raised through `error` or
+  `assert` that quotes the same text is never renamed.
+- **Missing-argument checks shared by both dialects**: `tonumber()` and
+  `tostring()` with no argument now raise the reference argument error instead
+  of returning nil or a host message, `setmetatable({})` raises instead of
+  silently clearing the metatable, and `coroutine.resume`, `coroutine.status`
+  and Luau `coroutine.finally` report a numbered `thread expected` argument
+  error. A two-argument `math.random` interval error keeps Lua's #1 and uses
+  Luau's #2, `math.random(0)` returns a full-width integer under Lua and is
+  an empty interval under Luau, and a third argument raises
+  `wrong number of arguments` in both dialects.
+
+## [0.15.0] - 2026-12-06
+
+This release deepens dispatcher recovery and makes diagnostics and edge
+behaviour match the reference interpreters.
+
+### Added
+
+- **Field-installed handler tables**: a dispatch table of single-use closures
+  installed into a literal-key field of a fresh local table
+  (`local env = {}; env.handlers = {...}; while state ~= 0 do
+  env.handlers[state]() end`) is now linearised in place. The install must be
+  an unconditional statement of the same function body, the root must be an
+  empty constructor with a single write, the install and the dispatch must be
+  its only two mentions, and no jump may skip the install. Everything else is
+  preserved.
+- **Verification time budget**: `EngineOptions` and the API gain
+  `verify_case_ms` (100 to 60000, default 4000) so a heavy script can be given
+  more wall-clock time per differential profile, and the CLI adds
+  `--verify-case-ms`. The workspace Limits group exposes the same field and
+  persists it like the other options.
+
+### Fixed
+
+- **Library argument errors name the call site**: a Lua-dialect diagnostic now
+  reports the local or field name at a direct call site, the module-qualified
+  name (`string.find`) when a function is reached indirectly through `pcall`,
+  and the method name with the receiver excluded from the argument number, so
+  `("x"):sub({})` reports argument #1 and a bad receiver becomes
+  `calling 'sub' on bad self`. An argument that was never passed reads
+  `got no value` instead of `got nil`, while an explicit `nil` keeps its own
+  text, and `string.gsub` now validates its replacement type (including the
+  `got boolean` suffix) even when the pattern never matches. A user error
+  raised through `error` or `assert` that quotes the same diagnostic keeps
+  its own text instead of being renamed.
+- **Reference pattern and comparison edge semantics**: a `gsub` replacement
+  `%1` on a pattern with no captures substitutes the whole match, an order
+  error collapses equal type names and reads a table's `__name`, so two
+  instances of a named class report `two Point values`, `math.max` and
+  `math.min` compare with the language's own `<` (including `__lt` and mixed
+  operands), and Luau yields the empty `gmatch`/`gsub` match that ends a
+  non-empty one while Lua skips it. A 216-case differential probe against Lua
+  5.4.5 and Luau 0.749 matches on every case after these fixes.
+
 ## [0.14.1] - 2026-12-06
 
 This patch makes traversal and table results faithful to the reference.
@@ -2049,7 +2312,11 @@ First complete, portable release of the engine, CLI, API and workspace.
 - `string.pack` and `string.unpack` are not implemented in the sandbox at
   0.1.0; both are implemented in 0.2.0.
 
-[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/TheNinoDev/Baka/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.16.0
+[0.15.2]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.2
+[0.15.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.1
+[0.15.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.15.0
 [0.14.1]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.1
 [0.14.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.14.0
 [0.13.0]: https://github.com/TheNinoDev/Baka/releases/tag/v0.13.0

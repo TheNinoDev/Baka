@@ -40,9 +40,12 @@
 //!     created by the body is copied with its own frame: its locals are
 //!     cloned, a reference to a handler local follows the copy, and an
 //!     enclosing binding must be visible at the call site. A closure that
-//!     captures the receiver refuses the handler, because the copy would let
-//!     the caller observe the table through a value the self scan cannot
-//!     follow. A goto/label refuses the handler, except that a `continue`
+//!     captures the receiver is copied only when every use of the receiver in
+//!     its body is safe under the same self rules: the clone rebinds that
+//!     upvalue to the same table instance, so a known handler receiver and
+//!     ordinary table data pass, while a bare read, a write, a handler field
+//!     read or an escape still refuses the handler. A goto/label refuses the
+//!     handler, except that a `continue`
 //!     is always allowed (it binds to a loop inside the body) and a goto/label
 //!     is allowed when the body has exactly one return as its last root
 //!     statement: then every target lies inside the body and cannot bypass the
@@ -107,10 +110,12 @@
 //!     body is copied verbatim otherwise. A parenthesized return site still
 //!     truncates to one value and needs that value to be proven;
 //!
-//! Refusal is always safe. A handler that is merely non-inlinable (a closure
-//! that captures the receiver, an upvalue that is not visible at this site) does not invalidate
-//! the table unless it can let the table escape or change a handler field; the
-//! transform then keeps the original call.
+//! Refusal is always safe. A handler that is merely non-inlinable (an upvalue
+//! that is not visible at this site) does not invalidate the table unless it
+//! can let the table escape or change a handler field; the transform then
+//! keeps the original call. A nested closure that only passes the receiver to
+//! a handler of the same table stays inlinable, because the clone rebinds that
+//! closure's receiver upvalue to the same table instance.
 
 use crate::tables::{normalize_key, Key};
 use baka_analysis::walk;
@@ -813,7 +818,7 @@ fn entry_is_closure(entry: &TableEntry, aliases: &BTreeMap<VarId, FuncId>) -> bo
 /// True when any expression indexes the global table. `_G.debug`,
 /// `_ENV.debug`, `_G.getfenv` and `_G.setfenv` reach the same introspection
 /// the direct names do, and a computed key may select one at run time.
-fn global_table_indexed(module: &Module) -> bool {
+pub(crate) fn global_table_indexed(module: &Module) -> bool {
     module.functions.iter().any(|function| {
         let mut found = false;
         walk::each_block_expr(&function.body, &mut |e| {
@@ -860,7 +865,7 @@ fn global_written(module: &Module, name: &str) -> bool {
 /// table: `setfenv`, `debug`, `getfenv`, `_G` as a value and a dynamic `_G`
 /// write are all refused. `_G.field` reads and writes stay allowed because the
 /// only write that would matter, `setmetatable`, is checked separately.
-fn env_introspection(module: &Module) -> bool {
+pub(crate) fn env_introspection(module: &Module) -> bool {
     if module.env.is_some() {
         return true;
     }
@@ -1417,6 +1422,9 @@ struct Scan {
     uses_vararg: bool,
     direct_self_unsafe: bool,
     error_position: bool,
+    /// Depth of the nested closure currently scanned. A closure inside that
+    /// closure resumes from here, so the clone bound stays exact.
+    closure_depth: u32,
     calls: BTreeSet<FuncId>,
     globals: BTreeSet<String>,
 }
@@ -1455,6 +1463,9 @@ fn scan_handler_block(
                         Place::Var(_) => {}
                         Place::Global(name) => {
                             scan.globals.insert(name.clone());
+                            if forbidden_handler_global(name) {
+                                scan.forbidden = true;
+                            }
                         }
                         Place::Index { obj, key } => {
                             if is_self(obj, p0) {
@@ -1561,11 +1572,13 @@ fn scan_handler_expr(
         Expr::Vararg => scan.uses_vararg = true,
         Expr::Closure(fid) => {
             // A nested closure is copied by cloning its own frame into the
-            // call site. It may not capture the receiver: the copy would hand
-            // the caller a closure over a table the self scan cannot follow.
-            // Its globals and introspection calls join this summary because
-            // the copy moves the closure into the caller's environment.
-            scan_nested_closure(module, *fid, p0, scan, 0);
+            // call site. The copy rebinds its receiver upvalue to the same
+            // table instance, so its receiver uses are scanned with the
+            // handler's self rules. Its globals and introspection calls join
+            // this summary because the copy moves the closure into the
+            // caller's environment.
+            let depth = scan.closure_depth;
+            scan_nested_closure(module, *fid, p0, table, scan, depth);
         }
         Expr::Index(obj, key) => {
             if is_self(obj, p0) {
@@ -1726,6 +1739,7 @@ fn scan_nested_closure(
     module: &Module,
     fid: FuncId,
     p0: Option<VarId>,
+    table: &HandlerTable,
     scan: &mut Scan,
     depth: u32,
 ) {
@@ -1737,55 +1751,25 @@ fn scan_nested_closure(
         scan.forbidden = true;
         return;
     };
-    // To capture the receiver from beyond the handler, every intermediate
-    // closure must carry it as an upvalue, so the direct check covers the
-    // whole subtree.
-    if let Some(p0) = p0 {
-        if function.upvalues.contains(&p0) {
-            scan.direct_self_unsafe = true;
-        }
-    }
-    walk::each_block(&function.body, &mut |block| {
-        scan.statements = scan.statements.saturating_add(block.stmts.len());
-        for st in &block.stmts {
-            match &st.kind {
-                StmtKind::TypeAlias { .. } => scan.forbidden = true,
-                // The shadow check works on names, so a global the closure
-                // writes must be in the set just like a global it reads.
-                StmtKind::Assign { targets, .. } => {
-                    for target in targets {
-                        if let Place::Global(name) = target {
-                            scan.globals.insert(name.clone());
-                            if forbidden_handler_global(name) {
-                                scan.forbidden = true;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
+    // The closure is cloned into the call site with the receiver upvalue
+    // rebound to the same table instance. A use of the receiver is therefore
+    // safe exactly when the handler frame itself would be: a receiver of a
+    // known handler, or table data. The full handler rule set is applied,
+    // which also scans deeper closures through this function.
+    //
+    // Varargs, labels and the depth belong to the nested function, not to the
+    // handler frame, so they are masked around the body scan.
+    let outer_vararg = scan.uses_vararg;
+    let outer_jump = scan.has_jump;
+    let outer_depth = scan.closure_depth;
+    scan.closure_depth = depth.saturating_add(1);
+    scan_handler_block(module, &function.body, p0, table, scan);
+    scan.uses_vararg = outer_vararg;
+    scan.has_jump = outer_jump;
+    scan.closure_depth = outer_depth;
     if scan.statements > MAX_HANDLER_STATEMENTS {
         scan.forbidden = true;
     }
-    walk::each_block_expr(&function.body, &mut |e| match e {
-        Expr::Global(name) => {
-            scan.globals.insert(name.clone());
-            if forbidden_handler_global(name) {
-                scan.forbidden = true;
-            }
-        }
-        Expr::Call { func, args } => {
-            if matches!(func.as_ref(), Expr::Global(name) if name == "error")
-                && unsafe_error_level(args)
-            {
-                scan.error_position = true;
-            }
-        }
-        Expr::Closure(child) => scan_nested_closure(module, *child, p0, &mut *scan, depth + 1),
-        _ => {}
-    });
 }
 
 fn self_safe_fixed_point(

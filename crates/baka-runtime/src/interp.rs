@@ -418,6 +418,14 @@ pub(crate) struct CallInfo {
     line: u32,
 }
 
+/// How a call expression spells its callee. The name is only materialised
+/// when a library argument error has to be reworded for the call site, so a
+/// successful call pays nothing but a pair of references.
+enum CallSite<'a> {
+    Expression(&'a Expr),
+    Method(&'a [u8]),
+}
+
 pub struct Interp<'a> {
     pub(crate) module: &'a Module,
     pub(crate) config: RuntimeConfig,
@@ -462,6 +470,10 @@ pub struct Interp<'a> {
     /// environment-log events so every entry carries the line the script is on.
     pub(crate) line: u32,
     pub(crate) depth: u32,
+    /// Monotone counter of native invocations. A library error records the
+    /// frame that raised it, so the call site can rename the diagnostic only
+    /// when its own callee produced it, not a callback deeper inside.
+    pub(crate) native_epoch: u64,
     pub(crate) call_stack: Vec<CallInfo>,
     pub(crate) trace: Trace,
     pub(crate) output: Vec<String>,
@@ -548,6 +560,7 @@ impl<'a> Interp<'a> {
             steps: 0,
             line: 0,
             depth: 0,
+            native_epoch: 0,
             call_stack: Vec::new(),
             trace,
             output: Vec::new(),
@@ -1756,7 +1769,7 @@ impl<'a> Interp<'a> {
             Expr::Call { func, args } => {
                 let f = self.eval(func)?;
                 let call_args = self.eval_list(args)?;
-                self.call_value(&f, call_args)
+                self.call_with_site(&f, call_args, CallSite::Expression(func.as_ref()))
             }
             Expr::MethodCall { obj, method, args } => {
                 let o = self.eval(obj)?;
@@ -1766,7 +1779,7 @@ impl<'a> Interp<'a> {
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 call_args.push(o);
                 call_args.extend(self.eval_list(args)?);
-                self.call_value(&f, call_args)
+                self.call_with_site(&f, call_args, CallSite::Method(method.as_slice()))
             }
             Expr::Vararg => Ok(self.frame.varargs.clone()),
             _ => Ok(vec![self.eval(e)?]),
@@ -1895,6 +1908,9 @@ impl<'a> Interp<'a> {
         match f {
             Value::Function(lf) => self.call_lua(lf, args),
             Value::Native(nf) => {
+                self.native_epoch += 1;
+                let epoch = self.native_epoch;
+                let argc = args.len();
                 if self.depth >= self.config.max_depth {
                     return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
                 }
@@ -1914,6 +1930,18 @@ impl<'a> Interp<'a> {
                         Ok(v)
                     }
                     Err(Flow::Error(mut e)) => {
+                        if e.native_epoch == 0 {
+                            e.native_epoch = epoch;
+                        }
+                        // A library diagnostic is finished at the native
+                        // boundary, where the argument count is still known.
+                        // Luau words the same check as an invalid or missing
+                        // argument and names the function without its module
+                        // prefix; the rewrite is idempotent, so a message that
+                        // already crossed an inner native is left alone.
+                        if self.luau {
+                            e.luau_argument_error(argc);
+                        }
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
                         }
@@ -1923,6 +1951,9 @@ impl<'a> Interp<'a> {
                 }
             }
             Value::Builtin(bf) => {
+                self.native_epoch += 1;
+                let epoch = self.native_epoch;
+                let argc = args.len();
                 if self.depth >= self.config.max_depth {
                     return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
                 }
@@ -1941,6 +1972,14 @@ impl<'a> Interp<'a> {
                 match result {
                     Ok(v) => Ok(v),
                     Err(Flow::Error(mut e)) => {
+                        if e.native_epoch == 0 {
+                            e.native_epoch = epoch;
+                        }
+                        // Builtins produce argument diagnostics the same way
+                        // natives do, so Luau needs the same rewrite.
+                        if self.luau {
+                            e.luau_argument_error(argc);
+                        }
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
                         }
@@ -1958,7 +1997,7 @@ impl<'a> Interp<'a> {
                         full.extend(args);
                         self.call_value(&mm, full)
                     }
-                    None => Err(lua_err("attempt to call a table value")),
+                    None => Err(lua_err(format!("attempt to call a {} value", self.obj_type_name(f)))),
                 }
             }
             Value::UserData(u) => {
@@ -1970,11 +2009,103 @@ impl<'a> Interp<'a> {
                         full.extend(args);
                         self.call_value(&mm, full)
                     }
-                    _ => Err(lua_err(format!("attempt to call a {} value", u.type_name()))),
+                    _ => Err(lua_err(format!("attempt to call a {} value", self.obj_type_name(f)))),
                 }
             }
-            other => Err(lua_err(format!("attempt to call a {} value", other.type_name()))),
+            _ => Err(lua_err(format!("attempt to call a {} value", self.obj_type_name(f)))),
         }
+    }
+
+
+    /// Invoke a call expression and, when the callee itself raised a library
+    /// argument error, rename it for the spelling the source used. A nested
+    /// error keeps its own call site because its epoch is newer.
+    fn call_with_site(
+        &mut self,
+        f: &Value,
+        args: Vec<Value>,
+        site: CallSite<'a>,
+    ) -> LuaResult<Vec<Value>> {
+        let epoch = self.native_epoch + 1;
+        let argc = args.len();
+        match self.call_value(f, args) {
+            Ok(values) => Ok(values),
+            Err(Flow::Error(mut e)) => {
+                // Luau is already finished at the native boundary. Lua names
+                // the call site and does not count a method's receiver, and
+                // only this path knows how the callee was spelled.
+                if !self.luau
+                    && e.native_epoch == epoch
+                    && matches!(f, Value::Native(_) | Value::Builtin(_))
+                {
+                    let (label, method) = match site {
+                        CallSite::Expression(func) => (self.call_site_label(func), false),
+                        CallSite::Method(name) => (
+                            Some(String::from_utf8_lossy(name).into_owned()),
+                            true,
+                        ),
+                    };
+                    let name = label
+                        .or_else(|| self.global_func_name(f))
+                        .unwrap_or_else(|| "?".to_string());
+                    e.retarget_argument_error(&name, method, argc);
+                }
+                Err(Flow::Error(e))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The name Lua reports for a direct callee: a local or upvalue variable,
+    /// a global, or the literal field of an index expression. Any other
+    /// expression has no name, so the reference falls back to the function's
+    /// global name.
+    fn call_site_label(&self, func: &Expr) -> Option<String> {
+        match func {
+            Expr::Var(v) => Some(self.module.var(*v).name.clone()),
+            Expr::Global(name) => Some(name.clone()),
+            Expr::Index(_, key) => match key.as_ref() {
+                Expr::Const(Literal::Str(field)) => {
+                    Some(String::from_utf8_lossy(field).into_owned())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The name the reference finds for a C function called without a
+    /// call-site name: its entry in the global table, or a field of one of the
+    /// library tables. `pushglobalfuncname` searches the loaded module table,
+    /// so the lookup is one level deep and returns `module.function` for a
+    /// module, or the bare name for a base-library global.
+    pub(crate) fn global_func_name(&self, f: &Value) -> Option<String> {
+        let globals = self.globals.borrow();
+        let entries = globals.entries();
+        for (key, value) in &entries {
+            if let Value::Str(name) = key {
+                if value.raw_eq(f) {
+                    return Some(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+        }
+        for (key, value) in &entries {
+            let (Value::Str(name), Value::Table(library)) = (key, value) else {
+                continue;
+            };
+            for (field, member) in library.borrow().entries() {
+                if let Value::Str(field) = field {
+                    if member.raw_eq(f) {
+                        return Some(format!(
+                            "{}.{}",
+                            String::from_utf8_lossy(name),
+                            String::from_utf8_lossy(&field)
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Switch the interpreter to a module while a function call runs.
@@ -2212,8 +2343,8 @@ impl<'a> Interp<'a> {
             return format!("attempt to index {} with {}", obj.type_name(), key_text);
         }
         match origin {
-            Some(origin) => format!("attempt to index a {} value ({origin})", obj.type_name()),
-            None => format!("attempt to index a {} value", obj.type_name()),
+            Some(origin) => format!("attempt to index a {} value ({origin})", self.obj_type_name(obj)),
+            None => format!("attempt to index a {} value", self.obj_type_name(obj)),
         }
     }
 
@@ -2509,18 +2640,39 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// The name a value reports in an order error. Lua's `luaT_objtypename`
+    /// prefers a string `__name` in the metatable of a table or full userdata,
+    /// so two instances of a named class raise "two Point values".
+    fn obj_type_name(&self, v: &Value) -> String {
+        if matches!(v, Value::Table(_) | Value::UserData(_)) {
+            if let Some(Value::Str(name)) = self.metamethod(v, "__name") {
+                return String::from_utf8_lossy(&name).into_owned();
+            }
+        }
+        v.type_name().to_string()
+    }
+
+    /// Lua names the two operand types and collapses an equal pair into "two
+    /// X values"; Luau prints the operator instead ("attempt to compare X < Y").
+    fn order_error_text(&self, op: BinOp, a: &Value, b: &Value) -> String {
+        if self.luau {
+            let symbol = if op == BinOp::Le { "<=" } else { "<" };
+            return format!("attempt to compare {} {} {}", a.type_name(), symbol, b.type_name());
+        }
+        let (left, right) = (self.obj_type_name(a), self.obj_type_name(b));
+        if left == right {
+            format!("attempt to compare two {} values", left)
+        } else {
+            format!("attempt to compare {} with {}", left, right)
+        }
+    }
+
     fn order_lt(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
         if let Some(mm) = self.metamethod2(a, b, "__lt") {
             let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.first().map(|v| v.truthy()).unwrap_or(false));
         }
-        // Lua names the two operand types ("attempt to compare X with Y");
-        // Luau prints the operator instead ("attempt to compare X < Y").
-        Err(lua_err(if self.luau {
-            format!("attempt to compare {} < {}", a.type_name(), b.type_name())
-        } else {
-            format!("attempt to compare {} with {}", a.type_name(), b.type_name())
-        }))
+        Err(lua_err(self.order_error_text(BinOp::Lt, a, b)))
     }
 
     fn order_le(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
@@ -2538,11 +2690,7 @@ impl<'a> Interp<'a> {
                 return Ok(!r.first().map(|v| v.truthy()).unwrap_or(false));
             }
         }
-        Err(lua_err(if self.luau {
-            format!("attempt to compare {} <= {}", a.type_name(), b.type_name())
-        } else {
-            format!("attempt to compare {} with {}", a.type_name(), b.type_name())
-        }))
+        Err(lua_err(self.order_error_text(BinOp::Le, a, b)))
     }
 
     fn arith(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
@@ -2596,7 +2744,7 @@ impl<'a> Interp<'a> {
                 b.type_name()
             )));
         }
-        Err(lua_err(format!("attempt to perform arithmetic on a {} value", bad.type_name())))
+        Err(lua_err(format!("attempt to perform arithmetic on a {} value", self.obj_type_name(bad))))
     }
 
     fn bitwise(&mut self, op: BinOp, a: &Value, b: &Value) -> LuaResult<Value> {
@@ -2625,8 +2773,17 @@ impl<'a> Interp<'a> {
             let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
         }
-        let bad = if ia.is_none() { a } else { b };
-        Err(lua_err(format!("number has no integer representation ({} value)", bad.type_name())))
+        // Lua distinguishes a fractional number ("number has no integer
+        // representation") from an operand the operator cannot accept at all,
+        // and names that operand's value type.
+        if matches!(a, Value::Int(_) | Value::Num(_)) && matches!(b, Value::Int(_) | Value::Num(_)) {
+            return Err(lua_err("number has no integer representation"));
+        }
+        let bad = if matches!(a, Value::Int(_) | Value::Num(_)) { b } else { a };
+        Err(lua_err(format!(
+            "attempt to perform bitwise operation on a {} value",
+            self.obj_type_name(bad)
+        )))
     }
 
     fn concat(&mut self, a: &Value, b: &Value) -> LuaResult<Value> {
@@ -2671,7 +2828,7 @@ impl<'a> Interp<'a> {
                     )));
                 }
                 let bad = if as_bytes(a).is_some() { b } else { a };
-                Err(lua_err(format!("attempt to concatenate a {} value", bad.type_name())))
+                Err(lua_err(format!("attempt to concatenate a {} value", self.obj_type_name(bad))))
             }
         }
     }
@@ -2693,7 +2850,7 @@ impl<'a> Interp<'a> {
                 Err(lua_err(if self.luau {
                     format!("attempt to perform arithmetic (unm) on {}", v.type_name())
                 } else {
-                    format!("attempt to perform arithmetic on a {} value", v.type_name())
+                    format!("attempt to perform arithmetic on a {} value", self.obj_type_name(v))
                 }))
             }
             UnOp::Len => match v {
@@ -2715,7 +2872,7 @@ impl<'a> Interp<'a> {
                         let r = self.call_value(&mm, vec![v.clone()])?;
                         Ok(r.into_iter().next().unwrap_or(Value::Nil))
                     } else {
-                        Err(lua_err(format!("attempt to get length of a {} value", v.type_name())))
+                        Err(lua_err(format!("attempt to get length of a {} value", self.obj_type_name(v))))
                     }
                 }
             },
@@ -2725,8 +2882,13 @@ impl<'a> Interp<'a> {
                     if let Some(mm) = self.metamethod(v, "__bnot") {
                         let r = self.call_value(&mm, vec![v.clone(), v.clone()])?;
                         Ok(r.into_iter().next().unwrap_or(Value::Nil))
+                    } else if matches!(v, Value::Int(_) | Value::Num(_)) {
+                        Err(lua_err("number has no integer representation"))
                     } else {
-                        Err(lua_err(format!("number has no integer representation ({} value)", v.type_name())))
+                        Err(lua_err(format!(
+                            "attempt to perform bitwise operation on a {} value",
+                            self.obj_type_name(v)
+                        )))
                     }
                 }
             },

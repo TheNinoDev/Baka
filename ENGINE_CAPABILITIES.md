@@ -1,6 +1,6 @@
 # ENGINE_CAPABILITIES.md
 
-This is the authoritative capability matrix for BAKA 0.14.1. It is generated from
+This is the authoritative capability matrix for BAKA 0.16.0. It is generated from
 the same constants the engine exposes through `GET /api/v1/capabilities` and
 `BAKA capabilities --json`, so the product, the API and this document cannot
 drift apart without an obvious diff. The `baka-core` test
@@ -461,8 +461,12 @@ supported. This recovers the common shape where an inline bytecode interpreter
 or decoder runs before or after the script touches `game`, `load` or another
 host dependency. A table may receive a metatable built from literals and other
 fresh local constructors (`setmetatable(t, { __index = proto })`); the replayed
-local keeps it. A shared, captured, weak or non-literal metatable refuses,
-because the suffix could observe the identity or an implicit metamethod call. Each probe runs under the request's sandbox step budget, so
+local keeps it. Reading it back with `getmetatable(t)` on such a fresh table
+folds as well, because the metatable is either absent or the literal one the
+region installed; a library table, a table built elsewhere, or a metatable that
+would stay shared with another live local refuses. A shared, captured, weak or
+non-literal metatable refuses, because the suffix could observe the identity or
+an implicit metamethod call. Each probe runs under the request's sandbox step budget, so
 raising `max_steps` lets a heavier region fold and the verification profiles
 check it under the same allowance.
 
@@ -591,12 +595,28 @@ transition map (`s = next_state[s]`). A single dispatch branch with a
 terminating default is also recovered, a default arm that falls through to the
 shared update continues the trace as one more handler, and a default arm that
 stores a literal next state is traced as the last handler. A dispatch table of
-single-use closures is linearised in place; a handler may end by assigning the
-state or by returning the next state, optionally computed from its state
-argument, and redundant nested guards on a proven state are resolved into their
-enclosing branch. A handler body or default arm may read the state as a value
+single-use closures is linearised in place, including one installed into a
+literal-key field of a fresh local table whose only other mention is the
+dispatcher; a handler may end by assigning the state or by returning the next
+state, optionally computed from its state argument, and redundant nested guards
+on a proven state are resolved into their enclosing branch. A handler body or default arm may read the state as a value
 or a table key; every read is replaced with the literal state the trace reached
-that arm with.
+that arm with. A dispatcher may also reach its arms through a
+binary-search tree of ordered comparisons (`<`, `<=`, `>`, `>=`) instead of one
+equality test per state, which is how a compiled switch is often lowered; the
+tree is evaluated against the traced state and only the selected leaf is
+emitted. A leaf may end by returning from the enclosing function instead of
+storing a next state; the return is emitted and the trace stops. A scalar
+dispatcher uses the same selector, and its initial value may be one target of a
+declaration that also defines unrelated locals (`local marker, state, name =
+"m", 3, "n"`): the seed is taken from the state's own position, and a target
+fed by a call, a table or another variable is never assumed. An arm's state
+update may share its multiple assignment with other targets (`pc, x = next,
+value`): the state target is consumed and the remaining assignment is emitted
+at the same position, inside the wrapper it was written in, with a read of the
+state replaced by the visit's value. The update may then only read the state (or
+its snapshot), because it is resolved after that assignment. A statement before
+the tree runs once per iteration and is emitted once per visited state.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -604,15 +624,17 @@ writes that state back after the recovered block.
 
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
-refused, as are non-provable conditional updates, jumps and data-dependent
-dispatch. A pure transition helper with an extra parameter, a non-literal
+refused, as are non-provable conditional updates, jumps, data-dependent
+dispatch and a binary-search arm test whose state or bound is not an integer. A pure transition helper with an extra parameter, a non-literal
 comparison or a conditional or computed return is preserved, as is a helper loop
 that contains a missing branch or map key, a cycle or a non-literal exit test, a
 helper that captures the dispatcher state, an effect helper argument that would
 read the state cell after the loop is removed, an update that does not fold for
 the state the trace reaches, and a handler closure that is also called outside
 the dispatcher. A handler table that mixes state-assignment and return-form
-handlers is preserved.
+handlers is preserved. A field-installed handler table is preserved when the
+install is conditional or repeated, when the root is aliased, escaped or
+non-empty, when the field key is computed, or when a handler mentions the root.
 
 ### Pure standard-library call folding - partial
 
@@ -638,10 +660,12 @@ A self-contained interpreter that decodes a byte string and returns a primitive
 is executed in the sandbox by whole-program evaluation and replaced by that
 primitive, without knowing its instruction set. The randomized suite builds
 programs for a random opcode map and embeds them in while, repeat, table-cell,
-handler-table and nested-function shapes. Interpreters whose result is a table, a
-closure or a runtime-dependent value are preserved unchanged. Lifting the
-instruction semantics back to readable source is the separate, planned
-`vm-lifting` capability.
+handler-table, nested-function and reverse-slot shapes. Interpreters whose
+result is a table, a closure or a runtime-dependent value are preserved
+unchanged. Lifting a bounded dispatch loop over a literal stream to readable
+source is the separate `vm-lifting` capability; a second half of the same
+suite disables the whole-chunk folds and requires that lift alone to remove the
+loop and reproduce the generated result.
 
 Limit: requires a closed, deterministic chunk with a primitive result. A VM whose
 opcodes stay encoded behind runtime input, that writes globals, or whose decoded
@@ -744,25 +768,98 @@ first argument other than the table, reads a handler field,
 indexes `self` dynamically, calls `error` with a level other than 0 or 1, or
 uses a global in a module that can change an environment. A `setmetatable`-based table additionally
 needs a provably standard `setmetatable` and an untouched environment. The
-summary exposes the handler body; it does not decode an instruction set or lift
-the VM, which stays the planned `vm-lifting` capability. A vararg handler is
+summary exposes the handler body; it does not decode an instruction set.
+Specialising a bounded literal dispatch loop is the separate `vm-lifting`
+capability. A vararg handler is
 also kept at a call site whose trailing argument expands to a variable number
 of values, and a vararg handler without a named first parameter is never
 copied because the receiver arrives through `...` and the self-safety scan
 cannot follow it.
 
-### VM instruction lifting - planned
+### VM instruction lifting - partial
 
-Planned: recover a decoded instruction set into readable MIR from the
-interpreter's own data flow, so a VM-protected payload is emitted as ordinary Lua
-instead of being executed only for its result. The proof must establish each
-handler's effect without an opcode table and then verify the lifted program
-against the interpreter on generated inputs. The current engine executes a
-closed, deterministic interpreter to its primitive result and preserves every
-other VM unchanged.
+A bounded dispatch loop over a literal byte stream is specialised into the arms it
+actually executes, without knowing its instruction set. The proof requires a
+counter that is either a local integer declared in the same block before the
+loop or one literal-key cell of a single-definition literal table
+(`local st = {1}; while st[1] <= #code`). A cell shape copies the cell to a
+loop-local that the read, the conditions and the advance use. It further
+requires a literal integer bound such as `#code` on a literal string, a body
+that is exactly that read followed by one dispatch chain, a read that folds to a
+literal for every executed instruction, conditions that are closed literal
+tests, and arms that each end in exactly one counter advance, a `break` or a
+`return`. The comparison may bound an increasing counter above (`pc <= #code`)
+or a decreasing one below (`state > 0`); the simulation walks the counter value
+by value in either direction. The bound may also be tested inside the body of a
+`while true` loop instead of a condition-first loop, in two shapes: a leading
+guard (`if pc > #code then break end` at the top, before the rest of the body)
+or one test that chooses between the dispatch and the exit
+(`if pc <= #code then <dispatch> else return end`, or the mirrored
+`if pc > #code then return else <dispatch> end`). The test runs before every
+iteration in every spelling, must be the first statement of the body, must
+compare the counter directly with a literal, and the chosen exit arm must be
+exactly one `break` or `return`. A `repeat ... until <exit>` loop carries the
+same bound in its trailing test; because it runs the body before that test, the
+exit comparison is negated and the lift also proves the initial counter lies in
+the continuation range, so the first iteration the trace emits really runs.
+A cell table may not escape, every
+index through it must name a literal key, and every write to the cell must be
+one of the terminal advances.
+The counter is a Lua integer or, in Luau, an integral number exactly
+representable as one. The dispatch may also be a literal handler table: the
+selected local is read from a table whose one constructor (or an empty
+constructor followed by consecutive literal-key closure stores) is proven,
+whose variable is referenced nowhere else in the module beyond that
+construction and the one dynamic read, and whose optional
+`if not handler then error(...) end` guard is removed because every executed
+key is proven present. A constructor that repeats a key is refused because Lua
+leaves the final field implementation-defined. Each handler is copied into the
+arm its opcode selects, and its single-return expression becomes the next
+counter value when it folds to a literal; a returned local is followed to the
+single declaration that writes it, so a handler that advances through a
+temporary still folds. A handler that creates a closure, writes the counter,
+opcode, stream or a global is refused. The selected arm is copied, its counter and
+opcode reads are replaced by that iteration's literals, the counter is left at
+the value the original loop would produce, and the later constant and table
+passes fold the register effects the arms expose. The instruction set is never
+named and no opcode map is assumed.
 
-Limit: not implemented yet. Tracked as milestone M3 in [ROADMAP.md](ROADMAP.md);
-until the lifting proof exists the input is preserved rather than guessed.
+A `break` exit is the loop's own termination: the copied arms fall through to
+whatever followed the loop. A `return` exit leaves the enclosing function, so
+the lift re-emits the same `return` after the copied arms when the counter
+leaves its range. A loop that returns on every path it simulates (through its
+exit arm or through one of its arms) always leaves the function, so the
+statements after it are unreachable and the lift drops them, because a
+`return` has to be the last statement of its block.
+A dispatch may also pay for one shared advance after it instead of one per arm
+(`while pc <= #code do ... if op < 3 then ... else ... end; pc = pc + 1 end`).
+Every reached leaf of the tree is emitted with the shared tail appended, and a
+leaf that ends in `break` or `return` skips the tail, exactly like the
+original iteration. The tree may nest: a block whose only statement is another
+`if` is a further test, and branches are tried in source order, so the leaf the
+interpreter reaches is the one emitted. A `while true` loop may combine this
+with any exit spelling, and the trace ends at the first leaf that breaks or
+returns. A leaf that writes the counter, the stream, the opcode or any variable
+a test or the read depends on is refused, and so is a tail statement that does
+the same. The tail may hold further statements before the advance; each is
+copied after every falling leaf and runs once per iteration, like the original.
+Limit: the counter, its
+cell, the stream and the handler table must be same-function locals that stay
+immutable inside the loop, and the
+executed instruction count is capped at 512 with at most 4096 emitted
+statements. A cell counter whose table escapes or is written outside the
+terminal advances, a handler table that escapes, is reassigned, repeats a
+constructor key or has any reference beyond its construction and the one
+dispatch read, a handler whose returned next counter does not fold to a
+literal, a runtime-dependent opcode read or stream, an arm with an unmodelled
+jump, or a loop that would exceed the instruction cap stays a loop. A guarded
+loop whose test is not the first statement, whose exit arm is not exactly one
+`break` or `return` (a statement before the jump would run in a position the
+original never executes) or that combines its comparison with another condition
+stays a loop. A module that mentions dynamic compilation or loading, a module
+loader, a primitive metatable or environment introspection is never lifted, and
+neither is a function that contains a goto or a label. The result is still
+differentially verified.
 
 ### Pure helper inlining - partial
 
@@ -959,9 +1056,50 @@ of at most 50 just before the field that follows it, so
 keyed `nil` field removes the key instead of being ignored.
 
 Limit: resource limits and unsupported host APIs are reported explicitly as
-budget, timeout or unsupported statuses. Error text raised by a library function
-is BAKA's own wording, not a byte-for-byte copy of Lua's, because Lua derives
-the reported function name from the call site.
+budget, timeout or unsupported statuses. A Lua-dialect library argument error
+follows the reference name: the local or field at a direct call site, the
+module-qualified name (`string.find`) when a function is reached indirectly
+through `pcall`, the method name with the receiver excluded from the argument
+number and `calling '<method>' on bad self` for a bad receiver, and `no value`
+for an argument that was never passed. A Luau-dialect diagnostic uses the
+reference wording instead: `invalid argument #N to '<short>' (X expected, got
+Y)` for a value, and `missing argument #N to '<short>' (X expected)` when a
+type check hit a slot that was never filled, with the receiver counted in the
+number and the function named without its library prefix. A plain range or
+option error stays `invalid` even for an absent slot, as in the reference. A bare
+`missing argument #N` appears where the reference omits the check, as in
+`string.format`, `tonumber`, `tostring` and `pcall`. The details that differ
+between the dialects are also reproduced: Luau's `invalid option '<byte>' to
+'format'`, its `os.date` message without the offending specifier, its
+`utf8.char` range cap at U+10FFFF and `invalid value` for `string.char`, its
+`out of range` text in `utf8.codepoint`, and the two-argument
+`math.random` interval error numbered by its upper bound. The rest of the
+message is BAKA's own wording. A caught message is marked simulated, so a fold
+never replays it.
+
+For Luau, `string.format` reproduces the reference's C-library scan rather than
+Lua 5.4's validator: all five C flags are accepted for every conversion and an
+unused flag is ignored, `%s` is formatted as a C string once the form has a
+modifier, a string of 100 bytes or more is appended whole when no precision is
+given, width and precision take at most two digits, and the zero flag is
+ignored under a precision for the integer conversions.
+
+`os.time` validates a date table the way its dialect does. Lua reads `year`,
+`month`, `day`, `hour`, `min` and `sec` in that order, requires the first three,
+reports a non-integral field as `field 'X' is not an integer`, keeps every field
+inside a C `int`, normalizes out-of-range fields and writes the normalized
+result back into the table through the table's own read and write paths, so
+`__index` and `__newindex` are honoured. Luau reads `sec` through `year`, treats
+a non-number as absent, truncates every number with a C `int` cast, and returns
+`nil` when its own `os_timegm` refuses the date; that algorithm adjusts the year
+with a truncating division, so a negative month follows the reference instead of
+a clean calendar, and every day before the epoch is refused. Local time is UTC
+in both dialects; the reference's `mktime` can also refuse a date its host
+cannot represent, while the sandbox computes UTC without a host range limit.
+`os.date` zero-pads `%U` and `%W` to two digits.
+`math.randomseed` returns the two seed halves in Lua and rejects a value without
+an exact integer representation; the Luau form takes one integer and returns
+nothing.
 
 The interpreter releases its environment when a run ends. `_G` is the global
 table itself for the whole run, and the self-reference is dropped on teardown so
@@ -1159,7 +1297,8 @@ Documented limitations inside the runtime:
   suspension (a producer driven by repeated resume, or a state machine that
   continues after a yield) is marked simulated instead of being replayed.
   Suspension and resumption are planned in [ROADMAP.md](ROADMAP.md) (M4).
-- `os.time` and `os.clock` return deterministic sandbox values.
+- `os.time` without a date table and `os.clock` return deterministic sandbox
+  values.
 - `io` and `require` of host modules do not touch the filesystem or network.
 - Loaded chunks with a non-table environment or binary bytecode are refused.
 - Buffers use native byte order, exactly like Luau; a multi-byte value written
@@ -1193,9 +1332,10 @@ formal equivalence proof, and the report says so.
 BAKA does not:
 
 - execute downloaded scripts outside the sandbox;
-- lift a bytecode VM yet: generic lifting is the planned `vm-lifting`
-  capability in [ROADMAP.md](ROADMAP.md); until it lands the VM is preserved
-  rather than guessed;
+- lift a bytecode VM whose state depends on runtime input: a bounded loop over
+  a literal instruction stream is `vm-lifting` in
+  [ROADMAP.md](ROADMAP.md), and every other interpreter is preserved rather than
+  guessed;
 - call a cloud service, or use a language model to decide what a script means
   (the optional local naming hint only suggests identifiers for code that was
   already reconstructed deterministically; see [AI_USAGE.md](AI_USAGE.md));

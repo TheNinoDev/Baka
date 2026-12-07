@@ -544,10 +544,182 @@ fn fmod_missing_operands_raise_catchable_errors() {
 
     let luau = luau_returns(
         r#"local ok, err = pcall(math.fmod, 1)
-           return ok, string.find(err, "missing argument #2 to 'math.fmod'") ~= nil"#,
+           return ok, string.find(err, "missing argument #2 to 'fmod'") ~= nil"#,
     );
     assert_eq!(luau[0], false);
     assert_eq!(luau[1], true);
+}
+
+#[test]
+fn luau_argument_diagnostics_use_the_reference_wording() {
+    let r = luau_returns(
+        r#"local function err(f)
+             local ok, e = pcall(f)
+             return e
+           end
+           local cases = {
+             function() return ("x"):sub({}) end,
+             function() return ("x"):sub() end,
+             function() return string.sub() end,
+             function() return math.floor("x") end,
+             function() return table.insert(nil, 1) end,
+             function() return setmetatable(nil, {}) end,
+             function() return setmetatable({}) end,
+             function() return string.format("%d") end,
+             function() return string.format("%y", 1) end,
+             function() return string.format("%5", 1) end,
+             function() return tonumber() end,
+             function() return tostring() end,
+             function() return pcall() end,
+             function() return ipairs(nil) end,
+             function() return coroutine.resume() end,
+             function() return coroutine.status(1) end,
+             function() return utf8.codepoint("x", 5) end,
+             function() return string.char(300) end,
+           }
+           local out = {}
+           for _, f in ipairs(cases) do
+             out[#out + 1] = err(f)
+           end
+           return table.unpack(out)"#,
+    );
+    let expected = [
+        "invalid argument #2 to 'sub' (number expected, got table)",
+        "missing argument #2 to 'sub' (number expected)",
+        "missing argument #1 to 'sub' (string expected)",
+        "invalid argument #1 to 'floor' (number expected, got string)",
+        "invalid argument #1 to 'insert' (table expected, got nil)",
+        "invalid argument #1 to 'setmetatable' (table expected, got nil)",
+        "missing argument #2 to 'setmetatable' (nil or table expected)",
+        "missing argument #2",
+        "invalid option '%y' to 'format'",
+        "invalid option '%",
+        "missing argument #1",
+        "missing argument #1",
+        "missing argument #1",
+        "invalid argument #1 to 'ipairs' (table expected, got nil)",
+        "missing argument #1 to 'resume' (thread expected)",
+        "invalid argument #1 to 'status' (thread expected, got number)",
+        "invalid argument #3 to 'codepoint' (out of range)",
+        "invalid argument #1 to 'char' (invalid value)",
+    ];
+    assert_eq!(r.len(), expected.len());
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(r[i], *want, "case {i}");
+    }
+}
+
+#[test]
+fn lua_argument_diagnostics_keep_the_lua_wording() {
+    let r = lua_returns(
+        r#"local function err(f)
+             local ok, e = pcall(f)
+             return e
+           end
+           return err(function() return ("x"):sub({}) end),
+                  err(function() return string.sub() end),
+                  err(function() return string.format() end),
+                  err(function() return setmetatable({}) end),
+                  err(function() return math.random(5, 1) end),
+                  err(function() return coroutine.resume() end),
+                  err(function() return tonumber() end),
+                  err(function() return tostring() end),
+                  err(function() return pcall() end),
+                  err(function() return table.insert(nil, 1) end),
+                  err(function() return string.char(300) end),
+                  err(function() return os.date("%Q") end)"#,
+    );
+    let expected = [
+        "bad argument #1 to 'sub' (number expected, got table)",
+        "bad argument #1 to 'sub' (string expected, got no value)",
+        "bad argument #1 to 'format' (string expected, got no value)",
+        "bad argument #2 to 'setmetatable' (nil or table expected, got no value)",
+        "bad argument #1 to 'random' (interval is empty)",
+        "bad argument #1 to 'resume' (thread expected, got no value)",
+        "bad argument #1 to 'tonumber' (value expected)",
+        "bad argument #1 to 'tostring' (value expected)",
+        "bad argument #1 to 'pcall' (value expected)",
+        "bad argument #1 to 'insert' (table expected, got nil)",
+        "bad argument #1 to 'char' (value out of range)",
+        "bad argument #1 to 'date' (invalid conversion specifier '%Q')",
+    ];
+    assert_eq!(r.len(), expected.len());
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(r[i], *want, "case {i}");
+    }
+}
+
+#[test]
+fn dialect_specific_argument_checks_match_the_reference() {
+    let luau = luau_returns(
+        r#"local ok1, e1 = pcall(ipairs, nil)
+           local ok2, e2 = pcall(pairs, 1)
+           local ok3 = pcall(utf8.char, 0x110000)
+           local ok4, e4 = pcall(setmetatable, {})
+           local ok5 = pcall(setmetatable, {}, nil)
+           local ok6 = pcall(string.format, "%5q", "a")
+           local ok7 = pcall(table.remove, {}, 9)
+           return ok1, e1, ok2, e2, ok3, ok4, e4, ok5, ok6, ok7,
+                  string.format("%5q", "AB") == '"AB"', utf8.char(0x10FFFF):len()"#,
+    );
+    assert_eq!(luau[0], false);
+    assert_eq!(luau[1], "invalid argument #1 to 'ipairs' (table expected, got nil)");
+    assert_eq!(luau[2], false);
+    assert_eq!(luau[3], "invalid argument #1 to 'pairs' (table expected, got number)");
+    assert_eq!(luau[4], false);
+    assert_eq!(luau[5], false);
+    assert_eq!(luau[6], "missing argument #2 to 'setmetatable' (nil or table expected)");
+    assert_eq!(luau[7], true);
+    assert_eq!(luau[8], true);
+    assert_eq!(luau[9], true);
+    assert_eq!(luau[10], true);
+    assert_eq!(luau[11], 4);
+
+    let lua = lua_returns(
+        r#"local ok1 = pcall(ipairs, nil)
+           local ok2 = pcall(utf8.char, 0x110000)
+           local ok3, e3 = pcall(setmetatable, {})
+           local ok4 = pcall(setmetatable, {}, nil)
+           local ok5 = pcall(string.format, "%5q", "a")
+           local ok6 = pcall(table.remove, {}, 9)
+           return ok1, ok2, ok3, e3, ok4, ok5, ok6"#,
+    );
+    assert_eq!(lua[0], true);
+    assert_eq!(lua[1], true);
+    assert_eq!(lua[2], false);
+    assert_eq!(lua[3], "bad argument #2 to 'setmetatable' (nil or table expected, got no value)");
+    assert_eq!(lua[4], true);
+    assert_eq!(lua[5], false);
+    assert_eq!(lua[6], false);
+}
+
+#[test]
+fn random_argument_shapes_follow_the_reference_dialects() {
+    // Lua 5.4 answers a single zero with a full-width integer; Luau calls the
+    // same shape an empty interval. Both refuse a third argument.
+    let lua = lua_returns(
+        r#"local ok = pcall(math.random, 0)
+           local zero = math.random(0)
+           local ok_neg, e_neg = pcall(math.random, -1)
+           local ok_many, e_many = pcall(math.random, 1, 2, 3)
+           return ok, math.type(zero), ok_neg, e_neg, ok_many, e_many"#,
+    );
+    assert_eq!(lua[0], true);
+    assert_eq!(lua[1], "integer");
+    assert_eq!(lua[2], false);
+    assert_eq!(lua[3], "bad argument #1 to 'math.random' (interval is empty)");
+    assert_eq!(lua[4], false);
+    assert_eq!(lua[5], "wrong number of arguments");
+
+    let luau = luau_returns(
+        r#"local ok_zero, e_zero = pcall(math.random, 0)
+           local ok_many, e_many = pcall(math.random, 1, 2, 3)
+           return ok_zero, e_zero, ok_many, e_many"#,
+    );
+    assert_eq!(luau[0], false);
+    assert_eq!(luau[1], "invalid argument #1 to 'random' (interval is empty)");
+    assert_eq!(luau[2], false);
+    assert_eq!(luau[3], "wrong number of arguments");
 }
 
 #[test]
@@ -708,9 +880,115 @@ fn debug_metatable_access_is_raw_and_per_type() {
     assert_eq!(r[7], "num:foo");
     assert_eq!(
         r[8],
-        "bad argument #2 to 'setmetatable' (nil or table expected, got number)"
+        "bad argument #2 to 'debug.setmetatable' (nil or table expected, got number)"
     );
     assert_eq!(r[9], serde_json::Value::Null);
+}
+
+#[test]
+fn lua_argument_errors_name_the_call_site() {
+    // `luaL_argerror` names a library function from the instruction that
+    // called it: a field or local name at a direct call site, and the loaded
+    // module name (`string.find`) when a C function is called indirectly.
+    // A method call does not count its receiver, so its numbers are one
+    // lower and a bad receiver is reported as a bad self.
+    let r = lua_returns(
+        r#"local function caught(f)
+             local _, err = pcall(f)
+             return err
+           end
+           local alias = string.find
+           local direct = caught(function() return string.find("x", "x", true) end)
+           local indirect = select(2, pcall(string.find, "x", "x", true))
+           local through_alias = select(2, pcall(alias, "x", "x", true))
+           local alias_site = caught(function() return alias("x", "x", true) end)
+           local method = caught(function() return ("x"):find("%d", true) end)
+           local missing = caught(function() return ("x"):rep() end)
+           local short = caught(function() return ("x"):sub({}) end)
+           local self_bad = caught(function()
+             return setmetatable({}, { __index = string }):sub(1)
+           end)
+           local format = caught(function() return string.format("%d", "x") end)
+           local concat = caught(function() return table.concat({}, {}) end)
+           local substitute = caught(function() return string.gsub("abc", "z", true) end)
+           local method_gsub = caught(function() return ("abc"):gsub("z", true) end)
+           local bad_limit = caught(function() return string.gsub("abc", "z", true, "x") end)
+           local debug_name = select(2, pcall(debug.setmetatable, {}, 3))
+           return direct, indirect, through_alias, alias_site, method, missing,
+                  short, self_bad, format, concat, substitute, method_gsub,
+                  bad_limit, debug_name"#,
+    );
+    assert_eq!(r[0], "bad argument #3 to 'find' (number expected, got boolean)");
+    assert_eq!(
+        r[1],
+        "bad argument #3 to 'string.find' (number expected, got boolean)"
+    );
+    assert_eq!(
+        r[2],
+        "bad argument #3 to 'string.find' (number expected, got boolean)"
+    );
+    assert_eq!(
+        r[3],
+        "bad argument #3 to 'alias' (number expected, got boolean)"
+    );
+    assert_eq!(r[4], "bad argument #2 to 'find' (number expected, got boolean)");
+    assert_eq!(
+        r[5],
+        "bad argument #1 to 'rep' (number expected, got no value)"
+    );
+    assert_eq!(r[6], "bad argument #1 to 'sub' (number expected, got table)");
+    assert_eq!(
+        r[7],
+        "calling 'sub' on bad self (string expected, got table)"
+    );
+    assert_eq!(
+        r[8],
+        "bad argument #2 to 'format' (number expected, got string)"
+    );
+    assert_eq!(
+        r[9],
+        "bad argument #2 to 'concat' (string expected, got table)"
+    );
+    assert_eq!(
+        r[10],
+        "bad argument #3 to 'gsub' (string/function/table expected, got boolean)"
+    );
+    assert_eq!(
+        r[11],
+        "bad argument #2 to 'gsub' (string/function/table expected, got boolean)"
+    );
+    assert_eq!(
+        r[12],
+        "bad argument #4 to 'gsub' (number expected, got string)"
+    );
+    assert_eq!(
+        r[13],
+        "bad argument #2 to 'debug.setmetatable' (nil or table expected, got number)"
+    );
+}
+
+#[test]
+fn lua_user_errors_that_quote_an_argument_diagnostic_keep_their_text() {
+    // `error` and `assert` may raise any string. A user message that looks
+    // like a library argument diagnostic is not one, so no call site may
+    // rewrite it, not even the `error` frame that delivered it.
+    let r = lua_returns(
+        r#"local function strip(e)
+             return (tostring(e):gsub("^.*:%d+: ", "", 1))
+           end
+           local quoted = "bad argument #1 to 'x' (y)"
+           local function caught(f)
+             local _, err = pcall(f)
+             return strip(err)
+           end
+           return caught(function() error(quoted) end),
+                  caught(function() assert(false, quoted) end),
+                  strip(select(2, pcall(error, quoted))),
+                  strip(select(2, pcall(assert, false, quoted)))"#,
+    );
+    for value in &r {
+        assert_eq!(value.as_str(), Some("bad argument #1 to 'x' (y)"));
+    }
 }
 
 #[test]
@@ -917,12 +1195,12 @@ fn roblox_utf8_graphemes_and_normalization() {
     assert_eq!(r[11], false);
     assert_eq!(
         r[12],
-        "bad argument #2 to 'utf8.graphemes' (initial position out of bounds)"
+        "invalid argument #2 to 'graphemes' (initial position out of bounds)"
     );
     assert_eq!(r[13], false);
     assert_eq!(
         r[14],
-        "bad argument #3 to 'utf8.graphemes' (final position out of bounds)"
+        "invalid argument #3 to 'graphemes' (final position out of bounds)"
     );
     assert_eq!(r[15], false);
     assert_eq!(r[16], "invalid UTF-8 code");
@@ -1918,16 +2196,108 @@ fn math_atan_fmod_tointeger_and_modf_follow_lua_54() {
 
 #[test]
 fn utf8_offset_and_gsub_replacement_details() {
+    // A replacement `%1` on a pattern with no captures substitutes the whole
+    // match: Lua indexes captures from zero there, and index zero is the match.
     let r = returns(
-        r#"local ok, err = pcall(string.gsub, "abc", "b", "%1")
+        r#"local ok, text, count = pcall(string.gsub, "abc", "b", "%1")
+           local ok2, err2 = pcall(string.gsub, "abc", "b", "%2")
            return utf8.offset("abc", 2), utf8.offset("abc", 4), utf8.offset("abc", -1),
-                 ok, err"#,
+                 ok, text, count, ok2, err2"#,
     );
     assert_eq!(r[0], 2);
     assert_eq!(r[1], 4);
     assert_eq!(r[2], 3.0);
-    assert_eq!(r[3], false);
-    assert_eq!(r[4], "invalid capture index %1");
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], "abc");
+    assert_eq!(r[5], 1);
+    assert_eq!(r[6], false);
+    assert_eq!(r[7], "invalid capture index %2");
+}
+
+#[test]
+fn order_errors_name_types_and_the_whole_match_replacement() {
+    let r = returns(
+        r#"local whole, whole_count = string.gsub("abc", "a*", "<%1>")
+           local same = select(2, pcall(function() return {} < {} end))
+           local mixed = select(2, pcall(function() return {} < 1 end))
+           local named = select(2, pcall(function()
+             return setmetatable({}, { __name = "Point" }) < setmetatable({}, { __name = "Point" })
+           end))
+           local named_le = select(2, pcall(function()
+             return setmetatable({}, { __name = "Point" }) <= setmetatable({}, { __name = "Point" })
+           end))
+           local cross = select(2, pcall(function()
+             return setmetatable({}, { __name = "Point" }) < setmetatable({}, { __name = "Vec" })
+           end))
+           local max_string = math.max("a", "b", "ab")
+           local min_string = math.min("b", "a", "ab")
+           local mixed_max = select(2, pcall(math.max, 1, "2"))
+           local max_table = select(2, pcall(math.max, 1, {}))
+           local min_table = select(2, pcall(math.min, {}, 1))
+           return whole, whole_count, same, mixed, named, named_le, cross,
+                  max_string, min_string, mixed_max, max_table, min_table"#,
+    );
+    assert_eq!(r[0], "<a>b<>c<>");
+    assert_eq!(r[1], 3);
+    assert_eq!(r[2], "attempt to compare two table values");
+    assert_eq!(r[3], "attempt to compare table with number");
+    assert_eq!(r[4], "attempt to compare two Point values");
+    assert_eq!(r[5], "attempt to compare two Point values");
+    assert_eq!(r[6], "attempt to compare Point with Vec");
+    assert_eq!(r[7], "b");
+    assert_eq!(r[8], "a");
+    assert_eq!(r[9], "attempt to compare number with string");
+    assert_eq!(r[10], "attempt to compare number with table");
+    assert_eq!(r[11], "attempt to compare number with table");
+}
+
+#[test]
+fn type_errors_use_a_named_metatable_and_bitwise_wording() {
+    let r = returns(
+        r#"local p = setmetatable({}, { __name = "Point" })
+           local call = select(2, pcall(function() return p(1) end))
+           local arith = select(2, pcall(function() return p + 1 end))
+           local concat = select(2, pcall(function() return p .. "x" end))
+           local length = select(2, pcall(function() return #1 end))
+           local band = select(2, pcall(function() return 1 & {} end))
+           local band_left = select(2, pcall(function() return {} & 1 end))
+           local fraction = select(2, pcall(function() return 1.5 & 1 end))
+           local frac_unm = select(2, pcall(function() return ~1.5 end))
+           return call, arith, concat, length, band, band_left, fraction, frac_unm"#,
+    );
+    assert_eq!(r[0], "attempt to call a Point value");
+    assert_eq!(r[1], "attempt to perform arithmetic on a Point value");
+    assert_eq!(r[2], "attempt to concatenate a Point value");
+    assert_eq!(r[3], "attempt to get length of a number value");
+    assert_eq!(r[4], "attempt to perform bitwise operation on a table value");
+    assert_eq!(r[5], "attempt to perform bitwise operation on a table value");
+    assert_eq!(r[6], "number has no integer representation");
+    assert_eq!(r[7], "number has no integer representation");
+}
+
+#[test]
+fn luau_replaces_empty_matches_after_a_non_empty_one() {
+    // Luau has no "same position as the previous match" guard, so the empty
+    // match that ends a non-empty one is replaced; Lua skips it.
+    let r = luau_returns(
+        r#"local text, count = string.gsub("abc", "a*", "-")
+           local named, named_count = string.gsub("abc", "a*", "<%1>")
+           local out = {}
+           for m in string.gmatch("aaa", "a*") do out[#out + 1] = "<" .. m .. ">" end
+           local whole, whole_count = string.gsub("abc", "b", "%1")
+           local ok, err = pcall(string.gsub, "abc", "b", "%2")
+           return text, count, named, named_count, table.concat(out),
+                  whole, whole_count, ok, err"#,
+    );
+    assert_eq!(r[0], "--b-c-");
+    assert_eq!(r[1], 4);
+    assert_eq!(r[2], "<a><>b<>c<>");
+    assert_eq!(r[3], 4);
+    assert_eq!(r[4], "<aaa><>");
+    assert_eq!(r[5], "abc");
+    assert_eq!(r[6], 1);
+    assert_eq!(r[7], false);
+    assert_eq!(r[8], "invalid capture index");
 }
 
 #[test]
@@ -2643,6 +3013,46 @@ fn float_modulus_matches_lua_for_infinity() {
 }
 
 #[test]
+fn floor_and_ceil_push_integers_across_the_lua_integer_range() {
+    // Lua's pushnumint() accepts every integral result in [-2^63, 2^63), not
+    // only the values an f64 can spell exactly. 2^53 is not the subtype limit.
+    let r = returns(
+        r#"return math.type(math.floor(1e16)), math.floor(1e16),
+                  math.type(math.ceil(-1e16)), math.ceil(-1e16),
+                  math.type(math.floor(-2^63)), math.floor(-2^63),
+                  math.type(math.floor(9007199254740994.0)),
+                  math.floor(9007199254740994.0)"#,
+    );
+    assert_eq!(r[0], "integer");
+    assert_eq!(r[1], 10_000_000_000_000_000i64);
+    assert_eq!(r[2], "integer");
+    assert_eq!(r[3], -10_000_000_000_000_000i64);
+    assert_eq!(r[4], "integer");
+    assert_eq!(r[5], i64::MIN);
+    assert_eq!(r[6], "integer");
+    assert_eq!(r[7], 9_007_199_254_740_994i64);
+}
+
+#[test]
+fn results_outside_the_lua_integer_range_stay_floats() {
+    let r = returns(
+        r#"return math.type(math.floor(2^63)), math.floor(2^63) == 2^63,
+                  math.type(math.ceil(2^63)),
+                  math.type(math.floor(1e19)),
+                  math.type(math.floor(-1e19)),
+                  math.type(math.floor(math.huge)),
+                  math.type(math.floor(0/0))"#,
+    );
+    assert_eq!(r[0], "float");
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], "float");
+    assert_eq!(r[3], "float");
+    assert_eq!(r[4], "float");
+    assert_eq!(r[5], "float");
+    assert_eq!(r[6], "float");
+}
+
+#[test]
 fn a_float_key_of_two_pow_63_does_not_alias_max_integer() {
     let r = returns(
         r#"local t = {}
@@ -2797,6 +3207,194 @@ fn tostring_metamethods_follow_lua() {
     assert_eq!(r[2], "T");
     assert_eq!(r[3], false);
     assert_eq!(r[4], "'__tostring' must return a string");
+}
+
+#[test]
+fn os_time_validates_and_normalizes_the_date_table() {
+    let r = lua_returns(
+        r#"local t = {year=2021, month=13, day=1}
+           local stamp = os.time(t)
+           local missing = select(2, pcall(os.time, {month=1}))
+           local month_missing = select(2, pcall(os.time, {year=2021, day=1}))
+           local not_int = select(2, pcall(os.time, {year=2021, month=1.5, day=1}))
+           local not_table = select(2, pcall(os.time, 5))
+           local index = setmetatable({}, {__index = {year=2021, month=1, day=1}})
+           local via_index = os.time(index)
+           local seen = {}
+           local proxied = setmetatable({year=2021, month=1, day=1}, {
+             __newindex = function(tab, k, v) rawset(tab, k, v); seen[#seen + 1] = k end,
+           })
+           local proxied_stamp = os.time(proxied)
+           local written = table.concat(seen, ",")
+           local reads = {}
+           local tracked = setmetatable({}, {__index = function(_, k)
+             reads[#reads + 1] = k
+             if k == "year" then return 2021 end
+             if k == "month" then return 1 end
+             if k == "day" then return 1 end
+           end})
+           local tracked_stamp = os.time(tracked)
+           local read_order = table.concat(reads, ",")
+           local fields = table.concat({t.year, t.month, t.day, t.hour, t.min, t.sec, t.wday, t.yday, tostring(t.isdst)}, ",")
+           return stamp, missing, month_missing, not_int, not_table, via_index, fields, proxied_stamp, written, tracked_stamp, read_order"#,
+    );
+    // The table is read through `lua_getfield` and every field is normalized
+    // like `mktime`: month 13 is January of the next year and the input table
+    // receives the normalized result.
+    assert_eq!(r[0], 1641038400);
+    assert_eq!(r[1], "field 'year' missing in date table");
+    assert_eq!(r[2], "field 'month' missing in date table");
+    assert_eq!(r[3], "field 'month' is not an integer");
+    assert_eq!(
+        r[4],
+        "bad argument #1 to 'os.time' (table expected, got number)"
+    );
+    assert_eq!(r[5], 1609502400);
+    assert_eq!(r[6], "2022,1,1,12,0,0,7,1,false");
+    // The writeback goes through `lua_setfield`, so an absent key reaches
+    // `__newindex`; the reference writes yday before wday.
+    assert_eq!(r[7], 1609502400);
+    assert_eq!(r[8], "hour,min,sec,yday,wday,isdst");
+    // `getboolfield` reads `isdst` last, after the six fields `mktime` uses.
+    assert_eq!(r[9], 1609502400);
+    assert_eq!(r[10], "year,month,day,hour,min,sec,isdst");
+}
+
+#[test]
+fn os_time_normalizes_out_of_range_fields() {
+    let r = lua_returns(
+        r#"return os.time({year=2021, month=0, day=1}),
+                  os.time({year=2021, month=1, day=0}),
+                  os.time({year=2021, month=1, day=32}),
+                  os.time({year=2021, month=1, day=1, hour=25}),
+                  os.time({year=2021, month=-1, day=1}),
+                  select(2, pcall(os.time, {year=3000000000, month=1, day=1}))"#,
+    );
+    assert_eq!(r[0], 1606824000);
+    assert_eq!(r[1], 1609416000);
+    assert_eq!(r[2], 1612180800);
+    assert_eq!(r[3], 1609549200);
+    assert_eq!(r[4], 1604232000);
+    assert_eq!(r[5], "field 'year' is out-of-bound");
+}
+
+#[test]
+fn luau_os_time_validates_in_its_own_order() {
+    let r = luau_returns(
+        r#"local missing = select(2, pcall(os.time, {month=1}))
+           local month = select(2, pcall(os.time, {year=2021, day=1}))
+           local day = select(2, pcall(os.time, {year=2021, month=1}))
+           local text = select(2, pcall(os.time, {year=2021, month="x", day=1}))
+           local kind = select(2, pcall(os.time, 5))
+           local trunc = os.time({year=2021, month=1, day=1, min=1.5})
+           local normalized = os.time({year=2021, month=13, day=1})
+           local t = {year=2021, month=13, day=1}
+           os.time(t)
+           return missing, month, day, text, kind, trunc, normalized, t.year, t.month"#,
+    );
+    // Luau reads sec through year and treats a non-number as absent, and its
+    // int fields truncate rather than requiring an exact integer.
+    assert_eq!(r[0], "field 'day' missing in date table");
+    assert_eq!(r[1], "field 'month' missing in date table");
+    assert_eq!(r[2], "field 'day' missing in date table");
+    assert_eq!(r[3], "field 'month' missing in date table");
+    assert_eq!(
+        r[4],
+        "invalid argument #1 to 'time' (table expected, got number)"
+    );
+    assert_eq!(r[5], 1609502460);
+    assert_eq!(r[6], 1641038400);
+    assert_eq!(r[7], 2021.0);
+    assert_eq!(r[8], 13.0);
+}
+
+#[test]
+fn luau_os_time_uses_its_own_timegm() {
+    let r = luau_returns(
+        r##"return os.time({year=1971, month=-10, day=1}),
+                  os.time({year=2021, month=-1, day=1}),
+                  os.time({year=1971, month=-11, day=1}),
+                  os.time({year=1969, month=12, day=31}) == nil,
+                  os.time({year=2021, month=1, day=1, hour=25}),
+                  os.time({year=2021, month=1, day=1, min=1.9}),
+                  os.time({year=1970, month=1, day=1, hour=0}),
+                  select("#", os.time({year=1969, month=12, day=31}))"##,
+    );
+    // Luau's `os_timegm` adjusts the year with truncating division of an
+    // unnormalized `tm_mon`, so month -10 lands on 1970-01-30 rather than
+    // February 1, and any calendar day before the epoch is refused.
+    assert_eq!(r[0], 2548800);
+    assert_eq!(r[1], 1604232000);
+    assert_eq!(r[2], 43200);
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], 1609549200);
+    assert_eq!(r[5], 1609502460);
+    assert_eq!(r[6], 0);
+    assert_eq!(r[7], 1);
+}
+
+#[test]
+fn os_date_pads_the_week_number() {
+    let r = lua_returns(
+        r#"return os.date("!%U-%W", 1767225600),
+                  os.date("!%U %W", 1767484800),
+                  os.date("!%U %W", 1767571200)"#,
+    );
+    assert_eq!(r[0], "00-00");
+    assert_eq!(r[1], "01 00");
+    assert_eq!(r[2], "01 01");
+}
+
+#[test]
+fn lua_randomseed_returns_the_two_halves() {
+    let r = lua_returns(
+        r##"local a, b = math.randomseed(42)
+           local c, d = math.randomseed(42, 7)
+           local e, f = math.randomseed(-1)
+           local ok, err = pcall(math.randomseed, 1.5)
+           local ok2, err2 = pcall(math.randomseed, nil)
+           local n = select("#", math.randomseed())
+           return a, b, c, d, e, f, ok, err, ok2, err2, n"##,
+    );
+    assert_eq!(r[0], 42);
+    assert_eq!(r[1], 0);
+    assert_eq!(r[2], 42);
+    assert_eq!(r[3], 7);
+    assert_eq!(r[4], -1);
+    assert_eq!(r[5], 0);
+    assert_eq!(r[6], false);
+    assert_eq!(
+        r[7],
+        "bad argument #1 to 'math.randomseed' (number has no integer representation)"
+    );
+    assert_eq!(r[8], false);
+    assert_eq!(
+        r[9],
+        "bad argument #1 to 'math.randomseed' (number expected, got nil)"
+    );
+    assert_eq!(r[10], 2);
+}
+
+#[test]
+fn luau_randomseed_is_silent_and_truncates() {
+    let r = luau_returns(
+        r##"local n = select("#", math.randomseed(42))
+           local f = select("#", math.randomseed(1.5))
+           local s = select("#", math.randomseed("42"))
+           local ok, err = pcall(math.randomseed)
+           local ok2, err2 = pcall(math.randomseed, nil)
+           return n, f, s, ok, err, ok2, err2"##,
+    );
+    assert_eq!(r[0], 0);
+    assert_eq!(r[1], 0);
+    assert_eq!(r[2], 0);
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], "missing argument #1 to 'randomseed' (number expected)");
+    assert_eq!(r[5], false);
+    assert_eq!(
+        r[6],
+        "invalid argument #1 to 'randomseed' (number expected, got nil)"
+    );
 }
 
 #[test]
@@ -2973,6 +3571,129 @@ fn luau_format_star_formats_any_value() {
     assert_eq!(r[5], "'%*' does not take a form");
     assert_eq!(r[6], false);
     assert_eq!(r[7], "missing argument #2");
+}
+
+#[test]
+fn luau_format_accepts_the_reference_scanner() {
+    // Luau 0.749 scans the form and hands it to the C library: flags a
+    // conversion does not use are ignored instead of rejected, %s becomes a
+    // C string as soon as the form has modifiers, and a string of 100 bytes or
+    // more is appended whole when no precision is given.
+    let r = luau_returns(
+        r#"local function f(...) return string.format(...) end
+           local long = string.rep("y", 100)
+           return f("%+u", 7), f("%#c", 65), f("%+s", "x"),
+                  f("%05c", 65), f("%05s", "x"), f("%5s", "a\0b"),
+                  f("%s", "a\0b"), f("%5s", long), f("%.5s", long),
+                  f("%#d", 5), f("%#u", 5), f("%+o", 8), f("%+x", 255),
+                  f("%0d", 5)"#,
+    );
+    assert_eq!(r[0], "7");
+    assert_eq!(r[1], "A");
+    assert_eq!(r[2], "x");
+    assert_eq!(r[3], "0000A");
+    assert_eq!(r[4], "0000x");
+    assert_eq!(r[5], "    a");
+    assert_eq!(r[6], "a\u{0}b");
+    assert_eq!(r[7], "y".repeat(100));
+    assert_eq!(r[8], "yyyyy");
+    assert_eq!(r[9], "5");
+    assert_eq!(r[10], "5");
+    assert_eq!(r[11], "10");
+    assert_eq!(r[12], "ff");
+    assert_eq!(r[13], "5");
+}
+
+#[test]
+fn luau_format_width_and_precision_follow_c_printf() {
+    let r = luau_returns(
+        r#"local function f(...) return string.format(...) end
+           return f("%05.3d", 7), f("%08.3d", 5), f("%05.0d", 0),
+                  f("%#05x", 10), f("%#05o", 8), f("%+05d", 42),
+                  f("%-05d", 42), f("% 05d", 42), f("%5.2d", -7),
+                  f("%6.2s", "a\0b"), f("%5c", 65), f("%-5c", 65),
+                  f("%5s", "\195\169")"#,
+    );
+    assert_eq!(r[0], "  007");
+    assert_eq!(r[1], "     005");
+    assert_eq!(r[2], "     ");
+    assert_eq!(r[3], "0x00a");
+    assert_eq!(r[4], "00010");
+    assert_eq!(r[5], "+0042");
+    assert_eq!(r[6], "42   ");
+    assert_eq!(r[7], " 0042");
+    assert_eq!(r[8], "  -07");
+    assert_eq!(r[9], "     a");
+    assert_eq!(r[10], "    A");
+    assert_eq!(r[11], "A    ");
+    assert_eq!(r[12], "   \u{e9}");
+}
+
+#[test]
+fn luau_format_c_uses_the_c_int_cast() {
+    // C converts the %c argument with (int) and prints its low byte. A value
+    // outside the int range, or NaN, gives the indefinite INT_MIN on the
+    // reference host; the reference is probed for each byte.
+    let r = luau_returns(
+        r#"local function f(...) return string.format(...) end
+           return #f("%c", 1e300), string.byte(f("%c", 1e300)),
+                  string.byte(f("%c", -1.5)), string.byte(f("%c", 4294967361)),
+                  #f("%c", 0/0), string.byte(f("%c", 0/0)),
+                  string.byte(f("%c", 65)), string.byte(f("%c", -2147483648.5))"#,
+    );
+    assert_eq!(r[0], 1);
+    assert_eq!(r[1], 0);
+    assert_eq!(r[2], 255);
+    assert_eq!(r[3], 0);
+    assert_eq!(r[4], 1);
+    assert_eq!(r[5], 0);
+    assert_eq!(r[6], 65);
+    assert_eq!(r[7], 0);
+}
+
+#[test]
+fn luau_format_reports_the_reference_diagnostics() {
+    let source = r#"local function probe(...)
+        local ok, err = pcall(string.format, ...)
+        print(ok, err)
+    end
+    probe("%000000d", 1)
+    probe("%100d", 1)
+    probe("%.100d", 1)
+    probe("%..d", 1)
+    probe("%5.", 1)
+    probe("%p", 1)
+    probe("%a", 1.5)
+    probe("%q", true)
+    probe("%d", "x")
+    probe("%s", true)
+    probe("%5*", 3)
+    probe("%*")
+    probe("%d")
+    probe("%100d")
+    probe("%..d")"#;
+    let result = execute_as(source, Language::Luau, &RuntimeConfig::default()).expect("parse");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.output,
+        vec![
+            "false\tinvalid format (repeated flags)",
+            "false\tinvalid format (width or precision too long)",
+            "false\tinvalid format (width or precision too long)",
+            "false\tinvalid option '%.' to 'format'",
+            "false\tinvalid option '%",
+            "false\tinvalid option '%p' to 'format'",
+            "false\tinvalid option '%a' to 'format'",
+            "false\tinvalid argument #2 to 'format' (string expected, got boolean)",
+            "false\tinvalid argument #2 to 'format' (number expected, got string)",
+            "false\tinvalid argument #2 to 'format' (string expected, got boolean)",
+            "false\t'%*' does not take a form",
+            "false\tmissing argument #2",
+            "false\tmissing argument #2",
+            "false\tmissing argument #2",
+            "false\tmissing argument #2",
+        ]
+    );
 }
 
 #[test]

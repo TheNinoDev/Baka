@@ -481,6 +481,28 @@ fn literal_number(e: &Expr) -> Option<f64> {
     }
 }
 
+/// Whether an expression may be removed from a value list whose surplus is
+/// already discarded. Lua still evaluates every expression of the list, so
+/// only an expression that can neither take effect nor raise may be dropped;
+/// a call or a raising operand must stay so the printed statement keeps its
+/// evaluation. This is a deliberately small subset of [`read_is_pure`]: the
+/// list is printed without the environment proof the other passes carry, and
+/// keeping a harmless extra value is always safe.
+pub fn value_is_discardable(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Var(_) | Expr::Closure(_) => true,
+        Expr::Table(entries) => entries.iter().all(|entry| match entry {
+            TableEntry::Value(v) | TableEntry::Named { value: v, .. } => value_is_discardable(v),
+            TableEntry::Indexed { key, value } => {
+                safe_table_key(key) && value_is_discardable(value)
+            }
+        }),
+        // A Luau type cast is compile-time only and never checks at run time.
+        Expr::TypeAssert(inner, _) => value_is_discardable(inner),
+        _ => false,
+    }
+}
+
 /// Purity of read-only expressions under a verified environment. This extends
 /// Expr::is_pure to global reads and to indexing a pristine library table,
 /// both of which have no observable side effects once the environment is plain
