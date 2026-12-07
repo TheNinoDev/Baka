@@ -22,7 +22,24 @@ fn init() -> State {
     State::load()
 }
 
-fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
+/// The workspace's running-logo breathe: 1 -> .3 -> 1 over 1.1s.
+const BREATHE: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(1.0),
+    rune::Beat::new(0.55)
+        .opacity(0.3)
+        .easing(rune::Easing::EASE_IN_OUT),
+    rune::Beat::new(1.1)
+        .opacity(1.0)
+        .easing(rune::Easing::EASE_IN_OUT),
+];
+
+fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+    if !s.brand_ready {
+        s.brand_ready = true;
+        theme::install_brand(tx);
+        s.logo = theme::brand_logo();
+        return true;
+    }
     s.poll()
 }
 
@@ -61,7 +78,10 @@ pub fn launch(on_ready: impl FnOnce() + Send + 'static) -> Result<(), String> {
     };
     let app = rune::App::new(spec)
         .titlebar(rune::Titlebar::new(36.0).controls(false))
-        .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::default() });
+        .chrome(rune::Chrome {
+            drag_regions: true,
+            ..rune::Chrome::default()
+        });
     let handle = app.handle();
     let startup = handle.clone();
     app.init(move || {

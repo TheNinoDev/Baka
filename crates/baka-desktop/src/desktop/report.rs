@@ -4,17 +4,15 @@
 //! second computation in the UI.
 
 use baka_analysis::{RiskLevel, Severity};
-use baka_core::{
-    AnalysisOutcome, AnalysisReport, DeobfuscateReport, RenameOutcome, SandboxReport,
-};
+use baka_core::{AnalysisOutcome, AnalysisReport, DeobfuscateReport, RenameOutcome, SandboxReport};
 use baka_diagnostics::DiagnosticBag as CoreDiagnostics;
-use baka_runtime::{TraceLevel, TraceKind};
+use baka_runtime::{TraceKind, TraceLevel};
 use baka_verify::{CaseVerdict, VerificationReport, VerifyStatus};
-use rune::{El, col, el, row, text};
+use rune::{col, el, row, text, El};
 
 use super::format;
-use super::state::{DiffKind, RunKind, State, Tab, diff_rows};
-use super::theme::{self, Palette, styles};
+use super::state::{diff_rows, DiffKind, RunKind, State, Tab, TraceSel};
+use super::theme::{self, styles, Palette};
 
 fn severity_name(severity: Severity) -> &'static str {
     match severity {
@@ -65,7 +63,7 @@ fn event_name(kind: TraceKind) -> String {
     format!("{kind:?}").to_lowercase()
 }
 
-fn support_name(support: baka_core::Support) -> &'static str {
+pub fn support_name(support: baka_core::Support) -> &'static str {
     match support {
         baka_core::Support::Supported => "supported",
         baka_core::Support::Partial => "partial",
@@ -73,6 +71,40 @@ fn support_name(support: baka_core::Support) -> &'static str {
         baka_core::Support::Planned => "planned",
         baka_core::Support::Unsupported => "unsupported",
     }
+}
+
+/// A tab header: what the tab shows and its one explicit action.
+fn tab_header(p: &Palette, title: &str, sub: &str, action: El) -> El {
+    row()
+        .w_full()
+        .gap(14.0)
+        .items_center()
+        .justify_between()
+        .child(
+            col()
+                .gap(3.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(title).font(styles::label()).color(p.ink3))
+                .child(
+                    text(sub.to_string())
+                        .font(styles::small())
+                        .color(p.ink3)
+                        .wrap(),
+                ),
+        )
+        .child(action)
+}
+
+/// A centred hint inside a tab that also has a header.
+fn empty_hint(p: &Palette, title: &str, hint: &str) -> El {
+    col()
+        .w_full()
+        .padding(48.0)
+        .items_center()
+        .gap(5.0)
+        .child(text(title).font(styles::body()).color(p.ink2))
+        .child(text(hint).font(styles::small()).color(p.ink3))
 }
 
 /// One metric tile.
@@ -84,16 +116,27 @@ fn metric(p: &Palette, label: &str, value: String) -> El {
         .radius(10.0)
         .border(1.0, p.hair)
         .fill(p.s1)
-        .child(text(label.to_uppercase()).font(styles::label()).color(p.ink3))
+        .child(
+            text(label.to_uppercase())
+                .font(styles::label())
+                .color(p.ink3),
+        )
         .child(text(value).font(styles::metric()).color(p.ink))
 }
 
-fn metrics_row(p: &Palette, tiles: Vec<El>) -> El {
+fn metrics_row(_p: &Palette, tiles: Vec<El>) -> El {
     row().w_full().flex_wrap().gap(8.0).children(tiles)
 }
 
 /// A finding row with its severity badge.
-fn finding(p: &Palette, severity: &str, title: &str, detail: &str, meta: &str, evidence: Vec<String>) -> El {
+fn finding(
+    p: &Palette,
+    severity: &str,
+    title: &str,
+    detail: &str,
+    meta: &str,
+    evidence: Vec<String>,
+) -> El {
     row()
         .w_full()
         .gap(14.0)
@@ -103,10 +146,22 @@ fn finding(p: &Palette, severity: &str, title: &str, detail: &str, meta: &str, e
         .radius(8.0)
         .child(theme::severity_badge(p, severity))
         .child(
-            col().grow(1.0).min_w(0.0).gap(2.0)
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
                 .child(text(title.to_string()).font(styles::body()).color(p.ink))
-                .child(text(detail.to_string()).wrap_anywhere().font(styles::small()).color(p.ink2))
-                .child(text(meta.to_string()).font(styles::mono(10.5)).color(p.ink3))
+                .child(
+                    text(detail.to_string())
+                        .wrap_anywhere()
+                        .font(styles::small())
+                        .color(p.ink2),
+                )
+                .child(
+                    text(meta.to_string())
+                        .font(styles::mono(10.5))
+                        .color(p.ink3),
+                )
                 .children(if evidence.is_empty() {
                     Vec::new()
                 } else {
@@ -117,21 +172,24 @@ fn finding(p: &Palette, severity: &str, title: &str, detail: &str, meta: &str, e
 
 /// The standard diagnostic list.
 fn diagnostics_list(p: &Palette, bag: &CoreDiagnostics) -> El {
-    col().w_full().gap(8.0).children(bag.items.iter().map(|item| {
-        let position = match (item.line, item.column) {
-            (Some(line), Some(column)) => format!("line {line}, column {column}"),
-            (Some(line), None) => format!("line {line}"),
-            _ => item.stage.clone(),
-        };
-        finding(
-            p,
-            item.severity.as_str(),
-            &item.code,
-            &item.message,
-            &position,
-            item.notes.clone(),
-        )
-    }))
+    col()
+        .w_full()
+        .gap(8.0)
+        .children(bag.items.iter().map(|item| {
+            let position = match (item.line, item.column) {
+                (Some(line), Some(column)) => format!("line {line}, column {column}"),
+                (Some(line), None) => format!("line {line}"),
+                _ => item.stage.clone(),
+            };
+            finding(
+                p,
+                item.severity.as_str(),
+                &item.code,
+                &item.message,
+                &position,
+                item.notes.clone(),
+            )
+        }))
 }
 
 impl State {
@@ -194,7 +252,10 @@ impl State {
     pub fn apply_verification(&mut self, result: Result<VerificationReport, CoreDiagnostics>) {
         match result {
             Ok(report) => {
-                self.toast(format!("Verification {}.", verify_name(report.status)), false);
+                self.toast(
+                    format!("Verification {}.", verify_name(report.status)),
+                    false,
+                );
                 self.verification = Some(report);
                 self.tab = Tab::Verify;
                 self.status = "Verification complete".into();
@@ -255,7 +316,11 @@ impl State {
 /// The Result tab.
 pub fn code_tab(s: &State, p: &Palette) -> El {
     if s.code_edit.text.is_empty() {
-        return theme::empty(p, "No reconstruction yet", "Press Reconstruct or Ctrl + Enter.");
+        return theme::empty(
+            p,
+            "No reconstruction yet",
+            "Press Reconstruct or Ctrl + Enter.",
+        );
     }
     theme::code_view(&s.code_edit, p)
 }
@@ -270,7 +335,11 @@ pub fn diff_tab(s: &State, p: &Palette) -> El {
         );
     }
     if s.diff.is_empty() {
-        return theme::empty(p, "No differences to show", "Reconstruct a script to compare it with the input.");
+        return theme::empty(
+            p,
+            "No differences to show",
+            "Reconstruct a script to compare it with the input.",
+        );
     }
     let summary = row()
         .w_full()
@@ -278,12 +347,23 @@ pub fn diff_tab(s: &State, p: &Palette) -> El {
         .gap(18.0)
         .border(1.0, p.hair)
         .fill(p.s1)
-        .child(text(format!("+{} added", s.diff_added)).font(styles::small()).color(p.ok))
-        .child(text(format!("-{} removed", s.diff_removed)).font(styles::small()).color(p.red2))
         .child(
-            text(format!("{} unchanged", s.diff.len().saturating_sub(s.diff_added + s.diff_removed)))
+            text(format!("+{} added", s.diff_added))
                 .font(styles::small())
-                .color(p.ink2),
+                .color(p.ok),
+        )
+        .child(
+            text(format!("-{} removed", s.diff_removed))
+                .font(styles::small())
+                .color(p.red2),
+        )
+        .child(
+            text(format!(
+                "{} unchanged",
+                s.diff.len().saturating_sub(s.diff_added + s.diff_removed)
+            ))
+            .font(styles::small())
+            .color(p.ink2),
         );
     let mut rows = Vec::new();
     let mut index = 0;
@@ -315,7 +395,12 @@ pub fn diff_tab(s: &State, p: &Palette) -> El {
         index += 1;
     }
     if index < lines.len() {
-        rows.push(text(format!("... {} more rows", lines.len() - index)).font(styles::small()).color(p.ink3).padding(10.0));
+        rows.push(
+            text(format!("... {} more rows", lines.len() - index))
+                .font(styles::small())
+                .color(p.ink3)
+                .padding(10.0),
+        );
     }
     col().w_full().gap(0.0).child(summary).children(rows)
 }
@@ -332,18 +417,35 @@ fn diff_row(p: &Palette, line: &super::state::DiffLine) -> El {
         .fill(fill)
         .border_sides(
             [3.0, 0.0, 0.0, 0.0],
-            if line.kind == DiffKind::Same { rune::Color::TRANSPARENT } else { sign_color },
+            if line.kind == DiffKind::Same {
+                rune::Color::TRANSPARENT
+            } else {
+                sign_color
+            },
         )
         .child(number_cell(p, line.old))
         .child(number_cell(p, line.new))
-        .child(text(sign).w(20.0).font(styles::mono(11.5)).color(sign_color))
         .child(
-            text(if line.text.is_empty() { " ".to_string() } else { line.text.clone() })
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap_anywhere()
-                .font(styles::mono(12.5))
-                .color(if line.kind == DiffKind::Same { p.ink2 } else { p.ink }),
+            text(sign)
+                .w(20.0)
+                .font(styles::mono(11.5))
+                .color(sign_color),
+        )
+        .child(
+            text(if line.text.is_empty() {
+                " ".to_string()
+            } else {
+                line.text.clone()
+            })
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere()
+            .font(styles::mono(12.5))
+            .color(if line.kind == DiffKind::Same {
+                p.ink2
+            } else {
+                p.ink
+            }),
         )
 }
 
@@ -355,9 +457,14 @@ fn number_cell(p: &Palette, value: Option<usize>) -> El {
 }
 
 fn gap_row(p: &Palette, count: usize) -> El {
-    row().w_full().padding(4.0).px(12.0)
-        .child(text(format!("... {count} unchanged line{}", if count == 1 { "" } else { "s" }))
-            .font(styles::small()).color(p.ink3))
+    row().w_full().padding(4.0).px(12.0).child(
+        text(format!(
+            "... {count} unchanged line{}",
+            if count == 1 { "" } else { "s" }
+        ))
+        .font(styles::small())
+        .color(p.ink3),
+    )
 }
 
 /// The Diagnostics tab: the last report's or analysis's diagnostics.
@@ -370,7 +477,11 @@ pub fn diagnostics_tab(s: &State, p: &Palette) -> El {
         .or_else(|| s.analysis.as_ref().map(|outcome| &outcome.diagnostics));
     match bag {
         Some(bag) if !bag.items.is_empty() => diagnostics_list(p, bag),
-        _ => theme::empty(p, "No diagnostics", "The engine reported nothing for this run."),
+        _ => theme::empty(
+            p,
+            "No diagnostics",
+            "The engine reported nothing for this run.",
+        ),
     }
 }
 
@@ -404,7 +515,11 @@ fn analysis_report(p: &Palette, report: &AnalysisReport, elapsed_ms: f64) -> El 
         metric(p, "Depth", format::num(m.max_depth as u64)),
         metric(p, "Cyclomatic", format::num(m.cyclomatic as u64)),
         metric(p, "Strings", format::usz(report.literals.distinct_strings)),
-        metric(p, "Literal bytes", format::num(report.literals.string_bytes)),
+        metric(
+            p,
+            "Literal bytes",
+            format::num(report.literals.string_bytes),
+        ),
         metric(p, "Score", format!("{}/100", m.obfuscation_score)),
     ];
     tiles.push(metric(p, "Elapsed", format::ms(elapsed_ms)));
@@ -439,7 +554,14 @@ fn analysis_report(p: &Palette, report: &AnalysisReport, elapsed_ms: f64) -> El 
             "Functions",
             vec![theme::table(
                 p,
-                &[("Name", None, false), ("Params", Some(60.0), true), ("Stmts", Some(60.0), true), ("Branches", Some(70.0), true), ("Calls", Some(60.0), true), ("Cyclomatic", Some(80.0), true)],
+                &[
+                    ("Name", None, false),
+                    ("Params", Some(60.0), true),
+                    ("Stmts", Some(60.0), true),
+                    ("Branches", Some(70.0), true),
+                    ("Calls", Some(60.0), true),
+                    ("Cyclomatic", Some(80.0), true),
+                ],
                 report
                     .functions
                     .iter()
@@ -464,12 +586,24 @@ fn analysis_report(p: &Palette, report: &AnalysisReport, elapsed_ms: f64) -> El 
             "Call edges",
             vec![theme::table(
                 p,
-                &[("From", None, false), ("To", None, false), ("Via", Some(120.0), false), ("Line", Some(60.0), true)],
+                &[
+                    ("From", None, false),
+                    ("To", None, false),
+                    ("Via", Some(120.0), false),
+                    ("Line", Some(60.0), true),
+                ],
                 report
                     .calls
                     .iter()
                     .take(250)
-                    .map(|edge| vec![edge.from_name.clone(), edge.to.clone(), edge.via.clone(), edge.line.to_string()])
+                    .map(|edge| {
+                        vec![
+                            edge.from_name.clone(),
+                            edge.to.clone(),
+                            edge.via.clone(),
+                            edge.line.to_string(),
+                        ]
+                    })
                     .collect(),
             )],
         ));
@@ -481,7 +615,13 @@ fn analysis_report(p: &Palette, report: &AnalysisReport, elapsed_ms: f64) -> El 
             "String literals",
             vec![theme::table(
                 p,
-                &[("Text", None, false), ("Bytes", Some(60.0), true), ("Uses", Some(60.0), true), ("Entropy", Some(70.0), true), ("Line", Some(60.0), true)],
+                &[
+                    ("Text", None, false),
+                    ("Bytes", Some(60.0), true),
+                    ("Uses", Some(60.0), true),
+                    ("Entropy", Some(70.0), true),
+                    ("Line", Some(60.0), true),
+                ],
                 report
                     .literals
                     .strings
@@ -502,17 +642,28 @@ fn analysis_report(p: &Palette, report: &AnalysisReport, elapsed_ms: f64) -> El 
     }
 
     if !report.globals.is_empty() {
-        body.push(theme::section(p, "Globals", vec![theme::chips(p, report.globals.clone())]));
+        body.push(theme::section(
+            p,
+            "Globals",
+            vec![theme::chips(p, report.globals.clone())],
+        ));
     }
 
     if !report.notes.is_empty() {
-        body.push(theme::section(p, "Notes", vec![theme::note_list(p, report.notes.clone())]));
+        body.push(theme::section(
+            p,
+            "Notes",
+            vec![theme::note_list(p, report.notes.clone())],
+        ));
     }
 
     body.push(
-        text(format!("{} - {} lines - {} bytes", report.language, report.lines, report.bytes))
-            .font(styles::mono(11.0))
-            .color(p.ink3),
+        text(format!(
+            "{} - {} lines - {} bytes",
+            report.language, report.lines, report.bytes
+        ))
+        .font(styles::mono(11.0))
+        .color(p.ink3),
     );
 
     col().w_full().padding(18.0).gap(24.0).children(body)
@@ -526,18 +677,40 @@ fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
         .gap(16.0)
         .items_center()
         .child(
-            el()
-                .w(74.0)
+            el().w(74.0)
                 .h(54.0)
                 .center()
                 .radius(10.0)
-                .border(1.0, if matches!(risk.level, RiskLevel::High | RiskLevel::Critical) { p.red2 } else { p.hair2 })
-                .fill(if matches!(risk.level, RiskLevel::High | RiskLevel::Critical) { p.red.alpha(0.1) } else { p.s2 })
-                .child(text(risk.score.to_string()).font(styles::metric()).color(p.ink)),
+                .border(
+                    1.0,
+                    if matches!(risk.level, RiskLevel::High | RiskLevel::Critical) {
+                        p.red2
+                    } else {
+                        p.hair2
+                    },
+                )
+                .fill(
+                    if matches!(risk.level, RiskLevel::High | RiskLevel::Critical) {
+                        p.red.alpha(0.1)
+                    } else {
+                        p.s2
+                    },
+                )
+                .child(
+                    text(risk.score.to_string())
+                        .font(styles::metric())
+                        .color(p.ink),
+                ),
         )
         .child(
-            col().grow(1.0).min_w(0.0)
-                .child(text(format!("{} capability risk", format::capitalize(level))).font(styles::body()).color(p.ink))
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(format!("{} capability risk", format::capitalize(level)))
+                        .font(styles::body())
+                        .color(p.ink),
+                )
                 .child(
                     text(format!(
                         "{} capability reference(s) - {} endpoint(s)",
@@ -550,12 +723,24 @@ fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
         );
     let mut children = vec![head];
     if !risk.summary.is_empty() {
-        children.push(text(risk.summary.join(" ")).w_full().wrap().font(styles::small()).color(p.ink2));
+        children.push(
+            text(risk.summary.join(" "))
+                .w_full()
+                .wrap()
+                .font(styles::small())
+                .color(p.ink2),
+        );
     }
     if !risk.capabilities.is_empty() {
         children.push(theme::table(
             p,
-            &[("Category", Some(110.0), false), ("API", None, false), ("Severity", Some(90.0), false), ("Line", Some(60.0), true), ("Uses", Some(60.0), true)],
+            &[
+                ("Category", Some(110.0), false),
+                ("API", None, false),
+                ("Severity", Some(90.0), false),
+                ("Line", Some(60.0), true),
+                ("Uses", Some(60.0), true),
+            ],
             risk.capabilities
                 .iter()
                 .map(|capability| {
@@ -575,25 +760,57 @@ fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
             .endpoints
             .iter()
             .take(40)
-            .map(|endpoint| format!("{} - {}{}", endpoint.kind, endpoint.value, if endpoint.line > 0 { format!(" - line {}", endpoint.line) } else { String::new() }))
+            .map(|endpoint| {
+                format!(
+                    "{} - {}{}",
+                    endpoint.kind,
+                    endpoint.value,
+                    if endpoint.line > 0 {
+                        format!(" - line {}", endpoint.line)
+                    } else {
+                        String::new()
+                    }
+                )
+            })
             .collect();
         children.push(theme::chips(p, shown));
         if risk.endpoints.len() > 40 {
-            children.push(text(format!("... and {} more endpoint(s).", risk.endpoints.len() - 40)).font(styles::small()).color(p.ink2));
+            children.push(
+                text(format!(
+                    "... and {} more endpoint(s).",
+                    risk.endpoints.len() - 40
+                ))
+                .font(styles::small())
+                .color(p.ink2),
+            );
         }
     }
     if !risk.loaded.is_empty() {
-        children.push(text("Literal load/loadstring chunks").font(styles::small()).color(p.ink2));
+        children.push(
+            text("Literal load/loadstring chunks")
+                .font(styles::small())
+                .color(p.ink2),
+        );
         children.push(theme::table(
             p,
-            &[("Chunk", None, false), ("Bytes", Some(70.0), true), ("Line", Some(60.0), true), ("Risk", Some(60.0), true), ("Capabilities", Some(90.0), true)],
+            &[
+                ("Chunk", None, false),
+                ("Bytes", Some(70.0), true),
+                ("Line", Some(60.0), true),
+                ("Risk", Some(60.0), true),
+                ("Capabilities", Some(90.0), true),
+            ],
             risk.loaded
                 .iter()
                 .map(|chunk| {
                     vec![
                         "load".to_string(),
                         chunk.bytes.to_string(),
-                        if chunk.line > 0 { chunk.line.to_string() } else { "-".into() },
+                        if chunk.line > 0 {
+                            chunk.line.to_string()
+                        } else {
+                            "-".into()
+                        },
                         format!("{}/100", chunk.score),
                         chunk.capabilities.len().to_string(),
                     ]
@@ -661,7 +878,10 @@ fn report_analysis(p: &Palette, report: &DeobfuscateReport) -> El {
         if !t.passes.is_empty() {
             children.push(theme::chips(
                 p,
-                t.passes.iter().map(|(kind, changes)| format!("{kind} x{changes}")).collect(),
+                t.passes
+                    .iter()
+                    .map(|(kind, changes)| format!("{kind} x{changes}"))
+                    .collect(),
             ));
         }
         body.push(theme::section(p, "Reconstruction", children));
@@ -691,7 +911,16 @@ fn report_analysis(p: &Palette, report: &DeobfuscateReport) -> El {
             report
                 .findings
                 .iter()
-                .map(|f| finding(p, severity_name(f.severity), &f.title, &f.detail, &format!("{} - line {}", f.kind, f.line), f.evidence.clone()))
+                .map(|f| {
+                    finding(
+                        p,
+                        severity_name(f.severity),
+                        &f.title,
+                        &f.detail,
+                        &format!("{} - line {}", f.kind, f.line),
+                        f.evidence.clone(),
+                    )
+                })
                 .collect(),
         ));
     }
@@ -708,7 +937,11 @@ fn report_analysis(p: &Palette, report: &DeobfuscateReport) -> El {
     }
 
     if !report.notes.is_empty() {
-        body.push(theme::section(p, "Notes", vec![theme::note_list(p, report.notes.clone())]));
+        body.push(theme::section(
+            p,
+            "Notes",
+            vec![theme::note_list(p, report.notes.clone())],
+        ));
     } else if report.metrics_before.is_none() && report.transform.total_changes == 0 {
         body.push(text("Initial analysis was disabled, so only the reconstruction evidence above is available.").font(styles::small()).color(p.ink3));
     }
@@ -718,14 +951,37 @@ fn report_analysis(p: &Palette, report: &DeobfuscateReport) -> El {
 
 /// The Verification tab.
 pub fn verify_tab(s: &State, p: &Palette) -> El {
+    let header = tab_header(
+        p,
+        "Verification",
+        "Reparse, printer fixed point and sandboxed execution of the input and the output.",
+        theme::button("verify-run", "Verify against input", false, p)
+            .disabled(s.running || s.report.is_none())
+            .on_press(super::engine::verify),
+    );
     let Some(v) = &s.verification else {
-        return theme::empty(p, "No verification yet", "Run Verify against input, or reconstruct again with Verify enabled.");
+        return col()
+            .w_full()
+            .padding(18.0)
+            .gap(18.0)
+            .child(header)
+            .child(empty_hint(
+                p,
+                "No verification yet",
+                "Run Verify against input, or reconstruct again with Verify enabled.",
+            ));
     };
     let status = verify_name(v.status);
     let mut body = vec![
-        row().gap(10.0).items_center()
+        row()
+            .gap(10.0)
+            .items_center()
             .child(theme::pill(p, status, status))
-            .child(text(format::ms(v.elapsed_ms)).font(styles::small()).color(p.ink2)),
+            .child(
+                text(format::ms(v.elapsed_ms))
+                    .font(styles::small())
+                    .color(p.ink2),
+            ),
         theme::kv(
             p,
             vec![
@@ -733,16 +989,39 @@ pub fn verify_tab(s: &State, p: &Palette) -> El {
                 ("Scope", v.scope.clone()),
                 ("Reparsed", if v.reparsed { "yes" } else { "no" }.into()),
                 ("Re-lowered", if v.relowered { "yes" } else { "no" }.into()),
-                ("Printer fixed point", if v.printer_fixed_point { "yes" } else { "no" }.into()),
-                ("Cases", format!("{} matched - {} mismatched - {} inconclusive", v.matched_cases, v.mismatched_cases, v.inconclusive_cases)),
+                (
+                    "Printer fixed point",
+                    if v.printer_fixed_point { "yes" } else { "no" }.into(),
+                ),
+                (
+                    "Cases",
+                    format!(
+                        "{} matched - {} mismatched - {} inconclusive",
+                        v.matched_cases, v.mismatched_cases, v.inconclusive_cases
+                    ),
+                ),
             ],
         ),
     ];
     if let Some(error) = &v.reparse_error {
-        body.push(finding(p, "error", "Reparse error", error, "verify", Vec::new()));
+        body.push(finding(
+            p,
+            "error",
+            "Reparse error",
+            error,
+            "verify",
+            Vec::new(),
+        ));
     }
     if let Some(error) = &v.relower_error {
-        body.push(finding(p, "error", "Relower error", error, "verify", Vec::new()));
+        body.push(finding(
+            p,
+            "error",
+            "Relower error",
+            error,
+            "verify",
+            Vec::new(),
+        ));
     }
     if let Some(note) = &v.roundtrip_note {
         body.push(finding(p, "info", "Round trip", note, "verify", Vec::new()));
@@ -763,7 +1042,13 @@ pub fn verify_tab(s: &State, p: &Palette) -> El {
             "Executed profiles",
             vec![theme::table(
                 p,
-                &[("Profile", Some(120.0), false), ("Verdict", Some(100.0), false), ("Original", Some(90.0), false), ("Output", Some(90.0), false), ("Detail", None, false)],
+                &[
+                    ("Profile", Some(120.0), false),
+                    ("Verdict", Some(100.0), false),
+                    ("Original", Some(90.0), false),
+                    ("Output", Some(90.0), false),
+                    ("Detail", None, false),
+                ],
                 v.cases
                     .iter()
                     .map(|case| {
@@ -784,26 +1069,54 @@ pub fn verify_tab(s: &State, p: &Palette) -> El {
             v.cases
                 .iter()
                 .map(|case| {
-                    col().w_full().gap(6.0)
-                        .child(text(format!(
-                            "{} - {}{}",
-                            case.profile,
-                            verdict_name(case.verdict),
-                            case.detail.as_deref().map(|d| format!(" - {d}")).unwrap_or_default()
-                        )).font(styles::small()).color(p.ink2))
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            text(format!(
+                                "{} - {}{}",
+                                case.profile,
+                                verdict_name(case.verdict),
+                                case.detail
+                                    .as_deref()
+                                    .map(|d| format!(" - {d}"))
+                                    .unwrap_or_default()
+                            ))
+                            .font(styles::small())
+                            .color(p.ink2),
+                        )
                         .child(case_block(p, "Original", &case.original))
                         .child(case_block(p, "Output", &case.transformed))
                 })
                 .collect(),
         ));
     }
-    col().w_full().padding(18.0).gap(18.0).children(body)
+    col()
+        .w_full()
+        .padding(18.0)
+        .gap(18.0)
+        .child(header)
+        .children(body)
 }
 
 fn case_block(p: &Palette, title: &str, outcome: &baka_verify::CaseOutcome) -> El {
     let mut pairs = vec![
-        ("Status", if outcome.status.is_empty() { "-".into() } else { outcome.status.clone() }),
-        ("Returns", if outcome.returns.is_empty() { "-".into() } else { outcome.returns.join(" | ") }),
+        (
+            "Status",
+            if outcome.status.is_empty() {
+                "-".into()
+            } else {
+                outcome.status.clone()
+            },
+        ),
+        (
+            "Returns",
+            if outcome.returns.is_empty() {
+                "-".into()
+            } else {
+                outcome.returns.join(" | ")
+            },
+        ),
         ("Steps", format::num(outcome.steps)),
     ];
     if !outcome.output.is_empty() {
@@ -818,27 +1131,84 @@ fn case_block(p: &Palette, title: &str, outcome: &baka_verify::CaseOutcome) -> E
     if !outcome.unsupported.is_empty() {
         pairs.push(("Unsupported", outcome.unsupported.join(", ")));
     }
-    col().w_full().gap(6.0)
-        .child(text(title.to_uppercase()).font(styles::label()).color(p.ink3))
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(title.to_uppercase())
+                .font(styles::label())
+                .color(p.ink3),
+        )
         .child(theme::kv(p, pairs))
 }
 
 /// The Runtime tab.
 pub fn runtime_tab(s: &State, p: &Palette) -> El {
+    let header = tab_header(
+        p,
+        "Runtime",
+        "Runs the input in the sandbox and records calls, globals, output and every text chunk passed to load or loadstring.",
+        theme::button("trace-run", "Run with trace", false, p)
+            .disabled(s.running)
+            .on_press(super::engine::trace),
+    );
+    let controls = row()
+        .w_full()
+        .gap(18.0)
+        .items_end()
+        .child(theme::labelled(
+            p,
+            "Trace level",
+            theme::segmented(
+                "trace-level",
+                vec![("Full", TraceSel::Full), ("Summary", TraceSel::Summary)],
+                s.trace_level,
+                p,
+                |s, value| s.trace_level = value,
+            ),
+        ))
+        .child(theme::labelled(
+            p,
+            "Event cap (64 - 2,000,000)",
+            theme::field(
+                "trace-cap",
+                &s.trace_cap_text,
+                "20000",
+                styles::mono(11.5),
+                true,
+                p,
+                |s: &mut State| {
+                    s.sync_trace_cap();
+                    s.save(false);
+                    &mut s.trace_cap_text
+                },
+            )
+            .w(150.0),
+        ));
     let trace = s.trace.as_ref();
-    let dynamic = s.report.as_ref().map(|r| r.dynamic.as_slice()).unwrap_or_default();
+    let dynamic = s
+        .report
+        .as_ref()
+        .map(|r| r.dynamic.as_slice())
+        .unwrap_or_default();
     let trace_chunks = trace
         .and_then(|t| t.trace.as_ref())
         .map(|t| t.chunks.as_slice())
         .unwrap_or_default();
     if trace.is_none() && dynamic.is_empty() && trace_chunks.is_empty() {
-        return theme::empty(
-            p,
-            "No runtime log yet",
-            "Run with trace here, or reconstruct a script that builds a chunk at runtime.",
-        );
+        return col()
+            .w_full()
+            .padding(18.0)
+            .gap(18.0)
+            .child(header)
+            .child(controls)
+            .child(empty_hint(
+                p,
+                "No runtime log yet",
+                "Run with trace here, or reconstruct a script that builds a chunk at runtime.",
+            ));
     }
-    let mut body = Vec::new();
+    let mut body = vec![header, controls];
     if let Some(report) = trace {
         let mut pairs = vec![
             ("Status", report.status.clone()),
@@ -849,29 +1219,73 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
             pairs.push(("Returns", report.returns.join(", ")));
         }
         if let Some(t) = &report.trace {
-            pairs.push(("Trace", format!("{} - {} events{}", trace_name(t.level), t.events.len(), if t.truncated { " - capped" } else { "" })));
-            pairs.push(("Calls", format!("{} calls - {} stdlib", t.counters.calls, t.counters.stdlib_calls)));
+            pairs.push((
+                "Trace",
+                format!(
+                    "{} - {} events{}",
+                    trace_name(t.level),
+                    t.events.len(),
+                    if t.truncated { " - capped" } else { "" }
+                ),
+            ));
+            pairs.push((
+                "Calls",
+                format!(
+                    "{} calls - {} stdlib",
+                    t.counters.calls, t.counters.stdlib_calls
+                ),
+            ));
             pairs.push(("Returns", format::num(t.counters.returns)));
-            pairs.push(("Globals", format!("{} reads - {} writes", t.counters.global_reads, t.counters.global_writes)));
+            pairs.push((
+                "Globals",
+                format!(
+                    "{} reads - {} writes",
+                    t.counters.global_reads, t.counters.global_writes
+                ),
+            ));
             pairs.push(("Table writes", format::num(t.counters.table_writes)));
             pairs.push(("Table nil reads", format::num(t.counters.table_reads)));
-            pairs.push(("Allocated", format!("{} strings - {} tables - {} closures", t.counters.strings, t.counters.tables, t.counters.closures)));
+            pairs.push((
+                "Allocated",
+                format!(
+                    "{} strings - {} tables - {} closures",
+                    t.counters.strings, t.counters.tables, t.counters.closures
+                ),
+            ));
             pairs.push(("Errors", format::num(t.counters.errors)));
             pairs.push(("Yields", format::num(t.counters.yields)));
-            pairs.push(("Chunks", format!("{}{}", t.chunks.len(), if t.chunks_truncated { " - capped" } else { "" })));
+            pairs.push((
+                "Chunks",
+                format!(
+                    "{}{}",
+                    t.chunks.len(),
+                    if t.chunks_truncated { " - capped" } else { "" }
+                ),
+            ));
         }
         body.push(theme::section(p, "Sandbox run", vec![theme::kv(p, pairs)]));
         if !report.notes.is_empty() {
-            body.push(theme::section(p, "Sandbox notes", vec![theme::note_list(p, report.notes.clone())]));
+            body.push(theme::section(
+                p,
+                "Sandbox notes",
+                vec![theme::note_list(p, report.notes.clone())],
+            ));
         }
         if !report.output.is_empty() {
-            body.push(theme::section(p, "Output", vec![theme::code_block(p, &report.output.join("\n"))]));
+            body.push(theme::section(
+                p,
+                "Output",
+                vec![theme::code_block(p, &report.output.join("\n"))],
+            ));
         }
         if let Some(error) = &report.error {
             let locator = report
                 .error_line
                 .map(|line| {
-                    let column = report.error_column.map(|c| format!(", column {c}")).unwrap_or_default();
+                    let column = report
+                        .error_column
+                        .map(|c| format!(", column {c}"))
+                        .unwrap_or_default();
                     format!(" (line {line}{column})")
                 })
                 .unwrap_or_default();
@@ -879,13 +1293,21 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
             if !report.traceback.is_empty() {
                 children.push(theme::note_list(
                     p,
-                    report.traceback.iter().map(|frame| format!("at {frame}")).collect(),
+                    report
+                        .traceback
+                        .iter()
+                        .map(|frame| format!("at {frame}"))
+                        .collect(),
                 ));
             }
             body.push(theme::section(p, "Error", children));
         }
         if !report.simulated.is_empty() {
-            body.push(theme::section(p, "Simulated", vec![theme::note_list(p, report.simulated.clone())]));
+            body.push(theme::section(
+                p,
+                "Simulated",
+                vec![theme::note_list(p, report.simulated.clone())],
+            ));
         }
         if let Some(t) = &report.trace {
             if !t.events.is_empty() {
@@ -897,15 +1319,27 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
                     .map(|event| {
                         vec![
                             event_name(event.kind),
-                            if event.line > 0 { event.line.to_string() } else { "-".into() },
-                            event.depth.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+                            if event.line > 0 {
+                                event.line.to_string()
+                            } else {
+                                "-".into()
+                            },
+                            event
+                                .depth
+                                .map(|d| d.to_string())
+                                .unwrap_or_else(|| "-".into()),
                             event.detail.clone(),
                         ]
                     })
                     .collect();
                 let mut children = vec![theme::table(
                     p,
-                    &[("Kind", Some(110.0), false), ("Line", Some(60.0), true), ("Depth", Some(60.0), true), ("Detail", None, false)],
+                    &[
+                        ("Kind", Some(110.0), false),
+                        ("Line", Some(60.0), true),
+                        ("Depth", Some(60.0), true),
+                        ("Detail", None, false),
+                    ],
                     rows,
                 )];
                 if start > 0 {
@@ -928,8 +1362,16 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
                     format::bytes(chunk.bytes as u64),
                     chunk.lines,
                     if chunk.via_load { "load" } else { "loadstring" },
-                    if chunk.compiled { "compiled" } else { "refused" },
-                    if chunk.truncated { " - prefix only" } else { "" }
+                    if chunk.compiled {
+                        "compiled"
+                    } else {
+                        "refused"
+                    },
+                    if chunk.truncated {
+                        " - prefix only"
+                    } else {
+                        ""
+                    }
                 ),
             ));
         }
@@ -943,8 +1385,16 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
                     format::bytes(chunk.bytes as u64),
                     chunk.lines,
                     if chunk.via_load { "load" } else { "loadstring" },
-                    if chunk.compiled { "compiled" } else { "refused" },
-                    if chunk.truncated { " - prefix only" } else { "" }
+                    if chunk.compiled {
+                        "compiled"
+                    } else {
+                        "refused"
+                    },
+                    if chunk.truncated {
+                        " - prefix only"
+                    } else {
+                        ""
+                    }
                 ),
             ));
         }
@@ -992,7 +1442,7 @@ pub fn rename_tab(s: &State, p: &Palette) -> El {
                     )
                     .child(rename_button(s, p)),
             )
-            .child(theme::empty(p, "No renaming yet", "Reconstruct a script, then rename its locals."))
+            .child(theme::empty(p, "No renaming yet", "Reconstruct a script, then rename its locals."));
     };
     let mut pills = vec![
         format!("Namer: {}", outcome.namer),
@@ -1010,9 +1460,22 @@ pub fn rename_tab(s: &State, p: &Palette) -> El {
         pills.push(format!("Unavailable: {reason}"));
     }
     let changes = if outcome.renamed.is_empty() {
-        vec![text(if outcome.unavailable.is_some() { "The namer did not run; every spelling was kept." } else { "The namer kept every spelling." }).font(styles::small()).color(p.ink2)]
+        vec![text(if outcome.unavailable.is_some() {
+            "The namer did not run; every spelling was kept."
+        } else {
+            "The namer kept every spelling."
+        })
+        .font(styles::small())
+        .color(p.ink2)]
     } else {
-        vec![theme::chips(p, outcome.renamed.iter().map(|hint| format!("{} -> {}", hint.from, hint.to)).collect())]
+        vec![theme::chips(
+            p,
+            outcome
+                .renamed
+                .iter()
+                .map(|hint| format!("{} -> {}", hint.from, hint.to))
+                .collect(),
+        )]
     };
     let mut diff_rows_view = Vec::new();
     if !s.rename_too_large {
@@ -1020,40 +1483,71 @@ pub fn rename_tab(s: &State, p: &Palette) -> El {
             diff_rows_view.push(diff_row(p, line));
         }
     }
-    col().w_full().padding(18.0).gap(14.0)
+    col()
+        .w_full()
+        .padding(18.0)
+        .gap(14.0)
         .child(
-            row().w_full().gap(14.0).items_center().justify_between()
+            row()
+                .w_full()
+                .gap(14.0)
+                .items_center()
+                .justify_between()
                 .child(
-                    col().gap(3.0).grow(1.0).min_w(0.0)
+                    col()
+                        .gap(3.0)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .child(text("AI renamer").font(styles::label()).color(p.ink3))
-                        .child(text("Readable names for obfuscated locals").font(styles::title()).color(p.ink)),
+                        .child(
+                            text("Readable names for obfuscated locals")
+                                .font(styles::title())
+                                .color(p.ink),
+                        ),
                 )
                 .child(rename_button(s, p)),
         )
         .child(theme::chips(p, pills))
         .children(changes)
-        .child(theme::section(p, "Renamed result", vec![theme::code_view(&s.rename_code, p)]))
-        .child(
-            theme::section(
-                p,
-                "Changes against the reconstruction",
-                if s.rename_too_large {
-                    vec![theme::empty(p, "Too large for a line diff", "The renamed output is too big to compare line by line.")]
-                } else if diff_rows_view.is_empty() {
-                    vec![theme::empty(p, "No naming changes", "The namer kept every spelling.")]
-                } else {
-                    vec![col().w_full().children(diff_rows_view)]
-                },
-            ),
-        )
+        .child(theme::section(
+            p,
+            "Renamed result",
+            vec![theme::code_view(&s.rename_code, p)],
+        ))
+        .child(theme::section(
+            p,
+            "Changes against the reconstruction",
+            if s.rename_too_large {
+                vec![theme::empty(
+                    p,
+                    "Too large for a line diff",
+                    "The renamed output is too big to compare line by line.",
+                )]
+            } else if diff_rows_view.is_empty() {
+                vec![theme::empty(
+                    p,
+                    "No naming changes",
+                    "The namer kept every spelling.",
+                )]
+            } else {
+                vec![col().w_full().children(diff_rows_view)]
+            },
+        ))
 }
 
 fn rename_button(s: &State, p: &Palette) -> El {
     let enabled = s.report.is_some() && !s.running;
-    el().h(30.0).px(12.0).center().radius(8.0)
+    el().h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
         .fill(if enabled { p.s2 } else { p.s2.alpha(0.5) })
         .border(1.0, p.hair2)
         .hover(p.s3)
         .on_press(|s: &mut State| super::engine::rename(s))
-        .child(text("Rename locals").font(styles::button()).color(if enabled { p.ink } else { p.ink3 }))
+        .child(
+            text("Rename locals")
+                .font(styles::button())
+                .color(if enabled { p.ink } else { p.ink3 }),
+        )
 }

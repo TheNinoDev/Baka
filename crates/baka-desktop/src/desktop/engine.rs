@@ -57,7 +57,10 @@ pub fn reconstruct(s: &mut State) {
                     s.progress = Some(view);
                     s.status = format!(
                         "{}",
-                        s.progress.as_ref().map(|p| p.stage.clone()).unwrap_or_default()
+                        s.progress
+                            .as_ref()
+                            .map(|p| p.stage.clone())
+                            .unwrap_or_default()
                     );
                 });
             },
@@ -113,7 +116,10 @@ pub fn verify(s: &mut State) {
     };
     let original = s.report_input.clone();
     if original.is_empty() {
-        s.toast("The input this output was built from is no longer available.", true);
+        s.toast(
+            "The input this output was built from is no longer available.",
+            true,
+        );
         return;
     }
     let mut options = s.options.engine();
@@ -173,7 +179,10 @@ pub fn rename(s: &mut State) {
     };
     let source = s.report_input.clone();
     if source.is_empty() {
-        s.toast("The input this output was built from is no longer available.", true);
+        s.toast(
+            "The input this output was built from is no longer available.",
+            true,
+        );
         return;
     }
     let model = s.model_path.text.trim().to_string();
@@ -210,7 +219,7 @@ pub fn rename(s: &mut State) {
 }
 
 /// Open a Lua/Luau file through the native dialog.
-pub fn open_file(s: &mut State, tx: &mut Tx) {
+pub fn open_file(_s: &mut State, tx: &mut Tx) {
     tx.open_file(
         FileDialogOptions {
             title: "Open a Lua or Luau file".into(),
@@ -238,11 +247,22 @@ pub fn save_output(s: &mut State, tx: &mut Tx) {
         s.toast("Nothing to save yet.", true);
         return;
     }
-    let extension = if report.output_dialect == "luau" { "luau" } else { "lua" };
-    let name = format!("{}.recovered.{extension}", base_filename(&s.filename_text()));
+    let extension = if report.output_dialect == "luau" {
+        "luau"
+    } else {
+        "lua"
+    };
+    let name = format!(
+        "{}.recovered.{extension}",
+        base_filename(&s.filename_text())
+    );
     let text = report.code;
     tx.save_file(
-        FileDialogOptions { title: "Save the reconstruction".into(), file_name: Some(name), ..FileDialogOptions::default() },
+        FileDialogOptions {
+            title: "Save the reconstruction".into(),
+            file_name: Some(name),
+            ..FileDialogOptions::default()
+        },
         move |s: &mut State, result, _tx| {
             if let Ok(Some(path)) = result {
                 match std::fs::write(&path, &text) {
@@ -257,22 +277,30 @@ pub fn save_output(s: &mut State, tx: &mut Tx) {
 /// Save the raw JSON of the last report or analysis.
 pub fn save_json(s: &mut State, tx: &mut Tx) {
     let payload = if s.last_kind == RunKind::Analyze {
-        s.analysis.as_ref().map(|outcome| {
-            serde_json::to_string_pretty(outcome).unwrap_or_else(|_| "{}".into())
-        })
+        s.analysis
+            .as_ref()
+            .map(|outcome| serde_json::to_string_pretty(outcome).unwrap_or_else(|_| "{}".into()))
     } else {
-        s.report.as_ref().map(|report| {
-            serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".into())
-        })
+        s.report
+            .as_ref()
+            .map(|report| serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".into()))
     };
     let Some(payload) = payload else {
         s.toast("Nothing to export yet.", true);
         return;
     };
-    let suffix = if s.last_kind == RunKind::Analyze { "analysis" } else { "report" };
+    let suffix = if s.last_kind == RunKind::Analyze {
+        "analysis"
+    } else {
+        "report"
+    };
     let name = format!("{}.{suffix}.json", base_filename(&s.filename_text()));
     tx.save_file(
-        FileDialogOptions { title: "Save the JSON report".into(), file_name: Some(name), ..FileDialogOptions::default() },
+        FileDialogOptions {
+            title: "Save the JSON report".into(),
+            file_name: Some(name),
+            ..FileDialogOptions::default()
+        },
         move |s: &mut State, result, _tx| {
             if let Ok(Some(path)) = result {
                 match std::fs::write(&path, &payload) {
@@ -286,7 +314,11 @@ pub fn save_json(s: &mut State, tx: &mut Tx) {
 
 fn base_filename(name: &str) -> String {
     let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
-    if stem.is_empty() { "recovered".into() } else { stem.to_string() }
+    if stem.is_empty() {
+        "recovered".into()
+    } else {
+        stem.to_string()
+    }
 }
 
 /// Pull the first URL out of pasted text, adding https:// to a bare domain.
@@ -299,13 +331,21 @@ pub fn extract_url(raw: &str) -> String {
         let lower = token.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             return token
-                .trim_matches(|c: char| c == '<' || c == '(' || c == '"' || c == '\'' || c == '\u{60}')
-                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '>' | ')' | '"' | '\'' | '\u{60}'))
+                .trim_matches(|c: char| {
+                    c == '<' || c == '(' || c == '"' || c == '\'' || c == '\u{60}'
+                })
+                .trim_end_matches(|c: char| {
+                    matches!(
+                        c,
+                        '.' | ',' | ';' | ':' | '!' | '?' | '>' | ')' | '"' | '\'' | '\u{60}'
+                    )
+                })
                 .to_string();
         }
     }
     let candidate = text.split_whitespace().next().unwrap_or(text);
-    let candidate = candidate.trim_matches(|c: char| c == '<' || c == '(' || c == '"' || c == '\'' || c == '\u{60}');
+    let candidate = candidate
+        .trim_matches(|c: char| c == '<' || c == '(' || c == '"' || c == '\'' || c == '\u{60}');
     if candidate.contains('.') && !candidate.contains(char::is_whitespace) {
         return format!("https://{candidate}");
     }
@@ -411,7 +451,10 @@ pub fn install_update(s: &mut State) {
         return;
     }
     s.update_busy = true;
-    s.update_line = format!("Downloading BAKA {} and verifying its SHA-256...", status.latest);
+    s.update_line = format!(
+        "Downloading BAKA {} and verifying its SHA-256...",
+        status.latest
+    );
     let handle = s.handle();
     let done = handle.clone();
     let _ = rune::task::spawn("baka update install", move || {
@@ -463,7 +506,10 @@ impl State {
                 let meta = format!(
                     "{} - {} - {} - sha256 {}{}",
                     document.status,
-                    document.content_type.clone().unwrap_or_else(|| "unknown type".into()),
+                    document
+                        .content_type
+                        .clone()
+                        .unwrap_or_else(|| "unknown type".into()),
                     super::format::bytes(document.bytes as u64),
                     &document.sha256[..document.sha256.len().min(16)],
                     if document.redirects.is_empty() {
@@ -553,7 +599,11 @@ mod pastefy {
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
         let title = title.trim();
-        let title = if title.is_empty() { "BAKA paste" } else { title };
+        let title = if title.is_empty() {
+            "BAKA paste"
+        } else {
+            title
+        };
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
@@ -564,7 +614,12 @@ mod pastefy {
         let response = client
             .post(ENDPOINT)
             .header(reqwest::header::ACCEPT, "application/json")
-            .json(&CreateRequest { title, content, visibility: "UNLISTED", kind: "PASTE" })
+            .json(&CreateRequest {
+                title,
+                content,
+                visibility: "UNLISTED",
+                kind: "PASTE",
+            })
             .send()
             .map_err(|e| format!("pastefy.app could not be reached: {e}"))?;
         let status = response.status().as_u16();
@@ -585,12 +640,19 @@ mod pastefy {
                 .unwrap_or_else(|| format!("HTTP {status}"));
             return Err(format!("pastefy.app refused the upload ({detail})"));
         }
-        let paste = parsed.paste.ok_or_else(|| "pastefy.app returned no paste".to_string())?;
+        let paste = parsed
+            .paste
+            .ok_or_else(|| "pastefy.app returned no paste".to_string())?;
         if paste.encrypted {
             return Err("pastefy.app encrypted the paste unexpectedly".into());
         }
         let id = paste.id.trim().to_string();
-        if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Err("pastefy.app returned an invalid paste identifier".into());
         }
         Ok(SharedPaste {
@@ -605,7 +667,10 @@ pub fn dropped(s: &mut State, paths: Vec<PathBuf>) {
     if let Some(path) = paths.first() {
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if size > 32 * 1024 * 1024 {
-            s.toast("That file is larger than the engine's 32 MB input limit.", true);
+            s.toast(
+                "That file is larger than the engine's 32 MB input limit.",
+                true,
+            );
             return;
         }
         s.load_file(path);

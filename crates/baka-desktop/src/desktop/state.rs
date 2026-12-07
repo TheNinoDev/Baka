@@ -43,7 +43,15 @@ impl Tab {
     }
 
     pub fn all() -> [Tab; 7] {
-        [Tab::Code, Tab::Diff, Tab::Diagnostics, Tab::Analysis, Tab::Verify, Tab::Rename, Tab::Runtime]
+        [
+            Tab::Code,
+            Tab::Diff,
+            Tab::Diagnostics,
+            Tab::Analysis,
+            Tab::Verify,
+            Tab::Rename,
+            Tab::Runtime,
+        ]
     }
 
     pub fn label(self) -> &'static str {
@@ -321,26 +329,51 @@ pub fn diff_rows(before: &str, after: &str) -> (Vec<DiffLine>, usize, usize, boo
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
         if a[i] == b[j] {
-            rows.push(DiffLine { kind: DiffKind::Same, old: Some(i + 1), new: Some(j + 1), text: a[i].to_string() });
+            rows.push(DiffLine {
+                kind: DiffKind::Same,
+                old: Some(i + 1),
+                new: Some(j + 1),
+                text: a[i].to_string(),
+            });
             i += 1;
             j += 1;
         } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            rows.push(DiffLine { kind: DiffKind::Del, old: Some(i + 1), new: None, text: a[i].to_string() });
+            rows.push(DiffLine {
+                kind: DiffKind::Del,
+                old: Some(i + 1),
+                new: None,
+                text: a[i].to_string(),
+            });
             removed += 1;
             i += 1;
         } else {
-            rows.push(DiffLine { kind: DiffKind::Add, old: None, new: Some(j + 1), text: b[j].to_string() });
+            rows.push(DiffLine {
+                kind: DiffKind::Add,
+                old: None,
+                new: Some(j + 1),
+                text: b[j].to_string(),
+            });
             added += 1;
             j += 1;
         }
     }
     while i < n {
-        rows.push(DiffLine { kind: DiffKind::Del, old: Some(i + 1), new: None, text: a[i].to_string() });
+        rows.push(DiffLine {
+            kind: DiffKind::Del,
+            old: Some(i + 1),
+            new: None,
+            text: a[i].to_string(),
+        });
         removed += 1;
         i += 1;
     }
     while j < m {
-        rows.push(DiffLine { kind: DiffKind::Add, old: None, new: Some(j + 1), text: b[j].to_string() });
+        rows.push(DiffLine {
+            kind: DiffKind::Add,
+            old: None,
+            new: Some(j + 1),
+            text: b[j].to_string(),
+        });
         added += 1;
         j += 1;
     }
@@ -369,6 +402,7 @@ pub struct State {
     pub settings_tab: SettingsTab,
     pub trace_level: TraceSel,
     pub trace_cap: u32,
+    pub trace_cap_text: TextEdit,
     pub ai_provider: AiProvider,
     pub ai_device: u8,
     pub ai_threads: u32,
@@ -381,6 +415,10 @@ pub struct State {
     pub tone: Tone,
     pub seq: u64,
     pub handle: Option<AppHandle<State>>,
+
+    // Startup assets.
+    pub brand_ready: bool,
+    pub logo: Option<rune::Pixels>,
 
     // Last results.
     pub report: Option<DeobfuscateReport>,
@@ -439,6 +477,7 @@ impl Default for State {
             settings_tab: SettingsTab::General,
             trace_level: TraceSel::Full,
             trace_cap: 20_000,
+            trace_cap_text: TextEdit::new("20000"),
             ai_provider: AiProvider::Embedded,
             ai_device: 0,
             ai_threads: 0,
@@ -449,6 +488,8 @@ impl Default for State {
             tone: Tone::Idle,
             seq: 0,
             handle: None,
+            brand_ready: false,
+            logo: None,
             report: None,
             report_input: String::new(),
             analysis: None,
@@ -490,6 +531,7 @@ impl State {
             state.options = stored.options;
             state.trace_level = stored.trace_level;
             state.trace_cap = stored.trace_cap;
+            state.trace_cap_text = TextEdit::new(stored.trace_cap.to_string());
             state.ai_provider = stored.ai_provider;
             state.ai_device = stored.ai_device;
             state.ai_threads = stored.ai_threads;
@@ -524,7 +566,10 @@ impl State {
 
     /// Show a transient message. The poll clears it once it expires.
     pub fn toast(&mut self, message: impl Into<String>, error: bool) {
-        self.toast = Some(Toast { message: message.into(), error });
+        self.toast = Some(Toast {
+            message: message.into(),
+            error,
+        });
         self.toast_until = Some(Instant::now() + std::time::Duration::from_millis(4200));
     }
 
@@ -540,6 +585,13 @@ impl State {
         false
     }
 
+    /// Read the trace cap field into the persisted budget.
+    pub fn sync_trace_cap(&mut self) {
+        if let Ok(value) = self.trace_cap_text.text.trim().parse::<u32>() {
+            self.trace_cap = value.clamp(64, 2_000_000);
+        }
+    }
+
     /// Editor text as the engine sees it.
     pub fn source_text(&self) -> String {
         self.source.text.clone()
@@ -547,7 +599,11 @@ impl State {
 
     pub fn filename_text(&self) -> String {
         let name = self.filename.text.trim();
-        if name.is_empty() { "untitled.lua".into() } else { name.to_string() }
+        if name.is_empty() {
+            "untitled.lua".into()
+        } else {
+            name.to_string()
+        }
     }
 
     /// Load a file into the editor.
@@ -583,7 +639,9 @@ impl State {
     }
 
     pub fn handle(&self) -> AppHandle<State> {
-        self.handle.clone().expect("the app handle is installed at startup")
+        self.handle
+            .clone()
+            .expect("the app handle is installed at startup")
     }
 
     /// Cancel the running engine request at its next stage boundary.

@@ -6,7 +6,11 @@ pub fn bytes(n: u64) -> String {
         n if n < 1024 => format!("{n} B"),
         n if n < 1024 * 1024 => {
             let k = n as f64 / 1024.0;
-            if n < 10 * 1024 { format!("{k:.1} KB") } else { format!("{k:.0} KB") }
+            if n < 10 * 1024 {
+                format!("{k:.1} KB")
+            } else {
+                format!("{k:.0} KB")
+            }
         }
         n => format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)),
     }
@@ -55,10 +59,16 @@ pub fn truncate(text: &str, max: usize) -> String {
 
 /// Number of lines, counting an empty text as zero lines like the workspace.
 pub fn line_count(text: &str) -> usize {
-    if text.is_empty() { 0 } else { text.split('\n').count() }
+    if text.is_empty() {
+        0
+    } else {
+        text.split('\n').count()
+    }
 }
 
 /// Render invisible characters so a literal is one readable line.
 pub fn visible(text: &str) -> String {
-    text.replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
+    text.replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }

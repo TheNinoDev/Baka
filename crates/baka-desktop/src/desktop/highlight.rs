@@ -12,28 +12,87 @@ fn hex(value: &str) -> Color {
 }
 
 const KEYWORDS: &[&str] = &[
-    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if",
-    "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
-    "continue", "type", "export", "typeof",
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in",
+    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while", "continue",
+    "type", "export", "typeof",
 ];
 
 const GLOBALS: &[&str] = &[
-    "print", "warn", "error", "assert", "pcall", "xpcall", "select", "type", "typeof",
-    "tostring", "tonumber", "pairs", "ipairs", "next", "rawget", "rawset", "rawequal",
-    "rawlen", "setmetatable", "getmetatable", "unpack", "require", "loadstring", "load",
-    "getfenv", "setfenv", "collectgarbage", "game", "workspace", "script", "shared", "tick",
-    "task", "Instance", "Vector3", "Vector2", "CFrame", "Color3", "UDim", "UDim2", "Enum",
-    "math", "string", "table", "os", "io", "coroutine", "utf8", "bit32", "debug", "buffer",
+    "print",
+    "warn",
+    "error",
+    "assert",
+    "pcall",
+    "xpcall",
+    "select",
+    "type",
+    "typeof",
+    "tostring",
+    "tonumber",
+    "pairs",
+    "ipairs",
+    "next",
+    "rawget",
+    "rawset",
+    "rawequal",
+    "rawlen",
+    "setmetatable",
+    "getmetatable",
+    "unpack",
+    "require",
+    "loadstring",
+    "load",
+    "getfenv",
+    "setfenv",
+    "collectgarbage",
+    "game",
+    "workspace",
+    "script",
+    "shared",
+    "tick",
+    "task",
+    "Instance",
+    "Vector3",
+    "Vector2",
+    "CFrame",
+    "Color3",
+    "UDim",
+    "UDim2",
+    "Enum",
+    "math",
+    "string",
+    "table",
+    "os",
+    "io",
+    "coroutine",
+    "utf8",
+    "bit32",
+    "debug",
+    "buffer",
     "vector",
 ];
 
-fn keyword_color() -> Color { hex("#ff7a8c") }
-fn string_color() -> Color { hex("#a6d8a8") }
-fn number_color() -> Color { hex("#efb76c") }
-fn comment_color() -> Color { hex("#5a5a68") }
-fn function_color() -> Color { hex("#7fb5ff") }
-fn operator_color() -> Color { hex("#8a8a97") }
-fn global_color() -> Color { hex("#c4a8ff") }
+fn keyword_color() -> Color {
+    hex("#ff7a8c")
+}
+fn string_color() -> Color {
+    hex("#a6d8a8")
+}
+fn number_color() -> Color {
+    hex("#efb76c")
+}
+fn comment_color() -> Color {
+    hex("#5a5a68")
+}
+fn function_color() -> Color {
+    hex("#7fb5ff")
+}
+fn operator_color() -> Color {
+    hex("#8a8a97")
+}
+fn global_color() -> Color {
+    hex("#c4a8ff")
+}
 
 /// Length of a long-bracket opener at `i` (`[`, `[=`, `[==` ... followed by
 /// `[`), including both brackets; 0 when there is none.
@@ -45,7 +104,11 @@ fn long_open(bytes: &[u8], i: usize) -> usize {
     while bytes.get(j) == Some(&b'=') {
         j += 1;
     }
-    if bytes.get(j) == Some(&b'[') { j - i + 1 } else { 0 }
+    if bytes.get(j) == Some(&b'[') {
+        j - i + 1
+    } else {
+        0
+    }
 }
 
 /// End byte of a long bracket with `level` equals signs.
@@ -139,7 +202,8 @@ pub fn spans(code: &str) -> Vec<Span> {
             continue;
         }
 
-        if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())) {
+        if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()))
+        {
             let start = i;
             let mut j = i;
             if c == b'0' && matches!(bytes.get(i + 1), Some(b'x') | Some(b'X')) {
@@ -178,7 +242,10 @@ pub fn spans(code: &str) -> Vec<Span> {
         if c.is_ascii_alphabetic() || c == b'_' {
             let start = i;
             let mut j = i;
-            while bytes.get(j).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            while bytes
+                .get(j)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
                 j += 1;
             }
             let word = &code[start..j];
