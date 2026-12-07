@@ -71,6 +71,43 @@ semantic versioning once the engine leaves 0.x.
   writes it so its advance still folds. A captured single-write literal stream
   is now accepted by the lift, so a handler table and its handlers can close
   over the instruction bytes.
+- **A `repeat` dispatch loop is lifted**: a VM whose fetch follows the body
+  (`repeat ... until pc > #code`) is the same proof as a `while` loop with the
+  comparison negated, so the exit test is flipped and the initial counter must
+  be proven inside the continuation range; a counter that already fails it makes
+  the original run one body execution that a condition-first trace would drop,
+  so that loop stays. A module whose only loop is a `repeat` is analysed at all
+  now: the scan that decides whether the pass has work to do accepted only
+  `while`, so the recogniser never saw such a chunk and the repeat lift was
+  unreachable outside a chunk that also held a `while`.
+- **A cell dispatcher may be keyed by a binary-search tree**: a compiled switch
+  is often lowered to an ordered search over the state (`if s <= 4 then ... else
+  ... end`) instead of one `==` test per arm. Every condition of the tree must
+  be a pure comparison of the state cell, or of its snapshot local, with a
+  literal, so the leaf the tree reaches is the leaf the interpreter would. A
+  range leaf can be entered with any state in its interval, so its next state is
+  resolved against the state the visit carries instead of a static branch key,
+  and only the selected leaf is emitted. A test whose state or bound is not an
+  integer stays a loop.
+- **A dispatcher leaf may return instead of storing a state**: a trailing
+  `return` in an arm is the arm's own exit, so it is emitted, the trace stops
+  after it and the loop disappears. Both the scalar and the cell reader share
+  the no-jumps-out-of-the-region check, which now exempts exactly the last
+  statement of an arm; a `return` nested inside a branch of the arm still
+  refuses, because it would leave the recovered region from a place the trace
+  does not model.
+- **A scalar state may be keyed by a range tree too**: the arm selector is no
+  longer limited to a table cell. A `while true` whose body is one binary-search
+  tree over a local state (`if state <= 4 then ... else ... end`) is traced the
+  same way the cell reader traces its tree: the leaf is chosen per visit and its
+  next state is resolved against the state the visit carries. A statement before
+  the tree runs once per iteration and is emitted once per visited state, and a
+  leaf may end in a store, a break or a return.
+- **A dispatcher seed is read from its own position in a declaration**: a state
+  declared next to unrelated locals (`local marker, state, name = "m", 3, "n"`)
+  is a candidate now, because Lua assigns each value to one target in order and
+  the literal in the state's slot is proof of its value. A target fed by a call,
+  a table or another variable is skipped rather than assumed.
 
 ### Fixed
 
