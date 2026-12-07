@@ -601,12 +601,17 @@ dispatcher; a handler may end by assigning the state or by returning the next
 state, optionally computed from its state argument, and redundant nested guards
 on a proven state are resolved into their enclosing branch. A handler body or default arm may read the state as a value
 or a table key; every read is replaced with the literal state the trace reached
-that arm with. A cell dispatcher may also reach its arms through a
+that arm with. A dispatcher may also reach its arms through a
 binary-search tree of ordered comparisons (`<`, `<=`, `>`, `>=`) instead of one
 equality test per state, which is how a compiled switch is often lowered; the
 tree is evaluated against the traced state and only the selected leaf is
 emitted. A leaf may end by returning from the enclosing function instead of
-storing a next state; the return is emitted and the trace stops.
+storing a next state; the return is emitted and the trace stops. A scalar
+dispatcher uses the same selector, and its initial value may be one target of a
+declaration that also defines unrelated locals (`local marker, state, name =
+"m", 3, "n"`): the seed is taken from the state's own position, and a target
+fed by a call, a table or another variable is never assumed. A statement before
+the tree runs once per iteration and is emitted once per visited state.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
