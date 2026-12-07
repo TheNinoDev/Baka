@@ -425,7 +425,7 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             ));
             source.push_str("while state[1] ~= 0 do\n  local s = state[1]\n");
             let keys: Vec<usize> = (1..=count).collect();
-            emit_range_tree(&keys, 1, &mut source, "state[1]", &payloads, &next_of);
+            emit_range_tree(&keys, 1, &mut source, "s", "state[1]", &payloads, &next_of);
             source.push_str("end\n");
         }
         6 => {
@@ -453,7 +453,7 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             ));
             source.push_str("while true do\n  if state <= 0 then\n    break\n  else\n");
             let keys: Vec<usize> = (1..=count).collect();
-            emit_range_tree(&keys, 2, &mut source, "state", &payloads, &next_of);
+            emit_range_tree(&keys, 2, &mut source, "state", "state", &payloads, &next_of);
             source.push_str("  end\nend\n");
         }
     }
@@ -466,12 +466,14 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
 }
 
 /// Emit a balanced binary-search dispatch over `keys`, the sorted state
-/// values. Every leaf runs that state's payload and stores its successor in
-/// `target`, the state expression the caller's loop reads.
+/// values. `test` is the expression the comparisons read and `target` is the
+/// place the successor is stored; they differ when the loop keeps the state in
+/// a snapshot local but the table cell is the real cell.
 fn emit_range_tree(
     keys: &[usize],
     depth: usize,
     out: &mut String,
+    test: &str,
     target: &str,
     payloads: &[String],
     next_of: &[usize],
@@ -488,10 +490,10 @@ fn emit_range_tree(
         return;
     }
     let mid = keys.len() / 2;
-    out.push_str(&format!("{indent}if s <= {} then\n", keys[mid - 1]));
-    emit_range_tree(&keys[..mid], depth + 1, out, target, payloads, next_of);
+    out.push_str(&format!("{indent}if {test} <= {} then\n", keys[mid - 1]));
+    emit_range_tree(&keys[..mid], depth + 1, out, test, target, payloads, next_of);
     out.push_str(&format!("{indent}else\n"));
-    emit_range_tree(&keys[mid..], depth + 1, out, target, payloads, next_of);
+    emit_range_tree(&keys[mid..], depth + 1, out, test, target, payloads, next_of);
     out.push_str(&format!("{indent}end\n"));
 }
 
