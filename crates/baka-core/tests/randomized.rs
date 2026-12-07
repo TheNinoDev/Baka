@@ -353,52 +353,6 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             payload(&mut source, rng, "    ");
             source.push_str("    state = false\n  else\n    break\n  end\nend\n");
         }
-        _ => {
-            // A fresh literal table holds the state; the loop condition reads
-            // the cell directly, its snapshot local, or the repeat condition.
-            let mut states: Vec<usize> = (1..=count).collect();
-            rng.shuffle(&mut states);
-            let entry = states.iter().position(|s| *s == 1).expect("state 1");
-            states.swap(0, entry);
-            let direct = variant == 2;
-            // Variant 4 reads the state through a per-iteration snapshot
-            // local, which the unflatten pass substitutes with the branch key.
-            // The accumulated state stays separate because `payload` holds a
-            // mutable borrow of `expected_acc` until the loop ends.
-            let snapshot = variant == 4;
-            let mut snapshot_acc = 0i64;
-            source.push_str("local state = { 1 }\nlocal acc = 0\nlocal text = \"\"\n");
-            if direct || snapshot {
-                source.push_str("while state[1] ~= 0 do\n");
-                if snapshot {
-                    source.push_str("  local s = state[1]\n");
-                }
-            } else {
-                source.push_str("repeat\n");
-            }
-            for (index, state) in states.iter().enumerate() {
-                let keyword = if index == 0 { "if" } else { "elseif" };
-                if snapshot {
-                    source.push_str(&format!("  {keyword} s == {state} then\n"));
-                } else {
-                    source.push_str(&format!("  {keyword} state[1] == {state} then\n"));
-                }
-                payload(&mut source, rng, "    ");
-                if snapshot {
-                    // The handler observes the dispatch state as a value.
-                    snapshot_acc += *state as i64;
-                    source.push_str("    acc = acc + s\n");
-                }
-                let next = states.get(index + 1).copied().unwrap_or(0);
-                source.push_str(&format!("    state[1] = {next}\n"));
-            }
-            if direct || snapshot {
-                source.push_str("end\nend\n");
-            } else {
-                source.push_str("end\nuntil state[1] == 0\n");
-            }
-            expected_acc += snapshot_acc;
-        }
         5 => {
             // A binary-search jump table: the dispatch state is split into
             // ranges by `<=` tests and every leaf stores the next state. This
@@ -455,6 +409,54 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             let keys: Vec<usize> = (1..=count).collect();
             emit_range_tree(&keys, 2, &mut source, "state", "state", &payloads, &next_of);
             source.push_str("  end\nend\n");
+        }
+        _ => {
+            // Variants 2, 3 and 4 share this generator, and it is the fallback
+            // for any other value: a fresh literal table holds the state, and
+            // the loop condition reads the cell directly, its snapshot local,
+            // or the repeat condition.
+            let mut states: Vec<usize> = (1..=count).collect();
+            rng.shuffle(&mut states);
+            let entry = states.iter().position(|s| *s == 1).expect("state 1");
+            states.swap(0, entry);
+            let direct = variant == 2;
+            // Variant 4 reads the state through a per-iteration snapshot
+            // local, which the unflatten pass substitutes with the branch key.
+            // The accumulated state stays separate because `payload` holds a
+            // mutable borrow of `expected_acc` until the loop ends.
+            let snapshot = variant == 4;
+            let mut snapshot_acc = 0i64;
+            source.push_str("local state = { 1 }\nlocal acc = 0\nlocal text = \"\"\n");
+            if direct || snapshot {
+                source.push_str("while state[1] ~= 0 do\n");
+                if snapshot {
+                    source.push_str("  local s = state[1]\n");
+                }
+            } else {
+                source.push_str("repeat\n");
+            }
+            for (index, state) in states.iter().enumerate() {
+                let keyword = if index == 0 { "if" } else { "elseif" };
+                if snapshot {
+                    source.push_str(&format!("  {keyword} s == {state} then\n"));
+                } else {
+                    source.push_str(&format!("  {keyword} state[1] == {state} then\n"));
+                }
+                payload(&mut source, rng, "    ");
+                if snapshot {
+                    // The handler observes the dispatch state as a value.
+                    snapshot_acc += *state as i64;
+                    source.push_str("    acc = acc + s\n");
+                }
+                let next = states.get(index + 1).copied().unwrap_or(0);
+                source.push_str(&format!("    state[1] = {next}\n"));
+            }
+            if direct || snapshot {
+                source.push_str("end\nend\n");
+            } else {
+                source.push_str("end\nuntil state[1] == 0\n");
+            }
+            expected_acc += snapshot_acc;
         }
     }
 
