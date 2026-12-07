@@ -11481,27 +11481,32 @@ return regs[7], regs[9], pc"#,
 
 #[test]
 fn refuses_a_dispatch_loop_in_a_function_with_a_goto() {
-    // A goto means the textual order is not the execution order: the nearest
-    // preceding store to pc is 'pc = 100', but the jump runs the loop with the
-    // value 1. Lifting from the textual store would execute zero iterations.
+    // A reachable goto means the textual order is not the execution order: the
+    // nearest preceding store to pc is 'pc = 100', but when flag is true the
+    // jump runs the loop with the value 1. Lifting from the textual store would
+    // execute zero iterations. The function has two call sites, so it is not
+    // inlined and the jump is still present when the loop is considered.
     let (code, report) = check_lift(
         r#"local code = string.char(1)
-local pc = 1
-goto skip
-pc = 100
-::skip::
-while pc <= #code do
-  local op = string.byte(code, pc)
-  if op == 1 then
-    pc = pc + 5
-  else
-    break
+local function run(flag)
+  local pc = 1
+  if flag then goto skip end
+  pc = 100
+  ::skip::
+  while pc <= #code do
+    local op = string.byte(code, pc)
+    if op == 1 then
+      pc = pc + 5
+    else
+      break
+    end
   end
+  return pc
 end
-return pc"#,
+return run(true), run(false)"#,
     );
     assert_eq!(report.lifted_vms, 0, "a goto loop was lifted: {report:?}");
-    let _ = code;
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
 }
 
 #[test]
