@@ -773,10 +773,12 @@ literal for every executed instruction, conditions that are closed literal
 tests, and arms that each end in exactly one counter advance, a `break` or a
 `return`. A cell table may not escape, every index through it must name a
 literal key, and every write to the cell must be one of the terminal advances.
-The selected arm is copied, its counter and opcode reads are replaced by that
-iteration's literals, the counter is left at the value the original loop would
-produce, and the later constant and table passes fold the register effects the
-arms expose. The instruction set is never named and no opcode map is assumed.
+The counter is a Lua integer or, in Luau, an integral number exactly
+representable as one. The selected arm is copied, its counter and opcode reads
+are replaced by that iteration's literals, the counter is left at the value the
+original loop would produce, and the later constant and table passes fold the
+register effects the arms expose. The instruction set is never named and no
+opcode map is assumed.
 
 Limit: the counter, its cell and the stream must be same-function locals that
 stay immutable inside the loop, and the executed instruction count is capped at
@@ -784,8 +786,10 @@ stay immutable inside the loop, and the executed instruction count is capped at
 is written outside the terminal advances, a handler-table dispatch, a stream
 captured by a closure, a runtime-dependent opcode read, an arm with an
 unmodelled jump, or a loop that would exceed the instruction cap stays a loop. A
-module that mentions dynamic compilation, a primitive metatable or environment
-introspection is never lifted. The result is still differentially verified.
+module that mentions dynamic compilation or loading, a module loader, a
+primitive metatable or environment introspection is never lifted, and neither
+is a function that contains a goto or a label. The result is still
+differentially verified.
 
 ### Pure helper inlining - partial
 

@@ -263,9 +263,10 @@ A new pass must:
 
 - VM bytecode interpretation is detected and partially lifted: a bounded
   `while` over a literal instruction stream is specialised into the arms it
-  executes, whether its counter is a local or one literal cell of a confined
-  table; a handler-table dispatch or runtime-dependent state is preserved.
-  See `ROADMAP.md`.
+  executes, whether its counter is a Lua integer or an integral Luau number,
+  as a local or in one literal cell of a confined table. A handler-table
+  dispatch, a function with a goto or label, or runtime-dependent state is
+  preserved. See `ROADMAP.md`.
 - Coroutines are eager: `yield` records a simulation note instead of suspending.
 - `load`/`loadstring` accept UTF-8 text only. `load` also accepts a reader
   function (pieces are concatenated until nil or an empty string) and the

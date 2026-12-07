@@ -35,10 +35,13 @@
 //! operations they expose.
 //!
 //! A module that can change a function environment or alias the global table
-//! (`setfenv`, `getfenv`, `debug`, `_G`, `_ENV`), compile code at runtime
-//! (`load`, `loadstring`) or read a primitive metatable (`getmetatable`) is
-//! never lifted: such code can rebind a cell or a library without a write this
-//! pass can see.
+//! (`setfenv`, `getfenv`, `debug`, `_G`, `_ENV`, including an index of
+//! `_G` or `_ENV`), compile or load code at runtime (`load`, `loadstring`,
+//! `loadfile`, `dofile`), load a package (`require`, `package`) or read a
+//! primitive metatable (`getmetatable`) is never lifted: such code can rebind
+//! a cell or a library without a write this pass can see. A function that
+//! contains a goto or a label is never lifted, because the textual order of its
+//! statements is not the order in which they run.
 //!
 //! Rejection is always safe: the loop stays exactly as written.
 
@@ -222,8 +225,12 @@ pub fn run(module: &mut Module) -> VmLiftStats {
     // syntactic write, so no literal is trustworthy in such a module. Loading
     // a chunk can run the same writes behind a string, and reading the
     // metatable of a string or number exposes a table a later arm can rewrite,
-    // so those names also disqualify the module.
-    if crate::vm_handler::env_introspection(module) || mentions_dynamic_environment(module) {
+    // so those names also disqualify the module. An indexed global table can
+    // reach the same introspection through `_G.debug` or `_G.load`.
+    if crate::vm_handler::env_introspection(module)
+        || crate::vm_handler::global_table_indexed(module)
+        || mentions_dynamic_environment(module)
+    {
         return stats;
     }
     let libs = LibraryKnowledge::analyze(module);
@@ -236,6 +243,12 @@ pub fn run(module: &mut Module) -> VmLiftStats {
     let literals = literal_locals(module, &defs, &libs, &captured);
     let cells = CellFacts::collect(module);
     for fid in 0..module.functions.len() as u32 {
+        // A goto or label makes the textual order of the statements different
+        // from the order they run in, so the initial counter and the loop
+        // entry are not proven by scanning backwards.
+        if has_unstructured_jump(&module.functions[fid as usize].body) {
+            continue;
+        }
         let mut body = std::mem::take(&mut module.functions[fid as usize].body);
         lift_block(
             module,
@@ -253,19 +266,45 @@ pub fn run(module: &mut Module) -> VmLiftStats {
 }
 
 /// Whether the module names a global that can run or reach code this pass
-/// cannot see: a dynamic chunk, a primitive metatable, or the debug library
-/// (already covered by `env_introspection` for the last one).
+/// cannot see: a dynamic chunk, a module loader, a primitive metatable, or the
+/// debug library (already covered by `env_introspection` for the last one).
 fn mentions_dynamic_environment(module: &Module) -> bool {
     let mut found = false;
     for function in &module.functions {
         baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
             if let Expr::Global(name) = e {
-                if matches!(name.as_str(), "load" | "loadstring" | "getmetatable" | "debug") {
+                if matches!(
+                    name.as_str(),
+                    "load"
+                        | "loadstring"
+                        | "loadfile"
+                        | "dofile"
+                        | "require"
+                        | "package"
+                        | "getmetatable"
+                        | "debug"
+                ) {
                     found = true;
                 }
             }
         });
     }
+    found
+}
+
+/// Whether a block contains a goto or a label, including in nested blocks.
+/// Closures are separate functions and are checked when their own body is
+/// lifted.
+fn has_unstructured_jump(block: &Block) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_block(block, &mut |b| {
+        if b.stmts
+            .iter()
+            .any(|st| matches!(&st.kind, StmtKind::Goto(_) | StmtKind::Label(_)))
+        {
+            found = true;
+        }
+    });
     found
 }
 
@@ -524,10 +563,7 @@ fn lift_loop(
     if !matches!(cmp, BinOp::Lt | BinOp::Le) {
         return None;
     }
-    let bound = match eval_static(bound_expr, literals, libs)? {
-        Literal::Int(value) => value,
-        _ => return None,
-    };
+    let bound = counter_int(&eval_static(bound_expr, literals, libs)?, libs.luau)?;
 
     // A local counter is the variable itself. A cell counter first binds the
     // cell to a loop-local (local pc = st[1]); the read, the conditions and
@@ -683,19 +719,10 @@ fn lift_loop(
         if instructions as usize >= MAX_INSTRUCTIONS {
             return None;
         }
-        let opcode = match eval_iteration(
-            read,
-            &counter,
-            read_var,
-            value,
-            u32::MAX,
-            0,
-            literals,
-            libs,
-        )? {
-            Literal::Int(byte) => byte,
-            _ => return None,
-        };
+        let opcode = counter_int(
+            &eval_iteration(read, &counter, read_var, value, u32::MAX, 0, literals, libs)?,
+            libs.luau,
+        )?;
 
         // Evaluate the dispatch conditions in source order. The first true
         // branch is the arm the interpreter enters.
@@ -736,10 +763,7 @@ fn lift_loop(
                     opcode,
                     literals,
                 );
-                let next = match crate::const_eval::eval_with(&advance, libs)? {
-                    Literal::Int(next) => next,
-                    _ => return None,
-                };
+                let next = counter_int(&crate::const_eval::eval_with(&advance, libs)?, libs.luau)?;
                 arm.stmts.pop();
                 next
             }
@@ -896,6 +920,26 @@ fn flip(op: BinOp) -> Option<BinOp> {
     })
 }
 
+/// The integer value of a counter, a bound or an advance. Lua keeps the
+/// integer/float distinction, so only `Int` is accepted there. Luau has one
+/// number type; an integral double is the same counter, provided it is exactly
+/// representable and is not negative zero.
+fn counter_int(literal: &Literal, luau: bool) -> Option<i64> {
+    match literal {
+        Literal::Int(value) => Some(*value),
+        Literal::Num(value)
+            if luau
+                && value.is_finite()
+                && value.fract() == 0.0
+                && value.abs() <= 9_007_199_254_740_992.0
+                && !(*value == 0.0 && value.is_sign_negative()) =>
+        {
+            Some(*value as i64)
+        }
+        _ => None,
+    }
+}
+
 /// The counter's value at loop entry: the nearest preceding write in the same
 /// block must be a literal declaration or assignment, and nothing between it
 /// and the loop may write the counter.
@@ -925,12 +969,10 @@ fn initial_counter(
             }
             _ => return None,
         };
-        return match eval_static(value, literals, libs)? {
-            // Only an integer counter keeps the integer/float distinction of
-            // every substituted read identical to the running loop.
-            Literal::Int(value) => Some(value),
-            _ => None,
-        };
+        // Only an integer counter keeps the integer/float distinction of
+        // every substituted read identical to the running loop. Luau has one
+        // number type, so an integral double is the same counter.
+        return counter_int(&eval_static(value, literals, libs)?, libs.luau);
     }
     None
 }
@@ -962,10 +1004,7 @@ fn initial_cell(
         return None;
     };
     let value = table_cell_value(entries, &cell.key)?;
-    match eval_static(value, literals, libs)? {
-        Literal::Int(value) => Some(value),
-        _ => None,
-    }
+    counter_int(&eval_static(value, literals, libs)?, libs.luau)
 }
 
 /// The value the constructor stores at one key. Positional entries count as

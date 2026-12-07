@@ -23,7 +23,14 @@ semantic versioning once the engine leaves 0.x.
   literal key, and every store to the cell in the module must be one of the
   terminal advances the lift reproduces. The emitted arms leave the cell at the
   value the original loop would produce, so a later read still sees the exact
-  counter.
+  counter. Both counter forms work for Lua integers and for an integral Luau
+  number, which is the same double in that dialect.
+- **Unsafe literal environments are refused by the loop lift**: a function with
+  a goto or label, a module that indexes `_G` or `_ENV` (including through a
+  computed key), and a module that names `load`, `loadstring`, `loadfile`,
+  `dofile`, `require`, `package`, `getmetatable` or `debug` stay a loop.
+  The textual counter store and the library tables are only trusted when the
+  execution order and the environment are provable from the source.
 
 ### Fixed
 

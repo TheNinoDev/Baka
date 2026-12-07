@@ -11453,3 +11453,97 @@ return peek(), #code"#,
     assert_eq!(report.lifted_vms, 0, "a captured cell table was lifted: {report:?}");
     assert!(code.contains("while"), "the loop was rewritten:\n{code}");
 }
+
+#[test]
+fn lifts_a_luau_dispatch_loop_with_a_number_counter() {
+    // Luau has one number type, so the literal counter is an integral double.
+    // It is the same closed simulation as the Lua integer counter.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 1, 9)
+local regs = {}
+local pc: number = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    local r = string.byte(code, pc + 1)
+    regs[r] = 7
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the Luau loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_function_with_a_goto() {
+    // A goto means the textual order is not the execution order: the nearest
+    // preceding store to pc is 'pc = 100', but the jump runs the loop with the
+    // value 1. Lifting from the textual store would execute zero iterations.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+goto skip
+pc = 100
+::skip::
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 5
+  else
+    break
+  end
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a goto loop was lifted: {report:?}");
+    let _ = code;
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_module_that_indexes_the_global_table() {
+    // _G.load and _G.getmetatable reach the same dynamic environment a direct
+    // name does; the index must disqualify the literals just like the name.
+    let (code, report) = check_lift(
+        r#"local loader = _G["load"]
+local code = string.char(1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return type(loader), pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "an indexed _G loop was lifted: {report:?}");
+    let _ = code;
+}
+
+#[test]
+fn refuses_a_dispatch_loop_in_a_module_that_requires_a_library() {
+    // The sandbox cannot see what require returns, so a module that uses it
+    // has no pristine library facts and no literal dispatch.
+    let (code, report) = check_lift(
+        r#"local string_lib = require("string")
+local code = string.char(1)
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  if op == 1 then
+    pc = pc + 1
+  else
+    break
+  end
+end
+return string_lib, pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a require loop was lifted: {report:?}");
+    let _ = code;
+}
