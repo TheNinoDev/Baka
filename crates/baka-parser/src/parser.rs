@@ -838,6 +838,9 @@ impl<'a> Parser<'a> {
     /// the same shape, so the chain is built recursively; every nested node
     /// keeps the span of the whole expression.
     fn parse_if_expr_tail(&mut self, start: u32) -> Result<Expr, ParseError> {
+        // Every branch nests one level deeper, so the chain shares the
+        // general nesting budget instead of recursing without a bound.
+        self.enter()?;
         let cond = self.parse_expr()?;
         self.expect_kw(Keyword::Then)?;
         let then_body = self.parse_expr()?;
@@ -847,6 +850,7 @@ impl<'a> Parser<'a> {
             self.expect_kw(Keyword::Else)?;
             self.parse_expr()?
         };
+        self.leave();
         let span = Span::new(start as usize, self.prev_end());
         Ok(Expr::new(
             ExprKind::IfExpr {
