@@ -25,6 +25,14 @@ semantic versioning once the engine leaves 0.x.
   for variable is not visible after the loop. A non-integral, non-finite or
   overflowing bound, a zero step, a captured variable or an arm that writes the
   variable refuses and leaves the loop untouched.
+- **A literal table stream is decoded during a VM lift**: an interpreter whose
+  instruction stream is a constructor in the loop's own block
+  (`local code = {2, 1, 0}; local op = code[pc]`) now lifts when the table is
+  provably fixed: one constructor with literal keys and values and no repeated
+  key, no rebinding or field write anywhere, every reference an index base or a
+  `#` operand, and a dense array for a `#code` bound. Reads at literal keys fold
+  to the stored value or nil, so the selected arms are copied verbatim; a
+  written, aliased, sparse or repeated-key stream stays a loop.
 - **One-click sharing and issue reports**: the workspace can upload the visible
   input or the reconstructed output to `pastefy.app` as an unlisted paste and
   shows the link, and a Report action opens the repository's

@@ -53,6 +53,15 @@
 //! A handler that creates a closure, writes a value the simulation holds
 //! constant, stores a global, or names a binding that is not visible at the
 //! loop is refused.
+//! The decoded stream itself may be a literal table read by the counter
+//! (`local code = {2, 1, 0}; local op = code[pc]`). Such a table is accepted
+//! only when its single declaration in the loop's own block is a constructor
+//! whose keys and values are literals and whose keys do not repeat, when a
+//! `#code` bound is the length of a dense array, when the variable is never
+//! rebound and no field is ever written, and when every reference to it in the
+//! module is an index base or a `#` operand. A read at a key that folds to a
+//! literal is replaced by the stored value, or by nil when the key is absent.
+//!
 //! Every iteration is then known: the opcode is a literal, the selected arm is
 //! fixed, and the next counter value is a literal. The pass emits one copy of
 //! each executed arm, leaves the counter at the value the original loop would
@@ -78,7 +87,7 @@ use baka_ir::*;
 use baka_parser::{BinOp, Span, UnOp};
 
 use crate::library::LibraryKnowledge;
-use crate::tables::{normalize_key, Key};
+use crate::tables::{normalize_key, Key, LiteralTable};
 
 /// Upper bound on the number of executed instructions in one lifted loop. A
 /// larger interpreter stays a loop; lifting exists to expose a short payload,
@@ -87,6 +96,10 @@ const MAX_INSTRUCTIONS: usize = 512;
 
 /// Upper bound on the statements one lifted loop may emit.
 const MAX_EMITTED_STATEMENTS: usize = 4096;
+
+/// Upper bound on the entries of a literal dispatch stream. A larger table is
+/// left as a table; folding it would not pay for the proof.
+const MAX_STREAM_ENTRIES: usize = 4096;
 
 /// The loop state the pass follows: one local variable, or one cell of a
 /// literal table (st[1]). Many interpreters keep the program counter in a
@@ -207,6 +220,258 @@ impl CellFacts {
             .and_then(|key| self.writes.get(&(cell.table, key)).copied())
             .unwrap_or(0)
     }
+}
+
+/// Literal tables a dispatch loop can read as a fixed map.
+///
+/// The one declaration is a constructor whose every key and value is a
+/// literal (a positional entry counts as 1, 2, ...). A repeated key is refused
+/// because Lua leaves the constructor order unspecified, so the final field is
+/// not portable. No other binding of the variable may exist and no field of the
+/// table may ever be written, so the map cannot change while the loop runs.
+/// Its only allowed references are an index base or a `#` operand. A `#table`
+/// bound is folded only for a dense array, exactly the case in which the border
+/// is portable.
+#[derive(Default)]
+struct StreamFacts {
+    tables: BTreeMap<VarId, LiteralTable>,
+}
+
+impl StreamFacts {
+    fn collect(module: &Module) -> Self {
+        let mut tables: BTreeMap<VarId, LiteralTable> = BTreeMap::new();
+        for function in &module.functions {
+            baka_analysis::walk::each_block(&function.body, &mut |block| {
+                for stmt in &block.stmts {
+                    let StmtKind::Local { vars, values } = &stmt.kind else {
+                        continue;
+                    };
+                    for (slot, var) in vars.iter().enumerate() {
+                        let Some(Expr::Table(entries)) = values.get(slot) else {
+                            continue;
+                        };
+                        if let Some(map) = literal_stream(entries) {
+                            tables.insert(*var, map);
+                        }
+                    }
+                }
+            });
+        }
+        let mut facts = StreamFacts::default();
+        if tables.is_empty() {
+            return facts;
+        }
+        let mut bindings: BTreeMap<VarId, usize> = BTreeMap::new();
+        let mut writes: BTreeSet<VarId> = BTreeSet::new();
+        let mut uses: BTreeMap<VarId, usize> = BTreeMap::new();
+        // A reference a fixed map may have: the base of an index read or the
+        // operand of a length read. Every other position could let the table
+        // escape, so the map would no longer be provably unchanged.
+        let mut allowed: BTreeMap<VarId, usize> = BTreeMap::new();
+        for function in &module.functions {
+            baka_analysis::walk::each_block(&function.body, &mut |block| {
+                for stmt in &block.stmts {
+                    match &stmt.kind {
+                        StmtKind::Local { vars, .. } => {
+                            for var in vars {
+                                *bindings.entry(*var).or_default() += 1;
+                            }
+                        }
+                        StmtKind::Assign { targets, .. } => {
+                            for target in targets {
+                                match target {
+                                    Place::Var(var) => {
+                                        *bindings.entry(*var).or_default() += 1;
+                                    }
+                                    Place::Index { obj, .. } => {
+                                        if let Some(var) = obj.as_var() {
+                                            writes.insert(var);
+                                        }
+                                    }
+                                    Place::Global(_) => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            baka_analysis::walk::each_block_expr(&function.body, &mut |expr| match expr {
+                Expr::Var(var) => {
+                    *uses.entry(*var).or_default() += 1;
+                }
+                Expr::Index(obj, _) => {
+                    if let Expr::Var(var) = obj.as_ref() {
+                        *allowed.entry(*var).or_default() += 1;
+                    }
+                }
+                Expr::Unary {
+                    op: UnOp::Len,
+                    operand,
+                } => {
+                    if let Expr::Var(var) = operand.as_ref() {
+                        *allowed.entry(*var).or_default() += 1;
+                    }
+                }
+                _ => {}
+            });
+        }
+        for (var, map) in tables {
+            if module.var(var).is_param
+                || writes.contains(&var)
+                || bindings.get(&var).copied().unwrap_or(0) != 1
+                || uses.get(&var).copied() != allowed.get(&var).copied()
+            {
+                continue;
+            }
+            facts.tables.insert(var, map);
+        }
+        facts
+    }
+
+    /// The streams declared before one loop in the loop's own block.
+    fn scope<'a>(&'a self, before: &[Statement]) -> StreamScope<'a> {
+        let mut maps = BTreeMap::new();
+        for stmt in before {
+            let StmtKind::Local { vars, .. } = &stmt.kind else {
+                continue;
+            };
+            for var in vars {
+                if let Some(map) = self.tables.get(var) {
+                    maps.insert(*var, map);
+                }
+            }
+        }
+        StreamScope { maps }
+    }
+}
+
+/// The literal streams visible at one loop.
+struct StreamScope<'a> {
+    maps: BTreeMap<VarId, &'a LiteralTable>,
+}
+
+impl StreamScope<'_> {
+    fn get(&self, table: VarId) -> Option<&LiteralTable> {
+        self.maps.get(&table).copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.maps.is_empty()
+    }
+
+    fn dense_length(&self, table: VarId) -> Option<i64> {
+        dense_stream_length(self.maps.get(&table).copied()?)
+    }
+}
+
+/// The complete literal map of a stream constructor.
+///
+/// `partial_literal_table` models the keys with the dialect rules and leaves a
+/// value open when it is not a literal; a stream needs every value. A repeated
+/// key collapses two entries into one, and its constructor order is
+/// unspecified, so such a map is refused instead of guessing the winner.
+fn literal_stream(entries: &[TableEntry]) -> Option<LiteralTable> {
+    if entries.len() > MAX_STREAM_ENTRIES {
+        return None;
+    }
+    let partial = crate::tables::partial_literal_table(entries)?;
+    if partial.len() != entries.len() {
+        return None;
+    }
+    partial.into_iter().map(|(key, value)| Some((key, value?))).collect()
+}
+
+/// The portable `#table` of a literal map: the largest border such that every
+/// integer key 1..border holds a non-nil value and no larger integer key
+/// exists. A hole or a nil inside the array makes the length
+/// implementation-defined, so it is refused.
+fn dense_stream_length(map: &LiteralTable) -> Option<i64> {
+    let mut max = 0i64;
+    for key in map.keys() {
+        if let Key::Int(index) = key {
+            if *index > max {
+                max = *index;
+            }
+        }
+    }
+    // Every index up to the border must be present, so a border larger than
+    // the number of entries necessarily has a hole. This also bounds the scan
+    // when a constructor writes a huge literal index such as [1_000_000_000].
+    if max > map.len() as i64 {
+        return None;
+    }
+    for index in 1..=max {
+        match map.get(&Key::Int(index)) {
+            Some(Literal::Nil) | None => return None,
+            Some(_) => {}
+        }
+    }
+    Some(max)
+}
+
+/// Replace a read of a proven literal stream at a literal key with the stored
+/// value, or nil when the key is absent, and `#stream` of a dense stream with
+/// its border. The walk is pre-order, so a nested stream key folds over a few
+/// bounded rounds.
+fn fold_stream_reads(expr: &mut Expr, streams: &StreamScope<'_>, libs: &LibraryKnowledge) {
+    if streams.is_empty() {
+        return;
+    }
+    for _ in 0..4 {
+        let mut changed = false;
+        baka_analysis::walk::each_expr_mut(expr, &mut |node| {
+            let replacement = match node {
+                Expr::Index(obj, key) => {
+                    let Expr::Var(table) = obj.as_ref() else {
+                        return;
+                    };
+                    let Some(map) = streams.get(*table) else {
+                        return;
+                    };
+                    let Some(key) = crate::const_eval::eval_with(key, libs) else {
+                        return;
+                    };
+                    let Some(key) = normalize_key(&key) else {
+                        return;
+                    };
+                    Expr::Const(map.get(&key).cloned().unwrap_or(Literal::Nil))
+                }
+                Expr::Unary {
+                    op: UnOp::Len,
+                    operand,
+                } => {
+                    let Expr::Var(table) = operand.as_ref() else {
+                        return;
+                    };
+                    let Some(length) = streams.dense_length(*table) else {
+                        return;
+                    };
+                    Expr::int(length)
+                }
+                _ => return,
+            };
+            *node = replacement;
+            changed = true;
+        });
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Evaluate a closed expression with proven literal locals and stream reads
+/// folded first.
+fn eval_static_streams(
+    expr: &Expr,
+    literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
+    libs: &LibraryKnowledge,
+) -> Option<Literal> {
+    let mut probe = expr.clone();
+    substitute_literals(&mut probe, literals);
+    fold_stream_reads(&mut probe, streams, libs);
+    crate::const_eval::eval_with(&probe, libs)
 }
 
 /// Opcode tables proven to be immutable dispatch maps.
@@ -444,7 +709,7 @@ fn counter_expr(expr: &Expr) -> Option<Counter> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct VmLiftStats {
     pub loops: u64,
     pub instructions: u64,
@@ -479,6 +744,7 @@ pub fn run(module: &mut Module) -> VmLiftStats {
     let literals = literal_locals(module, &defs, &libs);
     let cells = CellFacts::collect(module);
     let handlers = HandlerFacts::collect(module);
+    let streams = StreamFacts::collect(module);
     for fid in 0..module.functions.len() as u32 {
         // A goto or label makes the textual order of the statements different
         // from the order they run in, so the initial counter and the loop
@@ -494,6 +760,7 @@ pub fn run(module: &mut Module) -> VmLiftStats {
             &libs,
             &captured,
             &literals,
+            &streams,
             &cells,
             &handlers,
             &mut stats,
@@ -680,6 +947,8 @@ fn substitute_iteration(
     value: i64,
     opcode_var: VarId,
     opcode: i64,
+    streams: &StreamScope<'_>,
+    libs: &LibraryKnowledge,
 ) {
     for stmt in &mut block.stmts {
         baka_analysis::walk::each_stmt_expr_mut(stmt, &mut |expr| {
@@ -692,6 +961,11 @@ fn substitute_iteration(
                     *expr = Expr::int(opcode);
                 }
             }
+        });
+        // The counter is a literal now, so a stream read at the counter or at
+        // an operand derived from it folds in this second walk.
+        baka_analysis::walk::each_stmt_expr_mut(stmt, &mut |expr| {
+            fold_stream_reads(expr, streams, libs);
         });
     }
 }
@@ -727,6 +1001,7 @@ fn lift_block(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamFacts,
     cells: &CellFacts,
     handlers: &HandlerFacts,
     stats: &mut VmLiftStats,
@@ -735,23 +1010,27 @@ fn lift_block(
     // the already-specialised inner loop.
     for stmt in &mut block.stmts {
         match &mut stmt.kind {
-            StmtKind::Do(inner) => {
-                lift_block(module, fid, inner, libs, captured, literals, cells, handlers, stats)
-            }
+            StmtKind::Do(inner) => lift_block(
+                module, fid, inner, libs, captured, literals, streams, cells, handlers, stats,
+            ),
             StmtKind::If { branches, else_block } => {
                 for (_, body) in branches.iter_mut() {
-                    lift_block(module, fid, body, libs, captured, literals, cells, handlers, stats);
+                    lift_block(
+                        module, fid, body, libs, captured, literals, streams, cells, handlers, stats,
+                    );
                 }
                 if let Some(body) = else_block {
-                    lift_block(module, fid, body, libs, captured, literals, cells, handlers, stats);
+                    lift_block(
+                        module, fid, body, libs, captured, literals, streams, cells, handlers, stats,
+                    );
                 }
             }
             StmtKind::While { body, .. }
             | StmtKind::Repeat { body, .. }
             | StmtKind::NumericFor { body, .. }
-            | StmtKind::GenericFor { body, .. } => {
-                lift_block(module, fid, body, libs, captured, literals, cells, handlers, stats)
-            }
+            | StmtKind::GenericFor { body, .. } => lift_block(
+                module, fid, body, libs, captured, literals, streams, cells, handlers, stats,
+            ),
             _ => {}
         }
     }
@@ -760,6 +1039,7 @@ fn lift_block(
     while index < block.stmts.len() {
         let span = block.stmts[index].span;
         let before = &block.stmts[..index];
+        let scope = streams.scope(before);
         let lifted = match &block.stmts[index].kind {
             // A repeat loop tests its condition after the body; its recogniser
             // negates the test and proves the first iteration runs.
@@ -773,6 +1053,7 @@ fn lift_block(
                 libs,
                 captured,
                 literals,
+                &scope,
                 cells,
                 handlers,
                 false,
@@ -787,6 +1068,7 @@ fn lift_block(
                 libs,
                 captured,
                 literals,
+                &scope,
                 cells,
                 handlers,
                 true,
@@ -814,6 +1096,7 @@ fn lift_block(
                 libs,
                 captured,
                 literals,
+                &scope,
                 cells,
             ),
             _ => None,
@@ -852,9 +1135,13 @@ fn repeat_entry_holds(
     before: &[Statement],
     libs: &LibraryKnowledge,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
 ) -> Option<()> {
     let (counter, cmp, bound_expr) = counter_condition(exit)?;
-    let limit = counter_int(&eval_static(bound_expr, literals, libs)?, libs.luau)?;
+    let limit = counter_int(
+        &eval_static_streams(bound_expr, literals, streams, libs)?,
+        libs.luau,
+    )?;
     let initial = match &counter {
         Counter::Var(var) => initial_counter(before, *var, literals, libs)?,
         Counter::Cell(cell) => initial_cell(before, cell, literals, libs)?,
@@ -888,6 +1175,7 @@ fn lift_dispatch(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
     inverted: bool,
@@ -896,14 +1184,14 @@ fn lift_dispatch(
     // it is only the equivalent condition-first loop when that first iteration
     // provably runs; a pre-tested trace would otherwise drop a body execution.
     let negated = if inverted {
-        repeat_entry_holds(cond, before, libs, literals)?;
+        repeat_entry_holds(cond, before, libs, literals, streams)?;
         Some(crate::unroll::negate_comparison(cond)?)
     } else {
         None
     };
     let cond = negated.as_ref().unwrap_or(cond);
     if let Some((statements, instructions, stop)) = lift_loop(
-        module, fid, before, cond, body, span, libs, captured, literals, cells, handlers,
+        module, fid, before, cond, body, span, libs, captured, literals, streams, cells, handlers,
     ) {
         // A condition-first loop has no exit arm of its own, but one of its
         // arms may still return from the function.
@@ -923,6 +1211,7 @@ fn lift_dispatch(
             libs,
             captured,
             literals,
+            streams,
             cells,
             handlers,
         )
@@ -937,6 +1226,7 @@ fn lift_dispatch(
                 libs,
                 captured,
                 literals,
+                streams,
                 cells,
                 true,
             )
@@ -957,7 +1247,7 @@ fn lift_dispatch(
         }
     }
     let (statements, instructions, stop) = lift_tail_loop(
-        module, fid, before, cond, body, span, libs, captured, literals, cells, true,
+        module, fid, before, cond, body, span, libs, captured, literals, streams, cells, true,
     )?;
     Some((statements, instructions, stop == LiftStop::Return))
 }
@@ -988,16 +1278,22 @@ fn lift_numeric_for(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
     cells: &CellFacts,
 ) -> Option<(Vec<Statement>, u64, bool)> {
     let binding = module.var(var);
     if binding.func != fid || binding.is_param || captured.contains(&var) {
         return None;
     }
-    let start = counter_int(&eval_static(start, literals, libs)?, libs.luau)?;
-    let limit = counter_int(&eval_static(limit, literals, libs)?, libs.luau)?;
+    let start = counter_int(&eval_static_streams(start, literals, streams, libs)?, libs.luau)?;
+    let limit = counter_int(
+        &eval_static_streams(limit, literals, streams, libs)?,
+        libs.luau,
+    )?;
     let step = match step {
-        Some(step) => counter_int(&eval_static(step, literals, libs)?, libs.luau)?,
+        Some(step) => {
+            counter_int(&eval_static_streams(step, literals, streams, libs)?, libs.luau)?
+        }
         None => 1,
     };
     if step == 0 {
@@ -1046,6 +1342,7 @@ fn lift_numeric_for(
         libs,
         captured,
         literals,
+        streams,
         cells,
         false,
     )
@@ -1163,6 +1460,7 @@ fn lift_loop(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
 ) -> Option<(Vec<Statement>, u64, LiftStop)> {
@@ -1171,7 +1469,7 @@ fn lift_loop(
     // so the bookkeeping is rolled back.
     let vars = module.vars.len();
     let lifted = lift_loop_inner(
-        module, fid, before, cond, body, span, libs, captured, literals, cells, handlers,
+        module, fid, before, cond, body, span, libs, captured, literals, streams, cells, handlers,
     );
     if lifted.is_none() {
         module.vars.truncate(vars);
@@ -1189,6 +1487,7 @@ fn lift_loop_inner(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
 ) -> Option<(Vec<Statement>, u64, LiftStop)> {
@@ -1200,7 +1499,10 @@ fn lift_loop_inner(
     if !matches!(cmp, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
         return None;
     }
-    let bound = counter_int(&eval_static(bound_expr, literals, libs)?, libs.luau)?;
+    let bound = counter_int(
+        &eval_static_streams(bound_expr, literals, streams, libs)?,
+        libs.luau,
+    )?;
 
     // A local counter is the variable itself. A cell counter first binds the
     // cell to a loop-local (local pc = st[1]); the read, the conditions and
@@ -1406,7 +1708,17 @@ fn lift_loop_inner(
             return None;
         }
         let opcode = counter_int(
-            &eval_iteration(&opcode_expr, &counter, read_var, value, u32::MAX, 0, literals, libs)?,
+            &eval_iteration(
+                &opcode_expr,
+                &counter,
+                read_var,
+                value,
+                u32::MAX,
+                0,
+                literals,
+                streams,
+                libs,
+            )?,
             libs.luau,
         )?;
 
@@ -1422,6 +1734,7 @@ fn lift_loop_inner(
                 *op,
                 opcode,
                 literals,
+                streams,
                 libs,
             )?;
             if test.truthy() {
@@ -1449,6 +1762,7 @@ fn lift_loop_inner(
                     opcode,
                     literals,
                 );
+                fold_stream_reads(&mut advance, streams, libs);
                 let next = counter_int(&crate::const_eval::eval_with(&advance, libs)?, libs.luau)?;
                 arm.stmts.pop();
                 next
@@ -1461,7 +1775,9 @@ fn lift_loop_inner(
             }
             ArmEnd::Return => value,
         };
-        substitute_iteration(&mut arm, &counter, read_var, value, *op, opcode);
+        substitute_iteration(
+            &mut arm, &counter, read_var, value, *op, opcode, streams, libs,
+        );
         // The same arm is emitted once per iteration, so every local it
         // declares needs its own binding per copy; a shared `VarId` declared
         // in two sibling blocks would let a later pass merge the values.
@@ -1507,17 +1823,18 @@ fn lift_loop_inner(
 }
 
 /// One iteration's literal substitutions.
-struct Iteration<'a> {
+struct Iteration<'a, 's> {
     counter: &'a Counter,
     read_var: VarId,
     value: i64,
     op: VarId,
     opcode: i64,
     literals: &'a BTreeMap<VarId, Literal>,
+    streams: &'a StreamScope<'s>,
     libs: &'a LibraryKnowledge,
 }
 
-impl Iteration<'_> {
+impl Iteration<'_, '_> {
     fn eval(&self, expr: &Expr) -> Option<Literal> {
         eval_iteration(
             expr,
@@ -1527,6 +1844,7 @@ impl Iteration<'_> {
             self.op,
             self.opcode,
             self.literals,
+            self.streams,
             self.libs,
         )
     }
@@ -1539,6 +1857,8 @@ impl Iteration<'_> {
             self.value,
             self.op,
             self.opcode,
+            self.streams,
+            self.libs,
         );
     }
 }
@@ -1562,7 +1882,7 @@ enum LeafEnd {
 /// Walk one test of a dispatch tree. Branches are tried in source order, so the
 /// tree selects the same leaf the interpreter would. An `if` without a matching
 /// branch and without an `else` runs nothing.
-fn descend_choice<'a>(statement: &'a Statement, it: &Iteration<'_>) -> Option<Leaf<'a>> {
+fn descend_choice<'a>(statement: &'a Statement, it: &Iteration<'_, '_>) -> Option<Leaf<'a>> {
     let StmtKind::If {
         branches,
         else_block,
@@ -1581,7 +1901,7 @@ fn descend_choice<'a>(statement: &'a Statement, it: &Iteration<'_>) -> Option<Le
     }
 }
 
-fn descend<'a>(block: &'a Block, it: &Iteration<'_>) -> Option<Leaf<'a>> {
+fn descend<'a>(block: &'a Block, it: &Iteration<'_, '_>) -> Option<Leaf<'a>> {
     if let [only] = block.stmts.as_slice() {
         if matches!(&only.kind, StmtKind::If { .. }) {
             return descend_choice(only, it);
@@ -1748,6 +2068,7 @@ fn lift_tail_loop(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
     cells: &CellFacts,
     emit_advance: bool,
 ) -> Option<(Vec<Statement>, u64, LiftStop)> {
@@ -1762,6 +2083,7 @@ fn lift_tail_loop(
         libs,
         captured,
         literals,
+        streams,
         cells,
         emit_advance,
     );
@@ -1781,6 +2103,7 @@ fn lift_tail_loop_inner(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
     cells: &CellFacts,
     emit_advance: bool,
 ) -> Option<(Vec<Statement>, u64, LiftStop)> {
@@ -1796,7 +2119,10 @@ fn lift_tail_loop_inner(
             if !matches!(cmp, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                 return None;
             }
-            let limit = counter_int(&eval_static(bound_expr, literals, libs)?, libs.luau)?;
+            let limit = counter_int(
+                &eval_static_streams(bound_expr, literals, streams, libs)?,
+                libs.luau,
+            )?;
             (counter, Some((cmp, limit)), Some(bound_expr))
         }
         None => {
@@ -1969,7 +2295,17 @@ fn lift_tail_loop_inner(
             return None;
         }
         let opcode = counter_int(
-            &eval_iteration(read, &counter, read_var, value, u32::MAX, 0, literals, libs)?,
+            &eval_iteration(
+                read,
+                &counter,
+                read_var,
+                value,
+                u32::MAX,
+                0,
+                literals,
+                streams,
+                libs,
+            )?,
             libs.luau,
         )?;
         let iteration = Iteration {
@@ -1979,6 +2315,7 @@ fn lift_tail_loop_inner(
             op: *op,
             opcode,
             literals,
+            streams,
             libs,
         };
         let leaf = descend_choice(dispatch, &iteration)?;
@@ -1996,6 +2333,7 @@ fn lift_tail_loop_inner(
                     *op,
                     opcode,
                     literals,
+                    streams,
                     libs,
                 )?,
                 libs.luau,
@@ -2805,10 +3143,12 @@ fn eval_iteration(
     op: VarId,
     opcode: i64,
     literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
     libs: &LibraryKnowledge,
 ) -> Option<Literal> {
     let mut probe = expr.clone();
     substitute_expr(&mut probe, counter, read_var, value, op, opcode, literals);
+    fold_stream_reads(&mut probe, streams, libs);
     crate::const_eval::eval_with(&probe, libs)
 }
 
