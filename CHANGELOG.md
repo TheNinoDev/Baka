@@ -47,6 +47,11 @@ semantic versioning once the engine leaves 0.x.
   built from one. A function literal followed by `(x)[1] = 2` starts a new
   assignment instead of calling the closure and failing at `=`. A type
   assertion remains valid on any expression.
+- **A printed statement that begins with `(` is separated by `;`**: a newline
+  is not a statement boundary, so `f()` followed by `(function() ... end)()`
+  reparsed as one call and silently changed the program. The printer now ends
+  the preceding statement with a semicolon before a statement whose first
+  token is `(`, and a parse/lower/print round trip reproduces the same text.
 
 ## [0.16.0] - 2026-12-07
 

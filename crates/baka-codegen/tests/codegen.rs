@@ -251,6 +251,22 @@ fn precedence_roundtrips() {
 }
 
 #[test]
+fn a_statement_beginning_with_parentheses_is_separated() {
+    // A newline is not a statement boundary in Lua: `f()` followed by
+    // `(function() ... end)()` reparses as `f()(function() ... end)()`. The
+    // printer must end the preceding statement with a `;` so the call stays a
+    // statement of its own.
+    let src = "local t = {1, 2}\n;({3, 4})[1] = 5\n;(function() t[1] = t[1] + 1 end)()\nreturn t[1]";
+    let cfg = CodegenConfig::default();
+    let out = gen(src, cfg);
+    assert!(out.contains("local t = {1, 2};"), "{out}");
+    assert!(out.contains("({3, 4})[1] = 5;"), "{out}");
+    assert_eq!(gen(&out, cfg), out, "printer is not a fixed point");
+    let m = lower_chunk(&parse(&out).unwrap()).unwrap();
+    assert_eq!(m.functions[0].body.stmts.len(), 4, "{out}");
+}
+
+#[test]
 fn luau_if_expression_is_parenthesized_in_operand_position() {
     let src = "--!strict\nlocal a = UNKNOWN or true\nprint((if a then 1 else 2) + 10)";
     let cfg = CodegenConfig { dialect: Dialect::Luau, mode: baka_codegen::OutputMode::Faithful, ..Default::default() };
