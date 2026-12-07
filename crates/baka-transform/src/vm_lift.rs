@@ -10,7 +10,9 @@
 //! # Precondition
 //!
 //! The loop is a `while` whose condition compares one counter with a literal
-//! bound (`pc <= #code`), or the equivalent `while true` form that states the
+//! bound (`pc <= #code`), the equivalent `repeat ... until pc > #code` form,
+//! whose exit test is negated once the first iteration is proven in range, or
+//! the equivalent `while true` form that states the
 //! exit at the top of the body: a leading `if <exit> then break end` guard, a
 //! `if <test> then <body> else <exit> end` choice, or either spelling with a
 //! `return` exit. A `break` exit is the loop's own termination and the lifted
@@ -740,9 +742,15 @@ fn lift_block(
 
     let mut index = 0;
     while index < block.stmts.len() {
-        let StmtKind::While { cond, body } = &block.stmts[index].kind else {
-            index += 1;
-            continue;
+        // A repeat loop tests its condition after the body; its recogniser
+        // negates the test and proves the first iteration runs.
+        let (cond, body, inverted) = match &block.stmts[index].kind {
+            StmtKind::While { cond, body } => (cond, body, false),
+            StmtKind::Repeat { body, cond } => (cond, body, true),
+            _ => {
+                index += 1;
+                continue;
+            }
         };
         let span = block.stmts[index].span;
         let before = &block.stmts[..index];
@@ -758,6 +766,7 @@ fn lift_block(
             literals,
             cells,
             handlers,
+            inverted,
         );
         let Some((replacement, instructions, terminates)) = lifted else {
             index += 1;
@@ -780,6 +789,38 @@ fn lift_block(
     }
 }
 
+/// Prove that a `repeat` body runs at least one iteration whose counter is in
+/// the continuation range of its `until` test, so the pre-tested lift and the
+/// original execute the same number of iterations.
+///
+/// `repeat <body> until <exit>` continues while the exit comparison is false.
+/// A counter already outside that range would make the original run one body
+/// execution that a condition-first trace never emits, so it refuses.
+fn repeat_entry_holds(
+    exit: &Expr,
+    before: &[Statement],
+    libs: &LibraryKnowledge,
+    literals: &BTreeMap<VarId, Literal>,
+) -> Option<()> {
+    let (counter, cmp, bound_expr) = counter_condition(exit)?;
+    let limit = counter_int(&eval_static(bound_expr, literals, libs)?, libs.luau)?;
+    let initial = match &counter {
+        Counter::Var(var) => initial_counter(before, *var, literals, libs)?,
+        Counter::Cell(cell) => initial_cell(before, cell, literals, libs)?,
+    };
+    let continues = match cmp {
+        BinOp::Gt => initial <= limit,
+        BinOp::Ge => initial < limit,
+        BinOp::Lt => initial >= limit,
+        BinOp::Le => initial > limit,
+        _ => false,
+    };
+    if !continues {
+        return None;
+    }
+    Some(())
+}
+
 /// Lift one dispatch loop in its plain or its guarded spelling.
 ///
 /// The third value reports that the replacement ends by returning from the
@@ -798,7 +839,18 @@ fn lift_dispatch(
     literals: &BTreeMap<VarId, Literal>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
+    inverted: bool,
 ) -> Option<(Vec<Statement>, u64, bool)> {
+    // A `repeat ... until <exit>` loop runs its body before the first test, so
+    // it is only the equivalent condition-first loop when that first iteration
+    // provably runs; a pre-tested trace would otherwise drop a body execution.
+    let negated = if inverted {
+        repeat_entry_holds(cond, before, libs, literals)?;
+        Some(crate::unroll::negate_comparison(cond)?)
+    } else {
+        None
+    };
+    let cond = negated.as_ref().unwrap_or(cond);
     if let Some((statements, instructions, stop)) = lift_loop(
         module, fid, before, cond, body, span, libs, captured, literals, cells, handlers,
     ) {
