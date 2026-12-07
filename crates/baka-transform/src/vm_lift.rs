@@ -709,7 +709,7 @@ fn counter_expr(expr: &Expr) -> Option<Counter> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct VmLiftStats {
     pub loops: u64,
     pub instructions: u64,

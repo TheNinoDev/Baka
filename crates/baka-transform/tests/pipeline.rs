@@ -12977,6 +12977,7 @@ return acc"#,
         report.lifted_vms, 0,
         "a repeat entered outside its range was lifted: {report:?}"
     );
+    assert!(code.contains("repeat"), "the loop was rewritten:\n{code}");
 }
 
 #[test]
