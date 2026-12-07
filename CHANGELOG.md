@@ -16,6 +16,15 @@ semantic versioning once the engine leaves 0.x.
   naming model on the CPU and is split per ABI. The generated project is tracked,
   release signing reads repository secrets, and a new workflow builds both
   variants and launches the standard APK in an emulator.
+- **A numeric-`for` dispatch loop is lifted**: an interpreter written as
+  `for pc = 1, #code, 4 do ... end` states its bound and advance in the loop
+  header. With a literal start, limit and step the lift reconstructs the
+  comparison (`<=` for a positive step, `>=` for a negative one) and the
+  implicit advance, emits the selected arms with every loop-variable read
+  replaced by that iteration's literal, and drops the counter store because the
+  for variable is not visible after the loop. A non-integral, non-finite or
+  overflowing bound, a zero step, a captured variable or an arm that writes the
+  variable refuses and leaves the loop untouched.
 
 ## [0.16.0] - 2026-12-07
 

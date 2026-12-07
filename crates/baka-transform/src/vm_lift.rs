@@ -11,8 +11,10 @@
 //!
 //! The loop is a `while` whose condition compares one counter with a literal
 //! bound (`pc <= #code`), the equivalent `repeat ... until pc > #code` form,
-//! whose exit test is negated once the first iteration is proven in range, or
-//! the equivalent `while true` form that states the
+//! whose exit test is negated once the first iteration is proven in range, a
+//! numeric `for` whose start, limit and step are literal integers
+//! (`for pc = 1, #code, 4 do ... end`, where the advance is implicit and a
+//! negative step counts down), or the equivalent `while true` form that states the
 //! exit at the top of the body: a leading `if <exit> then break end` guard, a
 //! `if <test> then <body> else <exit> end` choice, or either spelling with a
 //! `return` exit. A `break` exit is the loop's own termination and the lifted
@@ -27,7 +29,10 @@
 //! `local op = <read>` followed by one `if` chain; the read evaluates to a
 //! literal for every simulated counter value under pristine libraries, every
 //! condition is a closed literal test, and every arm ends in exactly one
-//! counter advance, a `break` or a `return`. No other statement may write the
+//! counter advance, a `break` or a `return`. A numeric `for` omits the
+//! terminal advance: its variable steps implicitly, every read of it becomes
+//! the simulated literal, and it is not visible after the loop, so no final
+//! store is emitted. No other statement may write the
 //! counter, the opcode local, the stream or any local the condition depends
 //! on; no goto/label or escaping break/continue may appear; an explicitly
 //! written arm may not be captured by a closure, while a synthesized handler
@@ -542,16 +547,18 @@ fn has_unstructured_jump(block: &Block) -> bool {
 }
 
 /// Whether any block in the function holds a loop the lift can recognise: a
-/// condition-first `while` or a condition-last `repeat`. The scan only
-/// decides whether the module is worth analysing; a miss just means the pass
-/// finds nothing.
+/// condition-first `while`, a condition-last `repeat` or a numeric `for`
+/// whose header states the bound and the advance. The scan only decides whether
+/// the module is worth analysing; a miss just means the pass finds nothing.
 fn has_bounded_loop(block: &Block) -> bool {
     let mut found = false;
     baka_analysis::walk::each_block(block, &mut |b| {
         if b.stmts.iter().any(|st| {
             matches!(
                 &st.kind,
-                StmtKind::While { .. } | StmtKind::Repeat { .. }
+                StmtKind::While { .. }
+                    | StmtKind::Repeat { .. }
+                    | StmtKind::NumericFor { .. }
             )
         }) {
             found = true;
@@ -751,36 +758,71 @@ fn lift_block(
 
     let mut index = 0;
     while index < block.stmts.len() {
-        // A repeat loop tests its condition after the body; its recogniser
-        // negates the test and proves the first iteration runs.
-        let (cond, body, inverted) = match &block.stmts[index].kind {
-            StmtKind::While { cond, body } => (cond, body, false),
-            StmtKind::Repeat { body, cond } => (cond, body, true),
-            _ => {
-                index += 1;
-                continue;
-            }
-        };
         let span = block.stmts[index].span;
         let before = &block.stmts[..index];
-        let lifted = lift_dispatch(
-            module,
-            fid,
-            before,
-            cond,
-            body,
-            span,
-            libs,
-            captured,
-            literals,
-            cells,
-            handlers,
-            inverted,
-        );
-        let Some((replacement, instructions, terminates)) = lifted else {
+        let lifted = match &block.stmts[index].kind {
+            // A repeat loop tests its condition after the body; its recogniser
+            // negates the test and proves the first iteration runs.
+            StmtKind::While { cond, body } => lift_dispatch(
+                module,
+                fid,
+                before,
+                cond,
+                body,
+                span,
+                libs,
+                captured,
+                literals,
+                cells,
+                handlers,
+                false,
+            ),
+            StmtKind::Repeat { body, cond } => lift_dispatch(
+                module,
+                fid,
+                before,
+                cond,
+                body,
+                span,
+                libs,
+                captured,
+                literals,
+                cells,
+                handlers,
+                true,
+            ),
+            // A numeric `for` states the counter advance implicitly. It is the
+            // same bounded loop once the bound and the step become a
+            // condition and a shared tail; the advance is simulated but never
+            // emitted because the loop variable is not visible afterwards.
+            StmtKind::NumericFor {
+                var,
+                start,
+                limit,
+                step,
+                body,
+            } => lift_numeric_for(
+                module,
+                fid,
+                before,
+                *var,
+                start,
+                limit,
+                step.as_ref(),
+                body,
+                span,
+                libs,
+                captured,
+                literals,
+                cells,
+            ),
+            _ => None,
+        };
+        let Some(lifted) = lifted else {
             index += 1;
             continue;
         };
+        let (replacement, instructions, terminates) = lifted;
         let emitted = replacement.len();
         block.stmts.splice(index..=index, replacement);
         // A lifted loop that returns from the function leaves the rest of the
@@ -896,6 +938,7 @@ fn lift_dispatch(
                 captured,
                 literals,
                 cells,
+                true,
             )
         });
         if let Some((mut statements, instructions, stop)) = lifted {
@@ -914,9 +957,101 @@ fn lift_dispatch(
         }
     }
     let (statements, instructions, stop) = lift_tail_loop(
-        module, fid, before, cond, body, span, libs, captured, literals, cells,
+        module, fid, before, cond, body, span, libs, captured, literals, cells, true,
     )?;
     Some((statements, instructions, stop == LiftStop::Return))
+}
+
+/// Lift a numeric `for` over a literal instruction stream.
+///
+/// `for pc = 1, #code, 4 do ... end` is a bounded loop whose advance is
+/// implicit. Once the start, limit and step are proven literals it is the same
+/// shared-tail shape the while recogniser accepts: the condition is
+/// `pc <= limit` for a positive step and `pc >= limit` for a negative one, and
+/// the tail is `pc = pc + step`. The simulated advance is dropped from every
+/// emitted arm because the for variable is not visible after the loop.
+///
+/// The body must have the tail shape: the read, exactly one `if` dispatch and
+/// the shared tail. A handler table has no `if` and stays a loop. A captured,
+/// parameter or foreign loop variable refuses, as does a non-integral or
+/// overflowing bound and any arm that writes the variable.
+fn lift_numeric_for(
+    module: &mut Module,
+    fid: FuncId,
+    before: &[Statement],
+    var: VarId,
+    start: &Expr,
+    limit: &Expr,
+    step: Option<&Expr>,
+    body: &Block,
+    span: Span,
+    libs: &LibraryKnowledge,
+    captured: &BTreeSet<VarId>,
+    literals: &BTreeMap<VarId, Literal>,
+    cells: &CellFacts,
+) -> Option<(Vec<Statement>, u64, bool)> {
+    let binding = module.var(var);
+    if binding.func != fid || binding.is_param || captured.contains(&var) {
+        return None;
+    }
+    let start = counter_int(&eval_static(start, literals, libs)?, libs.luau)?;
+    let limit = counter_int(&eval_static(limit, literals, libs)?, libs.luau)?;
+    let step = match step {
+        Some(step) => counter_int(&eval_static(step, literals, libs)?, libs.luau)?,
+        None => 1,
+    };
+    if step == 0 {
+        return None;
+    }
+    // At most MAX_INSTRUCTIONS additions are simulated, and every value stays
+    // inside an i64. A bound outside this range could wrap before the budget
+    // stops the trace, so it is left to the loop.
+    const SAFE: u64 = 1 << 62;
+    if start.unsigned_abs() > SAFE || limit.unsigned_abs() > SAFE || step.unsigned_abs() > SAFE {
+        return None;
+    }
+    let condition = Expr::Binary {
+        op: if step > 0 { BinOp::Le } else { BinOp::Ge },
+        lhs: Box::new(Expr::Var(var)),
+        rhs: Box::new(Expr::int(limit)),
+    };
+    let advance = Expr::Binary {
+        op: BinOp::Add,
+        lhs: Box::new(Expr::Var(var)),
+        rhs: Box::new(Expr::int(step)),
+    };
+    let mut normalized = body.clone();
+    normalized.stmts.push(Statement::new(
+        StmtKind::Assign {
+            targets: vec![Place::Var(var)],
+            values: vec![advance],
+        },
+        span,
+    ));
+    let mut synthetic_before = before.to_vec();
+    synthetic_before.push(Statement::new(
+        StmtKind::Local {
+            vars: vec![var],
+            values: vec![Expr::int(start)],
+        },
+        span,
+    ));
+    lift_tail_loop(
+        module,
+        fid,
+        &synthetic_before,
+        &condition,
+        &normalized,
+        span,
+        libs,
+        captured,
+        literals,
+        cells,
+        false,
+    )
+    .map(|(statements, instructions, stop)| {
+        (statements, instructions, stop == LiftStop::Return)
+    })
 }
 
 /// How a lifted loop stopped: its counter left the range, so the exit arm
@@ -1614,10 +1749,21 @@ fn lift_tail_loop(
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
     cells: &CellFacts,
+    emit_advance: bool,
 ) -> Option<(Vec<Statement>, u64, LiftStop)> {
     let vars = module.vars.len();
     let lifted = lift_tail_loop_inner(
-        module, fid, before, cond, body, span, libs, captured, literals, cells,
+        module,
+        fid,
+        before,
+        cond,
+        body,
+        span,
+        libs,
+        captured,
+        literals,
+        cells,
+        emit_advance,
     );
     if lifted.is_none() {
         module.vars.truncate(vars);
@@ -1636,6 +1782,7 @@ fn lift_tail_loop_inner(
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
     cells: &CellFacts,
+    emit_advance: bool,
 ) -> Option<(Vec<Statement>, u64, LiftStop)> {
     // A shared tail is the whole point of this recogniser; the flat shape keeps
     // its own proof.
@@ -1859,13 +2006,18 @@ fn lift_tail_loop_inner(
             };
             iteration.substitute(&mut tail_copy);
             arm.stmts.extend(tail_copy.stmts);
-            arm.stmts.push(Statement::new(
-                StmtKind::Assign {
-                    targets: vec![advance_place.clone()],
-                    values: vec![Expr::int(next)],
-                },
-                span,
-            ));
+            // A numeric `for` advances its variable implicitly and the binding
+            // ends with the loop, so the simulated advance is not emitted
+            // there. Every other loop keeps the literal counter write.
+            if emit_advance {
+                arm.stmts.push(Statement::new(
+                    StmtKind::Assign {
+                        targets: vec![advance_place.clone()],
+                        values: vec![Expr::int(next)],
+                    },
+                    span,
+                ));
+            }
             value = next;
         } else {
             // A terminal leaf skips the tail. A `break` has no loop left to
@@ -1882,7 +2034,7 @@ fn lift_tail_loop_inner(
 
         let mut arm_vars = BTreeSet::new();
         crate::unroll::collect_body_vars(&arm, &mut arm_vars);
-        statements += crate::unroll::count_statements(&arm) + 1;
+        statements += crate::unroll::count_statements(&arm) + usize::from(emit_advance);
         if statements > MAX_EMITTED_STATEMENTS {
             return None;
         }
