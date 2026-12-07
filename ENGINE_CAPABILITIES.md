@@ -821,8 +821,9 @@ original iteration. The tree may nest: a block whose only statement is another
 interpreter reaches is the one emitted. A `while true` loop may combine this
 with any exit spelling, and the trace ends at the first leaf that breaks or
 returns. A leaf that writes the counter, the stream, the opcode or any variable
-a test or the read depends on is refused, and so is a shared tail that does more
-than advance the counter.
+a test or the read depends on is refused, and so is a tail statement that does
+the same. The tail may hold further statements before the advance; each is
+copied after every falling leaf and runs once per iteration, like the original.
 Limit: the counter, its
 cell, the stream and the handler table must be same-function locals that stay
 immutable inside the loop, and the

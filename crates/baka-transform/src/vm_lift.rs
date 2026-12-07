@@ -1540,8 +1540,8 @@ fn check_leaf(
 /// and falls through to the statements after the loop.
 ///
 /// Rejection is unchanged: a read that does not fold, a condition that is not
-/// closed, a leaf that writes the counter or the stream, and a tail that does
-/// more than advance the counter all refuse.
+/// closed, a leaf or tail statement that writes the counter, the stream or any
+/// other input of the simulation refuses.
 fn lift_tail_loop(
     module: &mut Module,
     fid: FuncId,
