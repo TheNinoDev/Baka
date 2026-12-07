@@ -259,8 +259,8 @@ fn a_statement_beginning_with_parentheses_is_separated() {
     let src = "local t = {1, 2}\n;({3, 4})[1] = 5\n;(function() t[1] = t[1] + 1 end)()\nreturn t[1]";
     let cfg = CodegenConfig::default();
     let out = gen(src, cfg.clone());
-    assert!(out.contains("local t = {1, 2};"), "{out}");
-    assert!(out.contains("({3, 4})[1] = 5;"), "{out}");
+    assert!(out.contains("local t = { 1, 2 };"), "{out}");
+    assert!(out.contains("({ 3, 4 })[1] = 5;"), "{out}");
     assert_eq!(gen(&out, cfg.clone()), out, "printer is not a fixed point");
     let m = lower_chunk(&parse(&out).unwrap()).unwrap();
     assert_eq!(m.functions[0].body.stmts.len(), 4, "{out}");
