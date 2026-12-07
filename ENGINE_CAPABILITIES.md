@@ -645,10 +645,12 @@ A self-contained interpreter that decodes a byte string and returns a primitive
 is executed in the sandbox by whole-program evaluation and replaced by that
 primitive, without knowing its instruction set. The randomized suite builds
 programs for a random opcode map and embeds them in while, repeat, table-cell,
-handler-table and nested-function shapes. Interpreters whose result is a table, a
-closure or a runtime-dependent value are preserved unchanged. Lifting a bounded
-dispatch loop over a literal stream to readable source is the separate
-`vm-lifting` capability.
+handler-table, nested-function and reverse-slot shapes. Interpreters whose
+result is a table, a closure or a runtime-dependent value are preserved
+unchanged. Lifting a bounded dispatch loop over a literal stream to readable
+source is the separate `vm-lifting` capability; a second half of the same
+suite disables the whole-chunk folds and requires that lift alone to remove the
+loop and reproduce the generated result.
 
 Limit: requires a closed, deterministic chunk with a primitive result. A VM whose
 opcodes stay encoded behind runtime input, that writes globals, or whose decoded

@@ -10,6 +10,13 @@
 //! shapes, and requires the engine to fold the whole chunk to the literal the
 //! interpreter computes. The expected value is computed in Rust, independently
 //! of the Lua source, so the test cannot agree with a wrong fold by accident.
+//!
+//! A second half runs the same generated programs with whole-program and
+//! closed-region evaluation disabled, so the closed fold cannot hide the
+//! dispatch loop. Every liftable shape must then be specialised by
+//! `vm_lift` alone: the printed output reparses, it contains no loop, the
+//! instruction count the pass reports equals the program's length, and running
+//! the lifted source returns the value the generator computed in Rust.
 
 use baka_core::{deobfuscate, EngineOptions, Status};
 
@@ -158,6 +165,41 @@ impl Program {
         )
     }
 
+    /// Encode every instruction into a fixed four-byte slot, in reverse order,
+    /// so a loop that starts at the last slot and steps back by four runs the
+    /// program from its first instruction.
+    fn reverse_code_literal(&self) -> String {
+        let mut slots: Vec<[u8; 4]> = Vec::with_capacity(self.instructions.len());
+        for instruction in &self.instructions {
+            let opcode = match instruction.op {
+                Op::LoadK => self.opcodes[0],
+                Op::Add => self.opcodes[1],
+                Op::Sub => self.opcodes[2],
+            };
+            let mut slot = [opcode, 0, 0, 0];
+            match instruction.op {
+                Op::LoadK => {
+                    slot[1] = instruction.dest as u8;
+                    slot[2] = instruction.b as u8;
+                }
+                Op::Add | Op::Sub => {
+                    slot[1] = instruction.dest as u8;
+                    slot[2] = instruction.a as u8;
+                    slot[3] = instruction.b as u8;
+                }
+            }
+            slots.push(slot);
+        }
+        let mut out = String::from("\"");
+        for slot in slots.iter().rev() {
+            for byte in slot {
+                out.push_str(&format!("\\{:03}", byte ^ self.key));
+            }
+        }
+        out.push('"');
+        out
+    }
+
     /// Decode one byte expression with this program's key.
     fn decode(&self, expr: &str) -> String {
         if self.key == 0 {
@@ -219,6 +261,8 @@ enum Shape {
     Handlers,
     /// the interpreter is a named function called with literal arguments.
     Nested,
+    /// pc starts at the last fixed four-byte slot and steps back to the first.
+    Reverse,
 }
 
 fn chunk(program: &Program, shape: Shape) -> String {
@@ -268,6 +312,19 @@ fn chunk(program: &Program, shape: Shape) -> String {
                 program.opcodes[2],
             )
         }
+        Shape::Reverse => {
+            // Every instruction occupies the same four bytes, written in
+            // reverse order, so a single decreasing counter walks the program
+            // from its first instruction to its last.
+            let advance = |_: usize| "pc = pc - 4".to_string();
+            format!(
+                "local code = {}\nlocal consts = {}\nlocal regs = {{}}\nlocal pc = {}\nwhile pc >= 1 do\n{}\nend\nreturn regs[1]\n",
+                program.reverse_code_literal(),
+                program.constants(),
+                program.instructions.len() * 4 - 3,
+                program.body(&advance)
+            )
+        }
         Shape::Nested => {
             let advance = |n: usize| format!("pc = pc + {n}");
             format!(
@@ -289,6 +346,7 @@ fn check(seed: u64) {
         ("repeat", Shape::RepeatLocal),
         ("handlers", Shape::Handlers),
         ("nested", Shape::Nested),
+        ("reverse", Shape::Reverse),
     ];
     for (name, shape) in shapes {
         let source = chunk(&program, shape);
@@ -313,5 +371,80 @@ fn check(seed: u64) {
 fn generated_closed_vms_fold_to_their_result() {
     for seed in 1..=16 {
         check(seed);
+    }
+}
+
+/// Run the pipeline with the whole-chunk folds disabled, so `vm_lift` alone has
+/// to turn the dispatch loop into straight-line code.
+fn check_lift(seed: u64) {
+    let mut rng = Rng::new(seed);
+    let program = program(&mut rng);
+    // A repeat loop is only reached through the body walk, a handler table is
+    // expanded by a different pass, and the nested shape needs a helper that
+    // inlining refuses (its body is not a single return), so those three stay
+    // in the closed-fold matrix above.
+    let shapes = [
+        ("while", Shape::WhileLocal),
+        ("cell", Shape::WhileCell),
+        ("reverse", Shape::Reverse),
+    ];
+    for (name, shape) in shapes {
+        let source = chunk(&program, shape);
+        let mut options = EngineOptions::default();
+        options.transform.whole_program = false;
+        options.transform.closed_region = false;
+        let report = deobfuscate(&source, &options);
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "{name} seed {seed} was not verified: {:#?}\nsource:\n{source}\noutput:\n{}",
+            report.diagnostics,
+            report.code
+        );
+        assert_eq!(
+            report.transform.lifted_vms, 1,
+            "{name} seed {seed} did not lift its dispatch loop\nsource:\n{source}\noutput:\n{}",
+            report.code
+        );
+        assert_eq!(
+            report.transform.lifted_instructions,
+            program.instructions.len() as u64,
+            "{name} seed {seed} lifted a different instruction count\nsource:\n{source}\noutput:\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("while") && !report.code.contains("repeat"),
+            "{name} seed {seed} kept a loop in the lifted output\noutput:\n{}",
+            report.code
+        );
+        let run = baka_runtime::execute(&report.code, &baka_runtime::RuntimeConfig::default())
+            .expect("the lifted output parses");
+        assert_eq!(
+            run.status,
+            baka_runtime::RunStatus::Completed,
+            "{name} seed {seed} did not finish: {:?}\noutput:\n{}",
+            run.error,
+            report.code
+        );
+        match run.returns.as_slice() {
+            [baka_runtime::Value::Int(value)] => assert_eq!(
+                *value, program.expected,
+                "{name} seed {seed} returned {value}, expected {}\noutput:\n{}",
+                program.expected,
+                report.code
+            ),
+            other => panic!(
+                "{name} seed {seed} returned {other:?}, expected {}\noutput:\n{}",
+                program.expected,
+                report.code
+            ),
+        }
+    }
+}
+
+#[test]
+fn generated_closed_vms_lift_without_whole_program_folding() {
+    for seed in 1..=16 {
+        check_lift(seed);
     }
 }
