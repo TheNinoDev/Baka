@@ -5021,6 +5021,98 @@ fn unflattens_a_snapshot_cell_dispatcher_with_a_loop_exit_test() {
 }
 
 #[test]
+fn unflattens_a_scalar_dispatcher_that_returns_from_a_leaf() {
+    // The second arm returns from the enclosing function instead of storing
+    // another state. The return is emitted and the trace stops at it, so the
+    // loop disappears instead of being preserved.
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local acc = 0
+           while true do
+             if state == 1 then
+               acc = acc + 10
+               state = 2
+             elseif state == 2 then
+               return acc + 1
+             end
+           end"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "the returning dispatcher survived:\n{code}"
+    );
+    assert!(
+        sig.starts_with("Completed|[11]"),
+        "wrong result: {sig}\n{code}"
+    );
+}
+#[test]
+fn unflattens_a_range_tree_cell_dispatcher() {
+    // A compiled switch is often lowered to a binary search over the state
+    // value instead of one equality test per arm. The trace selects the leaf
+    // the current state reaches, so ranges are just another way of keying the
+    // same dispatcher.
+    let (code, sig) = check_passes(
+        r#"local state = {1}
+           local acc = 0
+           while state[1] ~= 0 do
+             if state[1] <= 4 then
+               if state[1] <= 2 then
+                 acc = acc + 10
+                 state[1] = 3
+               else
+                 acc = acc + 20
+                 state[1] = 6
+               end
+             else
+               acc = acc + 30
+               state[1] = 0
+             end
+           end
+           return acc"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "the range dispatcher survived:\n{code}"
+    );
+    assert!(
+        sig.starts_with("Completed|[60]"),
+        "wrong result: {sig}\n{code}"
+    );
+}
+
+#[test]
+fn unflattens_a_snapshot_range_tree_with_a_returning_leaf() {
+    // The search tree reads a per-iteration snapshot and ends in a leaf that
+    // returns from the enclosing function instead of storing another state.
+    // The trace emits the return and stops; the ranges are resolved against the
+    // state the leaf is entered with.
+    let (code, sig) = check_passes(
+        r#"local state = {1}
+           local acc = 0
+           while true do
+             local s = state[1]
+             if s <= 2 then
+               acc = acc + 10
+               state[1] = 3
+             elseif s <= 4 then
+               acc = acc + 20
+               state[1] = 6
+             else
+               return acc + 1
+             end
+           end"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "the returning range dispatcher survived:\n{code}"
+    );
+    assert!(
+        sig.starts_with("Completed|[31]"),
+        "wrong result: {sig}\n{code}"
+    );
+}
+#[test]
 fn unflattens_a_repeat_cell_dispatcher() {
     let (code, _) = check_passes(
         r#"local state = {1}

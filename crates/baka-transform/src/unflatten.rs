@@ -1951,8 +1951,15 @@ fn trace(
         // The remaining statements must not write the state, escape the
         // dispatcher, or depend on loop break semantics. Reads are allowed:
         // the trace replaces each one with the literal branch state when the
-        // block is emitted, so they are counted as explained reads.
-        if seq.iter().any(|s| stmt_unsafe_for_unflatten(s, pc)) {
+        // block is emitted, so they are counted as explained reads. A trailing
+        // return is the arm's own exit: it is emitted and the trace stops, so
+        // it is not an escape from the recovered region.
+        let checked = if matches!(&next, Next::Return) {
+            &seq[..seq.len().saturating_sub(1)]
+        } else {
+            &seq[..]
+        };
+        if checked.iter().any(|s| stmt_unsafe_for_unflatten(s, pc)) {
             return None;
         }
         let seq = Block::new(seq);
@@ -2662,11 +2669,23 @@ fn cell_candidate(
     let StmtKind::If { branches, .. } = &body.stmts.first()?.kind else {
         return None;
     };
+    // Any comparison of a cell with a literal is a state test: the equality
+    // chain and the binary-search range tree both start like this. The literal
+    // side is required so a condition on unrelated data cannot name the cell.
     for (cond, _) in branches {
-        let Expr::Binary { op: BinOp::Eq, lhs, rhs } = cond else {
+        let Expr::Binary { op, lhs, rhs } = cond else {
             continue;
         };
-        for candidate in [lhs.as_ref(), rhs.as_ref()] {
+        if !matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) {
+            continue;
+        }
+        for (candidate, other) in [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())] {
+            if state_key(other).is_none() {
+                continue;
+            }
             if let Some((table, key)) = cell_expr(candidate) {
                 let cell = Cell { table, key };
                 if !captured.contains(&table) {
@@ -3116,24 +3135,251 @@ fn cell_stmt_unsafe(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> boo
     unsafe_control || snapshot_write || stmt_writes_cell(st, cell)
 }
 
-fn cell_condition(cond: &Expr, cell: &Cell, snapshot: Option<VarId>) -> Option<State> {
-    let Expr::Binary { op: BinOp::Eq, lhs, rhs } = cond else {
+/// One condition of a dispatch tree: a pure comparison between the dispatcher
+/// state and a literal. The state side may be either operand; the operator is
+/// normalised so the state is always the left operand.
+struct StateTest {
+    op: BinOp,
+    value: State,
+}
+
+impl StateTest {
+    /// Evaluate the test against a literal state. Ordering is only defined for
+    /// integer states, matching the Lua comparison the condition came from; a
+    /// state that does not support the operator refuses the whole trace.
+    fn holds(&self, state: &State) -> Option<bool> {
+        Some(match self.op {
+            BinOp::Eq => *state == self.value,
+            BinOp::Ne => *state != self.value,
+            BinOp::Lt => state.as_int()? < self.value.as_int()?,
+            BinOp::Le => state.as_int()? <= self.value.as_int()?,
+            BinOp::Gt => state.as_int()? > self.value.as_int()?,
+            BinOp::Ge => state.as_int()? >= self.value.as_int()?,
+            _ => return None,
+        })
+    }
+}
+
+/// Parse one condition of a dispatch tree. The state side is the snapshot local
+/// or the cell expression; the other side must be a literal, so the test is
+/// pure and its value is known whenever the state is.
+fn state_test(cond: &Expr, cell: &Cell, snapshot: Option<VarId>) -> Option<StateTest> {
+    let Expr::Binary { op, lhs, rhs } = cond else {
         return None;
     };
-    let matches = |e: &Expr| match snapshot {
+    if !matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    ) {
+        return None;
+    }
+    let is_state = |e: &Expr| match snapshot {
         Some(v) => matches!(e, Expr::Var(candidate) if *candidate == v),
         None => cell_expr(e) == Some((cell.table, cell.key.clone())),
     };
-    let other = match (matches(lhs), matches(rhs)) {
-        (true, false) => rhs.as_ref(),
-        (false, true) => lhs.as_ref(),
-        _ => return None,
+    match (is_state(lhs), is_state(rhs)) {
+        (true, false) => Some(StateTest {
+            op: *op,
+            value: state_key(rhs)?,
+        }),
+        (false, true) => Some(StateTest {
+            op: reverse_cmp(*op)?,
+            value: state_key(lhs)?,
+        }),
+        _ => None,
+    }
+}
+
+/// How an emitted leaf leaves the dispatcher.
+enum ArmEnd {
+    /// The arm stores the next state. A range leaf can be entered with any
+    /// state in its interval, so the value is resolved at the visit instead of
+    /// once when the tree is parsed.
+    Update(Expr),
+    /// The arm breaks the dispatcher loop.
+    Stop,
+    /// The arm returns from the enclosing function; the return is emitted.
+    Return,
+}
+
+/// One leaf of a validated dispatch tree.
+struct DispatchArm {
+    block: Block,
+    end: ArmEnd,
+}
+
+/// A validated dispatch tree. Every condition is a pure state test, so the
+/// conditions are dropped and only the leaf they select is emitted. An
+/// `if`/`elseif` equality chain and a binary search over ranges have the same
+/// shape here.
+enum DispatchNode {
+    Arm(usize),
+    Test {
+        test: StateTest,
+        then: Box<DispatchNode>,
+        otherwise: Option<Box<DispatchNode>>,
+    },
+}
+
+/// The leaf a dispatch tree selects for one literal state.
+enum Pick {
+    Arm(usize),
+    /// No test matched and the tree has no default arm.
+    Missed,
+}
+
+impl DispatchNode {
+    /// Walk the tree for a literal state. An unevaluable test refuses the whole
+    /// trace: the original would have raised, not followed a recovered path.
+    fn pick(&self, state: &State) -> Option<Pick> {
+        match self {
+            DispatchNode::Arm(index) => Some(Pick::Arm(*index)),
+            DispatchNode::Test {
+                test,
+                then,
+                otherwise,
+            } => {
+                if test.holds(state)? {
+                    then.pick(state)
+                } else if let Some(other) = otherwise.as_deref() {
+                    other.pick(state)
+                } else {
+                    Some(Pick::Missed)
+                }
+            }
+        }
+    }
+}
+
+/// Parse an `if` statement as one level of a dispatch tree.
+fn dispatch_if(
+    stmt: &Statement,
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    arms: &mut Vec<DispatchArm>,
+) -> Option<DispatchNode> {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &stmt.kind
+    else {
+        return None;
     };
-    state_key(other)
+    if branches.is_empty() {
+        return None;
+    }
+    dispatch_chain(branches, else_block.as_ref(), 0, cell, snapshot, arms)
+}
+
+fn dispatch_chain(
+    branches: &[(Expr, Block)],
+    else_block: Option<&Block>,
+    index: usize,
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    arms: &mut Vec<DispatchArm>,
+) -> Option<DispatchNode> {
+    let Some((cond, block)) = branches.get(index) else {
+        return dispatch_block(else_block?, cell, snapshot, arms);
+    };
+    let test = state_test(cond, cell, snapshot)?;
+    let then = dispatch_block(block, cell, snapshot, arms)?;
+    // `elseif` is a test nested in the previous test's default branch.
+    let otherwise = if index + 1 < branches.len() || else_block.is_some() {
+        Some(Box::new(dispatch_chain(
+            branches,
+            else_block,
+            index + 1,
+            cell,
+            snapshot,
+            arms,
+        )?))
+    } else {
+        None
+    };
+    Some(DispatchNode::Test {
+        test,
+        then: Box::new(then),
+        otherwise,
+    })
+}
+
+/// Parse a branch body: a lone state-testing `if` is the next level of the
+/// search, anything else is a leaf.
+fn dispatch_block(
+    block: &Block,
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    arms: &mut Vec<DispatchArm>,
+) -> Option<DispatchNode> {
+    if let [stmt] = block.stmts.as_slice() {
+        if let StmtKind::If { branches, .. } = &stmt.kind {
+            let names_state = branches
+                .first()
+                .and_then(|entry| state_test(&entry.0, cell, snapshot))
+                .is_some();
+            if names_state {
+                return dispatch_if(stmt, cell, snapshot, arms);
+            }
+        }
+    }
+    let arm = dispatch_arm(block, cell, snapshot)?;
+    arms.push(arm);
+    Some(DispatchNode::Arm(arms.len() - 1))
+}
+
+/// Reduce one leaf to its payload and the way it leaves the dispatcher.
+fn dispatch_arm(block: &Block, cell: &Cell, snapshot: Option<VarId>) -> Option<DispatchArm> {
+    if contains_goto(block) || contains_continue(block) || contains_label(block) {
+        return None;
+    }
+    let mut seq = block.stmts.clone();
+    let end = match seq.last().map(|st| &st.kind) {
+        Some(StmtKind::Break) => {
+            seq.pop();
+            ArmEnd::Stop
+        }
+        // A trailing return ends the enclosing function exactly as it did
+        // inside the loop, so it is kept and the trace stops after it.
+        Some(StmtKind::Return { .. }) => ArmEnd::Return,
+        _ => {
+            let last = seq.last()?;
+            let (residual, targets, values) = split_state_update(last)?;
+            if targets.len() != 1 || values.len() != 1 || !place_writes_cell(&targets[0], cell) {
+                return None;
+            }
+            let index = seq.len() - 1;
+            seq.remove(index);
+            if let Some(residual) = residual {
+                seq.insert(index, residual);
+            }
+            ArmEnd::Update(values[0].clone())
+        }
+    };
+    // The arm's own termination is settled above; nothing else may jump out of
+    // the recovered region or write the state behind the trace's back. A
+    // trailing return is exempt because it is the arm's own exit.
+    let checked = if matches!(end, ArmEnd::Return) {
+        &seq[..seq.len().saturating_sub(1)]
+    } else {
+        &seq[..]
+    };
+    if checked
+        .iter()
+        .any(|st| cell_stmt_unsafe(st, cell, snapshot))
+    {
+        return None;
+    }
+    Some(DispatchArm {
+        block: Block::new(seq),
+        end,
+    })
 }
 
 /// Trace a dispatcher whose state lives in a literal table cell. The branch
 /// bodies are copied in execution order with the consumed cell stores removed.
+/// The dispatch may be an equality chain or a binary-search tree over ranges;
+/// both are reduced to the leaf the traced state selects.
 fn trace_cell(
     body: &Block,
     cell: &Cell,
@@ -3166,104 +3412,8 @@ fn trace_cell(
             return None;
         }
     }
-    let StmtKind::If { branches, else_block } = &body.stmts[skip].kind else {
-        return None;
-    };
-    if branches.is_empty() {
-        return None;
-    }
-    let fallback: Option<(Block, Next)> = else_block.as_ref().and_then(|block| {
-        if contains_goto(block) || contains_continue(block) || contains_label(block) {
-            return None;
-        }
-        let mut seq = block.stmts.clone();
-        // The default arm may store the next state itself, exactly like the
-        // scalar dispatcher case. The arm is reached from a traced state, so a
-        // cell update that reads it is evaluated at the visit.
-        let mut jumped = None;
-        if let Some(last) = seq.last() {
-            if let Some((residual, targets, values)) = split_state_update(last) {
-                if targets.len() == 1 && values.len() == 1 && place_writes_cell(&targets[0], cell)
-                {
-                    let value = values[0].clone();
-                    seq.pop();
-                    if let Some(residual) = residual {
-                        seq.push(residual);
-                    }
-                    jumped = Some(Next::Deferred(value));
-                }
-            }
-        }
-        let next = match jumped {
-            Some(next) => next,
-            None => match seq.last().map(|st| &st.kind) {
-                Some(StmtKind::Break) => {
-                    seq.pop();
-                    Next::Stop
-                }
-                Some(StmtKind::Return { .. }) => Next::Return,
-                _ => return None,
-            },
-        };
-        if seq.iter().any(|st| cell_stmt_unsafe(st, cell, snapshot)) {
-            return None;
-        }
-        Some((Block::new(seq), next))
-    });
-    let mut map: BTreeMap<State, (Block, Next)> = BTreeMap::new();
-    for (cond, block) in branches {
-        let key = cell_condition(cond, cell, snapshot)?;
-        if map.contains_key(&key) {
-            return None;
-        }
-        if contains_goto(block) || contains_continue(block) || contains_label(block) {
-            return None;
-        }
-        let mut seq = block.stmts.clone();
-        let mut next = None;
-        if let Some(last) = seq.last() {
-            match &last.kind {
-                StmtKind::Break => {
-                    seq.pop();
-                    next = Some(Next::Stop);
-                }
-                StmtKind::Return { .. } => next = Some(Next::Return),
-                _ => {}
-            }
-        }
-        if next.is_none() {
-            let last = seq.last()?;
-            let (residual, targets, values) = split_state_update(last)?;
-            if targets.len() != 1 || values.len() != 1 || !place_writes_cell(&targets[0], cell) {
-                return None;
-            }
-            let step = match next_cell_state(&values[0], cell, snapshot, &key) {
-                Some(step) => Next::Jump(step),
-                None => {
-                    let (call, next) =
-                        cell_effect_update(&values[0], cell, snapshot, &key, effect_fns)?;
-                    Next::Effect { call, next }
-                }
-            };
-            let index = seq.len() - 1;
-            seq.remove(index);
-            if let Some(residual) = residual {
-                seq.insert(index, residual);
-            }
-            next = Some(step);
-        }
-        // The branch state is its key, so substitute the known value now and
-        // then refuse any remaining use of the state table or snapshot. A
-        // handler may read the state; the table itself must not escape.
-        let mut seq = Block::new(seq);
-        substitute_cell_reads(&mut seq, cell, snapshot, &key);
-        if seq.stmts.iter().any(|st| cell_stmt_unsafe(st, cell, snapshot))
-            || seq.stmts.iter().any(|st| stmt_reads_cell(st, cell, snapshot))
-        {
-            return None;
-        }
-        map.insert(key, (seq, next?));
-    }
+    let mut arms: Vec<DispatchArm> = Vec::new();
+    let tree = dispatch_if(&body.stmts[skip], cell, snapshot, &mut arms)?;
     if !shape.supports(initial) {
         return None;
     }
@@ -3283,63 +3433,40 @@ fn trace_cell(
             return None;
         }
         first = false;
-        let Some((block, next)) = map.get(&state) else {
+        let arm = match tree.pick(&state)? {
+            Pick::Arm(index) => &arms[index],
             // The body of a repeat loop runs before its condition is tested, so
-            // a satisfied condition ends the first iteration only when there is
-            // no default arm; later iterations were stopped at the loop head.
-            if fallback.is_none() && shape.exited(&state) {
-                break;
-            }
-            let (block, end) = fallback.as_ref()?;
-            let mut block = block.clone();
-            substitute_cell_reads(&mut block, cell, snapshot, &state);
-            // The fallback depends on the state it is reached with, so its
-            // remaining table uses can only be checked now.
-            if block.stmts.iter().any(|st| stmt_reads_cell(st, cell, snapshot)) {
+            // a satisfied condition ends the first iteration even when the tree
+            // has no default arm; later iterations were stopped at the loop head.
+            Pick::Missed => {
+                if shape.is_repeat() && shape.exited(&state) {
+                    break;
+                }
                 return None;
             }
-            out.extend(block.stmts);
-            count += 1;
-            match end {
-                Next::Jump(next) => {
-                    state = next.clone();
-                    if count > 1024 {
-                        return None;
-                    }
-                    continue;
-                }
-                Next::Deferred(expr) => {
-                    state = match next_cell_state(expr, cell, snapshot, &state) {
-                        Some(next) => next,
-                        None => {
-                            let (call, next) =
-                                cell_effect_update(expr, cell, snapshot, &state, effect_fns)?;
-                            out.push(effect_cell_store(cell, call));
-                            next
-                        }
-                    };
-                    if count > 1024 {
-                        return None;
-                    }
-                    continue;
-                }
-                // The fallback only defers an update; a call is resolved in the
-                // main trace where its block has already been emitted.
-                Next::Effect { .. } => return None,
-                Next::Stop | Next::Return => break,
-            }
         };
-        out.extend(block.stmts.iter().cloned());
+        let mut block = arm.block.clone();
+        substitute_cell_reads(&mut block, cell, snapshot, &state);
+        if block
+            .stmts
+            .iter()
+            .any(|st| stmt_reads_cell(st, cell, snapshot))
+        {
+            return None;
+        }
+        out.extend(block.stmts);
         count += 1;
         if count > 1024 {
             return None;
         }
-        match next {
-            Next::Jump(next) => state = next.clone(),
-            Next::Deferred(expr) => {
+        match &arm.end {
+            ArmEnd::Update(expr) => {
                 state = match next_cell_state(expr, cell, snapshot, &state) {
                     Some(next) => next,
                     None => {
+                        // A helper that does real work on the way: its call is
+                        // kept in the position the original update ran it, and
+                        // only the cell's intermediate value is dropped.
                         let (call, next) =
                             cell_effect_update(expr, cell, snapshot, &state, effect_fns)?;
                         out.push(effect_cell_store(cell, call));
@@ -3347,14 +3474,8 @@ fn trace_cell(
                     }
                 };
             }
-            Next::Effect { call, next } => {
-                // The helper's work must still run in the position the original
-                // update ran it; only the cell's intermediate values are
-                // dropped, and the call receives the literal state.
-                out.push(effect_cell_store(cell, call.clone()));
-                state = next.clone();
-            }
-            Next::Stop | Next::Return => break,
+            // The arm's own break or return ends the dispatcher.
+            ArmEnd::Stop | ArmEnd::Return => break,
         }
     }
     Some((out, count, state))

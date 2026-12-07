@@ -601,7 +601,12 @@ dispatcher; a handler may end by assigning the state or by returning the next
 state, optionally computed from its state argument, and redundant nested guards
 on a proven state are resolved into their enclosing branch. A handler body or default arm may read the state as a value
 or a table key; every read is replaced with the literal state the trace reached
-that arm with.
+that arm with. A cell dispatcher may also reach its arms through a
+binary-search tree of ordered comparisons (`<`, `<=`, `>`, `>=`) instead of one
+equality test per state, which is how a compiled switch is often lowered; the
+tree is evaluated against the traced state and only the selected leaf is
+emitted. A leaf may end by returning from the enclosing function instead of
+storing a next state; the return is emitted and the trace stops.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -609,8 +614,8 @@ writes that state back after the recovered block.
 
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
-refused, as are non-provable conditional updates, jumps and data-dependent
-dispatch. A pure transition helper with an extra parameter, a non-literal
+refused, as are non-provable conditional updates, jumps, data-dependent
+dispatch and a binary-search arm test whose state or bound is not an integer. A pure transition helper with an extra parameter, a non-literal
 comparison or a conditional or computed return is preserved, as is a helper loop
 that contains a missing branch or map key, a cycle or a non-literal exit test, a
 helper that captures the dispatcher state, an effect helper argument that would

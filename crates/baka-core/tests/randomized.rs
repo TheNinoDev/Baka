@@ -399,6 +399,35 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
             }
             expected_acc += snapshot_acc;
         }
+        5 => {
+            // A binary-search jump table: the dispatch state is split into
+            // ranges by `<=` tests and every leaf stores the next state. This
+            // is how a compiled switch lowers when it is not an equality chain.
+            let mut states: Vec<usize> = (1..=count).collect();
+            rng.shuffle(&mut states);
+            let entry = states.iter().position(|s| *s == 1).expect("state 1");
+            states.swap(0, entry);
+            let mut next_of = vec![0usize; count + 1];
+            for (index, state) in states.iter().enumerate() {
+                next_of[*state] = states.get(index + 1).copied().unwrap_or(0);
+            }
+            // Payloads are generated in visit order so the recorded text is
+            // appended in the order the loop appends it.
+            let mut payloads: Vec<String> = vec![String::new(); count + 1];
+            for state in &states {
+                let mut text = String::new();
+                payload(&mut text, rng, "");
+                payloads[*state] = text;
+            }
+            source.push_str(&format!(
+                "local state = {{ {} }}\nlocal acc = 0\nlocal text = \"\"\n",
+                states[0]
+            ));
+            source.push_str("while state[1] ~= 0 do\n  local s = state[1]\n");
+            let keys: Vec<usize> = (1..=count).collect();
+            emit_range_tree(&keys, 1, &mut source, &payloads, &next_of);
+            source.push_str("end\n");
+        }
     }
 
     source.push_str("return tostring(acc) .. \"|\" .. text\n");
@@ -406,6 +435,34 @@ fn build_state_family(rng: &mut Rng, variant: usize) -> Program {
         source,
         expected: format!("{expected_acc}|{expected_text}"),
     }
+}
+
+/// Emit a balanced binary-search dispatch over `keys`, the sorted state
+/// values. Every leaf runs that state's payload and stores its successor.
+fn emit_range_tree(
+    keys: &[usize],
+    depth: usize,
+    out: &mut String,
+    payloads: &[String],
+    next_of: &[usize],
+) {
+    let indent = "  ".repeat(depth);
+    if keys.len() == 1 {
+        let state = keys[0];
+        for line in payloads[state].lines() {
+            out.push_str(&indent);
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&format!("{indent}state[1] = {}\n", next_of[state]));
+        return;
+    }
+    let mid = keys.len() / 2;
+    out.push_str(&format!("{indent}if s <= {} then\n", keys[mid - 1]));
+    emit_range_tree(&keys[..mid], depth + 1, out, payloads, next_of);
+    out.push_str(&format!("{indent}else\n"));
+    emit_range_tree(&keys[mid..], depth + 1, out, payloads, next_of);
+    out.push_str(&format!("{indent}end\n"));
 }
 
 /// Structural obfuscation shapes: goto loops, guard dispatchers, nested
@@ -1821,7 +1878,7 @@ fn randomized_state_families_round_trip() {
             ^ 0x5EED_1234;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let program = build_state_family(&mut rng, case as usize % 5);
+        let program = build_state_family(&mut rng, case as usize % 6);
 
         let before = run(&program.source);
         assert_eq!(
