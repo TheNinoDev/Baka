@@ -21,7 +21,7 @@
 use baka_analysis::collect;
 use baka_ir::*;
 use baka_parser::BinOp;
-use crate::library::LibraryKnowledge;
+use crate::library::{value_is_discardable, LibraryKnowledge};
 use baka_runtime::{LuaKey, Table, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -766,11 +766,13 @@ fn eval_values(
             eval_expr(module, last, fold, cfg, cache, stats);
         }
     }
-    // Values beyond the target count are discarded by Lua, and dropping them
-    // keeps the printed declaration free of a stray expression.
+    // Lua evaluates every expression of the list and discards the values
+    // beyond the target count, so a surplus entry may only be dropped when it
+    // can neither take effect nor raise. A call or a raising operand stays in
+    // the printed list; this keeps `pc = 1, note()` from losing its call.
     if let Some(n) = targets {
-        if values.len() > n {
-            values.truncate(n);
+        while values.len() > n && values.last().is_some_and(value_is_discardable) {
+            values.pop();
         }
     }
 }

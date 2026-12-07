@@ -127,6 +127,13 @@ lifted by proofs over the program's own literals and comparisons.
 
 ### Fixed
 
+- **A surplus assignment value is no longer dropped**: `pc = 1, note()` still
+  evaluates the call even though its result is discarded, and
+  `local y = 2, nil + 1` still raises. Constant evaluation used to truncate the
+  value list to the target count, which skipped a call or an error the original
+  performed; it now removes a surplus value only when it can neither take effect
+  nor raise. A state update with an extra value therefore stays a loop instead
+  of losing the call.
 - **`math.floor` and `math.ceil` above 2^53 stayed floats**: the sandbox pushed
   an integer only up to 2^53, while Lua converts every integral result in
   `[-2^63, 2^63)` to an integer. The oracle now agrees with `math.type`,

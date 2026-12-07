@@ -5213,6 +5213,34 @@ fn keeps_a_state_update_with_an_extra_value() {
 }
 
 #[test]
+fn keeps_a_discarded_call_value_outside_a_state_update() {
+    // The surplus value of `pc = 1, note()` is never stored, but Lua still
+    // evaluates it, so constant evaluation may not truncate the list and skip
+    // the call.
+    let (code, sig) = check_passes(
+        r#"local out = ""
+           local function note() out = out .. "n" end
+           local pc = 0
+           pc = 1, note()
+           return out, pc"#,
+    );
+    assert_eq!(sig, "Completed|[\"n\", 1]|[]", "the extra call was dropped: {sig}\n{code}");
+    assert!(code.contains("note()"), "the extra call vanished:\n{code}");
+}
+
+#[test]
+fn keeps_a_discarded_expression_that_can_raise() {
+    // The second value is discarded, but evaluating it raises. Removing it
+    // would turn a failing program into a successful one.
+    let (code, _) = check_passes(
+        r#"local x = 1
+           local y = 2, nil + 1
+           return x"#,
+    );
+    assert!(code.contains("nil + 1"), "the raising value was dropped:\n{code}");
+}
+
+#[test]
 fn keeps_a_state_update_with_two_state_targets() {
     // Two targets write the same state, so the final value is the second one;
     // the trace cannot pick a single next state and preserves the loop.
