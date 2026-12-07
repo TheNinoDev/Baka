@@ -12046,9 +12046,10 @@ return pc"#,
 }
 
 #[test]
-fn refuses_a_guarded_loop_that_returns_from_the_guard() {
-    // A guard that returns leaves the loop for the caller, which is not the
-    // loop condition; the statements after the loop would stop running.
+fn lifts_a_guarded_loop_that_returns_from_the_guard() {
+    // A guard that returns leaves the enclosing function, not the loop, so the
+    // lifted code keeps the same `return` after the copied arms and the
+    // statements after the loop stop running exactly as before.
     let (code, report) = check_lift(
         r#"local code = string.char(1)
 local pc = 1
@@ -12063,8 +12064,184 @@ while true do
 end
 return pc"#,
     );
-    assert_eq!(report.lifted_vms, 0, "a returning guard loop was lifted: {report:?}");
-    let _ = code;
+    assert!(
+        report.lifted_vms > 0,
+        "a returning guard loop was not lifted: {report:?}"
+    );
+    assert!(
+        !code.contains("while"),
+        "the guard loop was not rewritten:\n{code}"
+    );
+    assert!(
+        code.contains("done"),
+        "the exit return was lost:\n{code}"
+    );
+}
+
+#[test]
+fn lifts_a_loop_whose_exit_arm_returns() {
+    // 'while true do if pc <= #code then <body> else return end end' chooses
+    // between the body and the exit. The body runs while the counter is in
+    // range and the exit arm returns the value the lifted tail must keep.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local function run()
+  local regs = {}
+  local pc = 1
+  while true do
+    if pc <= #code then
+      local op = string.byte(code, pc)
+      if op == 1 then
+        regs[1] = 7
+        pc = pc + 1
+      elseif op == 2 then
+        regs[2] = 9
+        pc = pc + 1
+      else
+        return "bad opcode"
+      end
+    else
+      return regs[1] + regs[2], pc
+    end
+  end
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop with a returning exit arm was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_whose_then_arm_returns() {
+    // The mirrored choice: 'if <exit> then return else <body> end' runs the
+    // body while the exit test is false. This counter decreases, so its bound
+    // is the '>' orientation the loop proof walks in the other direction.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 1)
+local function run()
+  local regs = {}
+  local step = 2
+  while true do
+    if step <= 0 then
+      return regs[1], regs[2], step
+    else
+      local op = string.byte(code, step)
+      if op == 1 then
+        regs[1] = 10
+        step = step - 1
+      else
+        return "bad opcode", step
+      end
+    end
+  end
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop whose then arm returns was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_whose_exit_arm_breaks() {
+    // A 'break' exit belongs to the loop: the copied arms fall through to the
+    // statements after the loop, so no trailing statement is emitted and the
+    // statements after the loop still run.
+    let (code, report) = check_lift(
+        r#"local code = string.char(5)
+local function run()
+  local seen = 0
+  local pc = 1
+  while true do
+    if pc <= #code then
+      local op = string.byte(code, pc)
+      if op == 5 then
+        seen = op
+        pc = pc + 1
+      else
+        break
+      end
+    else
+      break
+    end
+  end
+  return seen, pc
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop with a breaking exit arm was not lifted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_loop_whose_arm_returns() {
+    // An arm that returns ends the function on that iteration, so the loop
+    // always returns and the statements after it are unreachable: the lift
+    // drops them, because a `return` must be the last statement of its block.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2)
+local function run()
+  local seen = 0
+  local pc = 1
+  while pc <= #code do
+    local op = string.byte(code, pc)
+    if op == 1 then
+      seen = 1
+      pc = pc + 1
+    else
+      return "stop", pc
+    end
+  end
+  return seen, pc
+end
+return run()"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a loop with a returning arm was not lifted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
+    assert!(code.contains("stop"), "the returning arm was lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_loop_whose_exit_arm_has_a_side_effect() {
+    // The exit arm must be exactly the jump. A statement before it would run
+    // once per refused iteration in the lift, which the original never does.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local pc = 1
+local extra = 0
+while true do
+  if pc <= #code then
+    local op = string.byte(code, pc)
+    if op == 1 then
+      pc = pc + 1
+    else
+      break
+    end
+  else
+    extra = extra + 1
+    return extra
+  end
+end
+return pc, extra"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a loop with a side-effecting exit arm was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
 }
 
 #[test]

@@ -10,10 +10,14 @@
 //! # Precondition
 //!
 //! The loop is a `while` whose condition compares one counter with a literal
-//! bound (`pc <= #code`), or the equivalent `while true` form that tests the
-//! same condition in a leading `if <exit> then break end` guard. The counter is
-//! a local with an integer literal initial value in the same block, or one
-//! literal-key cell of a
+//! bound (`pc <= #code`), or the equivalent `while true` form that states the
+//! exit at the top of the body: a leading `if <exit> then break end` guard, a
+//! `if <test> then <body> else <exit> end` choice, or either spelling with a
+//! `return` exit. A `break` exit is the loop's own termination and the lifted
+//! code reproduces it by falling through; a `return` exit leaves the enclosing
+//! function, so the lift appends the same `return` after the copied arms when
+//! the counter leaves its range. The counter is a local with an integer literal
+//! initial value in the same block, or one literal-key cell of a
 //! single-definition literal table in that block (`local st = {1}`,
 //! `while st[1] <= #code`). A cell shape first copies the cell to a loop-local
 //! (`local pc = st[1]`); the read, the conditions and the advance use the
@@ -742,7 +746,7 @@ fn lift_block(
         };
         let span = block.stmts[index].span;
         let before = &block.stmts[..index];
-        let lifted = lift_loop(
+        let lifted = lift_dispatch(
             module,
             fid,
             before,
@@ -754,32 +758,19 @@ fn lift_block(
             literals,
             cells,
             handlers,
-        )
-        .or_else(|| {
-            // A `while true` loop that tests the exit condition at the top of
-            // its body is the same condition-first loop with the guard
-            // removed; the test runs before the body on every iteration.
-            let (condition, rest) = guarded_condition(cond, body)?;
-            lift_loop(
-                module,
-                fid,
-                before,
-                &condition,
-                &rest,
-                span,
-                libs,
-                captured,
-                literals,
-                cells,
-                handlers,
-            )
-        });
-        let Some((replacement, instructions)) = lifted else {
+        );
+        let Some((replacement, instructions, terminates)) = lifted else {
             index += 1;
             continue;
         };
         let emitted = replacement.len();
         block.stmts.splice(index..=index, replacement);
+        // A lifted loop that returns from the function leaves the rest of the
+        // block unreachable, and a `return` has to be the last statement of its
+        // block, so the dead tail is dropped.
+        if terminates {
+            block.stmts.truncate(index + emitted);
+        }
         stats.loops += 1;
         stats.instructions += instructions;
         // Continue after the emitted copies so an arm's inner loop is not
@@ -789,17 +780,155 @@ fn lift_block(
     }
 }
 
-/// The condition-first form of a guarded loop. A `while true` loop whose first
-/// statement is `if <exit> then break end` runs its body only while the exit
-/// test is false, which is exactly `while not <exit> do ... end`. The guard must
-/// be first, must leave the loop only by `break`, and its negation must be a
+/// Lift one dispatch loop in its plain or its guarded spelling.
+///
+/// The third value reports that the replacement ends by returning from the
+/// enclosing function, so the statements after the loop are unreachable. A
+/// `break` exit needs nothing: the lifted code reaches the same point by
+/// falling out of the copied arms.
+fn lift_dispatch(
+    module: &mut Module,
+    fid: FuncId,
+    before: &[Statement],
+    cond: &Expr,
+    body: &Block,
+    span: Span,
+    libs: &LibraryKnowledge,
+    captured: &BTreeSet<VarId>,
+    literals: &BTreeMap<VarId, Literal>,
+    cells: &CellFacts,
+    handlers: &HandlerFacts,
+) -> Option<(Vec<Statement>, u64, bool)> {
+    let plain = lift_loop(
+        module, fid, before, cond, body, span, libs, captured, literals, cells, handlers,
+    );
+    if let Some((statements, instructions, stop)) = plain {
+        // A condition-first loop has no exit arm of its own, but one of its
+        // arms may still return from the function.
+        return Some((statements, instructions, stop == LiftStop::Return));
+    }
+    let (condition, rest, exit) = guarded_loop(cond, body)?;
+    let (mut statements, instructions, stop) = lift_loop(
+        module,
+        fid,
+        before,
+        &condition,
+        &rest,
+        span,
+        libs,
+        captured,
+        literals,
+        cells,
+        handlers,
+    )?;
+    // A `return` exit is not the loop's own, so the lifted code keeps it. An
+    // arm that returned already ends the function, so its exit arm never runs.
+    let terminates = match (stop, exit) {
+        (LiftStop::Return, _) => true,
+        (LiftStop::Bound, LoopExit::Return(statement)) => {
+            statements.push(statement);
+            true
+        }
+        _ => false,
+    };
+    Some((statements, instructions, terminates))
+}
+
+/// How a lifted loop stopped: its counter left the range, so the exit arm
+/// runs, or one of its arms broke out of the loop or returned from the
+/// function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiftStop {
+    Bound,
+    Break,
+    Return,
+}
+
+/// The statement a guarded loop's exit arm runs.
+enum LoopExit {
+    /// The loop ends and execution continues after it.
+    Break,
+    /// The enclosing function returns. The lift re-emits the statement.
+    Return(Statement),
+}
+
+/// Classify a loop-exit arm. It must be exactly one `break` or `return`;
+/// anything before the jump would be re-executed by the lift in a position the
+/// original never runs.
+fn loop_exit(block: &Block) -> Option<LoopExit> {
+    let [only] = block.stmts.as_slice() else {
+        return None;
+    };
+    match &only.kind {
+        StmtKind::Break => Some(LoopExit::Break),
+        StmtKind::Return { .. } => Some(LoopExit::Return(only.clone())),
+        _ => None,
+    }
+}
+
+/// The condition-first form of a guarded loop.
+///
+/// A `while true` loop states its exit in one of two ways, and both are the
+/// same bounded loop as `while <condition> do <body> end`:
+///
+/// ```text
+/// if <exit> then break end        -- a leading guard, before the body
+/// <body>
+/// ```
+///
+/// ```text
+/// if <test> then <body> else <exit> end
+/// ```
+///
+/// The guard must be the first statement, the choice must be the whole body,
+/// the exit arm must be exactly one jump, and the condition must be a
 /// comparison the counter proof understands; anything else is refused.
-fn guarded_condition(cond: &Expr, body: &Block) -> Option<(Expr, Block)> {
+fn guarded_loop(cond: &Expr, body: &Block) -> Option<(Expr, Block, LoopExit)> {
     if !matches!(cond.as_const(), Some(Literal::Bool(true))) {
         return None;
     }
-    let (exit, rest) = crate::unroll::leading_exit_guard(body)?;
-    Some((crate::unroll::negate_comparison(&exit)?, rest))
+    let first = body.stmts.first()?;
+    let StmtKind::If { branches, else_block } = &first.kind else {
+        return None;
+    };
+    let [(test, then_body)] = branches.as_slice() else {
+        return None;
+    };
+    // The choice form: one test selects between the body and the exit, so the
+    // loop body is exactly that `if`.
+    if let Some(else_body) = else_block {
+        if body.stmts.len() != 1 {
+            return None;
+        }
+        if let Some(exit) = loop_exit(then_body) {
+            // `if <exit> then <jump> else <body> end` runs the body only while
+            // the exit test is false.
+            if else_body.stmts.is_empty() {
+                return None;
+            }
+            return Some((
+                crate::unroll::negate_comparison(test)?,
+                else_body.clone(),
+                exit,
+            ));
+        }
+        let exit = loop_exit(else_body)?;
+        // `if <test> then <body> else <jump> end` runs the body while the test
+        // holds and jumps when it fails.
+        if then_body.stmts.is_empty() {
+            return None;
+        }
+        return Some((test.clone(), then_body.clone(), exit));
+    }
+    // The guard form: `if <exit> then <jump> end` before the body.
+    let exit = loop_exit(then_body)?;
+    let rest = Block {
+        stmts: body.stmts[1..].to_vec(),
+    };
+    if rest.stmts.is_empty() {
+        return None;
+    }
+    Some((crate::unroll::negate_comparison(test)?, rest, exit))
 }
 
 /// Recognise one dispatch loop. Everything is proven before a single statement
@@ -816,7 +945,7 @@ fn lift_loop(
     literals: &BTreeMap<VarId, Literal>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
-) -> Option<(Vec<Statement>, u64)> {
+) -> Option<(Vec<Statement>, u64, LiftStop)> {
     // A copied arm allocates bindings for its declarations while the iteration
     // list is being emitted. A refusal must leave the module exactly as it was,
     // so the bookkeeping is rolled back.
@@ -842,9 +971,13 @@ fn lift_loop_inner(
     literals: &BTreeMap<VarId, Literal>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
-) -> Option<(Vec<Statement>, u64)> {
+) -> Option<(Vec<Statement>, u64, LiftStop)> {
     let (counter, cmp, bound_expr) = counter_condition(cond)?;
-    if !matches!(cmp, BinOp::Lt | BinOp::Le) {
+    // The orientation is the loop's own: an increasing counter is bounded
+    // above (`pc <= #code`) and a decreasing one below (`state > 0`). The
+    // simulation walks the counter value by value in either direction.
+    // Equality cannot bound a loop that changes its counter.
+    if !matches!(cmp, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
         return None;
     }
     let bound = counter_int(&eval_static(bound_expr, literals, libs)?, libs.luau)?;
@@ -1034,6 +1167,7 @@ fn lift_loop_inner(
     };
 
     let mut emitted: Vec<Statement> = Vec::new();
+    let mut stop = LiftStop::Bound;
     let mut statements = 0usize;
     let mut value = initial;
     let mut instructions = 0u64;
@@ -1041,6 +1175,8 @@ fn lift_loop_inner(
         let in_range = match cmp {
             BinOp::Lt => value < bound,
             BinOp::Le => value <= bound,
+            BinOp::Gt => value > bound,
+            BinOp::Ge => value >= bound,
             _ => false,
         };
         if !in_range {
@@ -1133,13 +1269,21 @@ fn lift_loop_inner(
             emitted.extend(arm.stmts);
         }
         instructions += 1;
-        if matches!(terminal, ArmEnd::Break | ArmEnd::Return) {
-            break;
+        match terminal {
+            ArmEnd::Break => {
+                stop = LiftStop::Break;
+                break;
+            }
+            ArmEnd::Return => {
+                stop = LiftStop::Return;
+                break;
+            }
+            ArmEnd::Advance => {}
         }
         value = next;
     }
 
-    Some((emitted, instructions))
+    Some((emitted, instructions, stop))
 }
 
 /// Rewrite a handler-table dispatch into the same guarded arm list an explicit
