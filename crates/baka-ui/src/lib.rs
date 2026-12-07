@@ -11,8 +11,8 @@ pub struct Asset {
 }
 
 impl Asset {
-    /// The asset text, for the HTML, CSS and JavaScript sources. The font and
-    /// the logo are bytes only and never call this.
+    /// The asset text, for the HTML, CSS, JavaScript and SVG sources. The font
+    /// is bytes only and never calls this.
     pub fn text(&self) -> &'static str {
         std::str::from_utf8(self.body).expect("embedded text asset must be UTF-8")
     }

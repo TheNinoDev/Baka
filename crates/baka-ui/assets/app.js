@@ -3598,7 +3598,7 @@
   $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
   $("about-install").addEventListener("click", installUpdate);
 
-  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-region", "opt-inline", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps", "opt-verify-ms"].forEach(function (id) {
+  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-region", "opt-inline", "opt-handlers", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps", "opt-verify-ms"].forEach(function (id) {
     $(id).addEventListener("change", function () {
       syncVerifyOptions();
       updateModeHint();
