@@ -99,8 +99,11 @@ The dispatch may also go through a proven literal handler table,
 constructor followed by consecutive literal-key closure stores), the variable is
 referenced nowhere else in the module beyond that construction and the one
 read, and the optional nil guard is removed because every executed key is
-proven present. Each handler is copied into the arm its opcode selects and its
-single tail return becomes the next counter value when it folds to a literal.
+proven present. A repeated constructor key is refused because Lua leaves its
+final value implementation-defined. Each handler is copied into the arm its
+opcode selects and its single tail return becomes the next counter value when
+it folds to a literal; a returned local is followed to its single declaration,
+so a handler that advances through a temporary still folds.
 Separately, a method call through a provably stable literal handler table is
 expanded to the exact handler body (the `vm-handler-summary` capability),
 which exposes a dispatch loop's steps without decoding them; a handler with its

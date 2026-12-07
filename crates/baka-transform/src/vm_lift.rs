@@ -292,7 +292,12 @@ fn collect_handler_tables(
                     let Some(Literal::Int(key)) = key.as_const() else {
                         break;
                     };
-                    handlers.insert(*key, *handler);
+                    // A repeated key leaves the final field of the constructor
+                    // implementation-defined in Lua, so the map is not proven.
+                    if handlers.insert(*key, *handler).is_some() {
+                        ok = false;
+                        break;
+                    }
                     stores += 1;
                     next += 1;
                 }
@@ -307,7 +312,10 @@ fn collect_handler_tables(
                         ok = false;
                         break;
                     };
-                    handlers.insert(*key, *handler);
+                    if handlers.insert(*key, *handler).is_some() {
+                        ok = false;
+                        break;
+                    }
                 }
             }
             if !ok || handlers.is_empty() || refs.get(var).copied().unwrap_or(0) != stores + 1 {
@@ -809,6 +817,32 @@ fn lift_loop(
     cells: &CellFacts,
     handlers: &HandlerFacts,
 ) -> Option<(Vec<Statement>, u64)> {
+    // A copied arm allocates bindings for its declarations while the iteration
+    // list is being emitted. A refusal must leave the module exactly as it was,
+    // so the bookkeeping is rolled back.
+    let vars = module.vars.len();
+    let lifted = lift_loop_inner(
+        module, fid, before, cond, body, span, libs, captured, literals, cells, handlers,
+    );
+    if lifted.is_none() {
+        module.vars.truncate(vars);
+    }
+    lifted
+}
+
+fn lift_loop_inner(
+    module: &mut Module,
+    fid: FuncId,
+    before: &[Statement],
+    cond: &Expr,
+    body: &Block,
+    span: Span,
+    libs: &LibraryKnowledge,
+    captured: &BTreeSet<VarId>,
+    literals: &BTreeMap<VarId, Literal>,
+    cells: &CellFacts,
+    handlers: &HandlerFacts,
+) -> Option<(Vec<Statement>, u64)> {
     let (counter, cmp, bound_expr) = counter_condition(cond)?;
     if !matches!(cmp, BinOp::Lt | BinOp::Le) {
         return None;
@@ -1117,7 +1151,7 @@ fn lift_loop(
 /// one the simulation evaluates for the opcode: the lookup key when the read
 /// is the lookup itself, otherwise the read that produced the key.
 fn synthesize_handler_arms(
-    module: &mut Module,
+    module: &Module,
     fid: FuncId,
     before: &[Statement],
     read_var: VarId,
@@ -1284,7 +1318,7 @@ fn synthesize_handler_arms(
 /// stream or a global. Its locals are re-homed so the printed names resolve to
 /// fresh bindings owned by the loop's function.
 fn handler_arm(
-    module: &mut Module,
+    module: &Module,
     fid: FuncId,
     hfid: FuncId,
     visible: &BTreeMap<String, VarId>,
@@ -1379,7 +1413,9 @@ fn handler_arm(
                     Place::Var(var) => {
                         let owner = module.var(*var).func;
                         if *var == param
-                            || (owner == fid && forbidden.contains(var))
+                            || (owner == fid
+                                && (forbidden.contains(var)
+                                    || visible.get(&module.var(*var).name) != Some(var)))
                             || (owner != fid && owner != hfid)
                         {
                             writes = false;
@@ -1395,75 +1431,15 @@ fn handler_arm(
         return None;
     }
 
-    // Re-home every variable the handler owns to a fresh binding in the loop's
-    // function. The original names are kept, so the copied local declarations
-    // shadow the same surrounding bindings the original closure did.
-    let owned: Vec<VarId> = module
-        .vars
-        .iter()
-        .filter(|var| var.func == hfid && var.id != param)
-        .map(|var| var.id)
-        .collect();
-    let mut rehome: BTreeMap<VarId, VarId> = BTreeMap::new();
-    for var in owned {
-        let source = module.vars[var as usize].clone();
-        let id = u32::try_from(module.vars.len()).ok()?;
-        module.vars.push(Var {
-            id,
-            name: source.name,
-            func: fid,
-            is_param: false,
-            synthetic: source.synthetic,
-            ty: source.ty,
-            hint: source.hint,
-            decl_span: source.decl_span,
-        });
-        rehome.insert(var, id);
-    }
-
-    baka_analysis::walk::each_block_mut(&mut body, &mut |block| {
-        for stmt in &mut block.stmts {
-            match &mut stmt.kind {
-                StmtKind::Local { vars, .. } => {
-                    for var in vars {
-                        if let Some(next) = rehome.get(var) {
-                            *var = *next;
-                        }
-                    }
-                }
-                StmtKind::Assign { targets, .. } => {
-                    for target in targets {
-                        if let Place::Var(var) = target {
-                            if let Some(next) = rehome.get(var) {
-                                *var = *next;
-                            }
-                        }
-                    }
-                }
-                StmtKind::NumericFor { var, .. } => {
-                    if let Some(next) = rehome.get(var) {
-                        *var = *next;
-                    }
-                }
-                StmtKind::GenericFor { vars, .. } => {
-                    for var in vars {
-                        if let Some(next) = rehome.get(var) {
-                            *var = *next;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
+    // Planning is read-only: the copied body keeps the handler's own VarIds
+    // and every emitted copy re-binds them in the loop's function
+    // (fresh_arm_vars), so a refusal never allocates a binding.
     baka_analysis::walk::each_block_mut(&mut body, &mut |block| {
         for stmt in &mut block.stmts {
             baka_analysis::walk::each_stmt_expr_mut(stmt, &mut |expr| {
                 if let Expr::Var(var) = expr {
                     if *var == param {
                         *expr = arg.clone();
-                    } else if let Some(next) = rehome.get(var) {
-                        *expr = Expr::Var(*next);
                     }
                 }
             });
@@ -1475,13 +1451,74 @@ fn handler_arm(
         if let Expr::Var(var) = expr {
             if *var == param {
                 *expr = arg.clone();
-            } else if let Some(next) = rehome.get(var) {
-                *expr = Expr::Var(*next);
             }
         }
     });
     body.stmts.pop();
+    // A handler often advances through a temporary ("local npc = pc + 2;
+    // return npc"). The simulation evaluates only the returned expression, so
+    // a returned local is followed to its single declaration. A local written
+    // more than once, or one whose declaration has no value, is not a literal
+    // and refuses the handler.
+    resolve_return_alias(&body, &mut next)?;
     Some((body, next))
+}
+
+/// Follow a returned local to the single declaration that writes it.
+///
+/// The handler body was already rewritten so its parameter reads name the
+/// loop's counter expression. A returned binding that the body does not
+/// declare is left alone: the caller's literal evaluation decides whether it
+/// is the counter, a proven literal or something runtime-dependent. A body
+/// local with exactly one declaration is substituted so the terminal value can
+/// fold; any second write makes the binding non-literal.
+fn resolve_return_alias(body: &Block, next: &mut Expr) -> Option<()> {
+    for _ in 0..8 {
+        let Expr::Var(var) = next else {
+            return Some(());
+        };
+        let var = *var;
+        let mut init: Option<Expr> = None;
+        let mut writes = 0usize;
+        baka_analysis::walk::each_block(body, &mut |block| {
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    StmtKind::Local { vars, values } => {
+                        for (slot, declared) in vars.iter().enumerate() {
+                            if *declared == var {
+                                writes += 1;
+                                init = values.get(slot).cloned();
+                            }
+                        }
+                    }
+                    StmtKind::Assign { targets, .. } => {
+                        for target in targets {
+                            if matches!(target, Place::Var(written) if *written == var) {
+                                writes += 1;
+                            }
+                        }
+                    }
+                    StmtKind::NumericFor { var: binding, .. } => {
+                        if *binding == var {
+                            writes += 1;
+                        }
+                    }
+                    StmtKind::GenericFor { vars, .. } => {
+                        if vars.contains(&var) {
+                            writes += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        match writes {
+            0 => return Some(()),
+            1 => *next = init?,
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Give every variable the arm declares its own binding.

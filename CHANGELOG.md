@@ -50,9 +50,12 @@ semantic versioning once the engine leaves 0.x.
   global; its return expression is evaluated with the loop's literal counter
   and becomes the next counter value. The handler body is copied with its
   locals re-homed, the guard is dropped because every executed key is proven
-  present, and the loop becomes straight-line code. A captured single-write
-  literal stream is now accepted by the lift, so a handler table and its
-  handlers can close over the instruction bytes.
+  present, and the loop becomes straight-line code. A repeated constructor key
+  is refused because Lua leaves the final field implementation-defined, and a
+  handler that returns a local is followed to the single declaration that
+  writes it so its advance still folds. A captured single-write literal stream
+  is now accepted by the lift, so a handler table and its handlers can close
+  over the instruction bytes.
 
 ### Fixed
 

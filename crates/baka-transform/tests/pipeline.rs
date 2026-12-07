@@ -11866,6 +11866,133 @@ return pc"#,
 }
 
 #[test]
+fn lifts_a_handler_that_returns_a_local_literal() {
+    // The handler advances through a temporary. The returned local has one
+    // declaration, so the terminal value still folds to a literal.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7)
+local regs = {}
+local ops = {}
+ops[1] = function(pc)
+  local r = string.byte(code, pc + 1)
+  regs[r] = 7
+  local npc = pc + 2
+  return npc
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the aliased handler was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 1, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains('7'), "the handler body was lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_form_two_handler_table_loop() {
+    // The opcode is read into its own local first and the handler is looked
+    // up in a constructor table keyed by that local.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 7, 2, 9)
+local regs = {}
+local ops = {
+  [1] = function(pc)
+    regs[string.byte(code, pc + 1)] = 7
+    return pc + 2
+  end,
+  [2] = function(pc)
+    regs[string.byte(code, pc + 1)] = 9
+    return pc + 2
+  end,
+}
+local pc = 1
+while pc <= #code do
+  local op = string.byte(code, pc)
+  local handler = ops[op]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(report.lifted_vms > 0, "the form-two handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_repeated_constructor_key() {
+    // Lua leaves the final value of a repeated constructor key
+    // implementation-defined, so the map is not proven and the loop stays.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1)
+local ops = {
+  [1] = function(pc) return pc + 1 end,
+  [1] = function(pc) return pc + 2 end,
+}
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a repeated constructor key was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_table_with_a_missing_opcode() {
+    // The stream selects an opcode the map does not define. The guard would
+    // have aborted the original loop, so the lift must keep it.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 9)
+local ops = { [1] = function(pc) return pc + 1 end }
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return pc"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a missing opcode was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
+fn refuses_a_handler_that_writes_a_shadowed_captured_local() {
+    // The handler writes the outer local "value", but a later local of the
+    // same name shadows it at the loop. The copied body must not resolve the
+    // write to the wrong binding, so the loop stays.
+    let (code, report) = check_lift(
+        r#"local value = 0
+local code = string.char(1)
+local ops = {}
+ops[1] = function(pc)
+  value = 5
+  return pc + 1
+end
+local value = 9
+local pc = 1
+while pc <= #code do
+  local handler = ops[string.byte(code, pc)]
+  if not handler then break end
+  pc = handler(pc)
+end
+return pc, value"#,
+    );
+    assert_eq!(report.lifted_vms, 0, "a shadowed captured write was lifted: {report:?}");
+    assert!(code.contains("while"), "the loop was rewritten:\n{code}");
+}
+
+#[test]
 fn refuses_a_guarded_loop_whose_guard_is_not_first() {
     // The read runs before the bound test, so the loop can read past the end
     // of the stream; it is not the condition-first loop the proof covers.
