@@ -5021,6 +5021,92 @@ fn unflattens_a_snapshot_cell_dispatcher_with_a_loop_exit_test() {
 }
 
 #[test]
+fn unflattens_a_scalar_range_tree_dispatcher() {
+    // A compiled switch keys its arms through ordered comparisons instead of
+    // one equality test per state. The state is declared next to an unrelated
+    // local, so the seed has to come from its own position in the declaration.
+    let (code, sig) = check_passes(
+        r#"local state, label = 0, "x"
+           local acc = 0
+           while true do
+             if state <= 0 then
+               acc = acc + 10
+               state = 1
+             else
+               return acc + 1
+             end
+           end"#,
+    );
+    assert_eq!(sig, "Completed|[11]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_scalar_range_tree_with_a_break_arm() {
+    // Three ranges, one of which leaves the loop. The trace selects the leaf
+    // the visit state reaches, so the recovered code is the visit order.
+    let (code, sig) = check_passes(
+        r#"local pc = 3
+           local out = ""
+           while true do
+             if pc <= 2 then
+               out = out .. "a"
+               pc = 5
+             elseif pc <= 4 then
+               out = out .. "b"
+               pc = 0
+             else
+               break
+             end
+           end
+           return out"#,
+    );
+    assert_eq!(sig, "Completed|[\"ba\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_scalar_range_tree_with_a_prefix_statement() {
+    // A statement before the tree runs once per iteration, so it is emitted
+    // before the leaf the visit selects.
+    let (code, sig) = check_passes(
+        r#"local flag = 0
+           local acc = 1
+           while true do
+             acc = acc * 2
+             if flag <= 0 then
+               acc = acc + 1
+               flag = 1
+             else
+               break
+             end
+           end
+           return acc"#,
+    );
+    assert_eq!(sig, "Completed|[6]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_range_tree_over_a_non_integer_state() {
+    // Ordering is only defined for integer states: a string state would need
+    // the reference collation, so the loop is preserved instead of guessed.
+    let (code, _) = check_passes(
+        r#"local pc = "a"
+           local out = ""
+           while true do
+             if pc <= "b" then
+               out = out .. "a"
+               pc = "z"
+             else
+               break
+             end
+           end
+           return out"#,
+    );
+    assert!(code.contains("while"), "the string range was lifted:\n{code}");
+}
+#[test]
 fn unflattens_a_scalar_dispatcher_that_returns_from_a_leaf() {
     // The second arm returns from the enclosing function instead of storing
     // another state. The return is emitted and the trace stops at it, so the

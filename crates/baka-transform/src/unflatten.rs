@@ -1305,6 +1305,13 @@ fn unflatten_block(
                 if !captured.contains(&pc) {
                     let mut traced = trace(body, pc, &initial, &shape, None, captured, transition_fns, effect_fns);
                     if traced.is_none() {
+                        // A compiled switch keys its arms through a tree of
+                        // ordered comparisons instead of one equality test per
+                        // state. The leaf is selected per visit, so a
+                        // transition map cannot be applied to a static key.
+                        traced = trace_tree(body, pc, &initial, &shape, transition_fns, effect_fns);
+                    }
+                    if traced.is_none() {
                         for (table, cells) in transition_maps(&pending_cells, captured) {
                             if let Some(found) =
                                 trace(body, pc, &initial, &shape, Some((table, &cells)), captured, transition_fns, effect_fns)
@@ -1318,7 +1325,9 @@ fn unflatten_block(
                         stats.dispatchers += 1;
                         stats.blocks_recovered += recovered;
                         let mut block = Block::new(seq);
-                        if state_is_observed_outside(body, pc, reads, &shape) {
+                        if !block_ends_in_return(&block)
+                            && state_is_observed_outside(body, pc, reads, &shape)
+                        {
                             block.push(final_var_store(pc, &final_state, st.span));
                         }
                         replacement = Some((Source::Var(pc), block));
@@ -1355,7 +1364,9 @@ fn unflatten_block(
                             stats.dispatchers += 1;
                             stats.blocks_recovered += seq.len() as u64;
                             let mut block = Block::new(seq);
-                            if state_is_observed_outside(body, pc, reads, &shape) {
+                            if !block_ends_in_return(&block)
+                                && state_is_observed_outside(body, pc, reads, &shape)
+                            {
                                 block.push(final_var_store(pc, &final_state, st.span));
                             }
                             replacement = Some((Source::Var(pc), block));
@@ -1382,7 +1393,9 @@ fn unflatten_block(
                         stats.dispatchers += 1;
                         stats.blocks_recovered += recovered;
                         let mut block = Block::new(seq);
-                        if cell_is_observed_outside(body, &cell, reads) {
+                        if !block_ends_in_return(&block)
+                            && cell_is_observed_outside(body, &cell, reads)
+                        {
                             block.push(final_cell_store(&cell, &final_state, st.span));
                         }
                         replacement = Some((Source::Cell(cell), block));
@@ -1411,7 +1424,9 @@ fn unflatten_block(
                             stats.dispatchers += 1;
                             stats.blocks_recovered += recovered;
                             let mut block = Block::new(seq);
-                            if cell_is_observed_outside(body, &cell, reads) {
+                            if !block_ends_in_return(&block)
+                                && cell_is_observed_outside(body, &cell, reads)
+                            {
                                 block.push(final_cell_store(&cell, &final_state, st.span));
                             }
                             replacement = Some((Source::Cell(cell), block));
@@ -1452,9 +1467,7 @@ fn unflatten_block(
         stmt_value_vars(&st, &mut escaped);
         pending_cells.retain(|cell, _| !escaped.contains(&cell.table));
         fresh.retain(|table| !escaped.contains(table));
-        if let Some((pc, value)) = init_state(&st) {
-            pending.insert(pc, value);
-        }
+        init_states(&st, &mut pending);
         if let Some((table, cells)) = init_cells(&st) {
             if !captured.contains(&table) {
                 for (key, value) in cells {
@@ -1495,29 +1508,35 @@ fn unflatten_block(
     b.stmts = out;
 }
 
-fn init_state(st: &Statement) -> Option<(VarId, State)> {
-    match &st.kind {
-        StmtKind::Local { vars, values } => {
-            if vars.len() != 1 {
-                return None;
-            }
-            let v = vars[0];
-            if values.len() != 1 {
-                return None;
-            }
-            state_key(&values[0]).map(|s| (v, s))
-        }
+/// Record every target of a declaration or assignment whose value is a proven
+/// literal, so a state that is declared next to unrelated locals is still a
+/// candidate.
+///
+/// Lua assigns each value to one target in order. A target fed by a call, a
+/// table or another variable is not a proven value and is skipped: the trace
+/// simply has fewer candidates, it never assumes an unknown state.
+fn init_states(st: &Statement, out: &mut BTreeMap<VarId, State>) {
+    let (vars, values): (Vec<VarId>, &[Expr]) = match &st.kind {
+        StmtKind::Local { vars, values } => (vars.clone(), values.as_slice()),
         StmtKind::Assign { targets, values } => {
-            if targets.len() != 1 || values.len() != 1 {
-                return None;
+            let mut vars = Vec::with_capacity(targets.len());
+            for place in targets {
+                match place {
+                    Place::Var(v) => vars.push(*v),
+                    _ => return,
+                }
             }
-            let v = match &targets[0] {
-                Place::Var(v) => *v,
-                _ => return None,
-            };
-            state_key(&values[0]).map(|s| (v, s))
+            (vars, values.as_slice())
         }
-        _ => None,
+        _ => return,
+    };
+    for (index, var) in vars.iter().enumerate() {
+        // A call in the last position expands over the remaining targets, and a
+        // target with no value is nil rather than the literal next to it.
+        let Some(value) = values.get(index) else { continue };
+        if let Some(state) = state_key(value) {
+            out.insert(*var, state);
+        }
     }
 }
 
@@ -2723,6 +2742,16 @@ fn state_is_observed_outside(
         > body_reads.get(&pc).copied().unwrap_or(0) + shape.extra_reads()
 }
 
+/// Whether a recovered block already ends in a return. A store after it would
+/// be unreachable, and Lua requires a return to be the last statement of its
+/// block.
+fn block_ends_in_return(block: &Block) -> bool {
+    matches!(
+        block.stmts.last().map(|st| &st.kind),
+        Some(StmtKind::Return { .. })
+    )
+}
+
 fn final_var_store(pc: VarId, state: &State, span: Span) -> Statement {
     Statement::new(
         StmtKind::Assign {
@@ -3160,10 +3189,30 @@ impl StateTest {
     }
 }
 
-/// Parse one condition of a dispatch tree. The state side is the snapshot local
-/// or the cell expression; the other side must be a literal, so the test is
-/// pure and its value is known whenever the state is.
-fn state_test(cond: &Expr, cell: &Cell, snapshot: Option<VarId>) -> Option<StateTest> {
+/// Where a dispatch test reads its state from: one literal cell of a fresh
+/// local table, selected through a snapshot local, or a scalar local.
+#[derive(Clone, Copy)]
+enum StateSource<'a> {
+    Cell(&'a Cell, Option<VarId>),
+    Var(VarId),
+}
+
+impl StateSource<'_> {
+    fn is_state(&self, e: &Expr) -> bool {
+        match self {
+            StateSource::Cell(cell, snapshot) => match snapshot {
+                Some(v) => matches!(e, Expr::Var(candidate) if *candidate == *v),
+                None => cell_expr(e) == Some((cell.table, cell.key.clone())),
+            },
+            StateSource::Var(pc) => matches!(e, Expr::Var(candidate) if *candidate == *pc),
+        }
+    }
+}
+
+/// Parse one condition of a dispatch tree. The state side is the scalar local,
+/// the snapshot local or the cell expression; the other side must be a literal,
+/// so the test is pure and its value is known whenever the state is.
+fn state_test(cond: &Expr, source: StateSource) -> Option<StateTest> {
     let Expr::Binary { op, lhs, rhs } = cond else {
         return None;
     };
@@ -3173,11 +3222,7 @@ fn state_test(cond: &Expr, cell: &Cell, snapshot: Option<VarId>) -> Option<State
     ) {
         return None;
     }
-    let is_state = |e: &Expr| match snapshot {
-        Some(v) => matches!(e, Expr::Var(candidate) if *candidate == v),
-        None => cell_expr(e) == Some((cell.table, cell.key.clone())),
-    };
-    match (is_state(lhs), is_state(rhs)) {
+    match (source.is_state(lhs), source.is_state(rhs)) {
         (true, false) => Some(StateTest {
             op: *op,
             value: state_key(rhs)?,
@@ -3187,6 +3232,23 @@ fn state_test(cond: &Expr, cell: &Cell, snapshot: Option<VarId>) -> Option<State
             value: state_key(lhs)?,
         }),
         _ => None,
+    }
+}
+
+/// Whether a place is the dispatcher state itself.
+fn place_writes_state(place: &Place, source: StateSource) -> bool {
+    match source {
+        StateSource::Cell(cell, _) => place_writes_cell(place, cell),
+        StateSource::Var(pc) => matches!(place, Place::Var(v) if *v == pc),
+    }
+}
+
+/// Whether a statement escapes the recovered region or writes the state behind
+/// the trace's back.
+fn stmt_unsafe_state(st: &Statement, source: StateSource) -> bool {
+    match source {
+        StateSource::Cell(cell, snapshot) => cell_stmt_unsafe(st, cell, snapshot),
+        StateSource::Var(pc) => stmt_unsafe_for_unflatten(st, pc),
     }
 }
 
@@ -3254,8 +3316,7 @@ impl DispatchNode {
 /// Parse an `if` statement as one level of a dispatch tree.
 fn dispatch_if(
     stmt: &Statement,
-    cell: &Cell,
-    snapshot: Option<VarId>,
+    source: StateSource,
     arms: &mut Vec<DispatchArm>,
 ) -> Option<DispatchNode> {
     let StmtKind::If {
@@ -3268,30 +3329,28 @@ fn dispatch_if(
     if branches.is_empty() {
         return None;
     }
-    dispatch_chain(branches, else_block.as_ref(), 0, cell, snapshot, arms)
+    dispatch_chain(branches, else_block.as_ref(), 0, source, arms)
 }
 
 fn dispatch_chain(
     branches: &[(Expr, Block)],
     else_block: Option<&Block>,
     index: usize,
-    cell: &Cell,
-    snapshot: Option<VarId>,
+    source: StateSource,
     arms: &mut Vec<DispatchArm>,
 ) -> Option<DispatchNode> {
     let Some((cond, block)) = branches.get(index) else {
-        return dispatch_block(else_block?, cell, snapshot, arms);
+        return dispatch_block(else_block?, source, arms);
     };
-    let test = state_test(cond, cell, snapshot)?;
-    let then = dispatch_block(block, cell, snapshot, arms)?;
+    let test = state_test(cond, source)?;
+    let then = dispatch_block(block, source, arms)?;
     // `elseif` is a test nested in the previous test's default branch.
     let otherwise = if index + 1 < branches.len() || else_block.is_some() {
         Some(Box::new(dispatch_chain(
             branches,
             else_block,
             index + 1,
-            cell,
-            snapshot,
+            source,
             arms,
         )?))
     } else {
@@ -3308,28 +3367,27 @@ fn dispatch_chain(
 /// search, anything else is a leaf.
 fn dispatch_block(
     block: &Block,
-    cell: &Cell,
-    snapshot: Option<VarId>,
+    source: StateSource,
     arms: &mut Vec<DispatchArm>,
 ) -> Option<DispatchNode> {
     if let [stmt] = block.stmts.as_slice() {
         if let StmtKind::If { branches, .. } = &stmt.kind {
             let names_state = branches
                 .first()
-                .and_then(|entry| state_test(&entry.0, cell, snapshot))
+                .and_then(|entry| state_test(&entry.0, source))
                 .is_some();
             if names_state {
-                return dispatch_if(stmt, cell, snapshot, arms);
+                return dispatch_if(stmt, source, arms);
             }
         }
     }
-    let arm = dispatch_arm(block, cell, snapshot)?;
+    let arm = dispatch_arm(block, source)?;
     arms.push(arm);
     Some(DispatchNode::Arm(arms.len() - 1))
 }
 
 /// Reduce one leaf to its payload and the way it leaves the dispatcher.
-fn dispatch_arm(block: &Block, cell: &Cell, snapshot: Option<VarId>) -> Option<DispatchArm> {
+fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
     if contains_goto(block) || contains_continue(block) || contains_label(block) {
         return None;
     }
@@ -3345,7 +3403,7 @@ fn dispatch_arm(block: &Block, cell: &Cell, snapshot: Option<VarId>) -> Option<D
         _ => {
             let last = seq.last()?;
             let (residual, targets, values) = split_state_update(last)?;
-            if targets.len() != 1 || values.len() != 1 || !place_writes_cell(&targets[0], cell) {
+            if targets.len() != 1 || values.len() != 1 || !place_writes_state(&targets[0], source) {
                 return None;
             }
             let index = seq.len() - 1;
@@ -3364,10 +3422,7 @@ fn dispatch_arm(block: &Block, cell: &Cell, snapshot: Option<VarId>) -> Option<D
     } else {
         &seq[..]
     };
-    if checked
-        .iter()
-        .any(|st| cell_stmt_unsafe(st, cell, snapshot))
-    {
+    if checked.iter().any(|st| stmt_unsafe_state(st, source)) {
         return None;
     }
     Some(DispatchArm {
@@ -3413,7 +3468,8 @@ fn trace_cell(
         }
     }
     let mut arms: Vec<DispatchArm> = Vec::new();
-    let tree = dispatch_if(&body.stmts[skip], cell, snapshot, &mut arms)?;
+    let source = StateSource::Cell(cell, snapshot);
+    let tree = dispatch_if(&body.stmts[skip], source, &mut arms)?;
     if !shape.supports(initial) {
         return None;
     }
@@ -3473,6 +3529,105 @@ fn trace_cell(
                         next
                     }
                 };
+            }
+            // The arm's own break or return ends the dispatcher.
+            ArmEnd::Stop | ArmEnd::Return => break,
+        }
+    }
+    Some((out, count, state))
+}
+
+/// Trace a scalar dispatcher whose branches form a tree of ordered comparisons
+/// instead of one equality test per state. A compiled switch is often lowered
+/// this way (`if state <= 4 then ... else ... end`), and a range leaf can be
+/// entered with any state in its interval, so its next state is resolved
+/// against the state the visit carries instead of a static key.
+///
+/// The body may begin with statements that do not mention the state (a register
+/// reset such as `p = nil`). They run once per iteration in the original, so
+/// they are emitted once per visit, before the selected leaf. A trailing guard
+/// is a different shape and stays with the equality reader.
+fn trace_tree(
+    body: &Block,
+    pc: VarId,
+    initial: &State,
+    shape: &Shape,
+    transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
+) -> Option<(Vec<Statement>, u64, State)> {
+    if matches!(shape, Shape::WhileGuard(_)) {
+        return None;
+    }
+    let (prefix, dispatch) = body.stmts.split_at(body.stmts.len().checked_sub(1)?);
+    let dispatch = dispatch.first()?;
+    if !matches!(&dispatch.kind, StmtKind::If { .. }) {
+        return None;
+    }
+    let var_source = StateSource::Var(pc);
+    let mut prefix_reads: BTreeMap<VarId, u32> = BTreeMap::new();
+    for st in prefix {
+        count_reads_block(&Block::new(vec![st.clone()]), &mut prefix_reads);
+        if stmt_unsafe_state(st, var_source) {
+            return None;
+        }
+    }
+    // A prefix that reads the state would observe a value the trace cannot
+    // place: the increment happens between the store and the next test.
+    if prefix_reads.get(&pc).copied().unwrap_or(0) != 0 {
+        return None;
+    }
+    let mut arms: Vec<DispatchArm> = Vec::new();
+    let tree = dispatch_if(dispatch, var_source, &mut arms)?;
+    if !shape.supports(initial) {
+        return None;
+    }
+    if !shape.is_repeat() && shape.exited(initial) {
+        return None;
+    }
+    let prefix = Block::new(prefix.to_vec());
+    let mut state = initial.clone();
+    let mut seen: BTreeSet<State> = BTreeSet::new();
+    let mut out: Vec<Statement> = Vec::new();
+    let mut count = 0u64;
+    let mut first = true;
+    loop {
+        if !(shape.is_repeat() && first) && shape.exited(&state) {
+            break;
+        }
+        if !seen.insert(state.clone()) {
+            return None;
+        }
+        first = false;
+        let arm = match tree.pick(&state)? {
+            Pick::Arm(index) => &arms[index],
+            // With no matching test and no default arm the original ran an
+            // empty iteration and looped forever, so the loop stays.
+            Pick::Missed => {
+                if shape.is_repeat() && shape.exited(&state) {
+                    break;
+                }
+                return None;
+            }
+        };
+        // Every read of the state inside the leaf observes the value this visit
+        // carries, so it is replaced before the leaf is emitted; a read that
+        // survives would observe a value the recovered code no longer writes.
+        let mut block = arm.block.clone();
+        substitute_state_reads(&mut block, pc, &state);
+        let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+        count_reads_block(&block, &mut reads);
+        if reads.get(&pc).copied().unwrap_or(0) != 0 {
+            return None;
+        }
+        out.extend(prefix.stmts.iter().cloned());
+        out.extend(block.stmts);
+        count += 1;
+        if count > 1024 {
+            return None;
+        }
+        match &arm.end {
+            ArmEnd::Update(expr) => {
+                state = resolve_next(expr, pc, &state, None, transition_fns, effect_fns, &mut out)?;
             }
             // The arm's own break or return ends the dispatcher.
             ArmEnd::Stop | ArmEnd::Return => break,
