@@ -7228,9 +7228,9 @@ fn unflattens_a_control_flag_loop_that_breaks() {
 fn unflattens_a_dispatcher_arm_with_a_nested_break_loop() {
     // The arm runs a repeat whose break belongs to that repeat. The break
     // cannot skip dispatcher work, so the arm is copied verbatim and the
-    // dispatcher linearises.
-    let (code, sig) = check_passes(
-        r#"local function go(n)
+    // dispatcher linearises. The test runs the unflatten pass alone so no
+    // later evaluation can hide whether this pass accepted the arm.
+    let src = r#"local function go(n)
   local pc = 1
   local out = 0
   while pc ~= 0 do
@@ -7248,10 +7248,17 @@ fn unflattens_a_dispatcher_arm_with_a_nested_break_loop() {
   end
   return out
 end
-return go(5)"#,
-    );
+return go(5)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(!code.contains("while"), "dispatcher survived: {code}");
-    assert!(sig.contains("22"), "{sig}");
+    assert!(code.contains("repeat"), "the nested loop was dropped: {code}");
+    assert_eq!(signature(&original), "22");
 }
 
 #[test]
