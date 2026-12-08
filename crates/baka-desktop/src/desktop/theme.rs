@@ -7,7 +7,7 @@
 //! monospace for every number the engine produced.
 
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, text_input, Color, El, LineCap, Shape, Span, TextEdit};
+use rune::{col, el, row, text, text_input, Align, Color, El, LineCap, Shape, Span, TextEdit};
 
 use super::format;
 use crate::desktop::state::State;
@@ -717,6 +717,7 @@ pub fn field(
         .color(p.ink)
         .caret(p.red2, p.red.alpha(0.28))
         .h(30.0)
+        .align_y(Align::Center)
         .px(8.0)
         .radius(6.0)
         .fill(p.bg)
