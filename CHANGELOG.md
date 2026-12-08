@@ -7,6 +7,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A dispatcher arm may run its own loop**: an arm that contains a `repeat`,
+  `while` or `for` with a `break` or `continue` used to keep the whole
+  dispatcher, because any loop-control statement in an arm was treated as an
+  escape. A control statement inside a loop nested in the arm binds to that
+  loop before and after the rewrite, so only a `break` or `continue` outside
+  every nested loop refuses the arm. A `goto` or a label anywhere in the arm
+  still keeps the dispatcher, because a label can sit outside the nested loop
+  and the jump can leave the recovered region.
 - **A dispatcher may keep its state beside a control flag**: a loop such as
   `while alive do` whose arms advance a separate state local and clear
   `alive` on exit used to keep the whole loop. A trailing `alive = false` is
