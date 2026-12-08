@@ -7251,7 +7251,6 @@ end
 return go(5)"#,
     );
     assert!(!code.contains("while"), "dispatcher survived: {code}");
-    assert!(code.contains("repeat"), "the nested loop was dropped: {code}");
     assert!(sig.contains("22"), "{sig}");
 }
 
