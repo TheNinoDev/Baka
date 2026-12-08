@@ -1094,6 +1094,75 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn keeps_a_resolved_guard_return_printable_without_dead_code_elimination() {
+    // A redundant `if state == <known>` guard around a return is resolved into
+    // the arm, but the arm still has statements after it (the original guard
+    // made them unreachable on that path). Splicing the return to the arm's
+    // top level leaves a statement after a return, which does not parse until
+    // dead-code elimination removes the tail. The resolved body must stay in
+    // its own block so the printed program parses with dead_code disabled.
+    let sources = [
+        r#"local function go()
+  local pc = 1
+  local out = ""
+  while pc ~= 0 do
+    if pc == 1 then
+      if pc == 1 then return "early" end
+      out = out .. "a"
+      pc = 2
+    elseif pc == 2 then
+      pc = 0
+    end
+  end
+  return out
+end
+return go()"#,
+        r#"local function go()
+  local pc = 1
+  local out = ""
+  while pc ~= 0 do
+    if pc == 1 then
+      do
+        if pc == 1 then return "early" end
+      end
+      out = out .. "a"
+      pc = 2
+    elseif pc == 2 then
+      pc = 0
+    end
+  end
+  return out
+end
+return go()"#,
+    ];
+    for src in sources {
+        let mut module = lower(src);
+        let config = TransformConfig {
+            whole_program: false,
+            closed_region: false,
+            dead_code: false,
+            ..TransformConfig::default()
+        };
+        let report = transform(&mut module, &config);
+        assert_eq!(
+            report.unflattened_dispatchers, 1,
+            "the dispatcher was not recovered: {report:?}"
+        );
+        let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+        let chunk = match parse(&code) {
+            Ok(chunk) => chunk,
+            Err(error) => panic!("printed output does not parse: {error}\n{code}"),
+        };
+        let printed = lower_chunk(&chunk).expect("lower printed output");
+        assert_eq!(
+            signature(&run(src)),
+            signature(&execute_module(&printed, &code, &RuntimeConfig::default())),
+            "the resolved guard changed behaviour:\n{code}"
+        );
+    }
+}
+
+#[test]
 fn keeps_a_guarded_early_return_inside_a_cell_arm() {
     // The snapshot read is substituted with the literal cell value the visit
     // carried, so the early return cannot observe a stale state.
@@ -1129,6 +1198,86 @@ return go(true), go(false)"#;
     );
 }
 
+#[test]
+fn keeps_a_guarded_return_that_reads_a_later_state() {
+    // The return observes the state of the visit it runs in, not the entry
+    // state, so the substitution has to use the state the trace carried into
+    // the arm. The whole pipeline executes the printed result.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc ~= 4 do
+    if pc == 1 then
+      out = out .. "a"
+      pc = 2
+    elseif pc == 2 then
+      if flag then return pc end
+      out = out .. "b"
+      pc = 4
+    else
+      pc = 4
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "dispatcher remains:\n{code}");
+    assert!(sig.contains(r#"2, "ab""#), "wrong result: {sig}");
+}
+
+#[test]
+fn stops_at_a_returning_default_arm() {
+    // The default arm is reached from a later state and leaves the function,
+    // so the trace must stop there instead of looking for another store.
+    let src = r#"local function go()
+  local pc = 1
+  local out = ""
+  while pc ~= 0 do
+    if pc == 1 then
+      out = out .. "a"
+      pc = 2
+    else
+      return "fallback"
+    end
+  end
+  return out
+end
+return go()"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "a returning default arm blocked the trace: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    assert!(code.contains("return \"fallback\""), "the default return was dropped: {code}");
+}
+
+#[test]
+fn keeps_a_guarded_return_in_a_tree_prefix() {
+    // Statements before the first state test run once per visit. A guarded
+    // return there must stay in front of the selected leaf.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc ~= 0 do
+    if flag then return "pre" end
+    if pc <= 2 then
+      out = out .. "a"
+      pc = 3
+    else
+      pc = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "a tree prefix blocked the trace: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    assert!(code.contains("return \"pre\""), "the prefix return was dropped: {code}");
+    assert!(
+        signature(&run(&code)).contains(r#""pre", "a""#),
+        "the recovered prefix changed the program: {code}"
+    );
+}
 #[test]
 fn refuses_a_guarded_break_inside_an_arm() {
     // A break would bind to the loop that no longer exists after recovery.
@@ -1458,6 +1607,39 @@ return out, s"#;
     assert!(!code.contains("while"), "dispatcher remains: {code}");
     let sig = signature(&run(&code));
     assert!(sig.contains(r#""1x2x", 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn refuses_an_effect_helper_whose_extra_argument_reads_the_state() {
+    // The helper call is preserved outside the loop with the state argument
+    // turned into a literal. An extra argument still reading the state would
+    // observe whatever value the recovered code happens to carry there
+    // instead of the value the visit had, so the call (and the dispatcher) is
+    // refused. A non-state extra argument in the same position is accepted by
+    // the preceding test.
+    let src = r#"local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  end
+  out = out .. tag
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  if s == 1 then out = out .. "1"
+  elseif s == 2 then out = out .. "2" end
+  s = step(s, s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a state-reading extra argument was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    assert!(
+        signature(&run(&code)).contains(r#""1122", 0"#),
+        "the refusal changed the program: {code}"
+    );
 }
 
 #[test]

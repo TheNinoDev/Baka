@@ -106,6 +106,20 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A preserved effect-helper call refuses a state-reading extra argument**: when
+  a dispatcher update is kept as `state = helper(state, ...)`, every extra
+  argument was emitted verbatim while the loop that carried the state was
+  removed. An argument that read the state therefore observed whatever value
+  the recovered code happened to hold there instead of the visit's state, which
+  changed the program even though the helper's literal mapping was followed.
+  Such an argument now keeps the dispatcher, exactly as the cell path already
+  refused an argument that read the state cell.
+- **A resolved redundant guard around a return stays printable**: resolving an
+  inner `if state == <known> then return ... end` inside an arm that continues
+  after it spliced the return to the arm's top level, leaving a statement after
+  a return. The body now stays in its own `do` block, so the printed program
+  parses even with dead-code elimination disabled, and the statement after the
+  return stays unreachable exactly as it was in the source.
 - **Native desktop follow-ups**: the issue form reported that nothing was
   attached when an upload had failed; it now names the failed file and reason,
   keeps Create disabled while uploads are in flight, refuses a second

@@ -651,9 +651,9 @@ not an integer. A pure transition helper with an extra parameter, a non-literal
 comparison or a conditional or computed return is preserved, as is a helper loop
 that contains a missing branch or map key, a cycle or a non-literal exit test, a
 helper that captures the dispatcher state, an effect helper argument that would
-read the state cell after the loop is removed, an update that does not fold for
-the state the trace reaches, and a handler closure that is also called outside
-the dispatcher. A fork is preserved when a path is cyclic, when the two paths
+read the dispatcher state or the state cell after the loop is removed, an
+update that does not fold for the state the trace reaches, and a handler
+closure that is also called outside the dispatcher. A fork is preserved when a path is cyclic, when the two paths
 leave the loop at different states, when a path contains a second fork, when a
 fork target is an effect helper, or when the dispatcher has a trailing guard.
 A handler table that mixes state-assignment and return-form
