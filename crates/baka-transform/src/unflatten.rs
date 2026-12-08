@@ -693,6 +693,60 @@ fn cell_effect_update(
     Some((Expr::Call { func: func.clone(), args }, next))
 }
 
+/// Resolve one fork target at the state the visit carries. A pure target folds
+/// statically; an effect helper is emitted as the store that branch performs,
+/// after its effects and before the target arm's statements, exactly where the
+/// original evaluated it. The statement is `None` for a pure target.
+fn resolve_fork_store(
+    expr: &Expr,
+    pc: VarId,
+    state: &State,
+    transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
+) -> Option<(State, Option<Statement>)> {
+    if let Some(next) = next_state(expr, pc, state, None, transition_fns) {
+        return Some((next, None));
+    }
+    let (call, next) = effect_update(expr, pc, state, effect_fns)?;
+    Some((
+        next,
+        Some(Statement::new(
+            StmtKind::Assign {
+                targets: vec![Place::Var(pc)],
+                values: vec![call],
+            },
+            Span::default(),
+        )),
+    ))
+}
+
+/// The cell counterpart of [`resolve_fork_store`]: the helper call is emitted
+/// as a store into the same state cell, so a cell dispatcher records the value
+/// where the original did.
+fn resolve_fork_cell_store(
+    expr: &Expr,
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    state: &State,
+    effect_fns: &EffectFns,
+) -> Option<(State, Option<Statement>)> {
+    if let Some(next) = next_cell_state(expr, cell, snapshot, state) {
+        return Some((next, None));
+    }
+    let (call, next) = cell_effect_update(expr, cell, snapshot, state, effect_fns)?;
+    Some((next, Some(effect_cell_store(cell, call))))
+}
+
+/// Append a fork branch's own update after its effects. The helper call then
+/// runs at the point the original store ran, before the target arm executes.
+fn append_fork_store(effects: Option<Block>, store: Option<Statement>) -> Option<Block> {
+    let Some(store) = store else {
+        return effects;
+    };
+    let mut block = effects.unwrap_or_default();
+    block.stmts.push(store);
+    Some(block)
+}
 /// Evaluate a next-state expression at trace time. A pure expression is
 /// evaluated statically; an effect-helper call is emitted as the original
 /// assignment (with a literal argument) so its work still runs, and the trace
@@ -3280,6 +3334,65 @@ fn stmt_reads_cell(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool
     found
 }
 
+/// Mask the receiver of a direct store into the traced state cell so a
+/// stale-read scan does not count it.
+///
+/// The generic walk visits the receiver of an assignment target, so the store a
+/// fork emits for an effect helper (state[1] = helper(1)) would look like a
+/// mention of the table. Evaluating that receiver only produces the table
+/// reference the store writes through; it does not read the cell's value. Only
+/// that exact cell store is masked: a write through a dynamic key may alias the
+/// cell and stays visible, as do the key and the stored values.
+fn mask_state_table_receivers(block: &mut Block, cell: &Cell) {
+    for st in &mut block.stmts {
+        match &mut st.kind {
+            StmtKind::Assign { targets, .. } => {
+                for target in targets {
+                    if let Place::Index { obj, key } = target {
+                        if matches!(obj, Expr::Var(v) if *v == cell.table)
+                            && cell_key(key) == Some(cell.key.clone())
+                        {
+                            *obj = Expr::nil();
+                        }
+                    }
+                }
+            }
+            StmtKind::Do(inner) => mask_state_table_receivers(inner, cell),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, branch) in branches {
+                    mask_state_table_receivers(branch, cell);
+                }
+                if let Some(otherwise) = else_block {
+                    mask_state_table_receivers(otherwise, cell);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                mask_state_table_receivers(body, cell)
+            }
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                mask_state_table_receivers(body, cell)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a traced fork branch still reads the stale state cell after the
+/// visit's value was substituted. A direct store through the state table writes
+/// the cell the fork target set, so its receiver is exempt; every other mention
+/// refuses the branch.
+fn branch_reads_stale_cell(branch: &Block, cell: &Cell, snapshot: Option<VarId>) -> bool {
+    let mut masked = branch.clone();
+    mask_state_table_receivers(&mut masked, cell);
+    masked
+        .stmts
+        .last()
+        .is_some_and(|st| stmt_reads_cell(st, cell, snapshot))
+}
+
 fn cell_stmt_unsafe(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool {
     // A guarded early `return` is allowed for the same reason as the scalar
     // case: it exits the same enclosing function at the same trace position.
@@ -3393,10 +3506,13 @@ enum ArmEnd {
     /// state in its interval, so the value is resolved at the visit instead of
     /// once when the tree is parsed.
     Update(Expr),
-    /// The arm stores one of two next states selected by a condition. Both
-    /// paths are traced and emitted as one branch: they must either rejoin at
-    /// a common state, which the trace then continues from once, or both leave
-    /// the dispatcher at the same exit state.
+    /// The arm stores one of two next states selected by a condition. Either
+    /// target may be a literal, a pure transition or an effect helper call that
+    /// runs inside the selected branch, so the expression is resolved at the
+    /// visit instead of once when the arm is parsed. Both paths are traced and
+    /// emitted as one branch: they must either rejoin at a common state, which
+    /// the trace then continues from once, or both leave the dispatcher at the
+    /// same exit state.
     Fork {
         cond: Expr,
         then_effects: Option<Block>,
@@ -3779,14 +3895,25 @@ fn dispatch_block(
     Some(DispatchNode::Arm(arms.len() - 1))
 }
 
+/// The raw next-state expression of one branch of a trailing conditional
+/// update, together with the effects that run before it.
+struct BranchStore {
+    effects: Option<Block>,
+    value: Expr,
+}
+
 /// Split one branch of a same-state conditional into the statements that run
-/// under that branch and the literal state it stores at the end.
+/// under that branch and the state expression it stores at the end.
+///
+/// The value is not resolved here. A fork target may be a pure literal, a
+/// transition helper or an effect helper call; only the trace knows the state
+/// the visit carries, so it resolves the expression when the branch runs.
 ///
 /// The branch may not leave the dispatcher: a break, continue, goto, label or
 /// return would end one path while the other continues, which the linear trace
 /// cannot place. Nothing else may write the state either, because the store is
 /// removed and the trace continues with its value.
-fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, State)> {
+fn branch_store(block: &Block, source: StateSource) -> Option<BranchStore> {
     let escapes = contains_kind(block, |kind| {
         matches!(
             kind,
@@ -3805,7 +3932,6 @@ fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, S
     let span = last.span;
     let (residual, targets, values) = split_state_update(&last)?;
     let (next, rest) = split_state_assign(targets, values, source)?;
-    let state = state_of_literal(next.as_const()?.clone())?;
     let mut residual = residual;
     if let Some((targets, values)) = rest {
         let assign = Statement::new(StmtKind::Assign { targets, values }, span);
@@ -3829,7 +3955,18 @@ fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, S
     } else {
         Some(Block::new(seq))
     };
-    Some((effects, state))
+    Some(BranchStore {
+        effects,
+        value: next,
+    })
+}
+
+/// The literal next state of one branch, used when every path of the
+/// conditional stores the same state.
+fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, State)> {
+    let store = branch_store(block, source)?;
+    let state = state_of_literal(store.value.as_const()?.clone())?;
+    Some((store.effects, state))
 }
 
 /// A trailing two-way `if` whose every path stores the same literal next state.
@@ -3887,14 +4024,17 @@ fn conditional_update(
     Some((Some(Statement::new(kind, stmt.span)), then_next))
 }
 
-/// A trailing two-way `if` whose paths store different literal next states.
+/// A trailing two-way `if` whose paths store different next states.
 ///
 /// The branch effects are kept and the two stores become the fork targets. A
-/// branch that held only its store is fine: it is an empty effect block.
+/// branch that held only its store is fine: it is an empty effect block. The
+/// targets stay as expressions so the trace can resolve an effect helper call
+/// against the state the visit carries; the call then runs inside the branch
+/// it belongs to.
 fn conditional_fork(
     stmt: &Statement,
     source: StateSource,
-) -> Option<(Expr, Option<Block>, Option<Block>, State, State)> {
+) -> Option<(Expr, Option<Block>, Option<Block>, Expr, Expr)> {
     let StmtKind::If {
         branches,
         else_block,
@@ -3907,17 +4047,22 @@ fn conditional_fork(
     }
     let else_block = else_block.as_ref()?;
     let (cond, then_block) = &branches[0];
-    let (then_effects, then_next) = branch_update(then_block, source)?;
-    let (else_effects, else_next) = branch_update(else_block, source)?;
-    if then_next == else_next {
-        return None;
+    let then_store = branch_store(then_block, source)?;
+    let else_store = branch_store(else_block, source)?;
+    // Two identical literal targets are a same-state update, which
+    // `conditional_update` handles or refuses; a fork must differ. A target
+    // that only folds at trace time is compared there instead.
+    if let (Some(a), Some(b)) = (then_store.value.as_const(), else_store.value.as_const()) {
+        if a == b {
+            return None;
+        }
     }
     Some((
         cond.clone(),
-        then_effects,
-        else_effects,
-        then_next,
-        else_next,
+        then_store.effects,
+        else_store.effects,
+        then_store.value,
+        else_store.value,
     ))
 }
 
@@ -4000,8 +4145,8 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
                     cond,
                     then_effects,
                     else_effects,
-                    then_next: Expr::Const(then_next.literal()),
-                    else_next: Expr::Const(else_next.literal()),
+                    then_next,
+                    else_next,
                 }
             } else if let Some((cond, then_next, else_next)) = ternary_fork(last, source) {
                 let index = seq.len() - 1;
@@ -4165,11 +4310,15 @@ fn trace_cell(
                 then_next,
                 else_next,
             } => {
-                let then_state = next_cell_state(then_next, cell, snapshot, &state)?;
-                let else_state = next_cell_state(else_next, cell, snapshot, &state)?;
+                let (then_state, then_store) =
+                    resolve_fork_cell_store(then_next, cell, snapshot, &state, effect_fns)?;
+                let (else_state, else_store) =
+                    resolve_fork_cell_store(else_next, cell, snapshot, &state, effect_fns)?;
                 if then_state == else_state {
                     return None;
                 }
+                let then_effects = append_fork_store(then_effects.clone(), then_store);
+                let else_effects = append_fork_store(else_effects.clone(), else_store);
                 let arm_of = |s: &State| -> Option<(Block, PathAction)> {
                     let arm = match tree.pick(s)? {
                         Pick::Arm(index) => arms.get(index)?,
@@ -4185,13 +4334,11 @@ fn trace_cell(
                         return None;
                     }
                     let action = match &arm.end {
-                        ArmEnd::Update(expr) => match next_cell_state(expr, cell, snapshot, s) {
-                            Some(next) => PathAction::Jump(next),
-                            None => {
-                                let (call, next) =
-                                    cell_effect_update(expr, cell, snapshot, s, effect_fns)?;
-                                PathAction::Emit(effect_cell_store(cell, call), next)
-                            }
+                        ArmEnd::Update(expr) => match resolve_fork_cell_store(
+                            expr, cell, snapshot, s, effect_fns,
+                        )? {
+                            (next, Some(store)) => PathAction::Emit(store, next),
+                            (next, None) => PathAction::Jump(next),
                         },
                         ArmEnd::Stop => PathAction::Stop,
                         ArmEnd::Return => PathAction::Return,
@@ -4201,8 +4348,8 @@ fn trace_cell(
                 };
                 let (branch, end, emitted) = fork_branch(
                     cond.clone(),
-                    then_effects.clone(),
-                    else_effects.clone(),
+                    then_effects,
+                    else_effects,
                     &then_state,
                     &else_state,
                     shape,
@@ -4212,7 +4359,7 @@ fn trace_cell(
                 )?;
                 let mut branch = Block::new(vec![branch]);
                 substitute_cell_reads(&mut branch, cell, snapshot, &state);
-                if stmt_reads_cell(branch.stmts.last()?, cell, snapshot) {
+                if branch_reads_stale_cell(&branch, cell, snapshot) {
                     return None;
                 }
                 out.push(branch.stmts.pop()?);
@@ -4337,14 +4484,15 @@ fn trace_tree(
                 then_next,
                 else_next,
             } => {
-                // Only a pure target is resolved here. An effect helper on a
-                // fork arm would have to run inside the selected branch, which
-                // needs its call emitted per path; that is refused for now.
-                let then_state = next_state(then_next, pc, &state, None, transition_fns)?;
-                let else_state = next_state(else_next, pc, &state, None, transition_fns)?;
+                let (then_state, then_store) =
+                    resolve_fork_store(then_next, pc, &state, transition_fns, effect_fns)?;
+                let (else_state, else_store) =
+                    resolve_fork_store(else_next, pc, &state, transition_fns, effect_fns)?;
                 if then_state == else_state {
                     return None;
                 }
+                let then_effects = append_fork_store(then_effects.clone(), then_store);
+                let else_effects = append_fork_store(else_effects.clone(), else_store);
                 let arm_of = |s: &State| -> Option<(Block, PathAction)> {
                     let arm = match tree.pick(s)? {
                         Pick::Arm(index) => arms.get(index)?,
@@ -4360,22 +4508,11 @@ fn trace_tree(
                     let mut path_block = prefix.clone();
                     path_block.stmts.extend(block.stmts);
                     let action = match &arm.end {
-                        ArmEnd::Update(expr) => match next_state(expr, pc, s, None, transition_fns) {
-                            Some(next) => PathAction::Jump(next),
-                            None => {
-                                let (call, next) = effect_update(expr, pc, s, effect_fns)?;
-                                PathAction::Emit(
-                                    Statement::new(
-                                        StmtKind::Assign {
-                                            targets: vec![Place::Var(pc)],
-                                            values: vec![call],
-                                        },
-                                        Span::default(),
-                                    ),
-                                    next,
-                                )
-                            }
-                        },
+                        ArmEnd::Update(expr) =>
+                            match resolve_fork_store(expr, pc, s, transition_fns, effect_fns)? {
+                                (next, Some(store)) => PathAction::Emit(store, next),
+                                (next, None) => PathAction::Jump(next),
+                            },
                         ArmEnd::Stop => PathAction::Stop,
                         ArmEnd::Return => PathAction::Return,
                         ArmEnd::Fork { .. } => return None,
@@ -4384,8 +4521,8 @@ fn trace_tree(
                 };
                 let (branch, end, emitted) = fork_branch(
                     cond.clone(),
-                    then_effects.clone(),
-                    else_effects.clone(),
+                    then_effects,
+                    else_effects,
                     &then_state,
                     &else_state,
                     shape,

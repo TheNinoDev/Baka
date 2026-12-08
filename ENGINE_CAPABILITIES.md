@@ -590,8 +590,9 @@ a call to a closure that matches its first parameter against literal states and
 returns a literal state. That helper may be pure, so its call is folded away, or
 it may do real work on the way, such as writing a captured local or calling a
 library function; the call is then kept with the literal state as its first
-argument (every other argument is preserved verbatim), runs in the same
-iteration position as before, and the trace follows the literal it returns. The helper itself may be a second literal dispatcher: a
+argument (every other argument is preserved verbatim once it is proven not to
+read the state), runs in the same iteration position as before, and the trace
+follows the literal it returns. The helper itself may be a second literal dispatcher: a
 `while true` branch chain that returns a literal, a loop that rewrites its
 parameter through a literal branch chain until a literal exit test holds and then
 returns that parameter, or the same loop reading a fresh local literal
@@ -634,10 +635,13 @@ may call a function or raise. When the two paths store different states, both
 are followed through the dispatch tree: the branch is emitted once, each side
 keeps the arms it visits, the first state the second path also reaches becomes
 the merge that continues after the branch, and a fork where both paths leave
-the loop is accepted when they leave at the same state. A trailing
-`state = cond and A or B` assignment is the same fork when `A` is a truthy
-literal and `B` is closed; the condition is evaluated once in the branch
-header.
+the loop is accepted when they leave at the same state. Either fork target may
+be an effect helper call: the call stays inside the selected branch, after that
+branch's effects and before the target arm, with its state argument replaced by
+the visit's literal, and the trace continues from the literal it returns. A
+trailing `state = cond and A or B` assignment is the same fork when `A` is a
+truthy literal and `B` is closed; the condition is evaluated once in the
+branch header.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -654,8 +658,8 @@ helper that captures the dispatcher state, an effect helper argument that would
 read the dispatcher state or the state cell after the loop is removed, an
 update that does not fold for the state the trace reaches, and a handler
 closure that is also called outside the dispatcher. A fork is preserved when a path is cyclic, when the two paths
-leave the loop at different states, when a path contains a second fork, when a
-fork target is an effect helper, or when the dispatcher has a trailing guard.
+leave the loop at different states, when a path contains a second fork, or when
+the dispatcher has a trailing guard.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or

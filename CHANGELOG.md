@@ -25,6 +25,15 @@ semantic versioning once the engine leaves 0.x.
   guard keeps the loop. A trailing `state = cond and A or B` with a truthy
   literal `A` is recovered as the same fork, with the condition evaluated once
   in the branch header.
+- **A fork branch may take its next state from an effect helper**: a branch
+  that stores `state = helper(state)` used to keep the whole dispatcher, even
+  though the helper's literal mapping and effects were already understood. The
+  call now stays inside the branch it belongs to, after that branch's effects
+  and before the target arm, with the visit's literal as its state argument, so
+  a fork whose sides run different helper work linearises in place. A helper
+  whose extra argument reads the state keeps the loop, exactly as a plain
+  update does, and a helper that returns the other target's state keeps it
+  too.
 - **A guarded early return inside a dispatcher arm no longer keeps the loop**:
   a `return` that leaves the enclosing function before the arm's state store
   runs at the same trace position after the loop is removed, so the trace
