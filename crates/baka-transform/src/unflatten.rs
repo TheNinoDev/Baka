@@ -3348,10 +3348,268 @@ enum ArmEnd {
     /// state in its interval, so the value is resolved at the visit instead of
     /// once when the tree is parsed.
     Update(Expr),
+    /// The arm stores one of two next states selected by a condition. Both
+    /// paths are traced and emitted as one branch: they must either rejoin at
+    /// a common state, which the trace then continues from once, or both leave
+    /// the dispatcher at the same exit state.
+    Fork {
+        cond: Expr,
+        then_effects: Option<Block>,
+        else_effects: Option<Block>,
+        then_next: Expr,
+        else_next: Expr,
+    },
     /// The arm breaks the dispatcher loop.
     Stop,
     /// The arm returns from the enclosing function; the return is emitted.
     Return,
+}
+
+/// One arm's transition while following a fork path.
+enum PathAction {
+    Jump(State),
+    /// The arm updates the state through an effect helper. The call keeps its
+    /// position inside the branch and the path continues with the literal the
+    /// helper returns.
+    Emit(Statement, State),
+    Stop,
+    Return,
+}
+
+/// How a traced fork path ends.
+enum PathEnd {
+    /// The path reached a state the other path also reaches. That state's arm
+    /// is emitted once after the fork instead of inside either branch.
+    Merge(State),
+    /// The loop leaves at this state.
+    Stop(State),
+    /// The enclosing function returns.
+    Return,
+}
+
+struct PathTrace {
+    stmts: Vec<Statement>,
+    /// The states whose arms were emitted, with the statement count before
+    /// each arm. A merge truncates the other path at this checkpoint.
+    states: Vec<(State, usize)>,
+    end: PathEnd,
+}
+
+/// Follow one deterministic path from a fork target.
+///
+/// The path must be acyclic, may only take ordinary state updates or effect
+/// helper calls, and stops at the loop exit or at a state in `stop`. A state
+/// already emitted by the main trace is a back edge and refuses the fork.
+fn trace_path<F>(
+    start: &State,
+    stop: &BTreeSet<State>,
+    seen: &BTreeSet<State>,
+    shape: &Shape,
+    mut arm_of: F,
+) -> Option<PathTrace>
+where
+    F: FnMut(&State) -> Option<(Block, PathAction)>,
+{
+    // A trailing guard runs after the update, so a fork inside a guard
+    // dispatcher would need the guard evaluated per path. Refused for now.
+    if matches!(shape, Shape::WhileGuard(_)) {
+        return None;
+    }
+    let mut stmts: Vec<Statement> = Vec::new();
+    let mut states: Vec<(State, usize)> = Vec::new();
+    let mut current = start.clone();
+    if !shape.supports(&current) {
+        return None;
+    }
+    if shape.exited(&current) {
+        return Some(PathTrace {
+            stmts,
+            states,
+            end: PathEnd::Stop(current),
+        });
+    }
+    if seen.contains(&current) {
+        return None;
+    }
+    if stop.contains(&current) {
+        return Some(PathTrace {
+            stmts,
+            states,
+            end: PathEnd::Merge(current),
+        });
+    }
+    for _ in 0..64 {
+        if states.iter().any(|(state, _)| *state == current) {
+            return None;
+        }
+        states.push((current.clone(), stmts.len()));
+        let (block, action) = arm_of(&current)?;
+        stmts.extend(block.stmts);
+        let next = match action {
+            PathAction::Jump(next) => next,
+            PathAction::Emit(statement, next) => {
+                stmts.push(statement);
+                next
+            }
+            PathAction::Stop => {
+                return Some(PathTrace {
+                    stmts,
+                    states,
+                    end: PathEnd::Stop(current),
+                });
+            }
+            PathAction::Return => {
+                return Some(PathTrace {
+                    stmts,
+                    states,
+                    end: PathEnd::Return,
+                });
+            }
+        };
+        if !shape.supports(&next) {
+            return None;
+        }
+        if shape.exited(&next) {
+            return Some(PathTrace {
+                stmts,
+                states,
+                end: PathEnd::Stop(next),
+            });
+        }
+        if seen.contains(&next) {
+            return None;
+        }
+        if stop.contains(&next) {
+            return Some(PathTrace {
+                stmts,
+                states,
+                end: PathEnd::Merge(next),
+            });
+        }
+        current = next;
+    }
+    None
+}
+
+/// Where the trace continues after a fork branch.
+enum ForkEnd {
+    /// Both paths reach this state.
+    Merge(State),
+    /// Both paths leave the dispatcher; this is the final state.
+    Terminal(State),
+}
+
+/// Trace both paths of a fork and build the branch that selects between them.
+fn fork_branch<F>(
+    cond: Expr,
+    then_effects: Option<Block>,
+    else_effects: Option<Block>,
+    then_start: &State,
+    else_start: &State,
+    shape: &Shape,
+    seen: &BTreeSet<State>,
+    span: Span,
+    mut arm_of: F,
+) -> Option<(Statement, ForkEnd, Vec<State>)>
+where
+    F: FnMut(&State) -> Option<(Block, PathAction)>,
+{
+    let then_path = trace_path(then_start, &BTreeSet::new(), seen, shape, &mut arm_of)?;
+    let then_states: BTreeSet<State> = then_path
+        .states
+        .iter()
+        .map(|(state, _)| state.clone())
+        .collect();
+    let else_path = trace_path(else_start, &then_states, seen, shape, &mut arm_of)?;
+    let mut emitted: Vec<State> = Vec::new();
+    let (then_stmts, else_stmts, end) = match else_path.end {
+        PathEnd::Merge(merge) => {
+            // The first path is traced to its own end, so its continuation
+            // past the merge is dropped here and re-emitted by the main trace.
+            let (_, checkpoint) = then_path.states.iter().find(|(state, _)| *state == merge)?;
+            let mut then_stmts = then_path.stmts;
+            then_stmts.truncate(*checkpoint);
+            for (state, at) in &then_path.states {
+                if at < checkpoint {
+                    emitted.push(state.clone());
+                }
+            }
+            for (state, _) in &else_path.states {
+                emitted.push(state.clone());
+            }
+            (then_stmts, else_path.stmts, ForkEnd::Merge(merge))
+        }
+        PathEnd::Stop(_) | PathEnd::Return => {
+            // Both paths leave the dispatcher. Two stop states must agree so
+            // the final write-back is the same value on both paths; a path
+            // that returns has no final state.
+            let terminal = match (&then_path.end, &else_path.end) {
+                (PathEnd::Stop(a), PathEnd::Stop(b)) if a == b => a.clone(),
+                (PathEnd::Stop(a), PathEnd::Return) => a.clone(),
+                (PathEnd::Return, PathEnd::Stop(b)) => b.clone(),
+                (PathEnd::Return, PathEnd::Return) => then_start.clone(),
+                _ => return None,
+            };
+            for (state, _) in &then_path.states {
+                emitted.push(state.clone());
+            }
+            for (state, _) in &else_path.states {
+                emitted.push(state.clone());
+            }
+            (
+                then_path.stmts,
+                else_path.stmts,
+                ForkEnd::Terminal(terminal),
+            )
+        }
+    };
+    let mut then_body: Vec<Statement> = then_effects.map(|block| block.stmts).unwrap_or_default();
+    then_body.extend(then_stmts);
+    let mut else_body: Vec<Statement> = else_effects.map(|block| block.stmts).unwrap_or_default();
+    else_body.extend(else_stmts);
+    Some((build_if(cond, then_body, else_body, span), end, emitted))
+}
+
+/// Build the branch that runs one of two effect sequences. An empty branch is
+/// dropped and an empty `then` is emitted behind the negated condition, so the
+/// condition is still evaluated exactly once and in the original position.
+fn build_if(
+    cond: Expr,
+    then_stmts: Vec<Statement>,
+    else_stmts: Vec<Statement>,
+    span: Span,
+) -> Statement {
+    if else_stmts.is_empty() {
+        return Statement::new(
+            StmtKind::If {
+                branches: vec![(cond, Block::new(then_stmts))],
+                else_block: None,
+            },
+            span,
+        );
+    }
+    if then_stmts.is_empty() {
+        return Statement::new(
+            StmtKind::If {
+                branches: vec![(
+                    Expr::Unary {
+                        op: UnOp::Not,
+                        operand: Box::new(cond),
+                    },
+                    Block::new(else_stmts),
+                )],
+                else_block: None,
+            },
+            span,
+        );
+    }
+    Statement::new(
+        StmtKind::If {
+            branches: vec![(cond, Block::new(then_stmts))],
+            else_block: Some(Block::new(else_stmts)),
+        },
+        span,
+    )
 }
 
 /// One leaf of a validated dispatch tree.
@@ -3584,6 +3842,85 @@ fn conditional_update(
     Some((Some(Statement::new(kind, stmt.span)), then_next))
 }
 
+/// A trailing two-way `if` whose paths store different literal next states.
+///
+/// The branch effects are kept and the two stores become the fork targets. A
+/// branch that held only its store is fine: it is an empty effect block.
+fn conditional_fork(
+    stmt: &Statement,
+    source: StateSource,
+) -> Option<(Expr, Option<Block>, Option<Block>, State, State)> {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &stmt.kind
+    else {
+        return None;
+    };
+    if branches.len() != 1 {
+        return None;
+    }
+    let else_block = else_block.as_ref()?;
+    let (cond, then_block) = &branches[0];
+    let (then_effects, then_next) = branch_update(then_block, source)?;
+    let (else_effects, else_next) = branch_update(else_block, source)?;
+    if then_next == else_next {
+        return None;
+    }
+    Some((
+        cond.clone(),
+        then_effects,
+        else_effects,
+        then_next,
+        else_next,
+    ))
+}
+
+/// A trailing assignment of the form `state = <cond> and <a> or <b>`.
+///
+/// Lua returns `a` only when `cond` is truthy and `a` itself is truthy, so
+/// the branch is a faithful replacement only when `a` is a truthy literal.
+/// The condition is kept and evaluated in the branch header, exactly where the
+/// original evaluated it, so a call in it still runs once.
+fn ternary_fork(stmt: &Statement, source: StateSource) -> Option<(Expr, Expr, Expr)> {
+    let (residual, targets, values) = split_state_update(stmt)?;
+    // A wrapper around the assignment would have to be emitted per branch;
+    // until that is modelled, only a plain assignment is accepted.
+    if residual.is_some() {
+        return None;
+    }
+    let (next, rest) = split_state_assign(targets, values, source)?;
+    // A surviving target evaluates after the condition in the original, so it
+    // would have to be duplicated into both branches. Refused for now.
+    if rest.is_some() {
+        return None;
+    }
+    let Expr::Binary {
+        op: BinOp::And,
+        lhs: cond,
+        rhs,
+    } = &next
+    else {
+        return None;
+    };
+    let Expr::Binary {
+        op: BinOp::Or,
+        lhs: then_value,
+        rhs: else_value,
+    } = rhs.as_ref()
+    else {
+        return None;
+    };
+    if !state_key(then_value)?.truthy() {
+        return None;
+    }
+    Some((
+        cond.as_ref().clone(),
+        then_value.as_ref().clone(),
+        else_value.as_ref().clone(),
+    ))
+}
+
 /// Reduce one leaf to its payload and the way it leaves the dispatcher.
 fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
     if contains_goto(block) || contains_continue(block) || contains_label(block) {
@@ -3609,6 +3946,28 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
                     seq.insert(index, effects);
                 }
                 ArmEnd::Update(Expr::Const(next.literal()))
+            } else if let Some((cond, then_effects, else_effects, then_next, else_next)) =
+                conditional_fork(last, source)
+            {
+                let index = seq.len() - 1;
+                seq.remove(index);
+                ArmEnd::Fork {
+                    cond,
+                    then_effects,
+                    else_effects,
+                    then_next: Expr::Const(then_next.literal()),
+                    else_next: Expr::Const(else_next.literal()),
+                }
+            } else if let Some((cond, then_next, else_next)) = ternary_fork(last, source) {
+                let index = seq.len() - 1;
+                seq.remove(index);
+                ArmEnd::Fork {
+                    cond,
+                    then_effects: None,
+                    else_effects: None,
+                    then_next,
+                    else_next,
+                }
             } else {
                 let span = last.span;
                 let (residual, targets, values) = split_state_update(last)?;
@@ -3754,6 +4113,79 @@ fn trace_cell(
                     }
                 };
             }
+            ArmEnd::Fork {
+                cond,
+                then_effects,
+                else_effects,
+                then_next,
+                else_next,
+            } => {
+                let then_state = next_cell_state(then_next, cell, snapshot, &state)?;
+                let else_state = next_cell_state(else_next, cell, snapshot, &state)?;
+                if then_state == else_state {
+                    return None;
+                }
+                let arm_of = |s: &State| -> Option<(Block, PathAction)> {
+                    let arm = match tree.pick(s)? {
+                        Pick::Arm(index) => arms.get(index)?,
+                        Pick::Missed => return None,
+                    };
+                    let mut block = arm.block.clone();
+                    substitute_cell_reads(&mut block, cell, snapshot, s);
+                    if block
+                        .stmts
+                        .iter()
+                        .any(|st| stmt_reads_cell(st, cell, snapshot))
+                    {
+                        return None;
+                    }
+                    let action = match &arm.end {
+                        ArmEnd::Update(expr) => match next_cell_state(expr, cell, snapshot, s) {
+                            Some(next) => PathAction::Jump(next),
+                            None => {
+                                let (call, next) =
+                                    cell_effect_update(expr, cell, snapshot, s, effect_fns)?;
+                                PathAction::Emit(effect_cell_store(cell, call), next)
+                            }
+                        },
+                        ArmEnd::Stop => PathAction::Stop,
+                        ArmEnd::Return => PathAction::Return,
+                        ArmEnd::Fork { .. } => return None,
+                    };
+                    Some((block, action))
+                };
+                let (branch, end, emitted) = fork_branch(
+                    cond.clone(),
+                    then_effects.clone(),
+                    else_effects.clone(),
+                    &then_state,
+                    &else_state,
+                    shape,
+                    &seen,
+                    Span::default(),
+                    arm_of,
+                )?;
+                let mut branch = Block::new(vec![branch]);
+                substitute_cell_reads(&mut branch, cell, snapshot, &state);
+                if stmt_reads_cell(branch.stmts.last()?, cell, snapshot) {
+                    return None;
+                }
+                out.push(branch.stmts.pop()?);
+                count += emitted.len() as u64;
+                if count > 1024 {
+                    return None;
+                }
+                for path_state in emitted {
+                    seen.insert(path_state);
+                }
+                match end {
+                    ForkEnd::Merge(merge) => state = merge,
+                    ForkEnd::Terminal(final_state) => {
+                        state = final_state;
+                        break;
+                    }
+                }
+            }
             // The arm's own break or return ends the dispatcher.
             ArmEnd::Stop | ArmEnd::Return => break,
         }
@@ -3852,6 +4284,92 @@ fn trace_tree(
         match &arm.end {
             ArmEnd::Update(expr) => {
                 state = resolve_next(expr, pc, &state, None, transition_fns, effect_fns, &mut out)?;
+            }
+            ArmEnd::Fork {
+                cond,
+                then_effects,
+                else_effects,
+                then_next,
+                else_next,
+            } => {
+                // Only a pure target is resolved here. An effect helper on a
+                // fork arm would have to run inside the selected branch, which
+                // needs its call emitted per path; that is refused for now.
+                let then_state = next_state(then_next, pc, &state, None, transition_fns)?;
+                let else_state = next_state(else_next, pc, &state, None, transition_fns)?;
+                if then_state == else_state {
+                    return None;
+                }
+                let arm_of = |s: &State| -> Option<(Block, PathAction)> {
+                    let arm = match tree.pick(s)? {
+                        Pick::Arm(index) => arms.get(index)?,
+                        Pick::Missed => return None,
+                    };
+                    let mut block = arm.block.clone();
+                    substitute_state_reads(&mut block, pc, s);
+                    let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+                    count_reads_block(&block, &mut reads);
+                    if reads.get(&pc).copied().unwrap_or(0) != 0 {
+                        return None;
+                    }
+                    let mut path_block = prefix.clone();
+                    path_block.stmts.extend(block.stmts);
+                    let action = match &arm.end {
+                        ArmEnd::Update(expr) => match next_state(expr, pc, s, None, transition_fns) {
+                            Some(next) => PathAction::Jump(next),
+                            None => {
+                                let (call, next) = effect_update(expr, pc, s, effect_fns)?;
+                                PathAction::Emit(
+                                    Statement::new(
+                                        StmtKind::Assign {
+                                            targets: vec![Place::Var(pc)],
+                                            values: vec![call],
+                                        },
+                                        Span::default(),
+                                    ),
+                                    next,
+                                )
+                            }
+                        },
+                        ArmEnd::Stop => PathAction::Stop,
+                        ArmEnd::Return => PathAction::Return,
+                        ArmEnd::Fork { .. } => return None,
+                    };
+                    Some((path_block, action))
+                };
+                let (branch, end, emitted) = fork_branch(
+                    cond.clone(),
+                    then_effects.clone(),
+                    else_effects.clone(),
+                    &then_state,
+                    &else_state,
+                    shape,
+                    &seen,
+                    Span::default(),
+                    arm_of,
+                )?;
+                let mut branch = Block::new(vec![branch]);
+                substitute_state_reads(&mut branch, pc, &state);
+                let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+                count_reads_block(&branch, &mut reads);
+                if reads.get(&pc).copied().unwrap_or(0) != 0 {
+                    return None;
+                }
+                out.push(branch.stmts.pop()?);
+                count += emitted.len() as u64;
+                if count > 1024 {
+                    return None;
+                }
+                for path_state in emitted {
+                    seen.insert(path_state);
+                }
+                match end {
+                    ForkEnd::Merge(merge) => state = merge,
+                    ForkEnd::Terminal(final_state) => {
+                        state = final_state;
+                        break;
+                    }
+                }
             }
             // The arm's own break or return ends the dispatcher.
             ArmEnd::Stop | ArmEnd::Return => break,

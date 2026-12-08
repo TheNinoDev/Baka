@@ -748,25 +748,200 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_conditional_update_with_different_next_states() {
-    // The two paths of the update store different states, so the original loop
-    // can reach two different blocks next. A linear trace must not choose one.
+fn unflattens_a_conditional_fork_that_rejoins() {
+    // The two paths of the update store different states, so each path reaches
+    // a different block. Both blocks converge on state 4, so the branch is
+    // emitted once with both paths and the shared continuation follows it.
     let src = r#"local function go(flag)
   local pc = 1
   local out = ""
   while true do
     if pc == 1 then
-      if flag then pc = 2 else pc = 3 end
-    elseif pc == 2 then out = out .. "a" pc = 4
-    elseif pc == 3 then out = out .. "b" pc = 4
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then out = out .. "c" pc = 4
+    elseif pc == 3 then out = out .. "d" pc = 4
+    else out = out .. "e" break
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(
+        code.contains("out = out .. \"a\"") && code.contains("out = out .. \"b\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("out = out .. \"c\"") && code.contains("out = out .. \"d\""),
+        "{code}"
+    );
+    // The merge arm is emitted once, after the branch, not per path.
+    assert_eq!(
+        code.matches("out = out .. \"e\"").count(),
+        1,
+        "the shared continuation was duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ace") && sig.contains("bde"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_conditional_fork_that_exits_at_the_same_state() {
+    // Both paths store the loop-exit state 0 after their own work, so the
+    // branch is terminal and the recovered dispatcher ends with it.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc ~= 0 do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then out = out .. "c" pc = 0
+    elseif pc == 3 then out = out .. "d" pc = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(
+        code.contains("out = out .. \"a\"") && code.contains("out = out .. \"b\""),
+        "{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ac") && sig.contains("bd"), "{sig}");
+}
+
+#[test]
+fn keeps_a_conditional_fork_that_exits_at_different_states() {
+    // The two paths stop the loop with different final states. The recovered
+    // straight-line code cannot represent both write-backs with one value, so
+    // the dispatcher is kept.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc < 10 do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then out = out .. "c" pc = 10
+    elseif pc == 3 then out = out .. "d" pc = 11
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a fork with two exit states was linearised: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn keeps_a_nested_conditional_fork() {
+    // A path of the outer fork contains a second fork. The trace only models
+    // one fork level, so the whole dispatcher is kept instead of flattening
+    // half of it.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then
+      if flag then out = out .. "c" pc = 4 else out = out .. "d" pc = 5 end
+    elseif pc == 3 then out = out .. "e" pc = 4
     else break end
   end
   return out
 end
 return go(true), go(false)"#;
     let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a fork was linearised: {code}");
+    assert_eq!(dispatchers, 0, "a nested fork was linearised: {code}");
     assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn unflattens_a_conditional_fork_with_a_condition_effect() {
+    // The fork condition calls a function with an observable effect. The
+    // condition has to appear once in the emitted branch, before the selected
+    // path's work.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  local function test()
+    out = out .. "!"
+    return flag
+  end
+  while true do
+    if pc == 1 then
+      if test() then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then out = out .. "c" pc = 4
+    elseif pc == 3 then out = out .. "d" pc = 4
+    else break end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(
+        code.matches("test() then").count(),
+        1,
+        "the condition was lost or duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("!ac") && sig.contains("!bd"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_conditional_fork_in_a_cell_dispatcher() {
+    let src = r#"local function go(flag)
+  local state = { 1 }
+  local out = ""
+  while true do
+    local s = state[1]
+    if s == 1 then
+      if flag then out = out .. "a" state[1] = 2 else out = out .. "b" state[1] = 3 end
+    elseif s == 2 then out = out .. "c" state[1] = 4
+    elseif s == 3 then out = out .. "d" state[1] = 4
+    else out = out .. "e" break
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(
+        code.contains("out = out .. \"a\"") && code.contains("out = out .. \"b\""),
+        "{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ace") && sig.contains("bde"), "{sig}");
 }
 
 #[test]
