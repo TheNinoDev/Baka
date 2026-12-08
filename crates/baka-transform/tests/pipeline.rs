@@ -1061,6 +1061,96 @@ return a"#;
 }
 
 #[test]
+fn keeps_a_guarded_early_return_inside_an_arm() {
+    // A `return` that leaves the function before the arm's state store runs at
+    // the same trace position after the loop is removed, so the trace keeps it
+    // verbatim instead of refusing the dispatcher.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc ~= 3 do
+    if pc <= 1 then
+      if flag then return "early" end
+      out = out .. "a"
+      pc = 2
+    else
+      pc = 3
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "a guarded return blocked the trace: {code}");
+    assert!(!code.contains("while"), "dispatcher was not unflattened: {code}");
+    assert!(
+        code.contains("return \"early\""),
+        "the early return was dropped: {code}"
+    );
+    assert!(
+        code.contains("out = out .. \"a\""),
+        "the arm's work was dropped: {code}"
+    );
+}
+
+#[test]
+fn keeps_a_guarded_early_return_inside_a_cell_arm() {
+    // The snapshot read is substituted with the literal cell value the visit
+    // carried, so the early return cannot observe a stale state.
+    let src = r#"local function go(flag)
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    local s = state[1]
+    if s <= 1 then
+      if flag then return s end
+      out = out .. "a"
+      state[1] = 2
+    else
+      state[1] = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "a guarded return blocked the cell trace: {code}");
+    assert!(
+        !code.contains("while"),
+        "cell dispatcher was not unflattened: {code}"
+    );
+    assert!(
+        code.contains("return 1"),
+        "the early return kept a stale state read: {code}"
+    );
+    assert!(
+        !code.contains("local s ="),
+        "the snapshot local survived: {code}"
+    );
+}
+
+#[test]
+fn refuses_a_guarded_break_inside_an_arm() {
+    // A break would bind to the loop that no longer exists after recovery.
+    let src = r#"local function go(flag)
+  local pc = 1
+  while pc ~= 3 do
+    if pc <= 1 then
+      if flag then break end
+      pc = 2
+    else
+      pc = 3
+    end
+  end
+  return "done"
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a guarded break was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
 fn expands_a_trailing_multi_return_call() {
     let src = r#"local function pair()
   return 1, 2
@@ -1262,6 +1352,35 @@ return out, hits, s"#;
     assert!(sig.contains(r#""az""#), "wrong text: {sig}");
     assert!(sig.contains("11"), "wrong hits: {sig}");
     assert!(sig.contains(r#""az", 11, 0"#), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_an_effect_helper_with_a_nested_return() {
+    // The trace decides the next state from the literal the helper returns, so
+    // a conditional return nested in an earlier effect statement would let the
+    // real return differ from the literal the trace assumed.
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    if out == "" then
+      out = out .. "!"
+      return 7
+    end
+    return 2
+  elseif s == 7 then
+    out = out .. "sev"
+    return 0
+  end
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  s = step(s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a nested helper return was accepted: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
 }
 
 #[test]

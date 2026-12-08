@@ -32,6 +32,7 @@
 //!   * the state is read or written anywhere except the dispatch conditions
 //!     and the recognized next-state assignment,
 //!   * a branch contains goto, continue, or a break other than the final one,
+//!     though a `return` that leaves the same enclosing function is kept,
 //!   * the paths of a conditional update store different next states,
 //!   * the trace would revisit a state (the original loop would not terminate),
 //!   * the trace exceeds the recovery budget.
@@ -535,7 +536,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
         if let StmtKind::Return { values } = &last.kind {
             let value = effect_return_state(values)?;
             for effect in &arm.stmts[..arm.stmts.len() - 1] {
-                if stmt_unsafe_for_unflatten(effect, param) {
+                if stmt_unsafe_in_effect_helper(effect, param) {
                     return None;
                 }
             }
@@ -551,7 +552,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
         // A non-returning else falls through to the following statements; its
         // effects are kept and a later arm or the tail decides the fallback.
         for effect in &arm.stmts {
-            if stmt_unsafe_for_unflatten(effect, param) {
+            if stmt_unsafe_in_effect_helper(effect, param) {
                 return None;
             }
         }
@@ -565,7 +566,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
         if position + 1 == tail.len() {
             break;
         }
-        if stmt_unsafe_for_unflatten(effect, param) {
+        if stmt_unsafe_in_effect_helper(effect, param) {
             return None;
         }
     }
@@ -575,7 +576,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
             fallback = Some(effect_return_state(values)?);
         }
         Some(_) => {
-            if stmt_unsafe_for_unflatten(tail.last()?, param) {
+            if stmt_unsafe_in_effect_helper(tail.last()?, param) {
                 return None;
             }
         }
@@ -608,7 +609,7 @@ fn effect_arm(arm: &Block, param: VarId) -> Option<State> {
     };
     let next = effect_return_state(values)?;
     for effect in &arm.stmts[..arm.stmts.len() - 1] {
-        if stmt_unsafe_for_unflatten(effect, param) {
+        if stmt_unsafe_in_effect_helper(effect, param) {
             return None;
         }
     }
@@ -3114,19 +3115,36 @@ fn contains_label(block: &Block) -> bool {
 }
 
 /// A statement that must not appear next to a consumed state update: local
-/// control flow, a jump, a return, or another write to the state.
+/// control flow, a jump, or another write to the state.
+///
+/// A `return` is not in that set. The guarded early exit leaves the same
+/// enclosing function it left before the loop was removed, and it runs at the
+/// same position in the trace, so the statements after it stay unreachable on
+/// that path exactly as they were. Its state reads are substituted with the
+/// literal state the visit carried, and a state write is still refused.
 fn stmt_unsafe_for_unflatten(st: &Statement, pc: VarId) -> bool {
     let unsafe_control = contains_kind(&Block::new(vec![st.clone()]), |kind| {
         matches!(
             kind,
-            StmtKind::Break
-                | StmtKind::Continue
-                | StmtKind::Goto(_)
-                | StmtKind::Label(_)
-                | StmtKind::Return { .. }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) | StmtKind::Label(_)
         )
     });
     unsafe_control || stmt_writes_var(st, pc)
+}
+
+/// A statement that must not appear in an effect helper the tracer models.
+///
+/// A helper is not emitted: the trace keeps its call and reads the literal it
+/// returns to decide the next state. A nested return in one of the helper's
+/// other statements can therefore make the real return differ from the literal
+/// the trace assumed, so it must stay refused even though a dispatcher arm is
+/// allowed to return. A write to the helper's parameter is refused for the same
+/// reason.
+fn stmt_unsafe_in_effect_helper(st: &Statement, param: VarId) -> bool {
+    let nested_return = contains_kind(&Block::new(vec![st.clone()]), |kind| {
+        matches!(kind, StmtKind::Return { .. })
+    });
+    nested_return || stmt_unsafe_for_unflatten(st, param)
 }
 
 fn root_var(e: &Expr) -> Option<VarId> {
@@ -3237,14 +3255,13 @@ fn stmt_reads_cell(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool
 }
 
 fn cell_stmt_unsafe(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool {
+    // A guarded early `return` is allowed for the same reason as the scalar
+    // case: it exits the same enclosing function at the same trace position.
+    // Its reads of the cell or snapshot are still refused by stmt_reads_cell.
     let unsafe_control = contains_kind(&Block::new(vec![st.clone()]), |kind| {
         matches!(
             kind,
-            StmtKind::Break
-                | StmtKind::Continue
-                | StmtKind::Goto(_)
-                | StmtKind::Label(_)
-                | StmtKind::Return { .. }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) | StmtKind::Label(_)
         )
     });
     // A snapshot local is a per-iteration copy of the state cell, so a write to

@@ -25,6 +25,13 @@ semantic versioning once the engine leaves 0.x.
   guard keeps the loop. A trailing `state = cond and A or B` with a truthy
   literal `A` is recovered as the same fork, with the condition evaluated once
   in the branch header.
+- **A guarded early return inside a dispatcher arm no longer keeps the loop**:
+  a `return` that leaves the enclosing function before the arm's state store
+  runs at the same trace position after the loop is removed, so the trace
+  emits it verbatim and replaces any read of the state inside it with the
+  literal the visit carried. A `break`, `goto`, `continue` or label in the
+  same position still keeps the dispatcher, because it would bind to a loop
+  that no longer exists.
 - **A closed region keeps a captured standard function**: a live local whose only
   definition is a global read is replayed as that same read instead of ending the
   fold, because no statement a checked region accepts can assign a global. A
