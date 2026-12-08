@@ -587,6 +587,117 @@ return out"#;
 }
 
 #[test]
+fn unflattens_a_same_state_conditional_update() {
+    // Every path of the trailing if stores the same next state. The branches
+    // survive as one conditional effect and the trace continues with that
+    // state. The first arm keeps both branches, the second has a then branch
+    // that held only its store, so it is emitted behind the negated condition.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" else out = out .. "b" end
+      pc = 2
+    elseif pc == 2 then
+      if flag then pc = 4 else out = out .. "c" pc = 4 end
+    else
+      break
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    // Both branches are emitted, including the negated else-only one, while
+    // the store-only branch contributes nothing but the final state.
+    assert!(code.contains("out = out .. \"a\"") && code.contains("out = out .. \"b\""), "{code}");
+    assert!(code.contains("out = out .. \"c\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_same_state_conditional_update_in_a_cell_dispatcher() {
+    let src = r#"local function go(flag)
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    local s = state[1]
+    if s == 1 then
+      if flag then out = out .. "a" else out = out .. "b" end
+      state[1] = 2
+    elseif s == 2 then
+      if flag then state[1] = 0 else out = out .. "c" state[1] = 0 end
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    // The conditional work survives; the state cell keeps only its final value.
+    assert!(code.contains("out = out .. \"a\"") && code.contains("out = out .. \"b\""), "{code}");
+    assert!(code.contains("out = out .. \"c\""), "{code}");
+}
+
+#[test]
+fn keeps_a_conditional_update_with_different_next_states() {
+    // The two paths of the update store different states, so the original loop
+    // can reach two different blocks next. A linear trace must not choose one.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then pc = 2 else pc = 3 end
+    elseif pc == 2 then out = out .. "a" pc = 4
+    elseif pc == 3 then out = out .. "b" pc = 4
+    else break end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a fork was linearised: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn keeps_a_conditional_update_that_leaves_the_dispatcher() {
+    // One path returns from the enclosing function while the other continues
+    // the loop; the linear trace has nowhere to put the return.
+    let src = r#"local function go(flag)
+  local pc = 1
+  while true do
+    if pc == 1 then
+      if flag then return "early" else pc = 2 end
+    elseif pc == 2 then
+      if flag then pc = 3 else pc = 3 end
+    else
+      break
+    end
+  end
+  return "late"
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "an escaping branch was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
 fn folds_a_truncated_multi_return_call() {
     let src = r#"local function pair()
   return 1, 2
