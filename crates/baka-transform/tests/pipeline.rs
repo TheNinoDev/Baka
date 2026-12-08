@@ -14143,6 +14143,10 @@ return run()"#,
         report.lifted_vms > 0,
         "a loop whose then arm returns was not lifted: {report:?}"
     );
+    // The dispatcher trace can also follow this loop once a returning side is
+    // accepted, but the instruction lift proves the decoded stream and copies
+    // only the executed arms, so it must claim the loop first.
+    assert_eq!(report.unflattened_dispatchers, 0, "{report:?}");
     assert_eq!(report.lifted_instructions, 2, "{report:?}");
     assert!(!code.contains("while"), "the loop survived:\n{code}");
 }

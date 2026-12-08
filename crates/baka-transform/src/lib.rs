@@ -190,6 +190,18 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
         report.rounds = round + 1;
         let mut phase = 0u64;
 
+        // A bounded bytecode loop and a literal dispatcher can have the same
+        // shape: a counter tested against a literal and advanced per arm. The
+        // lifter proves the decoded stream and copies only the executed arms,
+        // while the dispatcher trace keeps every branch of the loop. Give the
+        // narrower, stronger proof the first refusal and let unflatten handle
+        // what the lifter cannot certify.
+        if config.vm_lift {
+            let s = vm_lift::run(module);
+            report.lifted_vms += s.loops;
+            report.lifted_instructions += s.instructions;
+            record(&mut report, &mut phase, "vm_lift", s.loops);
+        }
         if config.unflatten {
             let s = unflatten::run(module);
             if s.dispatchers > 0 {
@@ -241,12 +253,6 @@ pub fn transform(module: &mut Module, config: &TransformConfig) -> TransformRepo
             let s = evalcalls::run(module);
             report.evaluated_calls += s.evaluated;
             record(&mut report, &mut phase, "evaluate_calls", s.evaluated);
-        }
-        if config.vm_lift {
-            let s = vm_lift::run(module);
-            report.lifted_vms += s.loops;
-            report.lifted_instructions += s.instructions;
-            record(&mut report, &mut phase, "vm_lift", s.loops);
         }
         if config.simplification {
             let s = simplify::run(module);
