@@ -1049,6 +1049,38 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn unflattens_a_fork_where_one_side_rejoins_at_the_other_target() {
+    // A range-tree arm forks on a runtime value: the taken side runs the init
+    // arm and lands on the other side's target. The branch keeps only the
+    // work before that target, and the shared arm runs once after it.
+    let src = r#"local function go(flag)
+  local K = flag
+  local c2 = 150
+  local out = ""
+  while c2 ~= 134 do
+    if c2 <= 150 then
+      c2 = not K and 161 or 164
+    else
+      if c2 <= 161 then
+        out = out .. "i"
+        K = true
+        c2 = 164
+      else
+        out = out .. "w"
+        c2 = 134
+      end
+    end
+  end
+  return out, K
+end
+return go(false), go(true)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the rejoining fork was refused:\n{code}");
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(signature(&run(&code)), signature(&run(src)), "{code}");
+}
+
+#[test]
 fn keeps_a_fork_whose_and_or_target_is_not_a_truthy_literal() {
     // `flag and false or 3` always yields 3, so the expression is not a
     // two-target fork; treating the falsy middle value as one would change
