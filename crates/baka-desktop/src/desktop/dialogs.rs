@@ -5,7 +5,9 @@
 //! declared modal, so Escape closes it and the workspace behind it is inert.
 
 use baka_core::capabilities;
-use rune::{col, el, row, text, text_input, Color, El, FileDialogOptions, TextEdit, TextStyle};
+use rune::{
+    col, el, row, text, text_input, Align, Color, El, FileDialogOptions, TextEdit, TextStyle,
+};
 
 use super::format;
 use super::state::{AiProvider, DialectSel, Dialog, Mode, SettingsTab, State};
@@ -891,6 +893,7 @@ fn share_dialog(s: &State, p: &Palette) -> El {
                     .read_only(true)
                     .w_full()
                     .h(34.0)
+                    .align_y(Align::Center)
                     .px(10.0)
                     .radius(8.0)
                     .fill(p.bg)
