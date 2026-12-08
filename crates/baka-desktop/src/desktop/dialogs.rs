@@ -392,6 +392,18 @@ fn general_settings(s: &State, p: &Palette) -> El {
                     o.dynamic,
                     |s| s.options.dynamic = !s.options.dynamic,
                 ),
+                stepper(
+                    p,
+                    "opt-depth",
+                    "Loaded-code depth",
+                    o.dynamic_depth.to_string(),
+                    "Reconstruct captured chunks this many levels deep (0-4)",
+                    |s| s.options.dynamic_depth = s.options.dynamic_depth.saturating_sub(1),
+                    |s| {
+                        s.options.dynamic_depth = (s.options.dynamic_depth + 1)
+                            .min(baka_core::MAX_DYNAMIC_RECOVERY_DEPTH)
+                    },
+                ),
                 paint_row(
                     p,
                     "opt-fallback",
@@ -400,6 +412,62 @@ fn general_settings(s: &State, p: &Palette) -> El {
                     o.fallback_on_mismatch,
                     |s| s.options.fallback_on_mismatch = !s.options.fallback_on_mismatch,
                 ),
+            ],
+        ))
+        .child(theme::section(
+            p,
+            "Environment",
+            vec![
+                row()
+                    .w_full()
+                    .gap(18.0)
+                    .items_start()
+                    .child(
+                        theme::labelled(
+                            p,
+                            "Place ID",
+                            theme::field(
+                                "opt-place-id",
+                                &s.place_id_text,
+                                "0",
+                                styles::mono(11.5),
+                                true,
+                                p,
+                                |s: &mut State| {
+                                    s.sync_identity();
+                                    s.save(false);
+                                    &mut s.place_id_text
+                                },
+                            )
+                            .w(180.0),
+                        )
+                        .grow(1.0),
+                    )
+                    .child(
+                        theme::labelled(
+                            p,
+                            "Game ID",
+                            theme::field(
+                                "opt-game-id",
+                                &s.game_id_text,
+                                "0",
+                                styles::mono(11.5),
+                                true,
+                                p,
+                                |s: &mut State| {
+                                    s.sync_identity();
+                                    s.save(false);
+                                    &mut s.game_id_text
+                                },
+                            )
+                            .w(180.0),
+                        )
+                        .grow(1.0),
+                    ),
+                text("The probe and verification sandbox report these values as game.PlaceId and game.GameId. A loader that branches on its place then reaches the code it would build in that game. Leave a field empty for zero.")
+                    .font(styles::small())
+                    .color(p.ink3)
+                    .wrap(),
             ],
         ))
         .child(theme::section(

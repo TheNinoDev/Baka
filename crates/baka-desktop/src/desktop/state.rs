@@ -182,6 +182,9 @@ pub struct Options {
     pub blank_lines: bool,
     pub emit_types: bool,
     pub dynamic: bool,
+    pub dynamic_depth: u32,
+    pub place_id: i64,
+    pub game_id: i64,
     pub fallback_on_mismatch: bool,
     pub indent: u32,
     pub max_rounds: u32,
@@ -207,6 +210,9 @@ impl Default for Options {
             blank_lines: true,
             emit_types: true,
             dynamic: true,
+            dynamic_depth: 0,
+            place_id: 0,
+            game_id: 0,
             fallback_on_mismatch: true,
             indent: 2,
             max_rounds: 16,
@@ -234,6 +240,9 @@ impl Options {
         options.fallback_on_mismatch = self.fallback_on_mismatch;
         options.analysis = self.analysis;
         options.dynamic = self.dynamic;
+        options.dynamic_depth = self.dynamic_depth.min(baka_core::MAX_DYNAMIC_RECOVERY_DEPTH);
+        options.place_id = self.place_id.max(0);
+        options.game_id = self.game_id.max(0);
         options.transform.max_rounds = self.max_rounds.clamp(1, 64);
         options.transform.evaluate_calls = self.evaluate_calls;
         options.transform.closed_region = self.closed_region;
@@ -251,6 +260,27 @@ impl Options {
         options.trace_cap = cap.clamp(64, 2_000_000);
         options.analysis = false;
         options
+    }
+}
+
+/// A persisted identity rendered for its text field. Zero is shown as an
+/// empty field so the default reads as "not set".
+fn identity_text(value: i64) -> String {
+    if value == 0 {
+        String::new()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Parse an identity field. An empty field means zero; an unparseable field
+/// keeps the previously stored value instead of silently changing the run.
+fn identity_value(text: &str, current: i64) -> i64 {
+    let text = text.trim();
+    if text.is_empty() {
+        0
+    } else {
+        text.parse::<i64>().map(|value| value.max(0)).unwrap_or(current)
     }
 }
 
@@ -407,6 +437,11 @@ pub struct State {
     pub trace_level: TraceSel,
     pub trace_cap: u32,
     pub trace_cap_text: TextEdit,
+    /// Text form of `game.PlaceId` and `game.GameId` for the environment
+    /// fields. Read into the options when a run starts, so a partially typed
+    /// number never changes a run that is already going.
+    pub place_id_text: TextEdit,
+    pub game_id_text: TextEdit,
     pub ai_provider: AiProvider,
     pub ai_device: u8,
     pub ai_threads: u32,
@@ -489,6 +524,8 @@ impl Default for State {
             trace_level: TraceSel::Full,
             trace_cap: 20_000,
             trace_cap_text: TextEdit::new("20000"),
+            place_id_text: TextEdit::new(""),
+            game_id_text: TextEdit::new(""),
             ai_provider: AiProvider::Embedded,
             ai_device: 0,
             ai_threads: 0,
@@ -545,6 +582,8 @@ impl State {
             state.trace_level = stored.trace_level;
             state.trace_cap = stored.trace_cap;
             state.trace_cap_text = TextEdit::new(stored.trace_cap.to_string());
+            state.place_id_text = TextEdit::new(identity_text(state.options.place_id));
+            state.game_id_text = TextEdit::new(identity_text(state.options.game_id));
             state.ai_provider = stored.ai_provider;
             state.ai_device = stored.ai_device;
             state.ai_threads = stored.ai_threads;
@@ -605,6 +644,12 @@ impl State {
         if let Ok(value) = self.trace_cap_text.text.trim().parse::<u32>() {
             self.trace_cap = value.clamp(64, 2_000_000);
         }
+    }
+
+    /// Read the environment identity fields into the persisted options.
+    pub fn sync_identity(&mut self) {
+        self.options.place_id = identity_value(&self.place_id_text.text, self.options.place_id);
+        self.options.game_id = identity_value(&self.game_id_text.text, self.options.game_id);
     }
 
     /// Editor text as the engine sees it.

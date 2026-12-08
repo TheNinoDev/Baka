@@ -258,6 +258,16 @@ struct EngineArgs {
     /// Keep dispatch-table handler calls instead of copying their bodies.
     #[arg(long, help_heading = "Rewrite")]
     no_handler_summary: bool,
+    /// Reconstruct code the script loads at runtime, this many levels deep
+    /// (0 keeps the captured text only; at most 4).
+    #[arg(long, value_name = "N", help_heading = "Rewrite")]
+    dynamic_depth: Option<u32>,
+    /// game.PlaceId in the probe and verification sandbox (default 0).
+    #[arg(long, value_name = "ID", help_heading = "Verification")]
+    place_id: Option<i64>,
+    /// game.GameId in the probe and verification sandbox (default 0).
+    #[arg(long, value_name = "ID", help_heading = "Verification")]
+    game_id: Option<i64>,
 }
 
 impl EngineArgs {
@@ -281,6 +291,15 @@ impl EngineArgs {
         options.transform.closed_region = !self.no_region;
         options.transform.unroll = !self.no_unroll;
         options.transform.handler_summary = !self.no_handler_summary;
+        if let Some(depth) = self.dynamic_depth {
+            options.dynamic_depth = depth.min(baka_core::MAX_DYNAMIC_RECOVERY_DEPTH);
+        }
+        if let Some(id) = self.place_id {
+            options.place_id = id.max(0);
+        }
+        if let Some(id) = self.game_id {
+            options.game_id = id.max(0);
+        }
         options
     }
 }

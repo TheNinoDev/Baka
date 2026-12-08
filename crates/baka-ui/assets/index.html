@@ -291,7 +291,23 @@
             <label class="check"><span>Fold whole program<small>Closed, pure chunks only</small></span><input type="checkbox" id="opt-whole" checked /></label>
             <label class="check"><span>Initial analysis<small>Facts and risk findings before rewriting</small></span><input type="checkbox" id="opt-analysis" checked /></label>
             <label class="check"><span>Probe dynamic loaders<small>Capture chunks the script builds at runtime</small></span><input type="checkbox" id="opt-dynamic" checked /></label>
+            <label class="field"><span>Loaded-code depth</span>
+              <input type="number" id="opt-depth" min="0" max="4" step="1" value="0" />
+              <small>Reconstruct code the script loads at runtime, this many levels deep. 0 reports the captured text only; a loader inside a chunk is followed one level per stage.</small>
+            </label>
             <label class="check"><span>Faithful fallback<small>Keep the input when verification fails</small></span><input type="checkbox" id="opt-fallback" checked /></label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Environment</div>
+            <div class="settings-row">
+              <label class="field"><span>Place ID</span>
+                <input type="number" id="opt-place-id" min="0" step="1" value="0" />
+              </label>
+              <label class="field"><span>Game ID</span>
+                <input type="number" id="opt-game-id" min="0" step="1" value="0" />
+              </label>
+            </div>
+            <small class="settings-note">The probe and verification sandbox report these values as game.PlaceId and game.GameId. A loader that branches on its place then reaches the code it would build in that game. Leave a field at zero for the anonymous environment used by rewriting proofs.</small>
           </div>
           <div class="settings-group">
             <div class="settings-group-title">Limits</div>
