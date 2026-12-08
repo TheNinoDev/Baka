@@ -53,9 +53,10 @@ semantic versioning once the engine leaves 0.x.
   output can be attached as unlisted paste links, with the upload and its
   privacy stated in the dialog. Neither action runs during reconstruction: text
   leaves the machine only when the user presses Upload or Create on GitHub. The
-  desktop shell opens the link through `ShellExecuteW` behind a fixed host
-  allowlist, the Android package uses a browser intent, and a plain browser
-  workspace keeps the link copyable when a popup is blocked.
+  desktop window opens the link through Rune's `open_url`, which admits only
+  `http`, `https` and `mailto` and hands the URL to `ShellExecuteW`; the Android
+  package uses a browser intent, and a plain browser workspace keeps the link
+  copyable when a popup is blocked.
 - **The Baka Sans brand and a logarithmic step-budget slider**: the title bar
   now renders the real Baka Sans colour logo (extracted from the font's
   `U+E000` glyph into `logo.svg`) and sets the wordmark in the bundled
@@ -66,8 +67,29 @@ semantic versioning once the engine leaves 0.x.
   label while the thumb moves and still persists the chosen budget across a
   reload.
 
+### Changed
+
+- **The Windows desktop window is native Rune**: `BAKA.exe` and `BAKA ui` now
+  draw the workspace with Rune on the GPU instead of embedding the HTML bundle
+  in WebView2. The engine runs in process on worker threads, so the desktop path
+  has no loopback server, local HTTP hop or browser engine, and no WebView2
+  runtime is required. The window keeps the input and output panes with a draggable,
+  persisted splitter, the seven-tab result strip with count badges, the verdict
+  and telemetry strip, syntax-highlighted code and diff views, and the settings,
+  share, report and capability dialogs. Android keeps the Tauri shell and the
+  HTML workspace in the system WebView.
+
 ### Fixed
 
+- **Native desktop follow-ups**: the issue form reported that nothing was
+  attached when an upload had failed; it now names the failed file and reason,
+  keeps Create disabled while uploads are in flight, refuses a second
+  submission and reports a worker that could not start. Result and Renamer
+  highlights are computed once per result instead of re-tokenizing the whole
+  document on every frame, and the report form borrows its text instead of
+  cloning the full input and output. A window that cannot start now returns its
+  error to the CLI instead of exiting inside `App::run`, and the hint no longer
+  names WebView2 or the removed `serve` command.
 - **Workspace UI defects**: long reconstructed lines scroll horizontally
   instead of being clipped, a new run clears the previous run's diagnostics,
   the Settings gear stays reachable below a 440-pixel viewport, maximize

@@ -52,7 +52,7 @@ outputs.
 | **Proof-gated rewrites** | A transform runs only when its precondition is proven on the MIR; goto, captures, aliasing, metamethods and unknown globals force refusal. |
 | **Differential verification** | Output is accepted only when it reproduces the original's returns, output and errors under deterministic execution profiles. |
 | **Honest reporting** | `verified`, `unverified`, `rejected` and `error` are separate states. Only `verified` is success. |
-| **Single executable** | The CLI, HTTP API and workspace are embedded in one `BAKA.exe`; the optional desktop window uses the operating system WebView2. The Android package embeds the same engine and workspace. No Node, Python or JIT. |
+| **Single executable** | The CLI, HTTP API and workspace are embedded in one `BAKA.exe`; the desktop window is drawn natively with Rune, and the Android package uses the system WebView. No Node, Python or JIT. |
 
 ## Demo
 
@@ -127,8 +127,8 @@ newer):
 | `BAKA-vX.Y.Z-ai-android-arm64-v8a.apk` | AI build with the embedded naming model, phones and tablets |
 | `BAKA-vX.Y.Z-ai-android-x86_64.apk` | AI build for x86_64 emulators and devices |
 
-The APK hosts the same HTML/CSS/JS workspace in the system Android WebView and
-runs the same engine on a loopback port. The AI package executes the naming
+The APK hosts the HTML/CSS/JS workspace in the system Android WebView and runs
+the same engine on a loopback port. The AI package executes the naming
 model on the CPU; the GPU backend stays Windows-only. Install the APK with the
 system installer (it is not distributed through Google Play) and update by
 installing a newer package: the in-app updater refuses to run on Android.
@@ -146,9 +146,9 @@ Add `--features slm-embedded` for the AI build. It concatenates and embeds the
 model parts tracked under `models/` and always compiles the Vulkan backend, so
 the default AI build is GPU-capable; the normal build has no model and no
 llama.cpp. The AI build needs the Vulkan SDK when compiling (set `VULKAN_SDK`).
-The build produces one self-contained executable. The optional desktop window
-uses the WebView2 runtime that ships with Windows 11 (and current Windows 10);
-the CLI and headless API do not need it.
+The build produces one self-contained executable. The desktop window is drawn
+by Rune on the GPU and needs no webview; the CLI and headless API run without a
+window.
 
 The Android package is the same `baka-desktop` crate built as a shared library.
 It needs the Android SDK platform 37.0, build tools 37.0.0, NDK 29.0.13846066,
@@ -259,22 +259,22 @@ Double-click `BAKA.exe`, or run:
 BAKA.exe ui
 ```
 
-The bundled monochrome workspace opens in its own native window (Tauri hosting
-the system WebView2), never in a browser tab: live progress, diagnostics with
-jump-to-line, analysis tables, a verification view, the capability matrix, file
-opening and drag-and-drop, URL loading and local persistence. The Upload button
-in either pane header sends the visible input or output to `pastefy.app` as an
-unlisted paste, and Report opens the obfuscation issue form already filled with
-the run's version, language, status and diagnostics, with optional input and
-output paste links attached. Both are explicit actions; reconstruction itself
-never leaves the machine. The workspace is embedded in the binary and served
-from a loopback address that stops with the window. It checks for a newer
-release at startup; the About dialog shows the result and, when one exists, an
-Update now button that installs it and reopens the window.
+The workspace opens in its own native window, drawn by Rune on the GPU with the
+engine running in the same process, never in a browser tab and with no WebView2
+dependency: live progress, diagnostics with jump-to-line, analysis tables, a
+verification view, the capability matrix, file opening and drag-and-drop, URL
+loading and local persistence. The Upload button in either pane header sends the
+visible input or output to `pastefy.app` as an unlisted paste, and Report opens
+the obfuscation issue form already filled with the run's version, language,
+status and diagnostics, with optional input and output paste links attached.
+Both are explicit actions; reconstruction itself never leaves the machine. The
+window checks for a newer release at startup; the About dialog shows the result
+and, when one exists, an Update now button that downloads, verifies and installs
+it, and the new version takes effect on the next start.
 
 ### Android workspace
 
-The APK opens the same workspace full screen in the Android WebView. The
+The APK opens the HTML workspace full screen in the Android WebView. The
 activity is edge-to-edge, the system bars and keyboard pad the page, the desktop
 title bar and window buttons are hidden, and the two editor panes stack
 vertically on a phone. Open and Load URL work through the system file picker
@@ -326,7 +326,7 @@ installed as a newer APK.
 | `baka-api` | axum router, job store, SSE, embedded workspace |
 | `baka-cli` | argument parsing, terminal output, benchmark suite |
 | `baka-ui` | workspace assets compiled into the binary |
-| `baka-desktop` | Tauri window hosting the workspace against a loopback API |
+| `baka-desktop` | native Rune desktop window with the engine in process, and the Android Tauri package against a loopback API |
 
 The dependency direction is acyclic:
 parser → ir → analysis → transform → codegen → verify → core → api/cli.
@@ -511,7 +511,7 @@ crates/
   baka-api/         HTTP API and embedded workspace
   baka-cli/         CLI and benchmarks
   baka-ui/          workspace assets
-  baka-desktop/     Tauri desktop and Android window
+  baka-desktop/     native Rune desktop and Android window
     gen/android/    tracked Android project (manifest, icons, Gradle signing)
 samples/
   README.md         known-obfuscator corpus rules, manifest and status

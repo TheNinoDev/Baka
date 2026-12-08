@@ -1,11 +1,10 @@
 //! Embed the Windows application manifest into `BAKA.exe`.
 //!
-//! Tauri's window code imports `TaskDialogIndirect` from `comctl32.dll`. That
-//! export only exists in version 6 of the library, which the loader activates
-//! from the side-by-side store when the executable declares the dependency
-//! below. Without the manifest the import resolves against the version 5
-//! `comctl32.dll` in `System32` and the process exits before `main` with
-//! `STATUS_ENTRYPOINT_NOT_FOUND` (0xC0000139).
+//! Rune's native message dialogs load `TaskDialogIndirect` from `comctl32.dll`
+//! and fall back to `MessageBoxW` when version 6 is unavailable. The dependency
+//! below lets the loader resolve version 6 from the side-by-side store, so the
+//! window gets the native task dialog; the manifest also declares per-monitor
+//! DPI awareness and Windows 10/11 support.
 
 fn main() {
     #[cfg(windows)]
