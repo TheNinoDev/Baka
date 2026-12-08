@@ -622,14 +622,20 @@ state replaced by the visit's value. The update may then only read the state (or
 its snapshot), because it is resolved after that assignment. A statement before
 the tree runs once per iteration and is emitted once per visited state.
 
+A trailing `if` whose paths all store the same literal next state is reduced to
+the conditional effect it still performs, and the trace continues with that
+state. The branches keep their work, a branch that held only its store is
+dropped, and an `else`-only branch is emitted behind the negated condition.
+
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
 writes that state back after the recovered block.
 
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
-refused, as are non-provable conditional updates, jumps, data-dependent
-dispatch and a binary-search arm test whose state or bound is not an integer. A pure transition helper with an extra parameter, a non-literal
+refused, as are conditional updates whose paths store different next states,
+jumps, data-dependent dispatch and a binary-search arm test whose state or bound
+is not an integer. A pure transition helper with an extra parameter, a non-literal
 comparison or a conditional or computed return is preserved, as is a helper loop
 that contains a missing branch or map key, a cycle or a non-literal exit test, a
 helper that captures the dispatcher state, an effect helper argument that would

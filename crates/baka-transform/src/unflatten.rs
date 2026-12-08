@@ -23,20 +23,24 @@
 //! argument, so its effects run in the iteration position the original update
 //! ran in, while the trace follows the literal the helper returns.
 //!
+//! A trailing `if` may store the same next state on every path while its
+//! branches still do work. The shared store is consumed and the branches stay
+//! as one conditional effect, so the trace continues with that state.
+//!
 //! The pass refuses a dispatcher when:
 //!   * the state variable or state table is captured by a closure,
 //!   * the state is read or written anywhere except the dispatch conditions
 //!     and the recognized next-state assignment,
 //!   * a branch contains goto, continue, or a break other than the final one,
-//!   * a branch computes its next state conditionally,
+//!   * the paths of a conditional update store different next states,
 //!   * the trace would revisit a state (the original loop would not terminate),
 //!   * the trace exceeds the recovery budget.
 
 use baka_ir::*;
-use baka_parser::{BinOp, Span};
+use baka_parser::{BinOp, Span, UnOp};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct UnflattenStats {
     pub dispatchers: u64,
     pub blocks_recovered: u64,
@@ -3472,6 +3476,114 @@ fn dispatch_block(
     Some(DispatchNode::Arm(arms.len() - 1))
 }
 
+/// Split one branch of a same-state conditional into the statements that run
+/// under that branch and the literal state it stores at the end.
+///
+/// The branch may not leave the dispatcher: a break, continue, goto, label or
+/// return would end one path while the other continues, which the linear trace
+/// cannot place. Nothing else may write the state either, because the store is
+/// removed and the trace continues with its value.
+fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, State)> {
+    let escapes = contains_kind(block, |kind| {
+        matches!(
+            kind,
+            StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Goto(_)
+                | StmtKind::Label(_)
+                | StmtKind::Return { .. }
+        )
+    });
+    if escapes {
+        return None;
+    }
+    let mut seq = block.stmts.clone();
+    let last = seq.pop()?;
+    let span = last.span;
+    let (residual, targets, values) = split_state_update(&last)?;
+    let (next, rest) = split_state_assign(targets, values, source)?;
+    let state = state_of_literal(next.as_const()?.clone())?;
+    let mut residual = residual;
+    if let Some((targets, values)) = rest {
+        let assign = Statement::new(StmtKind::Assign { targets, values }, span);
+        match &mut residual {
+            Some(Statement {
+                kind: StmtKind::Do(block),
+                ..
+            }) => block.stmts.push(assign),
+            Some(_) => return None,
+            None => seq.push(assign),
+        }
+    }
+    if let Some(residual) = residual {
+        seq.push(residual);
+    }
+    if seq.iter().any(|st| stmt_unsafe_state(st, source)) {
+        return None;
+    }
+    let effects = if seq.is_empty() {
+        None
+    } else {
+        Some(Block::new(seq))
+    };
+    Some((effects, state))
+}
+
+/// A trailing two-way `if` whose every path stores the same literal next state.
+///
+/// The store is the dispatch update, so it is consumed and the trace continues
+/// with that state; what remains is a conditional effect evaluated at the same
+/// point the original evaluated it. A branch that held nothing but its store is
+/// dropped, and when only the `else` branch survives its condition is negated.
+/// When both branches held nothing but the store the `if` is refused rather
+/// than dropped: its condition may call a function or raise.
+fn conditional_update(
+    stmt: &Statement,
+    source: StateSource,
+) -> Option<(Option<Statement>, State)> {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &stmt.kind
+    else {
+        return None;
+    };
+    // A one-test choice. An `elseif` chain would need the same proof at every
+    // level; refusing it is always safe and the trace still rejects a fork.
+    if branches.len() != 1 {
+        return None;
+    }
+    let else_block = else_block.as_ref()?;
+    let (cond, then_block) = &branches[0];
+    let (then_effects, then_next) = branch_update(then_block, source)?;
+    let (else_effects, else_next) = branch_update(else_block, source)?;
+    if then_next != else_next {
+        return None;
+    }
+    let kind = match (then_effects, else_effects) {
+        (None, None) => return None,
+        (Some(then_effects), None) => StmtKind::If {
+            branches: vec![(cond.clone(), then_effects)],
+            else_block: None,
+        },
+        (None, Some(else_effects)) => StmtKind::If {
+            branches: vec![(
+                Expr::Unary {
+                    op: UnOp::Not,
+                    operand: Box::new(cond.clone()),
+                },
+                else_effects,
+            )],
+            else_block: None,
+        },
+        (Some(then_effects), Some(else_effects)) => StmtKind::If {
+            branches: vec![(cond.clone(), then_effects)],
+            else_block: Some(else_effects),
+        },
+    };
+    Some((Some(Statement::new(kind, stmt.span)), then_next))
+}
+
 /// Reduce one leaf to its payload and the way it leaves the dispatcher.
 fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
     if contains_goto(block) || contains_continue(block) || contains_label(block) {
@@ -3488,30 +3600,42 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
         Some(StmtKind::Return { .. }) => ArmEnd::Return,
         _ => {
             let last = seq.last()?;
-            let span = last.span;
-            let (residual, targets, values) = split_state_update(last)?;
-            let (next, rest) = split_state_assign(targets, values, source)?;
-            let index = seq.len() - 1;
-            seq.remove(index);
-            let mut residual = residual;
-            if let Some((targets, values)) = rest {
-                let assign = Statement::new(StmtKind::Assign { targets, values }, span);
-                // A surviving target keeps the scope of the wrapper its
-                // assignment was written in, so it is appended to the residual
-                // block instead of being lifted to the outer level.
-                match &mut residual {
-                    Some(Statement {
-                        kind: StmtKind::Do(block),
-                        ..
-                    }) => block.stmts.push(assign),
-                    Some(_) => return None,
-                    None => seq.push(assign),
+            // A conditional update keeps its branches as one effect and
+            // continues with the state every path stores.
+            if let Some((effects, next)) = conditional_update(last, source) {
+                let index = seq.len() - 1;
+                seq.remove(index);
+                if let Some(effects) = effects {
+                    seq.insert(index, effects);
                 }
+                ArmEnd::Update(Expr::Const(next.literal()))
+            } else {
+                let span = last.span;
+                let (residual, targets, values) = split_state_update(last)?;
+                let (next, rest) = split_state_assign(targets, values, source)?;
+                let index = seq.len() - 1;
+                seq.remove(index);
+                let mut residual = residual;
+                if let Some((targets, values)) = rest {
+                    let assign = Statement::new(StmtKind::Assign { targets, values }, span);
+                    // A surviving target keeps the scope of the wrapper its
+                    // assignment was written in, so it is appended to the
+                    // residual block instead of being lifted to the outer
+                    // level.
+                    match &mut residual {
+                        Some(Statement {
+                            kind: StmtKind::Do(block),
+                            ..
+                        }) => block.stmts.push(assign),
+                        Some(_) => return None,
+                        None => seq.push(assign),
+                    }
+                }
+                if let Some(residual) = residual {
+                    seq.insert(index, residual);
+                }
+                ArmEnd::Update(next)
             }
-            if let Some(residual) = residual {
-                seq.insert(index, residual);
-            }
-            ArmEnd::Update(next)
         }
     };
     // The arm's own termination is settled above; nothing else may jump out of
