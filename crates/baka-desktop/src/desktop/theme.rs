@@ -7,7 +7,7 @@
 //! monospace for every number the engine produced.
 
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, text_input, Align, Color, El, LineCap, Shape, TextEdit};
+use rune::{col, el, row, text, text_input, Align, Color, El, LineCap, Shape, Span, TextEdit};
 
 use super::format;
 use crate::desktop::state::State;
@@ -883,9 +883,9 @@ pub fn table(p: &Palette, headers: &[(&str, Option<f32>, bool)], rows: Vec<Vec<S
         }))
 }
 
-/// A read-only, syntax-highlighted code field.
-pub fn code_view(edit: &TextEdit, p: &Palette) -> El {
-    let spans = crate::desktop::highlight::spans(&edit.text);
+/// A read-only, syntax-highlighted code field. `spans` are cached by the
+/// caller so a view rebuild does not tokenize the whole document again.
+pub fn code_view(edit: &TextEdit, spans: Vec<Span>, p: &Palette) -> El {
     text_input(edit, styles::code())
         .read_only(true)
         .nowrap()

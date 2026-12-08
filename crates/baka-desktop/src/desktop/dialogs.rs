@@ -901,12 +901,8 @@ fn share_dialog(s: &State, p: &Palette) -> El {
 // ---------------------------------------------------------------- report
 
 fn report_dialog(s: &State, p: &Palette) -> El {
-    let input = s.report_input.clone();
-    let output = s
-        .report
-        .as_ref()
-        .map(|r| r.code.clone())
-        .unwrap_or_default();
+    let input = s.report_input.as_str();
+    let output = s.report.as_ref().map(|r| r.code.as_str()).unwrap_or("");
     let dialects = [
         "Luau", "Lua 5.1", "Lua 5.2", "Lua 5.3", "Lua 5.4", "Unknown",
     ];
@@ -1044,7 +1040,7 @@ fn report_dialog(s: &State, p: &Palette) -> El {
                             format!(
                                 "{} - {} lines",
                                 format::bytes(input.len() as u64),
-                                format::line_count(&input)
+                                format::line_count(input)
                             )
                         },
                         s.report_attach_input,
@@ -1060,7 +1056,7 @@ fn report_dialog(s: &State, p: &Palette) -> El {
                             format!(
                                 "{} - {} lines",
                                 format::bytes(output.len() as u64),
-                                format::line_count(&output)
+                                format::line_count(output)
                             )
                         },
                         s.report_attach_output,
