@@ -536,7 +536,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
         if let StmtKind::Return { values } = &last.kind {
             let value = effect_return_state(values)?;
             for effect in &arm.stmts[..arm.stmts.len() - 1] {
-                if stmt_unsafe_for_unflatten(effect, param) {
+                if stmt_unsafe_in_effect_helper(effect, param) {
                     return None;
                 }
             }
@@ -552,7 +552,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
         // A non-returning else falls through to the following statements; its
         // effects are kept and a later arm or the tail decides the fallback.
         for effect in &arm.stmts {
-            if stmt_unsafe_for_unflatten(effect, param) {
+            if stmt_unsafe_in_effect_helper(effect, param) {
                 return None;
             }
         }
@@ -566,7 +566,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
         if position + 1 == tail.len() {
             break;
         }
-        if stmt_unsafe_for_unflatten(effect, param) {
+        if stmt_unsafe_in_effect_helper(effect, param) {
             return None;
         }
     }
@@ -576,7 +576,7 @@ fn effect_body(body: &Block, param: VarId) -> Option<EffectFn> {
             fallback = Some(effect_return_state(values)?);
         }
         Some(_) => {
-            if stmt_unsafe_for_unflatten(tail.last()?, param) {
+            if stmt_unsafe_in_effect_helper(tail.last()?, param) {
                 return None;
             }
         }
@@ -609,7 +609,7 @@ fn effect_arm(arm: &Block, param: VarId) -> Option<State> {
     };
     let next = effect_return_state(values)?;
     for effect in &arm.stmts[..arm.stmts.len() - 1] {
-        if stmt_unsafe_for_unflatten(effect, param) {
+        if stmt_unsafe_in_effect_helper(effect, param) {
             return None;
         }
     }
@@ -3130,6 +3130,21 @@ fn stmt_unsafe_for_unflatten(st: &Statement, pc: VarId) -> bool {
         )
     });
     unsafe_control || stmt_writes_var(st, pc)
+}
+
+/// A statement that must not appear in an effect helper the tracer models.
+///
+/// A helper is not emitted: the trace keeps its call and reads the literal it
+/// returns to decide the next state. A nested return in one of the helper's
+/// other statements can therefore make the real return differ from the literal
+/// the trace assumed, so it must stay refused even though a dispatcher arm is
+/// allowed to return. A write to the helper's parameter is refused for the same
+/// reason.
+fn stmt_unsafe_in_effect_helper(st: &Statement, param: VarId) -> bool {
+    let nested_return = contains_kind(&Block::new(vec![st.clone()]), |kind| {
+        matches!(kind, StmtKind::Return { .. })
+    });
+    nested_return || stmt_unsafe_for_unflatten(st, param)
 }
 
 fn root_var(e: &Expr) -> Option<VarId> {

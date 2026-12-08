@@ -1355,6 +1355,35 @@ return out, hits, s"#;
 }
 
 #[test]
+fn keeps_an_effect_helper_with_a_nested_return() {
+    // The trace decides the next state from the literal the helper returns, so
+    // a conditional return nested in an earlier effect statement would let the
+    // real return differ from the literal the trace assumed.
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    if out == "" then
+      out = out .. "!"
+      return 7
+    end
+    return 2
+  elseif s == 7 then
+    out = out .. "sev"
+    return 0
+  end
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  s = step(s)
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a nested helper return was accepted: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
+}
+
+#[test]
 fn uses_an_effect_helper_else_that_falls_through_to_its_tail() {
     let src = r#"local out = ""
 local function step(s)
