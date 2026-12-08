@@ -21,10 +21,15 @@ semantic versioning once the engine leaves 0.x.
   The branch is emitted once, each side keeps the arms it visits, and the first
   state the second path also reaches becomes the merge that continues after the
   branch. Both paths may instead leave the loop when they leave at the same
-  state; a different exit state, a cyclic path, a nested fork or a trailing
-  guard keeps the loop. A trailing `state = cond and A or B` with a truthy
-  literal `A` is recovered as the same fork, with the condition evaluated once
-  in the branch header.
+  state; a different exit state, a cyclic path or a trailing guard keeps the
+  loop. A trailing `state = cond and A or B` with a truthy literal `A` is
+  recovered as the same fork, with the condition evaluated once in the branch
+  header.
+- **A fork path may reach a second fork**: the inner choice is traced on both
+  sides and emitted as a nested branch where the outer path met it, its shared
+  state continues the outer trace, and both sides may instead leave the loop at
+  the same state. A nested fork whose sides leave at different states keeps the
+  dispatcher.
 - **A fork branch may take its next state from an effect helper**: a branch
   that stores `state = helper(state)` used to keep the whole dispatcher, even
   though the helper's literal mapping and effects were already understood. The

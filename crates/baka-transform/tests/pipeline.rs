@@ -928,9 +928,10 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_nested_conditional_fork() {
-    // A path of the outer fork contains a second fork. The trace only models
-    // one fork level, so the whole dispatcher is kept instead of flattening
+fn keeps_a_nested_fork_that_exits_at_different_states() {
+    // A path of the outer fork contains a second fork whose two sides stop
+    // at different states. The recovered straight line cannot represent both
+    // write-backs, so the whole dispatcher is kept instead of flattening
     // half of it.
     let src = r#"local function go(flag)
   local pc = 1
@@ -949,6 +950,86 @@ return go(true), go(false)"#;
     let (code, dispatchers) = unflatten_only(src);
     assert_eq!(dispatchers, 0, "a nested fork was linearised: {code}");
     assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn unflattens_a_fork_whose_path_reaches_a_second_fork() {
+    // The outer fork's true path runs a second two-way choice. Both inner
+    // paths rejoin at state 7, so the inner choice is emitted as a nested
+    // branch and the shared tail runs once after it.
+    let src = r#"local function go(flag, inner)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then
+      if inner then out = out .. "c" pc = 4 else out = out .. "d" pc = 5 end
+    elseif pc == 3 then out = out .. "e" pc = 6
+    elseif pc == 4 then out = out .. "f" pc = 7
+    elseif pc == 5 then out = out .. "g" pc = 7
+    elseif pc == 6 then out = out .. "h" pc = 7
+    elseif pc == 7 then out = out .. "z" pc = 8
+    else break end
+  end
+  return out
+end
+return go(true, true), go(true, false), go(false, true)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    // Both outer paths rejoin at state 7, and the nested branch already
+    // rejoins there, so the shared tail is emitted once after the outer
+    // branch instead of inside either side.
+    assert_eq!(
+        code.matches("out = out .. \"z\"").count(),
+        1,
+        "the shared tail was dropped or duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("acfz"), "{sig}");
+    assert!(sig.contains("adgz"), "{sig}");
+    assert!(sig.contains("behz"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_cell_fork_whose_path_reaches_a_second_fork() {
+    // The same nested choice with the state held in a fresh table cell.
+    let src = r#"local function go(flag, inner)
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    if state[1] == 1 then
+      if flag then out = out .. "a" state[1] = 2 else out = out .. "b" state[1] = 3 end
+    elseif state[1] == 2 then
+      if inner then out = out .. "c" state[1] = 4 else out = out .. "d" state[1] = 5 end
+    elseif state[1] == 3 then out = out .. "e" state[1] = 6
+    elseif state[1] == 4 then out = out .. "f" state[1] = 7
+    elseif state[1] == 5 then out = out .. "g" state[1] = 7
+    elseif state[1] == 6 then out = out .. "h" state[1] = 7
+    elseif state[1] == 7 then out = out .. "z" state[1] = 0
+    end
+  end
+  return out
+end
+return go(true, true), go(true, false), go(false, true)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    let sig = signature(&transformed);
+    assert!(sig.contains("acfz"), "{sig}");
+    assert!(sig.contains("adgz"), "{sig}");
+    assert!(sig.contains("behz"), "{sig}");
 }
 
 #[test]

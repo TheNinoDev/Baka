@@ -27,13 +27,18 @@
 //! branches still do work. The shared store is consumed and the branches stay
 //! as one conditional effect, so the trace continues with that state.
 //!
+//! A trailing `if` whose paths store different next states is followed on
+//! both sides until they rejoin or leave the loop, and the branch is emitted
+//! once. A path may meet another such fork, which is emitted as a nested
+//! branch in the position the outer path reached it.
+//!
 //! The pass refuses a dispatcher when:
 //!   * the state variable or state table is captured by a closure,
 //!   * the state is read or written anywhere except the dispatch conditions
 //!     and the recognized next-state assignment,
 //!   * a branch contains goto, continue, or a break other than the final one,
 //!     though a `return` that leaves the same enclosing function is kept,
-//!   * the paths of a conditional update store different next states,
+//!   * the paths of a fork leave the loop at different states,
 //!   * the trace would revisit a state (the original loop would not terminate),
 //!   * the trace exceeds the recovery budget.
 
@@ -3580,8 +3585,21 @@ enum PathAction {
     /// position inside the branch and the path continues with the literal the
     /// helper returns.
     Emit(Statement, State),
+    /// The arm stores one of two next states selected by a condition. A
+    /// second fork met while following a path is emitted as a nested branch
+    /// instead of refusing the whole dispatcher.
+    Fork(ForkAction),
     Stop,
     Return,
+}
+
+/// A resolved two-way state fork met while following a path.
+struct ForkAction {
+    cond: Expr,
+    then_effects: Option<Block>,
+    else_effects: Option<Block>,
+    then_state: State,
+    else_state: State,
 }
 
 /// How a traced fork path ends.
@@ -3608,19 +3626,23 @@ struct PathTrace {
 /// The path must be acyclic, may only take ordinary state updates or effect
 /// helper calls, and stops at the loop exit or at a state in `stop`. A state
 /// already emitted by the main trace is a back edge and refuses the fork.
-fn trace_path<F>(
+/// A second fork met on the path is traced by [`fork_branch`] and emitted as a
+/// nested branch, so a chain of two-way choices is recovered instead of being
+/// left behind as a dispatcher.
+#[allow(clippy::too_many_arguments)]
+fn trace_path(
     start: &State,
     stop: &BTreeSet<State>,
     seen: &BTreeSet<State>,
     shape: &Shape,
-    mut arm_of: F,
-) -> Option<PathTrace>
-where
-    F: FnMut(&State) -> Option<(Block, PathAction)>,
-{
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    depth: u32,
+    span: Span,
+) -> Option<PathTrace> {
     // A trailing guard runs after the update, so a fork inside a guard
     // dispatcher would need the guard evaluated per path. Refused for now.
-    if matches!(shape, Shape::WhileGuard(_)) {
+    if matches!(shape, Shape::WhileGuard(_)) || depth > 8 {
         return None;
     }
     let mut stmts: Vec<Statement> = Vec::new();
@@ -3658,6 +3680,41 @@ where
             PathAction::Emit(statement, next) => {
                 stmts.push(statement);
                 next
+            }
+            PathAction::Fork(fork) => {
+                let (branch, end) = trace_nested_fork(
+                    fork,
+                    &current,
+                    stop,
+                    seen,
+                    &states,
+                    shape,
+                    &mut *arm_of,
+                    prepare,
+                    depth,
+                    span,
+                )?;
+                stmts.push(branch);
+                match end {
+                    ForkEnd::Merge(merge) => {
+                        if stop.contains(&merge) {
+                            states.push((merge.clone(), stmts.len()));
+                            return Some(PathTrace {
+                                stmts,
+                                states,
+                                end: PathEnd::Merge(merge),
+                            });
+                        }
+                        merge
+                    }
+                    ForkEnd::Terminal(final_state) => {
+                        return Some(PathTrace {
+                            stmts,
+                            states,
+                            end: PathEnd::Stop(final_state),
+                        });
+                    }
+                }
             }
             PathAction::Stop => {
                 return Some(PathTrace {
@@ -3699,6 +3756,46 @@ where
     None
 }
 
+/// Trace both sides of a fork met while following a path and build the nested
+/// branch. The branch's conditions and effects are substituted with the state
+/// the visit carries, exactly like a top-level fork.
+#[allow(clippy::too_many_arguments)]
+fn trace_nested_fork(
+    fork: ForkAction,
+    current: &State,
+    stop: &BTreeSet<State>,
+    seen: &BTreeSet<State>,
+    states: &[(State, usize)],
+    shape: &Shape,
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    depth: u32,
+    span: Span,
+) -> Option<(Statement, ForkEnd)> {
+    // A nested path may not re-enter an arm the outer path already emitted:
+    // that is a back edge, and repeating the arm would run its effects twice.
+    let mut nested_seen = seen.clone();
+    nested_seen.extend(states.iter().map(|(state, _)| state.clone()));
+    let (branch, end, _emitted) = fork_branch(
+        fork.cond,
+        fork.then_effects,
+        fork.else_effects,
+        &fork.then_state,
+        &fork.else_state,
+        shape,
+        &nested_seen,
+        span,
+        &mut *arm_of,
+        prepare,
+        depth + 1,
+    )?;
+    let mut branch_block = Block::new(vec![branch]);
+    if !prepare(&mut branch_block, current) {
+        return None;
+    }
+    Some((branch_block.stmts.pop()?, end))
+}
+
 /// Where the trace continues after a fork branch.
 enum ForkEnd {
     /// Both paths reach this state.
@@ -3708,7 +3805,8 @@ enum ForkEnd {
 }
 
 /// Trace both paths of a fork and build the branch that selects between them.
-fn fork_branch<F>(
+#[allow(clippy::too_many_arguments)]
+fn fork_branch(
     cond: Expr,
     then_effects: Option<Block>,
     else_effects: Option<Block>,
@@ -3717,18 +3815,35 @@ fn fork_branch<F>(
     shape: &Shape,
     seen: &BTreeSet<State>,
     span: Span,
-    mut arm_of: F,
-) -> Option<(Statement, ForkEnd, Vec<State>)>
-where
-    F: FnMut(&State) -> Option<(Block, PathAction)>,
-{
-    let then_path = trace_path(then_start, &BTreeSet::new(), seen, shape, &mut arm_of)?;
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    depth: u32,
+) -> Option<(Statement, ForkEnd, Vec<State>)> {
+    let then_path = trace_path(
+        then_start,
+        &BTreeSet::new(),
+        seen,
+        shape,
+        &mut *arm_of,
+        prepare,
+        depth + 1,
+        span,
+    )?;
     let then_states: BTreeSet<State> = then_path
         .states
         .iter()
         .map(|(state, _)| state.clone())
         .collect();
-    let else_path = trace_path(else_start, &then_states, seen, shape, &mut arm_of)?;
+    let else_path = trace_path(
+        else_start,
+        &then_states,
+        seen,
+        shape,
+        &mut *arm_of,
+        prepare,
+        depth + 1,
+        span,
+    )?;
     let mut emitted: Vec<State> = Vec::new();
     let (then_stmts, else_stmts, end) = match else_path.end {
         PathEnd::Merge(merge) => {
@@ -4300,6 +4415,12 @@ fn trace_cell(
     }
     let mut arms: Vec<DispatchArm> = Vec::new();
     let source = StateSource::Cell(cell, snapshot);
+    // A branch must not keep reading a stale snapshot of the cell after the
+    // visit's literal has been substituted for every state read.
+    let prepare = |block: &mut Block, state: &State| -> bool {
+        substitute_cell_reads(block, cell, snapshot, state);
+        !branch_reads_stale_cell(block, cell, snapshot)
+    };
     let tree = dispatch_if(&body.stmts[skip], source, &mut arms)?;
     if !shape.supports(initial) {
         return None;
@@ -4377,7 +4498,7 @@ fn trace_cell(
                 }
                 let then_effects = append_fork_store(then_effects.clone(), then_store);
                 let else_effects = append_fork_store(else_effects.clone(), else_store);
-                let arm_of = |s: &State| -> Option<(Block, PathAction)> {
+                let mut arm_of = |s: &State| -> Option<(Block, PathAction)> {
                     let arm = match tree.pick(s)? {
                         Pick::Arm(index) => arms.get(index)?,
                         Pick::Missed => return None,
@@ -4398,9 +4519,46 @@ fn trace_cell(
                             (next, Some(store)) => PathAction::Emit(store, next),
                             (next, None) => PathAction::Jump(next),
                         },
+                        ArmEnd::Fork {
+                            cond,
+                            then_effects,
+                            else_effects,
+                            then_next,
+                            else_next,
+                        } => {
+                            let (then_state, then_store) = resolve_fork_cell_store(
+                                then_next,
+                                cell,
+                                snapshot,
+                                s,
+                                effect_fns,
+                            )?;
+                            let (else_state, else_store) = resolve_fork_cell_store(
+                                else_next,
+                                cell,
+                                snapshot,
+                                s,
+                                effect_fns,
+                            )?;
+                            if then_state == else_state {
+                                return None;
+                            }
+                            PathAction::Fork(ForkAction {
+                                cond: cond.clone(),
+                                then_effects: append_fork_store(
+                                    then_effects.clone(),
+                                    then_store,
+                                ),
+                                else_effects: append_fork_store(
+                                    else_effects.clone(),
+                                    else_store,
+                                ),
+                                then_state,
+                                else_state,
+                            })
+                        }
                         ArmEnd::Stop => PathAction::Stop,
                         ArmEnd::Return => PathAction::Return,
-                        ArmEnd::Fork { .. } => return None,
                     };
                     Some((block, action))
                 };
@@ -4413,11 +4571,12 @@ fn trace_cell(
                     shape,
                     &seen,
                     Span::default(),
-                    arm_of,
+                    &mut arm_of,
+                    &prepare,
+                    0,
                 )?;
                 let mut branch = Block::new(vec![branch]);
-                substitute_cell_reads(&mut branch, cell, snapshot, &state);
-                if branch_reads_stale_cell(&branch, cell, snapshot) {
+                if !prepare(&mut branch, &state) {
                     return None;
                 }
                 out.push(branch.stmts.pop()?);
@@ -4470,6 +4629,14 @@ fn trace_tree(
         return None;
     }
     let var_source = StateSource::Var(pc);
+    // Substituting a branch with the state the visit carries must leave no
+    // state read behind: the recovered code no longer writes that variable.
+    let prepare = |block: &mut Block, state: &State| -> bool {
+        substitute_state_reads(block, pc, state);
+        let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+        count_reads_block(block, &mut reads);
+        reads.get(&pc).copied().unwrap_or(0) == 0
+    };
     let mut prefix_reads: BTreeMap<VarId, u32> = BTreeMap::new();
     for st in prefix {
         count_reads_block(&Block::new(vec![st.clone()]), &mut prefix_reads);
@@ -4551,7 +4718,7 @@ fn trace_tree(
                 }
                 let then_effects = append_fork_store(then_effects.clone(), then_store);
                 let else_effects = append_fork_store(else_effects.clone(), else_store);
-                let arm_of = |s: &State| -> Option<(Block, PathAction)> {
+                let mut arm_of = |s: &State| -> Option<(Block, PathAction)> {
                     let arm = match tree.pick(s)? {
                         Pick::Arm(index) => arms.get(index)?,
                         Pick::Missed => return None,
@@ -4571,9 +4738,46 @@ fn trace_tree(
                                 (next, Some(store)) => PathAction::Emit(store, next),
                                 (next, None) => PathAction::Jump(next),
                             },
+                        ArmEnd::Fork {
+                            cond,
+                            then_effects,
+                            else_effects,
+                            then_next,
+                            else_next,
+                        } => {
+                            let (then_state, then_store) = resolve_fork_store(
+                                then_next,
+                                pc,
+                                s,
+                                transition_fns,
+                                effect_fns,
+                            )?;
+                            let (else_state, else_store) = resolve_fork_store(
+                                else_next,
+                                pc,
+                                s,
+                                transition_fns,
+                                effect_fns,
+                            )?;
+                            if then_state == else_state {
+                                return None;
+                            }
+                            PathAction::Fork(ForkAction {
+                                cond: cond.clone(),
+                                then_effects: append_fork_store(
+                                    then_effects.clone(),
+                                    then_store,
+                                ),
+                                else_effects: append_fork_store(
+                                    else_effects.clone(),
+                                    else_store,
+                                ),
+                                then_state,
+                                else_state,
+                            })
+                        }
                         ArmEnd::Stop => PathAction::Stop,
                         ArmEnd::Return => PathAction::Return,
-                        ArmEnd::Fork { .. } => return None,
                     };
                     Some((path_block, action))
                 };
@@ -4586,13 +4790,12 @@ fn trace_tree(
                     shape,
                     &seen,
                     Span::default(),
-                    arm_of,
+                    &mut arm_of,
+                    &prepare,
+                    0,
                 )?;
                 let mut branch = Block::new(vec![branch]);
-                substitute_state_reads(&mut branch, pc, &state);
-                let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
-                count_reads_block(&branch, &mut reads);
-                if reads.get(&pc).copied().unwrap_or(0) != 0 {
+                if !prepare(&mut branch, &state) {
                     return None;
                 }
                 out.push(branch.stmts.pop()?);
