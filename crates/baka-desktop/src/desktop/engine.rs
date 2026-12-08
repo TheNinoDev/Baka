@@ -12,13 +12,25 @@ use baka_fetch::FetchedDocument;
 use baka_update::UpdateStatus;
 use rune::{FileDialogOptions, Tx};
 
-use super::state::{ProgressView, RunKind, State, Tab};
+use super::state::{ProgressView, RunKind, State, Tab, Tone};
 use super::theme::Palette;
 
 /// A successful upload to pastefy.app.
 pub struct SharedPaste {
     pub url: String,
     pub raw_url: String,
+}
+
+/// Start a worker thread whose result reaches the UI through an update
+/// closure. A thread that cannot start must end the run and say so; leaving
+/// the workspace "running" forever would strand every control.
+fn start(s: &mut State, name: &str, what: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = rune::task::spawn(name, work) {
+        s.end_run();
+        s.status = format!("{what} failed - the worker thread could not start");
+        s.tone = Tone::Warn;
+        s.toast(format!("Could not start a worker thread: {error}"), true);
+    }
 }
 
 /// Reconstruct the editor text.
@@ -43,7 +55,7 @@ pub fn reconstruct(s: &mut State) {
     let handle = s.handle();
     let progress = handle.clone();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka reconstruct", move || {
+    start(s, "baka reconstruct", "Reconstruction", move || {
         let report = baka_core::deobfuscate_with_cancel(
             &source,
             &options,
@@ -54,6 +66,11 @@ pub fn reconstruct(s: &mut State) {
                     detail: p.detail.clone(),
                 };
                 progress.update(move |s, _| {
+                    // A cancelled or superseded run must not overwrite the
+                    // status of the run the user is actually watching.
+                    if s.seq != seq {
+                        return;
+                    }
                     s.progress = Some(view);
                     s.status = format!(
                         "{}",
@@ -93,7 +110,7 @@ pub fn analyze(s: &mut State) {
     s.save(true);
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka analyze", move || {
+    start(s, "baka analyze", "Analysis", move || {
         let outcome = baka_core::analyze_source(&source, &options);
         done.update(move |s, _| {
             if s.seq != seq {
@@ -130,7 +147,7 @@ pub fn verify(s: &mut State) {
     let seq = s.begin_run("Verifying");
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka verify", move || {
+    start(s, "baka verify", "Verification", move || {
         let result = baka_core::verify_sources(&original, &generated, &options);
         done.update(move |s, _| {
             if s.seq != seq {
@@ -156,7 +173,7 @@ pub fn trace(s: &mut State) {
     let seq = s.begin_run("Tracing");
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka trace", move || {
+    start(s, "baka trace", "Trace", move || {
         let result = baka_core::run_sandboxed(&source, &options);
         done.update(move |s, _| {
             if s.seq != seq {
@@ -198,7 +215,7 @@ pub fn rename(s: &mut State) {
     let seq = s.begin_run("Renaming locals");
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka rename", move || {
+    start(s, "baka rename", "Renaming", move || {
         let result = (|| {
             let path = if provider == super::state::AiProvider::Gguf && !model.is_empty() {
                 Some(PathBuf::from(&model))
@@ -365,7 +382,7 @@ pub fn fetch_url(s: &mut State) {
     let seq = s.begin_run("Fetching");
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka fetch", move || {
+    start(s, "baka fetch", "Fetch", move || {
         let result = baka_fetch::fetch(&url, &baka_fetch::FetchConfig::default());
         done.update(move |s, _| {
             if s.seq != seq {
@@ -406,7 +423,7 @@ fn share(s: &mut State, text: String, title: String) {
     let seq = s.begin_run("Uploading to pastefy.app");
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka share", move || {
+    start(s, "baka share", "Upload", move || {
         let result = pastefy::create(&title, &text);
         done.update(move |s, _| {
             if s.seq != seq {
@@ -428,13 +445,17 @@ pub fn check_update(s: &mut State) {
     s.update_line = "Checking for updates...".into();
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka update check", move || {
+    if let Err(error) = rune::task::spawn("baka update check", move || {
         let result = baka_update::check(&current);
         done.update(move |s, _| {
             s.update_busy = false;
             apply_update_check(s, result);
         });
-    });
+    }) {
+        s.update_busy = false;
+        s.update_line = format!("Could not check for updates: {error}");
+        s.toast(format!("Could not start the update check: {error}"), true);
+    }
 }
 
 /// Download and install the available update.
@@ -457,7 +478,7 @@ pub fn install_update(s: &mut State) {
     );
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka update install", move || {
+    if let Err(error) = rune::task::spawn("baka update install", move || {
         let result = baka_update::install(&status);
         done.update(move |s, _| {
             s.update_busy = false;
@@ -472,7 +493,11 @@ pub fn install_update(s: &mut State) {
                 }
             }
         });
-    });
+    }) {
+        s.update_busy = false;
+        s.update_line = format!("Update failed: {error}");
+        s.toast(format!("Could not start the update: {error}"), true);
+    }
 }
 
 fn apply_update_check(s: &mut State, result: Result<UpdateStatus, baka_update::UpdateError>) {
