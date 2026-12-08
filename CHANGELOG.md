@@ -15,6 +15,15 @@ semantic versioning once the engine leaves 0.x.
   every nested loop refuses the arm. A `goto` or a label anywhere in the arm
   still keeps the dispatcher, because a label can sit outside the nested loop
   and the jump can leave the recovered region.
+- **A dispatcher may hide its state behind an invariant base**: a loop such as
+  `local base = c[22] - 65371; local state = 24 + base; while state ~= 26 + base
+  do ... end` stores every branch key as an offset from a value computed at run
+  time, so no constant pass can see the keys. When the base is a single local
+  that is neither written inside the loop nor captured, every use of the state
+  is a comparison with `base + k` (or `k + base`, `base - k`) or a
+  whole-variable store of such an expression, and the state is neither captured
+  nor read after the loop, the loop is rebased to absolute states and recovered
+  normally. Any other use keeps the loop exactly as written.
 - **A dispatcher may keep its state beside a control flag**: a loop such as
   `while alive do` whose arms advance a separate state local and clear
   `alive` on exit used to keep the whole loop. A trailing `alive = false` is

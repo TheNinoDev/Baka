@@ -579,7 +579,14 @@ unambiguous, including a `while true` loop whose exit test trails the branch
 chain. A two-variable form tests a control flag in the loop condition while the
 state lives in another local (`while alive do ... alive = false ... end`): the
 trailing falsy store ends the trace, and the flag is removed with the loop when
-it is read only by the condition. The state may be an integer, string, boolean
+it is read only by the condition. A state may also be stored as an offset from
+an invariant local (`local base = c[22] - 65371; local state = 24 + base;
+while state ~= 26 + base do ... end`): when the base is a single local that is
+neither written inside the loop nor captured, every use of the state is a
+comparison with `base + k` (or `k + base`, `base - k`) or a whole-variable
+store of such an expression, and the state is neither captured nor read after
+the loop, the loop is rebased to absolute states and recovered normally. The
+state may be an integer, string, boolean
 or nil scalar local (including a truthiness test such as `while state do`), or
 a literal cell of a
 fresh local table read through a snapshot local, tested directly in the
@@ -661,7 +668,10 @@ table that is captured, mutated or observed outside the consumed update is
 refused, as are jumps, a guarded `break`, `goto` or label inside an arm,
 data-dependent dispatch, a control flag that is read by an arm, captured by a
 closure or stored anywhere but as the trailing falsy statement of its block,
-and a binary-search arm test whose state or bound is not an integer. A pure transition helper with an extra parameter, a non-literal
+and a binary-search arm test whose state or bound is not an integer. An
+affine state is preserved when its base is written inside the loop, when the
+state is read after the loop or used as a value, or when the loop contains a
+jump that could re-enter it without the initialisation. A pure transition helper with an extra parameter, a non-literal
 comparison or a conditional or computed return is preserved, as is a helper loop
 that contains a missing branch or map key, a cycle or a non-literal exit test, a
 helper that captures the dispatcher state, an effect helper argument that would

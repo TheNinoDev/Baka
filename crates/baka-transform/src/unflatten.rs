@@ -1227,6 +1227,10 @@ pub fn run(module: &mut Module) -> UnflattenStats {
     }
     for f in 0..module.functions.len() {
         let mut body = module.functions[f].body.clone();
+        // A dispatcher may hide its state behind an invariant base local
+        // (`state = 24 + base`). Rebasing it to absolute values turns it into
+        // the ordinary literal shape the rest of this pass understands.
+        rebase_affine_dispatchers(&mut body, &captured);
         // Reads are counted once per function. Each dispatcher compares the
         // function-wide count with its own body to decide whether the state is
         // observed outside the loop; such a dispatcher keeps its final state
@@ -1253,6 +1257,388 @@ pub fn run(module: &mut Module) -> UnflattenStats {
         module.functions[f].body = body;
     }
     stats
+}
+
+/// Rewrite a dispatcher whose state local is stored and tested as an offset
+/// from an invariant base local into an absolute state.
+///
+/// Obfuscators sometimes hide the state behind a value that is computed at run
+/// time, so no pass can see the branch keys without doing the arithmetic:
+///
+/// ~~~lua
+/// local base = c[22] - 65371
+/// local state = 24 + base
+/// while state ~= 26 + base do
+///   if state <= 7 + base then ...; state = 20 + base
+///   else state = base - 5 end
+/// end
+/// ~~~
+///
+/// Every comparison subtracts the same base, so the loop is an ordinary
+/// integer dispatcher that has been shifted. The proof requires the state to be
+/// declared in the same block before the loop and initialised immediately before
+/// it (so no read outside that scope can observe the changed value), the base to
+/// be a single local that is not written inside the loop and not captured by any
+/// closure, and every use of
+/// the state to be either a comparison with base + k (or k + base, or base - k)
+/// or a whole-variable store of such an expression. The state must also not be
+/// captured and not be read after the loop. Anything else keeps the loop
+/// exactly as written.
+fn rebase_affine_dispatchers(block: &mut Block, captured: &BTreeSet<VarId>) {
+    let mut i = 1;
+    while i < block.stmts.len() {
+        if let Some((pc, base, init)) = affine_candidate(&block.stmts[i - 1], &block.stmts[i]) {
+            if !captured.contains(&pc)
+                && !captured.contains(&base)
+                && block_declares_var(block, i, pc)
+                && !block_reads_var_from(block, i + 1, pc)
+            {
+                let mut rewritten = block.stmts[i].clone();
+                if rebase_affine_loop(&mut rewritten, pc, base) {
+                    set_single_value(&mut block.stmts[i - 1], Expr::int(init));
+                    block.stmts[i] = rewritten;
+                }
+            }
+        }
+        i += 1;
+    }
+    for st in &mut block.stmts {
+        match &mut st.kind {
+            StmtKind::Do(inner) => rebase_affine_dispatchers(inner, captured),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, inner) in branches.iter_mut() {
+                    rebase_affine_dispatchers(inner, captured);
+                }
+                if let Some(inner) = else_block {
+                    rebase_affine_dispatchers(inner, captured);
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
+                rebase_affine_dispatchers(body, captured)
+            }
+            StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+                rebase_affine_dispatchers(body, captured)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The literal initialisation before a loop and the loop itself, when the loop
+/// tests the state against an affine expression over one base local.
+fn affine_candidate(prev: &Statement, loop_stmt: &Statement) -> Option<(VarId, VarId, i64)> {
+    let (pc, value) = match &prev.kind {
+        StmtKind::Local { vars, values } if vars.len() == 1 && values.len() == 1 => {
+            (vars[0], &values[0])
+        }
+        StmtKind::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
+            let Place::Var(v) = &targets[0] else {
+                return None;
+            };
+            (*v, &values[0])
+        }
+        _ => return None,
+    };
+    let (base, init) = affine_base(value)?;
+    if base == pc {
+        return None;
+    }
+    let cond = match &loop_stmt.kind {
+        StmtKind::While { cond, .. } | StmtKind::Repeat { cond, .. } => cond,
+        _ => return None,
+    };
+    let Expr::Binary { op, lhs, rhs } = cond else {
+        return None;
+    };
+    if !is_comparison(*op) {
+        return None;
+    }
+    let other = match (lhs.as_ref(), rhs.as_ref()) {
+        (Expr::Var(v), other) if *v == pc => other,
+        (other, Expr::Var(v)) if *v == pc => other,
+        _ => return None,
+    };
+    let (cond_base, _) = affine_base(other)?;
+    (cond_base == base).then_some((pc, base, init))
+}
+
+/// base, base + k, k + base or base - k, as the base local and the integer
+/// offset from it.
+fn affine_base(e: &Expr) -> Option<(VarId, i64)> {
+    if let Expr::Var(v) = e {
+        return Some((*v, 0));
+    }
+    let Expr::Binary { op, lhs, rhs } = e else {
+        return None;
+    };
+    match op {
+        BinOp::Add => {
+            if let Expr::Var(v) = lhs.as_ref() {
+                return Some((*v, affine_constant(rhs)?));
+            }
+            if let Expr::Var(v) = rhs.as_ref() {
+                return Some((*v, affine_constant(lhs)?));
+            }
+            None
+        }
+        BinOp::Sub => {
+            if let Expr::Var(v) = lhs.as_ref() {
+                return Some((*v, affine_constant(rhs)?.checked_neg()?));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The offset when e is an affine expression over exactly base.
+fn affine_of(e: &Expr, base: VarId) -> Option<i64> {
+    let (v, k) = affine_base(e)?;
+    (v == base).then_some(k)
+}
+
+fn affine_constant(e: &Expr) -> Option<i64> {
+    match e.as_literal()? {
+        Literal::Int(n) => Some(n),
+        Literal::Num(n) => baka_ir::num::float_to_int(n),
+        _ => None,
+    }
+}
+
+fn is_comparison(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    )
+}
+
+/// Rewrite one loop into absolute state values. The caller gives a clone, so a
+/// refusal anywhere discards the partial rewrite.
+fn rebase_affine_loop(st: &mut Statement, pc: VarId, base: VarId) -> bool {
+    let (cond, body) = match &mut st.kind {
+        StmtKind::While { cond, body } => (cond, body),
+        StmtKind::Repeat { body, cond } => (cond, body),
+        _ => return false,
+    };
+    if !rebase_affine_expr(cond, pc, base) || !rebase_affine_block(body, pc, base) {
+        return false;
+    }
+    // A jump can re-enter the loop without running the initialisation again.
+    // The state keeps its old value while the base may have changed, so the
+    // offset is no longer uniform and the rebase would change the comparison
+    // results. The ordinary recovery refuses jumps too; refuse here before any
+    // rewrite is kept.
+    if contains_label_or_goto(body) {
+        return false;
+    }
+    // Every use of the state was rewritten above. The base itself is read by
+    // the rewritten expressions only through its value at entry, so it must
+    // keep that value for the rest of the loop. Its own reads inside the loop
+    // stay as they were and remain correct.
+    !block_writes_var(body, base)
+}
+
+fn rebase_affine_block(block: &mut Block, pc: VarId, base: VarId) -> bool {
+    block
+        .stmts
+        .iter_mut()
+        .all(|st| rebase_affine_stmt(st, pc, base))
+}
+
+fn rebase_affine_stmt(st: &mut Statement, pc: VarId, base: VarId) -> bool {
+    match &mut st.kind {
+        StmtKind::Local { vars, values } => {
+            if vars.contains(&pc) {
+                return false;
+            }
+            values.iter_mut().all(|v| rebase_affine_expr(v, pc, base))
+        }
+        StmtKind::Assign { targets, values } => {
+            if targets.len() == 1 {
+                if let Place::Var(v) = &targets[0] {
+                    if *v == pc {
+                        if values.len() != 1 {
+                            return false;
+                        }
+                        let Some(k) = affine_of(&values[0], base) else {
+                            return false;
+                        };
+                        values[0] = Expr::int(k);
+                        return true;
+                    }
+                }
+            }
+            for target in targets.iter_mut() {
+                match target {
+                    Place::Var(v) if *v == pc => return false,
+                    Place::Var(_) | Place::Global(_) => {}
+                    Place::Index { obj, key } => {
+                        if !rebase_affine_expr(obj, pc, base)
+                            || !rebase_affine_expr(key, pc, base)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            values.iter_mut().all(|v| rebase_affine_expr(v, pc, base))
+        }
+        StmtKind::Expr(e) => rebase_affine_expr(e, pc, base),
+        StmtKind::Return { values } => values.iter_mut().all(|v| rebase_affine_expr(v, pc, base)),
+        StmtKind::Do(inner) => rebase_affine_block(inner, pc, base),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            for (cond, inner) in branches.iter_mut() {
+                if !rebase_affine_expr(cond, pc, base) || !rebase_affine_block(inner, pc, base) {
+                    return false;
+                }
+            }
+            else_block
+                .as_mut()
+                .is_none_or(|inner| rebase_affine_block(inner, pc, base))
+        }
+        StmtKind::While { cond, body } => {
+            rebase_affine_expr(cond, pc, base) && rebase_affine_block(body, pc, base)
+        }
+        StmtKind::Repeat { body, cond } => {
+            rebase_affine_block(body, pc, base) && rebase_affine_expr(cond, pc, base)
+        }
+        StmtKind::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
+            rebase_affine_expr(start, pc, base)
+                && rebase_affine_expr(limit, pc, base)
+                && step
+                    .as_mut()
+                    .is_none_or(|e| rebase_affine_expr(e, pc, base))
+                && rebase_affine_block(body, pc, base)
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            exprs.iter_mut().all(|e| rebase_affine_expr(e, pc, base))
+                && rebase_affine_block(body, pc, base)
+        }
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto(_)
+        | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => true,
+    }
+}
+
+fn rebase_affine_expr(e: &mut Expr, pc: VarId, base: VarId) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Global(_) | Expr::Vararg | Expr::Closure(_) => true,
+        Expr::Var(v) => *v != pc,
+        Expr::Binary { op, lhs, rhs } if is_comparison(*op) => {
+            let state_left = matches!(lhs.as_ref(), Expr::Var(v) if *v == pc);
+            let state_right = matches!(rhs.as_ref(), Expr::Var(v) if *v == pc);
+            match (state_left, state_right) {
+                (true, false) => match affine_of(rhs, base) {
+                    Some(k) => {
+                        **rhs = Expr::int(k);
+                        true
+                    }
+                    None => false,
+                },
+                (false, true) => match affine_of(lhs, base) {
+                    Some(k) => {
+                        **lhs = Expr::int(k);
+                        true
+                    }
+                    None => false,
+                },
+                (true, true) => false,
+                (false, false) => {
+                    rebase_affine_expr(lhs, pc, base) && rebase_affine_expr(rhs, pc, base)
+                }
+            }
+        }
+        Expr::Index(obj, key) => {
+            rebase_affine_expr(obj, pc, base) && rebase_affine_expr(key, pc, base)
+        }
+        Expr::Call { func, args } => {
+            rebase_affine_expr(func, pc, base)
+                && args.iter_mut().all(|a| rebase_affine_expr(a, pc, base))
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            rebase_affine_expr(obj, pc, base)
+                && args.iter_mut().all(|a| rebase_affine_expr(a, pc, base))
+        }
+        Expr::Table(entries) => entries.iter_mut().all(|entry| match entry {
+            TableEntry::Value(v) => rebase_affine_expr(v, pc, base),
+            TableEntry::Named { value, .. } => rebase_affine_expr(value, pc, base),
+            TableEntry::Indexed { key, value } => {
+                rebase_affine_expr(key, pc, base) && rebase_affine_expr(value, pc, base)
+            }
+        }),
+        Expr::Binary { lhs, rhs, .. } => {
+            rebase_affine_expr(lhs, pc, base) && rebase_affine_expr(rhs, pc, base)
+        }
+        Expr::Unary { operand, .. } => rebase_affine_expr(operand, pc, base),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
+            rebase_affine_expr(inner, pc, base)
+        }
+        Expr::FastPow { base: operand, .. } => rebase_affine_expr(operand, pc, base),
+        Expr::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            rebase_affine_expr(cond, pc, base)
+                && rebase_affine_expr(then_body, pc, base)
+                && rebase_affine_expr(else_body, pc, base)
+        }
+        Expr::Interp(parts) => parts.iter_mut().all(|part| match part {
+            InterpPartIr::Str(_) => true,
+            InterpPartIr::Expr(e) => rebase_affine_expr(e, pc, base),
+        }),
+    }
+}
+
+fn block_reads_var(block: &Block, var: VarId) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_block_expr(block, &mut |e| {
+        if e.as_var() == Some(var) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether a statement before `before` in this block declares `var`. A local
+/// declared in this block is not in scope after it, so a read of the rebased
+/// value can only appear in the statements the caller already scanned.
+fn block_declares_var(block: &Block, before: usize, var: VarId) -> bool {
+    block.stmts[..before]
+        .iter()
+        .any(|st| matches!(&st.kind, StmtKind::Local { vars, .. } if vars.contains(&var)))
+}
+
+fn block_reads_var_from(block: &Block, start: usize, var: VarId) -> bool {
+    if start >= block.stmts.len() {
+        return false;
+    }
+    block_reads_var(&Block::new(block.stmts[start..].to_vec()), var)
+}
+
+fn set_single_value(st: &mut Statement, value: Expr) {
+    match &mut st.kind {
+        StmtKind::Local { values, .. } | StmtKind::Assign { values, .. }
+            if values.len() == 1 =>
+        {
+            values[0] = value;
+        }
+        _ => {}
+    }
 }
 
 /// The handler table a statement installs into a literal-key field of a fresh

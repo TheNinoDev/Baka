@@ -7288,6 +7288,202 @@ return go(5)"#,
 }
 
 #[test]
+fn unflattens_a_dispatcher_with_an_affine_state() {
+    // The state is stored as an offset from a runtime value, so every branch
+    // key is a sum no constant pass can fold. The rebase removes the base and
+    // the ordinary equality-chain trace applies.
+    let (code, _) = check_passes(
+        r#"local base = os.time() - 5000
+local out = ""
+local state = 2 + base
+while state ~= 6 + base do
+  if state == 2 + base then
+    out = out .. "a"
+    state = 5 + base
+  elseif state == 5 + base then
+    out = out .. "b"
+    state = base - 1
+  elseif state == base - 1 then
+    out = out .. "c"
+    state = 6 + base
+  end
+end
+return out"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "affine dispatcher survived: {code}"
+    );
+    assert!(!code.contains("+ base"), "the affine form survived: {code}");
+}
+
+#[test]
+fn unflattens_an_affine_state_assigned_before_the_loop() {
+    // The state is declared at the top of the block and initialised just
+    // before the loop. The declaration proves that no read after the loop can
+    // escape the block, so the assignment form is safe to rebase too.
+    let (code, _) = check_passes(
+        r#"local base = os.time()
+local state
+local out = ""
+state = 2 + base
+while state ~= 4 + base do
+  if state == 2 + base then
+    out = out .. "a"
+    state = 3 + base
+  elseif state == 3 + base then
+    out = out .. "b"
+    state = 4 + base
+  end
+end
+return out"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "assigned affine dispatcher survived: {code}"
+    );
+}
+
+#[test]
+fn unflattens_an_affine_range_dispatcher() {
+    let (code, sig) = check_passes(
+        r#"local base = os.time() % 1000
+local out = ""
+local state = 3 + base
+while state ~= 6 + base do
+  if state <= 4 + base then
+    out = out .. "a"
+    state = 7 + base
+  elseif state <= 5 + base then
+    out = out .. "b"
+    state = 6 + base
+  else
+    out = out .. "c"
+    state = 6 + base
+  end
+end
+return out"#,
+    );
+    assert!(
+        !code.contains("while"),
+        "affine range dispatcher survived: {code}"
+    );
+    assert_eq!(sig, "Completed|[\"ac\"]|[]", "wrong result: {sig}\n{code}");
+}
+
+#[test]
+fn unflattens_an_affine_repeat_dispatcher() {
+    let (code, sig) = check_passes(
+        r#"local base = os.time()
+local out = ""
+local state = 2 + base
+repeat
+  if state == 2 + base then
+    out = out .. "a"
+    state = 3 + base
+  elseif state == 3 + base then
+    out = out .. "b"
+    state = 4 + base
+  end
+until state == 4 + base
+return out"#,
+    );
+    assert!(
+        !code.contains("repeat"),
+        "affine repeat dispatcher survived: {code}"
+    );
+    assert_eq!(sig, "Completed|[\"ab\"]|[]", "wrong result: {sig}\n{code}");
+}
+
+#[test]
+fn keeps_an_affine_dispatcher_whose_state_is_read_after_the_loop() {
+    // The rebase changes the value the state local holds, so a later read
+    // makes it observable and the loop must stay exactly as written.
+    let (code, dispatchers) = unflatten_only(
+        r#"local base = os.time()
+local out = ""
+local state = 2 + base
+while state ~= 4 + base do
+  if state == 2 + base then
+    out = out .. "a"
+    state = 3 + base
+  else
+    out = out .. "b"
+    state = 4 + base
+  end
+end
+return out .. tostring(state - base)"#,
+    );
+    assert_eq!(dispatchers, 0, "an observed affine state was rebased: {code}");
+    assert!(code.contains("while"), "the loop was rewritten: {code}");
+}
+
+#[test]
+fn keeps_an_affine_dispatcher_whose_state_outlives_the_block() {
+    // The state is declared outside the block, so a read after the loop that
+    // closes the block can observe the rebased value. Only a declaration
+    // immediately before the loop is rebased.
+    let (code, dispatchers) = unflatten_only(
+        r#"local base = os.time()
+local state
+do
+  state = 2 + base
+  while state ~= 4 + base do
+    if state == 2 + base then
+      state = 4 + base
+    end
+  end
+end
+return state - base"#,
+    );
+    assert_eq!(dispatchers, 0, "an escaping affine state was rebased: {code}");
+    assert!(code.contains("while"), "the loop was rewritten: {code}");
+}
+
+#[test]
+fn keeps_an_affine_dispatcher_that_uses_the_state_as_a_value() {
+    let (code, dispatchers) = unflatten_only(
+        r#"local base = os.time()
+local out = ""
+local state = 2 + base
+while state ~= 4 + base do
+  if state == 2 + base then
+    out = out .. tostring(state - base)
+    state = 3 + base
+  else
+    out = out .. "b"
+    state = 4 + base
+  end
+end
+return out"#,
+    );
+    assert_eq!(dispatchers, 0, "a value use was rebased: {code}");
+    assert!(code.contains("while"), "the loop was rewritten: {code}");
+}
+
+#[test]
+fn keeps_an_affine_dispatcher_whose_base_is_written_in_the_loop() {
+    let (code, dispatchers) = unflatten_only(
+        r#"local base = os.time()
+local out = ""
+local state = 2 + base
+while state ~= 4 + base do
+  if state == 2 + base then
+    base = base + 1
+    out = out .. "a"
+    state = 3 + base
+  else
+    out = out .. "b"
+    state = 4 + base
+  end
+end
+return out"#,
+    );
+    assert_eq!(dispatchers, 0, "a moved base was rebased: {code}");
+    assert!(code.contains("while"), "the loop was rewritten: {code}");
+}
+
+#[test]
 fn keeps_a_flag_loop_whose_flag_is_read_by_an_arm() {
     // A read flag is part of the program state, not loop control: removing the
     // loop would freeze the value the arm observes.
