@@ -1033,6 +1033,158 @@ return go(true, true), go(true, false), go(false, true)"#;
 }
 
 #[test]
+fn unflattens_a_fork_that_returns_from_one_side() {
+    // The false side leaves the enclosing function after its own effect, so
+    // it is emitted inside the branch; the true side stores the next state
+    // and the trace continues there.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      out = out .. "a"
+      if flag then pc = 2 else out = out .. "x" return out end
+    elseif pc == 2 then
+      out = out .. "b"
+      pc = 3
+    elseif pc == 3 then
+      break
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(
+        code.matches("out = out .. \"x\"").count(),
+        1,
+        "the returning effect was dropped or duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ab"), "{sig}");
+    assert!(sig.contains("ax"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_fork_whose_other_side_returns() {
+    // The same fork with the store on the `else` side and the return on the
+    // `then` side: the store side continues the trace either way.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      out = out .. "a"
+      if flag then out = out .. "x" return out else pc = 2 end
+    elseif pc == 2 then
+      out = out .. "b"
+      pc = 3
+    elseif pc == 3 then
+      break
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(
+        code.matches("out = out .. \"x\"").count(),
+        1,
+        "the returning effect was dropped or duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ab"), "{sig}");
+    assert!(sig.contains("ax"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_cell_fork_that_returns_from_one_side() {
+    let src = r#"local function go(flag)
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    if state[1] == 1 then
+      out = out .. "a"
+      if flag then state[1] = 2 else return out .. "x" end
+    elseif state[1] == 2 then
+      out = out .. "b"
+      state[1] = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    let sig = signature(&transformed);
+    assert!(sig.contains("ab"), "{sig}");
+    assert!(sig.contains("ax"), "{sig}");
+}
+
+#[test]
+fn keeps_a_fork_where_both_sides_return() {
+    // Neither side stores a next state, so the arm has no transition the
+    // straight-line trace could follow; the dispatcher stays.
+    let src = r#"local function go(flag)
+  local pc = 1
+  while true do
+    if pc == 1 then
+      if flag then return "a" else return "b" end
+    end
+  end
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a returning fork was linearised: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn keeps_a_returning_fork_on_a_fork_path() {
+    // The outer fork's true path reaches an arm whose own trailing `if`
+    // returns on one side. A returning fork met while following a path is
+    // not placed yet, so the whole dispatcher is kept rather than half of it.
+    let src = r#"local function go(flag, ret)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then
+      if ret then pc = 4 else out = out .. "x" return out end
+    elseif pc == 3 then out = out .. "c" pc = 5
+    elseif pc == 4 then out = out .. "d" pc = 5
+    elseif pc == 5 then break end
+  end
+  return out
+end
+return go(true, true), go(true, false), go(false, true)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a returning fork on a path was linearised: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
 fn unflattens_a_conditional_fork_with_a_condition_effect() {
     // The fork condition calls a function with an observable effect. The
     // condition has to appear once in the emitted branch, before the selected

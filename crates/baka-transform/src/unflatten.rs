@@ -32,6 +32,10 @@
 //! once. A path may meet another such fork, which is emitted as a nested
 //! branch in the position the outer path reached it.
 //!
+//! One side of such a trailing `if` may instead return from the enclosing
+//! function. The return stays on its side of the branch, after that side's
+//! effects, and the trace continues from the state the other side stores.
+//!
 //! The pass refuses a dispatcher when:
 //!   * the state variable or state table is captured by a closure,
 //!   * the state is read or written anywhere except the dispatch conditions
@@ -3572,6 +3576,18 @@ enum ArmEnd {
         then_next: Expr,
         else_next: Expr,
     },
+    /// One side of a trailing `if` stores the next state while the other
+    /// returns from the enclosing function. The return stays on its side of
+    /// the branch, at the position the original evaluated it, and the trace
+    /// continues on the storing side.
+    ReturnFork {
+        cond: Expr,
+        store_effects: Option<Block>,
+        store_next: Expr,
+        return_block: Block,
+        /// Whether the storing side is the `then` branch.
+        store_in_then: bool,
+    },
     /// The arm breaks the dispatcher loop.
     Stop,
     /// The arm returns from the enclosing function; the return is emitted.
@@ -4281,6 +4297,79 @@ fn ternary_fork(stmt: &Statement, source: StateSource) -> Option<(Expr, Expr, Ex
     ))
 }
 
+/// The block a fork side runs when it leaves the enclosing function.
+///
+/// The `return` must be the last statement. The effects before it may read the
+/// state (the caller replaces those reads with the visit's literal) but may not
+/// write it, jump out of the recovered region, or contain another return, which
+/// would make the branch's exit depend on a path the trace cannot see.
+fn return_branch(block: &Block, source: StateSource) -> Option<Block> {
+    let last = block.stmts.last()?;
+    if !matches!(last.kind, StmtKind::Return { .. }) {
+        return None;
+    }
+    let effects = &block.stmts[..block.stmts.len() - 1];
+    if effects.iter().any(|st| {
+        contains_kind(&Block::new(vec![st.clone()]), |kind| {
+            matches!(kind, StmtKind::Return { .. })
+        })
+    }) {
+        return None;
+    }
+    if effects.iter().any(|st| stmt_unsafe_state(st, source)) {
+        return None;
+    }
+    Some(block.clone())
+}
+
+/// A trailing `if` whose one side stores the next state and whose other side
+/// returns from the enclosing function.
+///
+/// The return leaves the same function at the same position, so it is emitted
+/// on its side of the branch; the trace continues on the storing side.
+fn return_fork(
+    stmt: &Statement,
+    source: StateSource,
+) -> Option<(Expr, Option<Block>, Expr, Block, bool)> {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &stmt.kind
+    else {
+        return None;
+    };
+    if branches.len() != 1 {
+        return None;
+    }
+    let else_block = else_block.as_ref()?;
+    let (cond, then_block) = &branches[0];
+    let then_store = branch_store(then_block, source);
+    let else_store = branch_store(else_block, source);
+    match (then_store, else_store) {
+        (Some(then_store), None) => {
+            let returned = return_branch(else_block, source)?;
+            Some((
+                cond.clone(),
+                then_store.effects,
+                then_store.value,
+                returned,
+                true,
+            ))
+        }
+        (None, Some(else_store)) => {
+            let returned = return_branch(then_block, source)?;
+            Some((
+                cond.clone(),
+                else_store.effects,
+                else_store.value,
+                returned,
+                false,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Reduce one leaf to its payload and the way it leaves the dispatcher.
 fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
     if contains_goto(block) || contains_continue(block) || contains_label(block) {
@@ -4317,6 +4406,18 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
                     else_effects,
                     then_next,
                     else_next,
+                }
+            } else if let Some((cond, store_effects, store_next, return_block, store_in_then)) =
+                return_fork(last, source)
+            {
+                let index = seq.len() - 1;
+                seq.remove(index);
+                ArmEnd::ReturnFork {
+                    cond,
+                    store_effects,
+                    store_next,
+                    return_block,
+                    store_in_then,
                 }
             } else if let Some((cond, then_next, else_next)) = ternary_fork(last, source) {
                 let index = seq.len() - 1;
@@ -4559,6 +4660,7 @@ fn trace_cell(
                         }
                         ArmEnd::Stop => PathAction::Stop,
                         ArmEnd::Return => PathAction::Return,
+                        ArmEnd::ReturnFork { .. } => return None,
                     };
                     Some((block, action))
                 };
@@ -4594,6 +4696,38 @@ fn trace_cell(
                         break;
                     }
                 }
+            }
+            ArmEnd::ReturnFork {
+                cond,
+                store_effects,
+                store_next,
+                return_block,
+                store_in_then,
+            } => {
+                let (next_state, store) =
+                    resolve_fork_cell_store(store_next, cell, snapshot, &state, effect_fns)?;
+                let mut store_body: Vec<Statement> =
+                    store_effects.clone().map(|block| block.stmts).unwrap_or_default();
+                if let Some(store) = store {
+                    store_body.push(store);
+                }
+                let (then_body, else_body) = if *store_in_then {
+                    (store_body, return_block.stmts.clone())
+                } else {
+                    (return_block.stmts.clone(), store_body)
+                };
+                let mut branch = Block::new(vec![build_if(
+                    cond.clone(),
+                    then_body,
+                    else_body,
+                    Span::default(),
+                )]);
+                substitute_cell_reads(&mut branch, cell, snapshot, &state);
+                if branch_reads_stale_cell(&branch, cell, snapshot) {
+                    return None;
+                }
+                out.push(branch.stmts.pop()?);
+                state = next_state;
             }
             // The arm's own break or return ends the dispatcher.
             ArmEnd::Stop | ArmEnd::Return => break,
@@ -4778,6 +4912,7 @@ fn trace_tree(
                         }
                         ArmEnd::Stop => PathAction::Stop,
                         ArmEnd::Return => PathAction::Return,
+                        ArmEnd::ReturnFork { .. } => return None,
                     };
                     Some((path_block, action))
                 };
@@ -4813,6 +4948,40 @@ fn trace_tree(
                         break;
                     }
                 }
+            }
+            ArmEnd::ReturnFork {
+                cond,
+                store_effects,
+                store_next,
+                return_block,
+                store_in_then,
+            } => {
+                let (next_state, store) =
+                    resolve_fork_store(store_next, pc, &state, transition_fns, effect_fns)?;
+                let mut store_body: Vec<Statement> =
+                    store_effects.clone().map(|block| block.stmts).unwrap_or_default();
+                if let Some(store) = store {
+                    store_body.push(store);
+                }
+                let (then_body, else_body) = if *store_in_then {
+                    (store_body, return_block.stmts.clone())
+                } else {
+                    (return_block.stmts.clone(), store_body)
+                };
+                let mut branch = Block::new(vec![build_if(
+                    cond.clone(),
+                    then_body,
+                    else_body,
+                    Span::default(),
+                )]);
+                substitute_state_reads(&mut branch, pc, &state);
+                let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+                count_reads_block(&branch, &mut reads);
+                if reads.get(&pc).copied().unwrap_or(0) != 0 {
+                    return None;
+                }
+                out.push(branch.stmts.pop()?);
+                state = next_state;
             }
             // The arm's own break or return ends the dispatcher.
             ArmEnd::Stop | ArmEnd::Return => break,

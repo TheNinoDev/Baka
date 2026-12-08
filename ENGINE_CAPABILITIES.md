@@ -640,7 +640,10 @@ be an effect helper call: the call stays inside the selected branch, after that
 branch's effects and before the target arm, with its state argument replaced by
 the visit's literal, and the trace continues from the literal it returns. A path
 may meet a second fork: it is traced the same way and emitted as a nested
-branch, and the state it reaches continues the trace. A
+branch, and the state it reaches continues the trace. One side of a fork may
+instead return from the enclosing function: the return stays on its side of the
+branch after that side's effects, with every state read replaced by the visit's
+literal, and the trace continues from the state the other side stores. A
 trailing `state = cond and A or B` assignment is the same fork when `A` is a
 truthy literal and `B` is closed; the condition is evaluated once in the
 branch header.
@@ -662,8 +665,9 @@ update that does not fold for the state the trace reaches, a resolved guard
 whose update reads a local it declares, and a handler closure that is also
 called outside the dispatcher. A fork is preserved when a path is cyclic, when the two paths
 leave the loop at different states, when a nested fork's two sides
-leave the loop at different states, or when the dispatcher has a trailing
-guard.
+leave the loop at different states, when a returning side writes the state,
+jumps out of the recovered region or contains another return, when a fork path
+reaches a returning fork, or when the dispatcher has a trailing guard.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or
