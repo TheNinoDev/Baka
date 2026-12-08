@@ -8,13 +8,14 @@ semantic versioning once the engine leaves 0.x.
 ### Added
 
 - **A same-state conditional update no longer keeps its dispatcher**: a
-  trailing `if` whose every path stores the same literal next state is reduced
-  to the conditional effect it still performs, and the trace continues with that
-  state. A branch that held only its store is dropped and an `else`-only branch
-  keeps its work behind the negated condition, so
-  `if flag then out = "a" else out = "b" end; pc = 2` linearises. A genuine
-  fork - different next states, or a `return` or `break` inside a branch -
-  still keeps the loop.
+  trailing `if` whose every path stores the same literal next state, and whose
+  branches still do work, is reduced to the conditional effect it performs, and
+  the trace continues with that state. A branch that held only its store is
+  dropped and an `else`-only branch keeps its work behind the negated
+  condition, so `if flag then out = "a" else out = "b" end; pc = 2`
+  linearises. When both branches hold only the store the arm is kept, because
+  the condition may call a function or raise. A genuine fork - different next
+  states, or a `return` or `break` inside a branch - still keeps the loop.
 - **A closed region keeps a captured standard function**: a live local whose only
   definition is a global read is replayed as that same read instead of ending the
   fold, because no statement a checked region accepts can assign a global. A

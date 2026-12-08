@@ -623,6 +623,101 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn unflattens_a_conditional_update_with_work_only_in_the_then_branch() {
+    // The mirror of the else-only shape: the else branch stores the next state
+    // and does nothing else, so it is dropped and the then work keeps the
+    // original condition.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else pc = 2 end
+    elseif pc == 2 then
+      if flag then pc = 3 else out = out .. "b" pc = 3 end
+    else
+      break
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(code.contains("out = out .. \"a\"") && code.contains("out = out .. \"b\""), "{code}");
+}
+
+#[test]
+fn unflattens_a_conditional_update_whose_condition_has_an_effect() {
+    // The condition is a call with an observable effect; it has to survive in
+    // the emitted branch exactly once, before the selected branch's work.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  local function test()
+    out = out .. "!"
+    return flag
+  end
+  while true do
+    if pc == 1 then
+      if test() then out = out .. "a" pc = 2 else out = out .. "b" pc = 2 end
+    elseif pc == 2 then
+      pc = 3
+    else
+      break
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    let original = run(src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    // The returned values carry the condition's effect exactly once and in
+    // front of the selected branch's work.
+    let sig = signature(&transformed);
+    assert!(sig.contains("\"!a\"") && sig.contains("\"!b\""), "{sig}");
+}
+
+#[test]
+fn keeps_a_conditional_update_that_only_stores_the_next_state() {
+    // Both paths only store the same state. Dropping the if would also drop
+    // its condition, which may call a function or raise, so the dispatcher is
+    // kept intact instead.
+    let src = r#"local function go()
+  local pc = 1
+  local log = ""
+  local function mark()
+    log = log .. "m"
+    return true
+  end
+  while true do
+    if pc == 1 then
+      if mark() then pc = 2 else pc = 2 end
+    elseif pc == 2 then
+      return log
+    end
+  end
+end
+return go()"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a store-only conditional was dropped:\n{code}");
+    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+    assert!(code.contains("mark()"), "condition was dropped:\n{code}");
+}
+
+#[test]
 fn unflattens_a_same_state_conditional_update_in_a_cell_dispatcher() {
     let src = r#"local function go(flag)
   local state = { 1 }
@@ -647,7 +742,7 @@ return go(true), go(false)"#;
     assert_eq!(signature(&transformed), signature(&original));
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(!code.contains("while"), "dispatcher survived:\n{code}");
-    // The conditional work survives; the state cell keeps only its final value.
+    // The conditional work survives and the cell stores are consumed.
     assert!(code.contains("out = out .. \"a\"") && code.contains("out = out .. \"b\""), "{code}");
     assert!(code.contains("out = out .. \"c\""), "{code}");
 }

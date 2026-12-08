@@ -626,6 +626,8 @@ A trailing `if` whose paths all store the same literal next state is reduced to
 the conditional effect it still performs, and the trace continues with that
 state. The branches keep their work, a branch that held only its store is
 dropped, and an `else`-only branch is emitted behind the negated condition.
+When both branches hold only the store, the arm is kept, because the condition
+may call a function or raise.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
