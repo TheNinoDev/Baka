@@ -14,8 +14,17 @@ semantic versioning once the engine leaves 0.x.
   dropped and an `else`-only branch keeps its work behind the negated
   condition, so `if flag then out = "a" else out = "b" end; pc = 2`
   linearises. When both branches hold only the store the arm is kept, because
-  the condition may call a function or raise. A genuine fork - different next
-  states, or a `return` or `break` inside a branch - still keeps the loop.
+  the condition may call a function or raise. A fork with a cyclic path or
+  diverging exit states still keeps the loop.
+- **A forked conditional update no longer keeps its dispatcher**: a trailing
+  `if` whose two paths store different next states is followed on both sides.
+  The branch is emitted once, each side keeps the arms it visits, and the first
+  state the second path also reaches becomes the merge that continues after the
+  branch. Both paths may instead leave the loop when they leave at the same
+  state; a different exit state, a cyclic path, a nested fork or a trailing
+  guard keeps the loop. A trailing `state = cond and A or B` with a truthy
+  literal `A` is recovered as the same fork, with the condition evaluated once
+  in the branch header.
 - **A closed region keeps a captured standard function**: a live local whose only
   definition is a global read is replayed as that same read instead of ending the
   fold, because no statement a checked region accepts can assign a global. A

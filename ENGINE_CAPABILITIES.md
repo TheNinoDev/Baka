@@ -627,7 +627,14 @@ the conditional effect it still performs, and the trace continues with that
 state. The branches keep their work, a branch that held only its store is
 dropped, and an `else`-only branch is emitted behind the negated condition.
 When both branches hold only the store, the arm is kept, because the condition
-may call a function or raise.
+may call a function or raise. When the two paths store different states, both
+are followed through the dispatch tree: the branch is emitted once, each side
+keeps the arms it visits, the first state the second path also reaches becomes
+the merge that continues after the branch, and a fork where both paths leave
+the loop is accepted when they leave at the same state. A trailing
+`state = cond and A or B` assignment is the same fork when `A` is a truthy
+literal and `B` is closed; the condition is evaluated once in the branch
+header.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -635,15 +642,17 @@ writes that state back after the recovered block.
 
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
-refused, as are conditional updates whose paths store different next states,
-jumps, data-dependent dispatch and a binary-search arm test whose state or bound
-is not an integer. A pure transition helper with an extra parameter, a non-literal
-comparison or a conditional or computed return is preserved, as is a helper loop
-that contains a missing branch or map key, a cycle or a non-literal exit test, a
-helper that captures the dispatcher state, an effect helper argument that would
-read the state cell after the loop is removed, an update that does not fold for
-the state the trace reaches, and a handler closure that is also called outside
-the dispatcher. A handler table that mixes state-assignment and return-form
+refused, as are jumps, data-dependent dispatch and a binary-search arm test
+whose state or bound is not an integer. A pure transition helper with an extra
+parameter, a non-literal comparison or a conditional or computed return is
+preserved, as is a helper loop that contains a missing branch or map key, a
+cycle or a non-literal exit test, a helper that captures the dispatcher state,
+an effect helper argument that would read the state cell after the loop is
+removed, an update that does not fold for the state the trace reaches, and a
+handler closure that is also called outside the dispatcher. A fork is preserved
+when a path is cyclic, when the two paths leave the loop at different states,
+when a path contains a second fork, when a fork target is an effect helper, or
+when the dispatcher has a trailing guard. A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or
 non-empty, when the field key is computed, or when a handler mentions the root.
