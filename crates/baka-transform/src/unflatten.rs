@@ -27,13 +27,18 @@
 //! branches still do work. The shared store is consumed and the branches stay
 //! as one conditional effect, so the trace continues with that state.
 //!
+//! A trailing `if` whose paths store different next states is followed on
+//! both sides until they rejoin or leave the loop, and the branch is emitted
+//! once. A path may meet another such fork, which is emitted as a nested
+//! branch in the position the outer path reached it.
+//!
 //! The pass refuses a dispatcher when:
 //!   * the state variable or state table is captured by a closure,
 //!   * the state is read or written anywhere except the dispatch conditions
 //!     and the recognized next-state assignment,
 //!   * a branch contains goto, continue, or a break other than the final one,
 //!     though a `return` that leaves the same enclosing function is kept,
-//!   * the paths of a conditional update store different next states,
+//!   * the paths of a fork leave the loop at different states,
 //!   * the trace would revisit a state (the original loop would not terminate),
 //!   * the trace exceeds the recovery budget.
 
