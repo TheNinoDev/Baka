@@ -7258,7 +7258,7 @@ return go(5)"#;
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(!code.contains("while"), "dispatcher survived: {code}");
     assert!(code.contains("repeat"), "the nested loop was dropped: {code}");
-    assert_eq!(signature(&original), "22");
+    assert_eq!(signature(&original), "Completed|[22]|[]");
 }
 
 #[test]
