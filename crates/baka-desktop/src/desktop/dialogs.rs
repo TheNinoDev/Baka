@@ -30,13 +30,14 @@ pub fn dialog(s: &State, p: &Palette) -> El {
         .backdrop_blur(14.0)
         .modal(true, |s: &mut State| s.dialog = Dialog::None)
         .child(
-            panel
-                .motion(theme::motion::ENTER)
-                .transition(
-                    rune::Transition::scale(0.97)
-                        .combined(rune::Transition::blur(2.0))
-                        .springs(rune::SpringPair::new(theme::motion::ENTER, theme::motion::HOVER)),
-                ),
+            panel.motion(theme::motion::ENTER).transition(
+                rune::Transition::scale(0.97)
+                    .combined(rune::Transition::blur(2.0))
+                    .springs(rune::SpringPair::new(
+                        theme::motion::ENTER,
+                        theme::motion::HOVER,
+                    )),
+            ),
         )
 }
 
@@ -228,6 +229,13 @@ fn general_settings(s: &State, p: &Palette) -> El {
         .gap(28.0)
         .child(theme::section(
             p,
+            "Thinking",
+            vec![theme::thinking_budget(p, o.max_steps, |s, value| {
+                s.options.max_steps = value
+            })],
+        ))
+        .child(theme::section(
+            p,
             "Output",
             vec![
                 row()
@@ -417,7 +425,6 @@ fn general_settings(s: &State, p: &Palette) -> El {
                     },
                     |s| s.options.compare_profiles = (s.options.compare_profiles + 1).min(16),
                 ),
-                theme::step_field(p, o.max_steps, |s, value| s.options.max_steps = value),
                 stepper(
                     p,
                     "opt-verify-ms",

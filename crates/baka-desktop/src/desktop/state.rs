@@ -60,7 +60,7 @@ impl Tab {
             Tab::Diff => "Diff",
             Tab::Diagnostics => "Diagnostics",
             Tab::Analysis => "Analysis",
-            Tab::Verify => "Verification",
+            Tab::Verify => "Verify",
             Tab::Rename => "Renamer",
             Tab::Runtime => "Runtime",
         }

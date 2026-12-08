@@ -37,7 +37,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if !s.brand_ready {
         s.brand_ready = true;
         theme::install_brand(tx);
-        s.logo = theme::brand_logo();
+        s.logo = Some(theme::brand_logo());
         return true;
     }
     if s.poll() {
