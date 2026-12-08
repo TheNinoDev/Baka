@@ -886,7 +886,11 @@ reassigned and not captured, are inlined at their call sites when evaluation
 order allows it. A helper that returns several expressions is inlined at a
 truncating site, such as a single assignment target, an operand or a
 parenthesised call, provided every dropped return is a pure read that cannot
-raise. When every parameter occurs at most once across the whole return list,
+raise. A closure invoked in place is the expression its body returns when the
+body is exactly one return with no parameters and no vararg: the expression
+moves to the call site, capturing closures read the same bindings there, the
+evaluation order is unchanged and the number of values is preserved. When every
+parameter occurs at most once across the whole return list,
 the complete list is also spliced into an expanding position: a trailing
 assignment target list, a return list, a call's final argument, a trailing table
 list field or a generic-for expression list. Every returned expression is then

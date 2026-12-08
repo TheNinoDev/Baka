@@ -26,7 +26,7 @@ fixed.
 | Luau generalized iteration | DONE | raw table traversal and `__iter` in the runtime |
 | Flattened dispatcher recovery | PARTIAL | int/string/bool/nil state, table cells, transition maps, shared updates, default-arm updates, state reads inside recovered arms, cell loop tests, binary-search range dispatch trees over a scalar or a cell, multi-target state seeds, returning leaves, handler tables, field-installed handler tables, goto loops, trailing guards, nested guards, pure literal transition helpers, effectful transition helpers for scalar and cell dispatchers with preserved extra arguments, helper dispatchers |
 | VM handler summary expansion | PARTIAL | stable literal handler tables and `setmetatable` seeds, self binding, argument order, parameter names, name, integer and positional handler keys, plain `t[key](...)` dispatch without a self argument, nested handler chains with a depth bound, uniform return arity or a verbatim body copy at a direct return site, loop bodies with an early-return flag, visible upvalues with a `_ENV` binding guard, free globals refused under a lexical `_ENV`, self-leak fixed point, fixed extra argument lists for a vararg handler, explicit-self call sites, tables filled by consecutive function-sugar stores, captured tables in modules without environment/debug introspection or `_G`/`_ENV` indexing, handler fields installed from a single-definition local function, a `continue` inside a handler loop, `goto`/labels in a handler with one tail return, and handler upvalues that name an enclosing local the call-site closure does not capture |
-| Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement |
+| Pure helper inlining | PARTIAL | single- and multi-return helpers, truncating and expanding call sites, droppable extra returns, movable arguments, nested expansion, statement-safe replacement, in-place single-return closures |
 | Dead code elimination | DONE | pipeline tests |
 | Bounded loop unrolling | PARTIAL | numeric for, literal-counter while and repeat/until (local or confined table field), ordered ipairs arrays, 16 iterations, 512 for pure local bodies, final counter preserved |
 | Behavioral risk assessment | DONE | API-path capability inventory, endpoints, deterministic score; `baka-analysis` risk tests |
@@ -528,6 +528,11 @@ Next:
   structural family gained truncated, expanded and nested helper shapes.
 - A helper call used as a statement is rewritten only when the substitution is
   still a call statement; the inliner never emits a bare value on a line.
+- A closure with no parameter and a body of exactly one return is replaced by
+  that expression when it is invoked in place, even when it captures. The
+  expression moves to the call site, the visible bindings are the same and the
+  number of values is unchanged, so a guard literal hidden behind
+  `(function() return 62005 end)()` folds without executing anything.
 - A dispatcher whose next state is computed by a helper that is itself a second
   literal dispatcher is reconstructed. The helper may be a `while true` branch
   chain returning a literal, a loop that rewrites its parameter through a
