@@ -13,7 +13,11 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 19.3 MiB (20,191,232 bytes, release v0.16.0) |
+| Binary | BAKA.exe, 38.8 MiB (40,643,584 bytes, release v0.17.0) |
+
+The v0.17.0 executable is larger than the 0.16.0 build (19.3 MiB) because it
+links the native desktop host that `BAKA ui` opens. The figure is the release
+artefact the archives ship, built by CI from the 0.17.0 tree (run 48175263614).
 
 Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
 developer binary (the only one that ships `bench`), runs five repetitions and
@@ -59,7 +63,7 @@ known. The rules and manifest are in [samples/README.md](samples/README.md).
 
 | Obfuscator | Version | Sample | Status | Evidence |
 | --- | --- | --- | --- | --- |
-| Luraph | 15.2 | [sample.lua](samples/luraph/15.2/sample.lua), 283,581 B, SHA-256 `f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d` | **None** | Output is 6,571 lines / 413,437 bytes after 222 rewrites; the unflattener turns 8 dispatch loops into straight-line code (v0.15.2 flattened 3). The payload remains an encoded VM blob, not Lua source: the original and the output both exhaust the 5,000,000-step budget on all five profiles, so verification is inconclusive and the report is `unverified`, never `verified`. |
+| Luraph | 15.2 | [sample.lua](samples/luraph/15.2/sample.lua), 283,581 B, SHA-256 `f4185968c47329c464877c04e693ee343f0b5901d969b8061601e4aa3e60de0d` | **None** | Output is 6,555 lines / 413,069 bytes after 225 rewrites; the unflattener turns 9 dispatch loops into straight-line code (v0.16.0 flattened 8, v0.15.2 flattened 3). The payload remains an encoded VM blob, not Lua source: the original and the output both exhaust the 5,000,000-step budget on all five profiles, so verification is inconclusive and the report is `unverified`, never `verified`. |
 | Luraph | 14.9 | [sample.lua](samples/luraph/14.9/sample.lua), 2,635,158 B, SHA-256 `65e32dd1afad0785c2f59a277c388ae3ed4dc14346afe44f176ae355c9c95da6` | **None** | Output is 35,335 lines / 3,941,153 bytes after 1,898 rewrites; the unflattener turns 1 dispatch loop into straight-line code. A single 2.2 MB quoted string still holds the encoded payload. Verification is inconclusive, so the report is `unverified`. |
 | MoonSec | V3 | - | Not tested | No sample in the corpus. |
 | IronBrew | 2 | - | Not tested | No sample in the corpus. |
@@ -78,38 +82,44 @@ and a regression test. Never upgrade a row because the report says `verified`.
 
 | Workload | Median | Min | Max | Changes | Throughput | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| arith | 5.48 ms | 5.29 ms | 6.09 ms | 2,002 | 2.01 MB/s | verified |
-| functions | 18.41 ms | 17.35 ms | 21.16 ms | 602 | 0.68 MB/s | verified |
-| decoder | 15.83 ms | 15.75 ms | 16.47 ms | 124 | 0.12 MB/s | verified |
-| dispatcher | 2.35 ms | 2.34 ms | 2.42 ms | 149 | 1.19 MB/s | verified |
-| mixed | 4.67 ms | 4.64 ms | 4.73 ms | 1,002 | 1.23 MB/s | verified |
-| closed | 5.66 ms | 5.60 ms | 7.74 ms | 2,403 | 0.01 MB/s | verified |
-| region | 2.21 ms | 2.18 ms | 2.24 ms | 3 | 0.05 MB/s | verified |
+| arith | 6.00 ms | 5.69 ms | 7.59 ms | 2,002 | 1.83 MB/s | verified |
+| functions | 20.34 ms | 19.98 ms | 21.00 ms | 602 | 0.61 MB/s | verified |
+| decoder | 17.51 ms | 17.00 ms | 25.51 ms | 124 | 0.11 MB/s | verified |
+| dispatcher | 2.49 ms | 2.43 ms | 2.64 ms | 149 | 1.12 MB/s | verified |
+| mixed | 6.03 ms | 5.84 ms | 6.28 ms | 1,002 | 0.96 MB/s | verified |
+| closed | 5.96 ms | 5.84 ms | 5.99 ms | 2,403 | 0.01 MB/s | verified |
+| region | 2.28 ms | 2.24 ms | 2.59 ms | 3 | 0.04 MB/s | verified |
 
-Aggregate: 35,836 bytes in 54.61 ms, 0.63 MB/s per full pipeline pass including
-verification. Every workload verified. This is 36% below the v0.15.2 run
-(84.90 ms) and 11% below the unusually fast v0.15.1 run (61.57 ms), but all seven
-workloads moved together (31-39% below v0.15.2) and their change counts are
-unchanged, so the difference is runner variance and the medians are not used for
-a speed claim. The spreads differ by workload: `decoder` is tight at
-15.75-16.47 ms, while `closed` spans 5.60-7.74 ms across five repetitions. The
-`closed` workload is bound by the unroller and constant propagation rather than
+Aggregate: 35,836 bytes in 60.61 ms, 0.56 MB/s per full pipeline pass including
+verification. Every workload verified and every change count is identical to the
+v0.16.0 run, so no rewrite changed shape. The total is 11% above that run
+(54.61 ms). The verify stage, whose interpreter code is unchanged since 0.16.0,
+is 3-20% slower on all seven workloads, which is evidence of a slower runner.
+The transform stage rose more than verify on the function- and loop-heavy
+workloads (`mixed` 2.25 -> 3.56 ms, `functions` 8.25 -> 9.56 ms,
+`dispatcher` 0.34 -> 0.41 ms), consistent with the new per-loop and
+per-function shape checks added in 0.17.0. Without a same-runner A/B the split
+between runner speed and the new scans is not measurable, so this is recorded as
+cross-runner evidence and no speed claim is made. The spreads differ by
+workload: `decoder` is tight at 17.00-17.51 ms with one 25.51 ms outlier, while
+`closed` is tight at 5.84-5.99 ms across five repetitions. The `closed`
+workload is bound by the unroller and constant propagation rather than
 whole-program execution, while `region` remains verification-bound: the sandbox
 runs the original loop and the literal output for every profile. Absolute numbers
 are only comparable within one run (see the regression history), never across
 runners.
 
-## Stage breakdown (run 47850729308, 5 runs)
+## Stage breakdown (run 48178328672, 5 runs)
 
 | Workload | Parse | Analyze | Transform | Codegen | Verify | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arith | 0.80 | 0.02 | 1.79 | 0.01 | 1.99 | 5.01 |
-| functions | 0.56 | 0.03 | 8.25 | 1.84 | 6.13 | 17.15 |
-| decoder | 0.09 | 0.01 | 3.80 | 0.03 | 11.80 | 15.81 |
-| dispatcher | 0.09 | 0.01 | 0.34 | 0.01 | 1.71 | 2.22 |
-| mixed | 0.22 | 0.01 | 2.25 | 0.03 | 1.85 | 4.50 |
-| closed | 0.02 | 0.00 | 3.59 | 0.01 | 2.01 | 5.69 |
-| region | 0.02 | 0.00 | 0.35 | 0.01 | 1.66 | 2.10 |
+| arith | 0.91 | 0.03 | 1.90 | 0.02 | 2.34 | 5.63 |
+| functions | 0.91 | 0.05 | 9.56 | 1.96 | 6.89 | 19.99 |
+| decoder | 0.11 | 0.01 | 4.11 | 0.03 | 12.49 | 16.85 |
+| dispatcher | 0.10 | 0.01 | 0.41 | 0.01 | 1.76 | 2.37 |
+| mixed | 0.36 | 0.02 | 3.56 | 0.04 | 1.93 | 6.07 |
+| closed | 0.02 | 0.00 | 3.71 | 0.01 | 2.10 | 5.89 |
+| region | 0.02 | 0.00 | 0.40 | 0.01 | 2.00 | 2.48 |
 
 Milliseconds. Verification dominates small inputs because it executes up to 10
 sandbox runs (5 profiles for the original and the output, plus determinism
@@ -120,6 +130,7 @@ and the closed workload because its 400-iteration loop is unrolled and folded.
 
 | Date | Change | Effect |
 | --- | --- | --- |
+| 2026-12-09 | v0.17.0 release: nested loop arms, affine dispatcher bases, two-variable control-flag loops, returning and nested forks, numeric-for lifting and in-place closure inlining; no benchmark workload changes shape | run 48178328672 on 6bae1af: 5-run medians sum to 60.61 ms with every workload verified (arith 6.00, functions 20.34, decoder 17.51, dispatcher 2.49, mixed 6.03, closed 5.96, region 2.28). 11% above the v0.16.0 run (54.61 ms) although every change count is identical; the unchanged verify stage is 3-20% slower on all seven workloads (slower runner), while transform rose most on the function- and loop-heavy workloads (mixed 2.25 -> 3.56 ms, functions 8.25 -> 9.56 ms), consistent with the new shape checks; the split is not measurable without a same-runner A/B, so no speed claim is made |
 | 2026-12-07 | v0.16.0 release: scalar range dispatch trees, repeat-loop and guarded-exit lifting, multi-target state updates, the surplus-value and integral-math fixes, and content-aware verification; no synthetic workload changes shape | run 47850729308 on 91f2e5a: 5-run medians sum to 54.61 ms with every workload verified (arith 5.48, functions 18.41, decoder 15.83, dispatcher 2.35, mixed 4.67, closed 5.66, region 2.21). 36% below the v0.15.2 run (84.90 ms) and 11% below the unusually fast v0.15.1 run (61.57 ms), but all seven workloads moved together (31-39% below v0.15.2) and their change counts are unchanged, so this is runner variance; no speed claim is made |
 | 2026-12-06 | v0.15.2 patch release: reference `os.time`/`os.date`/`math.randomseed` shapes and the Luau `string.format` scanner; no benchmark workload calls those library paths | run 47698155738 on b8569dc: 5-run medians sum to 84.90 ms with every workload verified (arith 8.84, functions 28.40, decoder 24.76, dispatcher 3.83, mixed 7.31, closed 8.20, region 3.57). 38% above the unusually fast v0.15.1 run (61.57 ms) and 11% above v0.15.0 (76.48 ms), but all seven workloads shifted together, their change counts are unchanged and none of them calls the changed library paths, so this is runner variance; no speed claim is made |
 | 2026-12-06 | v0.15.1 patch release: Luau argument-diagnostic wording, the missing-argument checks and the `math.random` reference shapes; no benchmark workload changes shape | run 47672838892 on 1fe587a: 5-run medians sum to 61.57 ms with every workload verified (arith 6.59, functions 21.57, decoder 17.18, dispatcher 2.50, mixed 5.27, closed 6.10, region 2.36). This is 19% below the v0.15.0 run (76.48 ms) although the release changes only library diagnostics, so the difference is runner variance; no speed claim is made |
