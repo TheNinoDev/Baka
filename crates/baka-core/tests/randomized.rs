@@ -750,6 +750,31 @@ fn build_flag_family(rng: &mut Rng) -> Program {
             expected_text.push_str(&w);
         }
     };
+    // The payloads are generated in visit order and stored per state, because
+    // the emitted arms appear in a shuffled order while the expected text is
+    // appended in the order the dispatcher actually visits.
+    let arm_states: &[usize] = if variant == 1 {
+        &states[..count - 1]
+    } else {
+        &states[..]
+    };
+    let mut payloads: Vec<String> = vec![String::new(); count + 1];
+    for s in arm_states {
+        let mut body = String::new();
+        payload(&mut body, rng, "");
+        payloads[*s] = body;
+    }
+    let mut default_payload = String::new();
+    if variant == 1 {
+        payload(&mut default_payload, rng, "");
+    }
+    let push_payload = |source: &mut String, body: &str, indent: &str| {
+        for line in body.lines() {
+            source.push_str(indent);
+            source.push_str(line);
+            source.push('\n');
+        }
+    };
 
     if rng.below(2) == 0 {
         source.push_str(&format!("local {flag}, {state} = {start_flag}, {}\n", states[0]));
@@ -766,7 +791,7 @@ fn build_flag_family(rng: &mut Rng) -> Program {
             for (index, s) in arm_order.iter().enumerate() {
                 let keyword = if index == 0 { "if" } else { "elseif" };
                 source.push_str(&format!("  {keyword} {state} == {s} then\n"));
-                payload(&mut source, rng, "    ");
+                push_payload(&mut source, &payloads[*s], "    ");
                 if next_of[*s] == 0 {
                     source.push_str(&format!("    {flag} = {stop_flag}\n"));
                 } else {
@@ -783,11 +808,11 @@ fn build_flag_family(rng: &mut Rng) -> Program {
             for (index, s) in branch_order.iter().enumerate() {
                 let keyword = if index == 0 { "if" } else { "elseif" };
                 source.push_str(&format!("  {keyword} {state} == {s} then\n"));
-                payload(&mut source, rng, "    ");
+                push_payload(&mut source, &payloads[*s], "    ");
                 source.push_str(&format!("    {state} = {}\n", next_of[*s]));
             }
             source.push_str("  else\n");
-            payload(&mut source, rng, "    ");
+            push_payload(&mut source, &default_payload, "    ");
             source.push_str(&format!("    {flag} = {stop_flag}\n"));
             source.push_str("  end\n");
         }
@@ -797,7 +822,7 @@ fn build_flag_family(rng: &mut Rng) -> Program {
             for (index, s) in arm_order.iter().enumerate() {
                 let keyword = if index == 0 { "if" } else { "elseif" };
                 source.push_str(&format!("  {keyword} {state} == {s} then\n"));
-                payload(&mut source, rng, "    ");
+                push_payload(&mut source, &payloads[*s], "    ");
                 if next_of[*s] == 0 {
                     source.push_str("    break\n");
                 } else {
