@@ -30,6 +30,13 @@ semantic versioning once the engine leaves 0.x.
   state continues the outer trace, and both sides may instead leave the loop at
   the same state. A nested fork whose sides leave at different states keeps the
   dispatcher.
+- **A fork side may return from the enclosing function**: a trailing `if` whose
+  one side stores the next state and whose other side returns used to keep the
+  whole dispatcher. The return now stays on its side of the branch, after that
+  side's effects and with every state read replaced by the visit's literal, and
+  the trace continues from the state the other side stores. A returning side
+  that writes the state, jumps out of the recovered region, contains another
+  return, or is met while tracing a fork path keeps the loop.
 - **A fork branch may take its next state from an effect helper**: a branch
   that stores `state = helper(state)` used to keep the whole dispatcher, even
   though the helper's literal mapping and effects were already understood. The
