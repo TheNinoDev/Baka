@@ -6982,6 +6982,53 @@ print(table.concat(out, ","))"#;
 }
 
 #[test]
+fn replays_a_live_standard_global_read() {
+    // `type`, `next` and `select` are live out of the region, but a function
+    // value cannot be serialised as a literal. Each binding's only definition is
+    // the global read itself, and nothing the region can contain assigns a
+    // global, so the replay reads the same globals the probe saw. `next` is a
+    // read-only alias here: calling it is still refused.
+    let (code, _sig) = check_prefix(
+        r#"local t = type
+local n = next
+local p = select
+local q = 0
+local s = 0
+while q ~= 6 do
+  if q == 2 then s = s + 1 end
+  q = q + 2
+end
+local host = game
+return t(q) .. t(n) .. t(p), q, s, host"#,
+    );
+    assert!(!code.contains("while"), "the closed loop survived:\n{code}");
+    assert!(code.contains("type"), "the standard function was lost:\n{code}");
+    assert!(code.contains("next"), "the standard function was lost:\n{code}");
+    assert!(code.contains("select"), "the standard function was lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_call_through_a_read_standard_iterator() {
+    // Reading `next` is inert and may stay in the neutral prefix; calling the
+    // alias is still refused because a returned key or value would encode an
+    // unspecified table order.
+    let src = r#"local n = next
+local t = { 1, 2 }
+local z = n(t)
+print(z)
+return z"#;
+    let mut module = lower(src);
+    let report = transform(
+        &mut module,
+        &TransformConfig { whole_program: false, ..TransformConfig::default() },
+    );
+    assert_eq!(report.evaluated_regions, 0, "an iterator call was folded: {report:?}");
+    let cfg = baka_codegen::CodegenConfig::default();
+    let code = baka_codegen::generate(&module, &cfg).code;
+    assert!(code.contains("n(t)"), "the call was removed:\n{code}");
+}
+
+#[test]
 fn folds_a_region_after_a_live_closure() {
     // The closure is live out of the first region, so the literal replay cannot
     // rebuild it. It stays in the neutral prefix and the computation after it is

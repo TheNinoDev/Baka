@@ -7,6 +7,11 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A closed region keeps a captured standard function**: a live local whose only
+  definition is a global read is replayed as that same read instead of ending the
+  fold, because no statement a checked region accepts can assign a global. A
+  prefix such as `local t = type` that a loader later captures no longer blocks
+  the decoder after it, so the region folds and reports the same globals.
 - **Android front end**: the workspace now ships as an Android package built
   from the same `baka-desktop` crate and the same HTML/CSS/JS bundle, hosted by
   the system Android WebView. The activity is edge-to-edge, the two editor panes

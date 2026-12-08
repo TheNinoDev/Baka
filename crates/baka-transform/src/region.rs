@@ -364,6 +364,21 @@ fn fold_region(
             values.push(path_expr(path));
             continue;
         }
+        // A live binding whose only definition is a global read is replayed as
+        // that read. Neither the region nor its prefix can assign a global:
+        // the statement check refuses `Place::Global`, a library table write
+        // and a metatable on a shared table. The read therefore yields the
+        // same value the probe saw at the boundary, including a standard
+        // function such as `type`, `pairs` or `getmetatable` that cannot be
+        // serialised as a literal.
+        let sole_global_read = defs.get(v).and_then(|writes| match writes.as_slice() {
+            [Some(Expr::Global(name))] => Some(name),
+            _ => None,
+        });
+        if let Some(name) = sole_global_read {
+            values.push(Expr::Global(name.clone()));
+            continue;
+        }
         let Some(value) = result.returns.get(index) else {
             return None;
         };
@@ -1602,6 +1617,12 @@ fn callback_global_ok(name: &str) -> bool {
 fn global_read_ok(name: &str) -> bool {
     ALLOWED_GLOBALS.contains(&name)
         || ABORT_GLOBALS.contains(&name)
+        // Taking the value of a standard function executes nothing; only a call
+        // runs it, and every call is still gated by `call_path_ok`. A loader
+        // aliases `next` and `pairs` next to the other standard functions, so
+        // the aliases must stay in the neutral prefix even though calling them
+        // is refused (their iteration order is unspecified).
+        || matches!(name, "next" | "pairs")
         // Output and numeric conversion are deterministic on primitives; a
         // table representation is caught later by the identity check.
         || matches!(name, "print" | "load" | "loadstring" | "tostring" | "tonumber")
