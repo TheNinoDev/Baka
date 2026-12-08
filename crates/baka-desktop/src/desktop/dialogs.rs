@@ -901,12 +901,8 @@ fn share_dialog(s: &State, p: &Palette) -> El {
 // ---------------------------------------------------------------- report
 
 fn report_dialog(s: &State, p: &Palette) -> El {
-    let input = s.report_input.clone();
-    let output = s
-        .report
-        .as_ref()
-        .map(|r| r.code.clone())
-        .unwrap_or_default();
+    let input = s.report_input.as_str();
+    let output = s.report.as_ref().map(|r| r.code.as_str()).unwrap_or("");
     let dialects = [
         "Luau", "Lua 5.1", "Lua 5.2", "Lua 5.3", "Lua 5.4", "Unknown",
     ];
@@ -1044,7 +1040,7 @@ fn report_dialog(s: &State, p: &Palette) -> El {
                             format!(
                                 "{} - {} lines",
                                 format::bytes(input.len() as u64),
-                                format::line_count(&input)
+                                format::line_count(input)
                             )
                         },
                         s.report_attach_input,
@@ -1060,7 +1056,7 @@ fn report_dialog(s: &State, p: &Palette) -> El {
                             format!(
                                 "{} - {} lines",
                                 format::bytes(output.len() as u64),
-                                format::line_count(&output)
+                                format::line_count(output)
                             )
                         },
                         s.report_attach_output,
@@ -1081,8 +1077,18 @@ fn report_dialog(s: &State, p: &Palette) -> El {
                     .on_press(|s: &mut State| s.dialog = Dialog::None),
             )
             .child(
-                theme::button_icon("report-create", Icon::Flag, "Create on GitHub", true, p)
-                    .on_press(create_issue),
+                theme::button_icon(
+                    "report-create",
+                    Icon::Flag,
+                    if s.issue_busy {
+                        "Uploading..."
+                    } else {
+                        "Create on GitHub"
+                    },
+                    true,
+                    p,
+                )
+                .on_press(create_issue),
             ),
     )
 }
@@ -1134,6 +1140,9 @@ struct IssueDraft {
 }
 
 fn create_issue(s: &mut State) {
+    if s.issue_busy {
+        return;
+    }
     let input = s.report_input.clone();
     let output = s
         .report
@@ -1161,20 +1170,25 @@ fn create_issue(s: &mut State) {
     };
     let handle = s.handle();
     let done = handle.clone();
-    let _ = rune::task::spawn("baka issue", move || {
+    s.issue_busy = true;
+    if let Err(error) = rune::task::spawn("baka issue", move || {
         let mut attachments = Vec::new();
+        let mut failures = Vec::new();
         if draft.attach_input && !draft.input.is_empty() {
-            if let Ok(paste) = super::engine::upload("BAKA input", &draft.input) {
-                attachments.push(format!("- Input: {}", paste.raw_url));
+            match super::engine::upload("BAKA input", &draft.input) {
+                Ok(paste) => attachments.push(format!("- Input: {}", paste.raw_url)),
+                Err(error) => failures.push(format!("- Input upload failed: {error}")),
             }
         }
         if draft.attach_output && !draft.output.is_empty() {
-            if let Ok(paste) = super::engine::upload("BAKA output", &draft.output) {
-                attachments.push(format!("- Output: {}", paste.raw_url));
+            match super::engine::upload("BAKA output", &draft.output) {
+                Ok(paste) => attachments.push(format!("- Output: {}", paste.raw_url)),
+                Err(error) => failures.push(format!("- Output upload failed: {error}")),
             }
         }
-        let url = issue_url(&draft, &attachments);
+        let url = issue_url(&draft, &attachments, &failures);
         done.update(move |s, tx| {
+            s.issue_busy = false;
             s.dialog = Dialog::None;
             match tx.open_url(&url) {
                 Ok(()) => s.toast("The prefilled GitHub issue is open in your browser.", false),
@@ -1185,7 +1199,10 @@ fn create_issue(s: &mut State) {
                 }
             }
         });
-    });
+    }) {
+        s.issue_busy = false;
+        s.toast(format!("Could not start the issue upload: {error}"), true);
+    }
 }
 
 fn report_details(s: &State) -> String {
@@ -1262,11 +1279,21 @@ fn report_details(s: &State) -> String {
     }
 }
 
-fn issue_url(draft: &IssueDraft, attachments: &[String]) -> String {
-    let attachment_text = if attachments.is_empty() {
-        "No files were attached by the workspace; describe the sample in Details.".to_string()
-    } else {
-        format!("Unlisted paste links:\n{}", attachments.join("\n"))
+fn issue_url(draft: &IssueDraft, attachments: &[String], failures: &[String]) -> String {
+    let attachment_text = match (attachments.is_empty(), failures.is_empty()) {
+        (true, true) => {
+            "No files were attached by the workspace; describe the sample in Details.".to_string()
+        }
+        (false, true) => format!("Unlisted paste links:\n{}", attachments.join("\n")),
+        (true, false) => format!(
+            "The workspace could not attach the requested files:\n{}",
+            failures.join("\n")
+        ),
+        (false, false) => format!(
+            "Unlisted paste links:\n{}\n\nThe following uploads failed:\n{}",
+            attachments.join("\n"),
+            failures.join("\n")
+        ),
     };
     let fields = [
         ("title", draft.title.as_str()),

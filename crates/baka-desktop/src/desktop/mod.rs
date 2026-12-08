@@ -95,6 +95,5 @@ pub fn launch(on_ready: impl FnOnce() + Send + 'static) -> Result<(), String> {
         }
         startup.update(|s, _tx| engine::check_update(s));
     })
-    .run();
-    Ok(())
+    .try_run()
 }

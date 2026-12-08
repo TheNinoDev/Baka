@@ -13,7 +13,6 @@ use baka_update::UpdateStatus;
 use rune::{FileDialogOptions, Tx};
 
 use super::state::{ProgressView, RunKind, State, Tab, Tone};
-use super::theme::Palette;
 
 /// A successful upload to pastefy.app.
 pub struct SharedPaste {
@@ -701,7 +700,3 @@ pub fn dropped(s: &mut State, paths: Vec<PathBuf>) {
         s.load_file(path);
     }
 }
-
-/// Kept for the window controls: the palette is not needed off the UI thread,
-/// but the signature keeps the call sites symmetric.
-pub fn _unused(_p: &Palette) {}

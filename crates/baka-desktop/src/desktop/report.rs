@@ -251,6 +251,7 @@ impl State {
     /// Apply a finished reconstruction.
     pub fn apply_report(&mut self, report: DeobfuscateReport) {
         self.code_edit.replace_text(report.code.clone());
+        self.code_spans = super::highlight::spans(&report.code);
         let (rows, added, removed, too_large) = diff_rows(&self.report_input, &report.code);
         self.diff = rows;
         self.diff_added = added;
@@ -382,6 +383,7 @@ impl State {
         match result {
             Ok(outcome) => {
                 self.rename_code.replace_text(outcome.code.clone());
+                self.rename_spans = super::highlight::spans(&outcome.code);
                 let (rows, added, removed, too_large) = diff_rows(&self.rename_base, &outcome.code);
                 self.rename_diff = rows;
                 self.rename_added = added;
@@ -417,11 +419,11 @@ pub fn code_tab(s: &State, p: &Palette) -> El {
     if s.code_edit.text.is_empty() {
         return code_hero(s, p);
     }
-    col()
-        .w_full()
-        .min_h(0.0)
-        .scroll_x()
-        .child(theme::code_view(&s.code_edit, p))
+    col().w_full().min_h(0.0).scroll_x().child(theme::code_view(
+        &s.code_edit,
+        s.code_spans.clone(),
+        p,
+    ))
 }
 
 /// The first-run state of the result pane: what to do next, with the two ways
@@ -1756,7 +1758,7 @@ pub fn rename_tab(s: &State, p: &Palette) -> El {
         .child(theme::section(
             p,
             "Renamed result",
-            vec![theme::code_view(&s.rename_code, p)],
+            vec![theme::code_view(&s.rename_code, s.rename_spans.clone(), p)],
         ))
         .child(theme::section(
             p,

@@ -14,7 +14,7 @@ use baka_core::{
 use baka_runtime::TraceLevel;
 use baka_update::UpdateStatus;
 use baka_verify::VerificationReport;
-use rune::{AppHandle, TextEdit};
+use rune::{AppHandle, Span, TextEdit};
 use serde::{Deserialize, Serialize};
 
 /// Which output tab is visible.
@@ -386,7 +386,11 @@ pub struct State {
     pub source: TextEdit,
     pub filename: TextEdit,
     pub code_edit: TextEdit,
+    /// Highlighted spans of `code_edit`, computed once when a result is applied.
+    pub code_spans: Vec<Span>,
     pub rename_code: TextEdit,
+    /// Highlighted spans of `rename_code`, computed once when a result is applied.
+    pub rename_spans: Vec<Span>,
     pub url_input: TextEdit,
     pub share_url: TextEdit,
     pub report_title: TextEdit,
@@ -458,6 +462,8 @@ pub struct State {
     pub report_dialect: usize,
     pub report_attach_input: bool,
     pub report_attach_output: bool,
+    /// An issue submission is uploading its attachments.
+    pub issue_busy: bool,
 }
 
 impl Default for State {
@@ -466,7 +472,9 @@ impl Default for State {
             source: TextEdit::new(""),
             filename: TextEdit::new("untitled.lua"),
             code_edit: TextEdit::new(""),
+            code_spans: Vec::new(),
             rename_code: TextEdit::new(""),
+            rename_spans: Vec::new(),
             url_input: TextEdit::new(""),
             share_url: TextEdit::new(""),
             report_title: TextEdit::new(""),
@@ -520,6 +528,7 @@ impl Default for State {
             report_dialect: 0,
             report_attach_input: false,
             report_attach_output: false,
+            issue_busy: false,
         }
     }
 }
