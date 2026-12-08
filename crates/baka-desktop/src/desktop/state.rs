@@ -626,6 +626,9 @@ impl State {
         self.seq += 1;
         self.running = true;
         self.progress = None;
+        // Verification belongs to one output. A new run must not let its tab be
+        // read against a reconstruction it did not check.
+        self.verification = None;
         self.status = label.to_string();
         self.tone = Tone::Live;
         self.seq
@@ -644,16 +647,31 @@ impl State {
             .expect("the app handle is installed at startup")
     }
 
-    /// Cancel the running engine request at its next stage boundary.
+    /// Stop waiting for the running request.
     pub fn stop(&mut self) {
+        // Only a reconstruction carries a cancel token: the engine checks it at
+        // its stage boundaries. Every other call runs to completion and its
+        // result is dropped, so the status must not promise a stop it cannot do.
+        let cancellable = self.cancel.is_some();
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
         }
         self.seq += 1;
         self.end_run();
-        self.status = "Cancellation requested - the engine stops at its next stage boundary".into();
+        if cancellable {
+            self.status =
+                "Cancellation requested - the engine stops at its next stage boundary".into();
+            self.toast("Cancellation requested. No partial result is shown.", false);
+        } else {
+            self.status =
+                "Stopped waiting - this run cannot be interrupted; its result will be discarded"
+                    .into();
+            self.toast(
+                "Stopped waiting. The running request finishes in the background and its result is discarded.",
+                false,
+            );
+        }
         self.tone = Tone::Warn;
-        self.toast("Cancellation requested. No partial result is shown.", false);
     }
 }
 

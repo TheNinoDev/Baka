@@ -249,7 +249,14 @@ pub fn spans(code: &str) -> Vec<Span> {
                 j += 1;
             }
             let word = &code[start..j];
-            let rest = &code[j..(j + 12).min(n)];
+            // The lookahead window is a byte offset; a multi-byte character can
+            // start inside it. End on a character boundary so the slice never
+            // splits UTF-8, which would panic while the tab is drawn.
+            let mut end = (j + 12).min(n);
+            while end > j && !code.is_char_boundary(end) {
+                end -= 1;
+            }
+            let rest = &code[j..end];
             if KEYWORDS.contains(&word) {
                 push(&mut out, start, j, keyword_color(), true, false);
             } else if rest.trim_start().starts_with('(') {
