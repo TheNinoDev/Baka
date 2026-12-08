@@ -733,6 +733,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-073 | A trailing fork whose one side returned from the enclosing function kept the whole dispatcher | fixed: the return is emitted on its side of the branch after that side's effects, with every state read replaced by the visit's literal, and the trace continues from the state the other side stores; a returning side that writes the state, jumps, contains another return, or is met while tracing a fork path still keeps the loop |
 | F-074 | A loop that tested a control flag while its arms advanced a separate state local kept the whole dispatcher | fixed: a trailing falsy store into the flag ends the trace and the flag is removed with the loop; a flag read by an arm, captured by a closure or stored anywhere but as the trailing falsy statement of its block still keeps the loop |
 | F-075 | A nested fork met on an outer else path kept the whole dispatcher when its merge was a state the then path also visited | fixed: the merge arm is emitted by the main trace and is no longer recorded as emitted by the nested path |
+| F-076 | A dispatcher arm that contained its own loop with a `break` or `continue` kept the whole dispatcher | fixed: a loop-control statement inside a loop nested in the arm stays bound to that loop and no longer refuses the arm, so a decode or retry loop inside a handler is copied with it; a `break` or `continue` outside every nested loop, or a `goto` or label anywhere in the arm, still keeps the dispatcher |
 
 ## How to use this file
 

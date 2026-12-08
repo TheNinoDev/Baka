@@ -1945,7 +1945,7 @@ fn trace(
     // trace stays inside the dispatch set, the default is unreachable and may
     // be dropped. A trace that does reach an unmatched state still refuses.
     let mut fallback: Option<(Block, FallbackEnd)> = else_block.as_ref().and_then(|block| {
-        if contains_goto(block) || contains_continue(block) || contains_label(block) {
+        if contains_goto(block) || contains_label(block) {
             return None;
         }
         let mut seq = block.stmts.clone();
@@ -2028,7 +2028,7 @@ fn trace(
         if map.contains_key(&key) {
             return None;
         }
-        if contains_goto(block) || contains_continue(block) || contains_label(block) {
+        if contains_goto(block) || contains_label(block) {
             return None;
         }
         // Resolve nested conditions that re-test the already-known branch
@@ -3372,12 +3372,60 @@ fn contains_goto(block: &Block) -> bool {
     contains_kind(block, |kind| matches!(kind, StmtKind::Goto(_)))
 }
 
-fn contains_continue(block: &Block) -> bool {
-    contains_kind(block, |kind| matches!(kind, StmtKind::Continue))
-}
-
 fn contains_label(block: &Block) -> bool {
     contains_kind(block, |kind| matches!(kind, StmtKind::Label(_)))
+}
+
+/// A `break` or `continue` that would leave the dispatcher loop instead of a
+/// loop nested inside the arm.
+///
+/// A nested loop keeps its own control statements when the arm is copied into
+/// the straightened sequence: the `break` binds to that loop before and after
+/// the rewrite, so it cannot skip work of the arm. Only a control statement
+/// outside every nested loop escapes the removed dispatcher and refuses the
+/// arm. A `goto` or a label is refused at any depth because a label can sit
+/// outside the nested loop, so the jump can leave the recovered region.
+fn contains_escaping_loop_control(block: &Block, nested: bool) -> bool {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Break | StmtKind::Continue => {
+                if !nested {
+                    return true;
+                }
+            }
+            StmtKind::Goto(_) | StmtKind::Label(_) => return true,
+            StmtKind::Do(inner) => {
+                if contains_escaping_loop_control(inner, nested) {
+                    return true;
+                }
+            }
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, inner) in branches {
+                    if contains_escaping_loop_control(inner, nested) {
+                        return true;
+                    }
+                }
+                if let Some(inner) = else_block {
+                    if contains_escaping_loop_control(inner, nested) {
+                        return true;
+                    }
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::NumericFor { body, .. }
+            | StmtKind::GenericFor { body, .. } => {
+                if contains_escaping_loop_control(body, true) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A statement that must not appear next to a consumed state update: local
@@ -3389,12 +3437,7 @@ fn contains_label(block: &Block) -> bool {
 /// that path exactly as they were. Its state reads are substituted with the
 /// literal state the visit carried, and a state write is still refused.
 fn stmt_unsafe_for_unflatten(st: &Statement, pc: VarId) -> bool {
-    let unsafe_control = contains_kind(&Block::new(vec![st.clone()]), |kind| {
-        matches!(
-            kind,
-            StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) | StmtKind::Label(_)
-        )
-    });
+    let unsafe_control = contains_escaping_loop_control(&Block::new(vec![st.clone()]), false);
     unsafe_control || stmt_writes_var(st, pc)
 }
 
@@ -4594,7 +4637,7 @@ fn dispatch_arm(
     source: StateSource,
     stop_flag: Option<VarId>,
 ) -> Option<DispatchArm> {
-    if contains_goto(block) || contains_continue(block) || contains_label(block) {
+    if contains_goto(block) || contains_label(block) {
         return None;
     }
     let mut seq = block.stmts.clone();
