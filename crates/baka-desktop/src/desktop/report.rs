@@ -110,33 +110,6 @@ fn tab_header(p: &Palette, title: &str, sub: &str, action: El) -> El {
         .child(action)
 }
 
-/// A centred hint inside a tab that also has a header.
-fn empty_hint(p: &Palette, title: &str, hint: &str) -> El {
-    col()
-        .w_full()
-        .padding(46.0)
-        .items_center()
-        .gap(10.0)
-        .child(
-            el().w(38.0)
-                .h(38.0)
-                .center()
-                .radius(11.0)
-                .fill(p.s2)
-                .border(1.0, p.hair)
-                .child(theme::icon(Icon::Info, 17.0, p.ink3)),
-        )
-        .child(text(title).font(styles::display()).color(p.ink2))
-        .child(
-            text(hint)
-                .max_w(420.0)
-                .align(Align::Center)
-                .wrap()
-                .font(styles::small())
-                .color(p.ink3),
-        )
-}
-
 /// One metric tile.
 fn metric(p: &Palette, label: &str, value: String) -> El {
     col()
@@ -429,117 +402,80 @@ pub fn code_tab(s: &State, p: &Palette) -> El {
 /// The first-run state of the result pane: what to do next, with the two ways
 /// to start a run. It fills the pane instead of leaving a dark void.
 fn code_hero(s: &State, p: &Palette) -> El {
-    let has_source = !s.source.text.is_empty();
-    let (title, hint) = if s.running {
-        (
-            "Run in flight",
-            "The result appears here as soon as the engine finishes this pass.",
-        )
-    } else if has_source {
+    if s.running {
+        let stage = s
+            .progress
+            .as_ref()
+            .map(|progress| progress.stage.as_str())
+            .unwrap_or("Working");
+        let bar = |width: f32, height: f32| {
+            el().w(width)
+                .h(height)
+                .radius(height / 2.0)
+                .fill(p.s2)
+                .sequence(rune::Sequence::new(theme::SKELETON).repeating())
+        };
+        return el()
+            .key("result-hero")
+            .w_full()
+            .h_full()
+            .items_start()
+            .justify_start()
+            .padding(24.0)
+            .pt(28.0)
+            .child(
+                col()
+                    .gap(11.0)
+                    .max_w(400.0)
+                    .child(
+                        text(stage.to_uppercase())
+                            .font(styles::micro())
+                            .color(p.ink3),
+                    )
+                    .child(bar(300.0, 11.0))
+                    .child(bar(340.0, 11.0))
+                    .child(bar(240.0, 11.0))
+                    .child(bar(280.0, 11.0))
+                    .child(
+                        text("The output appears here when this pass finishes.")
+                            .font(styles::small())
+                            .color(p.ink3)
+                            .pt(8.0),
+                    ),
+            );
+    }
+    let (title, hint) = if !s.source.text.is_empty() {
         (
             "Ready to reconstruct",
-            "Press Reconstruct. The engine proves every rewrite before it prints anything.",
+            "Press Reconstruct. Every rewrite is proven before anything is printed.",
         )
     } else {
         (
             "No reconstruction yet",
-            "Open a Lua or Luau script, drop one on the window, or paste it into the input pane.",
+            "The reconstructed output appears here after a run.",
         )
     };
-    let mark = el()
-        .w(56.0)
-        .h(56.0)
-        .center()
-        .radius(15.0)
-        .linear_gradient(std::f32::consts::PI, [(0.0, p.s3), (1.0, p.s1)])
-        .border(1.0, p.hair2)
-        .shadow(0.0, 22.0, Color::BLACK.alpha(0.5))
-        .child(theme::icon(Icon::Code, 22.0, p.ink2));
-    let reticle = theme::stage_reticle(p, 120.0, mark, s.running);
-    let actions = if has_source {
-        vec![
-            theme::button_icon("hero-run", Icon::Bolt, "Reconstruct", true, p)
-                .opacity(if s.running { 0.5 } else { 1.0 })
-                .disabled(s.running)
-                .on_press(super::engine::reconstruct),
-        ]
-    } else {
-        vec![
-            theme::ghost_icon_button("hero-open", Icon::Folder, "Open file", p)
-                .on_press_tx(super::engine::open_file),
-            theme::ghost_icon_button("hero-url", Icon::Globe, "Load URL", p).on_press_tx(
-                |s: &mut State, tx: &mut rune::Tx| {
-                    s.dialog = super::state::Dialog::Url;
-                    tx.focus_when_shown("url-input", true);
-                },
-            ),
-        ]
-    };
-    el().key("result-hero")
+    col()
         .w_full()
-        .h_full()
-        .center()
-        .child(theme::stage_field(p, s.running))
-        .child(
-            col()
-                .items_center()
-                .gap(9.0)
-                .max_w(470.0)
-                .padding(40.0)
-                .child(reticle)
-                .child(
-                    text(title)
-                        .font(styles::display_brand(23.0))
-                        .color(p.ink)
-                        .text_gradient(rune::Gradient::linear_deg(
-                            180.0,
-                            [(0.0, Color::WHITE), (0.52, p.ink), (1.0, p.ink2)],
-                        ))
-                        .pt(16.0),
-                )
-                .child(
-                    text(hint)
-                        .w(420.0)
-                        .align(Align::Center)
-                        .wrap()
-                        .font(TextStyle::new(12.5, 400.0).lh(19.0))
-                        .color(p.ink3),
-                )
-                .child(theme::pipeline(p).pt(10.0))
-                .child(row().gap(6.0).pt(8.0).children(actions))
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .pt(6.0)
-                        .child(theme::kbd(p, "Ctrl + Enter"))
-                        .child(
-                            text("reconstruct")
-                                .font(styles::mono(9.5))
-                                .color(p.ink3),
-                        )
-                        .child(el().w(10.0))
-                        .child(theme::kbd(p, "Ctrl + O"))
-                        .child(text("open").font(styles::mono(9.5)).color(p.ink3)),
-                ),
-        )
+        .padding(18.0)
+        .child(theme::empty_icon(p, Icon::Code, title, hint))
 }
 
 /// The Diff tab.
 pub fn diff_tab(s: &State, p: &Palette) -> El {
     if s.diff_too_large {
-        return theme::empty(
+        return col().w_full().padding(18.0).child(theme::empty(
             p,
             "Too large for a line diff",
             "The input and the output are too big to compare line by line.",
-        );
+        ));
     }
     if s.diff.is_empty() {
-        return theme::empty(
+        return col().w_full().padding(18.0).child(theme::empty(
             p,
             "No differences to show",
             "Reconstruct a script to compare it with the input.",
-        );
+        ));
     }
     let summary = row()
         .w_full()
@@ -636,7 +572,8 @@ fn diff_row(p: &Palette, line: &super::state::DiffLine) -> El {
         .child(
             text(sign)
                 .w(20.0)
-                .font(styles::mono(11.5))
+                .pl(6.0)
+                .font(styles::mono(11.5).lh(20.0))
                 .color(sign_color),
         )
         .child(
@@ -648,7 +585,7 @@ fn diff_row(p: &Palette, line: &super::state::DiffLine) -> El {
             .grow(1.0)
             .min_w(0.0)
             .wrap_anywhere()
-            .font(styles::mono(12.5))
+            .font(styles::mono(12.5).lh(20.0))
             .color(if line.kind == DiffKind::Same {
                 p.ink2
             } else {
@@ -660,7 +597,8 @@ fn diff_row(p: &Palette, line: &super::state::DiffLine) -> El {
 fn number_cell(p: &Palette, value: Option<usize>) -> El {
     text(value.map(|n| n.to_string()).unwrap_or_default())
         .w(46.0)
-        .font(styles::mono(11.0))
+        .align(Align::End)
+        .font(styles::mono(11.0).lh(20.0))
         .color(p.ink3)
 }
 
@@ -683,7 +621,7 @@ pub fn diagnostics_tab(s: &State, p: &Palette) -> El {
         .filter(|_| s.last_kind == RunKind::Reconstruct)
         .map(|report| &report.diagnostics)
         .or_else(|| s.analysis.as_ref().map(|outcome| &outcome.diagnostics));
-    match bag {
+    let content = match bag {
         Some(bag) if !bag.items.is_empty() => diagnostics_list(p, bag),
         _ => theme::empty_icon(
             p,
@@ -691,7 +629,8 @@ pub fn diagnostics_tab(s: &State, p: &Palette) -> El {
             "No diagnostics",
             "The engine reported nothing for this run.",
         ),
-    }
+    };
+    col().w_full().padding(18.0).child(content)
 }
 
 /// The Analysis tab.
@@ -702,21 +641,21 @@ pub fn analysis_tab(s: &State, p: &Palette) -> El {
                 return analysis_report(p, report);
             }
         }
-        return theme::empty_icon(
+        return col().w_full().padding(18.0).child(theme::empty_icon(
             p,
             Icon::Graph,
             "No analysis yet",
             "Run Analyze or Reconstruct.",
-        );
+        ));
     }
     match &s.report {
         Some(report) => report_analysis(p, report),
-        None => theme::empty_icon(
+        None => col().w_full().padding(18.0).child(theme::empty_icon(
             p,
             Icon::Graph,
             "No analysis yet",
             "Run Analyze or Reconstruct.",
-        ),
+        )),
     }
 }
 
@@ -1123,7 +1062,7 @@ fn report_analysis(p: &Palette, report: &DeobfuscateReport) -> El {
         if t.evaluated_programs > 0 {
             pairs.push(("Evaluated programs", format::num(t.evaluated_programs)));
         }
-        let mut children = vec![theme::kv(p, pairs)];
+        let mut children = vec![theme::kv_right(p, pairs)];
         if !t.passes.is_empty() {
             children.push(theme::chips(
                 p,
@@ -1140,7 +1079,7 @@ fn report_analysis(p: &Palette, report: &DeobfuscateReport) -> El {
     body.push(theme::section(
         p,
         "Timings",
-        vec![theme::kv(
+        vec![theme::kv_right(
             p,
             vec![
                 ("Parse", format::ms(timings.parse_ms)),
@@ -1203,7 +1142,7 @@ pub fn verify_tab(s: &State, p: &Palette) -> El {
     let header = tab_header(
         p,
         "Verification",
-        "Reparse, printer fixed point and sandboxed execution of the input and the output.",
+        "Reparse, fixed point and differential sandbox execution.",
         theme::button("verify-run", "Verify against input", false, p)
             .disabled(s.running || s.report.is_none())
             .on_press(super::engine::verify),
@@ -1212,10 +1151,11 @@ pub fn verify_tab(s: &State, p: &Palette) -> El {
         return col()
             .w_full()
             .padding(18.0)
-            .gap(18.0)
+            .gap(16.0)
             .child(header)
-            .child(empty_hint(
+            .child(theme::empty_icon(
                 p,
+                Icon::Shield,
                 "No verification yet",
                 "Run Verify against input, or reconstruct again with Verify enabled.",
             ));
@@ -1401,7 +1341,7 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
     let header = tab_header(
         p,
         "Runtime",
-        "Runs the input in the sandbox and records calls, globals, output and every text chunk passed to load or loadstring.",
+        "Sandbox calls, globals, output and loaded chunks.",
         theme::button_icon("trace-run", Icon::Play, "Run with trace", false, p)
             .disabled(s.running)
             .on_press(super::engine::trace),
@@ -1453,11 +1393,12 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
         return col()
             .w_full()
             .padding(18.0)
-            .gap(18.0)
+            .gap(16.0)
             .child(header)
             .child(controls)
-            .child(empty_hint(
+            .child(theme::empty_icon(
                 p,
+                Icon::Play,
                 "No runtime log yet",
                 "Run with trace here, or reconstruct a script that builds a chunk at runtime.",
             ));
@@ -1685,23 +1626,22 @@ fn chunk_card(p: &Palette, code: &str, index: usize, meta: String) -> El {
 /// The Renamer tab.
 pub fn rename_tab(s: &State, p: &Palette) -> El {
     let Some(outcome) = &s.rename else {
-        return col().w_full().padding(18.0).gap(14.0)
-            .child(
-                row().w_full().gap(14.0).items_center().justify_between()
-                    .child(
-                        col().gap(3.0).grow(1.0).min_w(0.0)
-                            .child(text("AI renamer").font(styles::label()).color(p.ink3))
-                            .child(text("Readable names for obfuscated locals").font(styles::title()).color(p.ink))
-                            .child(text("This step runs only when you press the button. Reconstruction never waits for it.").font(styles::small()).color(p.ink3)),
-                    )
-                    .child(rename_button(s, p)),
-            )
-            .child(theme::empty_icon(
-        p,
-        Icon::File,
-        "No renaming yet",
-        "Reconstruct a script, then rename its locals.",
-    ));
+        let hint = if s.report.is_some() {
+            "Press Rename locals to suggest names for the reconstruction."
+        } else {
+            "Reconstruct a script first; the renamer works on a reconstruction."
+        };
+        return col()
+            .w_full()
+            .padding(18.0)
+            .gap(16.0)
+            .child(tab_header(
+                p,
+                "Renamer",
+                "Readable names for obfuscated locals.",
+                rename_button(s, p),
+            ))
+            .child(theme::empty_icon(p, Icon::File, "No renaming yet", hint));
     };
     let mut pills = vec![
         format!("Namer: {}", outcome.namer),
@@ -1746,26 +1686,12 @@ pub fn rename_tab(s: &State, p: &Palette) -> El {
         .w_full()
         .padding(18.0)
         .gap(14.0)
-        .child(
-            row()
-                .w_full()
-                .gap(14.0)
-                .items_center()
-                .justify_between()
-                .child(
-                    col()
-                        .gap(3.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(text("AI renamer").font(styles::label()).color(p.ink3))
-                        .child(
-                            text("Readable names for obfuscated locals")
-                                .font(styles::title())
-                                .color(p.ink),
-                        ),
-                )
-                .child(rename_button(s, p)),
-        )
+        .child(tab_header(
+            p,
+            "Renamer",
+            "Readable names for obfuscated locals.",
+            rename_button(s, p),
+        ))
         .child(theme::chips(p, pills))
         .children(changes)
         .child(theme::section(

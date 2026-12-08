@@ -1,6 +1,6 @@
 //! The window: title bar, toolbar, workspace split, result strip and status bar.
 
-use rune::{col, el, row, text, Align, Color, Cx, El, TextStyle};
+use rune::{col, el, row, text, Color, Cx, El, TextStyle};
 
 use super::format;
 use super::state::{Dialog, SettingsTab, State, Tab, Tone};
@@ -40,24 +40,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn titlebar(s: &State, p: &Palette, maximized: bool) -> El {
-    let logo = s.logo.as_ref().map(|logo| {
-        let image = el()
-            .key("brand-logo")
-            .w(22.0)
-            .h(22.0)
-            .pixels(logo)
-            .a11y_hidden();
-        if s.running {
-            image.sequence(rune::Sequence::new(super::BREATHE).repeating())
-        } else {
-            image
-        }
-    });
+    let mut mark = el().key("brand-mark").w(22.0).h(22.0).radius(6.0);
+    if let Some(logo) = &s.logo {
+        mark = mark.pixels(logo);
+    }
+    if s.running {
+        mark = mark.sequence(rune::Sequence::new(super::BREATHE).repeating());
+    }
     row()
         .key("titlebar")
         .w_full()
-        .h(46.0)
-        .pl(16.0)
+        .h(44.0)
+        .pl(14.0)
         .items_center()
         .fill(p.s0)
         .gradient(p.s1, p.s0)
@@ -65,25 +59,15 @@ fn titlebar(s: &State, p: &Palette, maximized: bool) -> El {
         .window_drag()
         .child(
             row()
-                .gap(10.0)
+                .gap(9.0)
                 .items_center()
-                .child(match logo {
-                    Some(logo) => logo,
-                    None => el()
-                        .w(20.0)
-                        .h(20.0)
-                        .radius(6.0)
-                        .fill(p.s2)
-                        .border(1.0, p.hair2)
-                        .center()
-                        .child(text("B").font(styles::mono(11.0)).color(p.ink)),
-                })
+                .child(mark)
                 .child(
                     text("BAKA")
-                        .font(styles::brand(12.0).tracking(2.4))
-                        .color(p.ink),
+                        .font(styles::brand(11.0).tracking(2.0))
+                        .color(p.ink2),
                 )
-                .child(theme::divider(p, false).h(16.0).mx(2.0))
+                .child(theme::divider(p, false).h(12.0).mx(2.0))
                 .child(
                     text("SEMANTIC RECOVERY")
                         .font(styles::micro())
@@ -147,35 +131,36 @@ fn toolbar(s: &State, p: &Palette) -> El {
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| "lua".into());
     let busy = s.running;
+    let ready = !busy && !s.source.text.trim().is_empty();
     row()
         .key("toolbar")
         .w_full()
-        .h(62.0)
-        .px(16.0)
-        .gap(10.0)
+        .h(52.0)
+        .px(14.0)
+        .gap(8.0)
         .items_center()
         .fill(p.s1)
         .gradient(p.s2, p.s1)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hair)
         .child(
             row()
-                .gap(9.0)
+                .gap(8.0)
                 .items_center()
                 .child(
                     theme::field(
                         "filename",
                         &s.filename,
                         "untitled.lua",
-                        styles::body(),
+                        styles::ui(),
                         true,
                         p,
                         |s: &mut State| &mut s.filename,
                     )
-                    .w(252.0),
+                    .w(212.0),
                 )
                 .child(theme::tag(p, &dialect)),
         )
-        .child(el().grow(1.0))
+        .child(theme::divider(p, false).h(22.0).mx(4.0))
         .child(
             theme::ghost_icon_button("open", Icon::Folder, "Open", p)
                 .on_press_tx(super::engine::open_file),
@@ -192,18 +177,17 @@ fn toolbar(s: &State, p: &Palette) -> El {
             theme::ghost_icon_button("report", Icon::Flag, "Report", p)
                 .on_press(|s: &mut State| s.open_report_dialog()),
         )
-        .child(theme::divider(p, false).h(24.0).mx(2.0))
+        .child(el().grow(1.0))
         .child(
-            theme::button_icon("analyze", Icon::Search, "Analyze", false, p)
-                .opacity(if busy { 0.5 } else { 1.0 })
-                .disabled(busy)
+            theme::button_icon("analyze", Icon::Graph, "Analyze", false, p)
+                .opacity(if ready { 1.0 } else { 0.5 })
+                .disabled(!ready)
                 .on_press(super::engine::analyze),
         )
         .child(
             theme::button_icon("run", Icon::Bolt, "Reconstruct", true, p)
-                .child(theme::kbd_on_primary("Ctrl \u{21b5}"))
-                .opacity(if busy { 0.5 } else { 1.0 })
-                .disabled(busy)
+                .opacity(if ready { 1.0 } else { 0.5 })
+                .disabled(!ready)
                 .on_press(super::engine::reconstruct),
         )
         .child(
@@ -217,25 +201,36 @@ fn progress(s: &State, p: &Palette) -> El {
         .progress
         .as_ref()
         .map(|progress| progress.fraction.clamp(0.0, 1.0))
-        .unwrap_or(0.0);
-    let fill = el()
+        .unwrap_or(0.0)
+        .max(if s.running { 0.02 } else { 0.0 });
+    let mut fill = el()
         .h(2.0)
         .w_frac(fraction)
         .gradient(p.red, p.red2)
-        .shadow(0.0, 6.0, p.red.alpha(0.7))
+        .shadow(0.0, 4.0, p.red.alpha(0.45))
         .frame_motion(theme::motion::SETTLE)
         .child(
             el().absolute(-1.0, 0.0)
-                .w(3.0)
+                .w(2.0)
                 .h(2.0)
-                .fill(Color::WHITE.alpha(0.9))
-                .shadow(0.0, 3.0, p.red),
+                .fill(Color::WHITE.alpha(0.9)),
         );
-    el().w_full()
-        .h(2.0)
-        .fill(Color::TRANSPARENT)
-        .animate_layout()
-        .child(fill)
+    if s.running {
+        fill = fill.child(
+            el().w(180.0)
+                .h(2.0)
+                .linear_gradient(
+                    90.0,
+                    [
+                        (0.0, Color::TRANSPARENT),
+                        (0.5, Color::WHITE.alpha(0.55)),
+                        (1.0, Color::TRANSPARENT),
+                    ],
+                )
+                .sequence(rune::Sequence::new(theme::SWEEP).repeating()),
+        );
+    }
+    el().w_full().h(2.0).fill(p.s0).child(fill)
 }
 
 fn work(s: &State, p: &Palette, window_width: f32) -> El {
@@ -283,14 +278,14 @@ fn splitter(s: &State, p: &Palette, window_width: f32) -> El {
 fn pane_head(p: &Palette, title: &str, tag: &str, actions: El) -> El {
     row()
         .w_full()
-        .h(46.0)
-        .px(18.0)
+        .h(40.0)
+        .px(14.0)
         .items_center()
         .justify_between()
         .fill(p.s1)
         .child(
             row()
-                .gap(9.0)
+                .gap(8.0)
                 .items_center()
                 .child(
                     text(title.to_uppercase())
@@ -366,64 +361,36 @@ fn input_pane(s: &State, p: &Palette) -> El {
 }
 
 fn input_hero(s: &State, p: &Palette) -> El {
-    let mark = match s.logo.as_ref() {
-        Some(logo) => el()
-            .w(58.0)
-            .h(58.0)
-            .center()
-            .radius(16.0)
-            .linear_gradient(
-                std::f32::consts::PI,
-                [(0.0, p.s3), (1.0, p.s1)],
-            )
-            .border(1.0, p.hair2)
-            .shadow(0.0, 24.0, Color::BLACK.alpha(0.55))
-            .child(el().w(38.0).h(38.0).pixels(logo)),
-        None => el()
-            .w(58.0)
-            .h(58.0)
-            .center()
-            .radius(16.0)
-            .fill(p.s2)
-            .border(1.0, p.hair2)
-            .child(theme::icon(Icon::File, 24.0, p.ink3)),
-    };
-    let reticle = theme::stage_reticle(p, 128.0, mark, false);
+    let _ = s;
     el().key("input-hero")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .center()
+        .items_start()
+        .justify_start()
+        .padding(24.0)
+        .pt(30.0)
         .on_press_tx(|_s: &mut State, tx: &mut rune::Tx| tx.focus("source", true))
-        .child(theme::stage_field(p, false))
         .child(
             col()
-                .items_center()
-                .gap(10.0)
-                .max_w(470.0)
-                .child(reticle)
+                .gap(9.0)
+                .max_w(370.0)
+                .child(theme::glyph_tile(p, Icon::File, 34.0))
                 .child(
-                    text("Drop a script to begin")
-                        .font(styles::display_brand(25.0))
-                        .color(p.ink)
-                        .text_gradient(rune::Gradient::linear_deg(
-                            180.0,
-                            [(0.0, Color::WHITE), (0.52, p.ink), (1.0, p.ink2)],
-                        ))
-                        .pt(18.0),
+                    text("Paste or drop a script")
+                        .font(TextStyle::new(15.0, 600.0))
+                        .color(p.ink),
                 )
                 .child(
-                    text("Paste Lua or Luau anywhere in this pane, open a file, or drop one from Explorer.")
-                        .w(420.0)
-                        .align(Align::Center)
-                        .wrap()
-                        .font(TextStyle::new(12.5, 400.0).lh(19.0))
-                        .color(p.ink3),
+                    text("Lua or Luau. Open a file, load a URL, or paste it here.")
+                        .font(styles::small())
+                        .color(p.ink3)
+                        .wrap(),
                 )
                 .child(
                     row()
-                        .gap(6.0)
-                        .pt(8.0)
+                        .gap(4.0)
+                        .pt(6.0)
                         .child(
                             theme::ghost_icon_button("hero-open", Icon::Folder, "Open file", p)
                                 .on_press_tx(super::engine::open_file),
@@ -434,25 +401,6 @@ fn input_hero(s: &State, p: &Palette) -> El {
                                     s.dialog = Dialog::Url;
                                     tx.focus_when_shown("url-input", true);
                                 }),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .pt(4.0)
-                        .child(theme::kbd(p, "Ctrl + O"))
-                        .child(
-                            text("open")
-                                .font(styles::mono(9.5))
-                                .color(p.ink3),
-                        )
-                        .child(el().w(10.0))
-                        .child(theme::kbd(p, "Ctrl + Enter"))
-                        .child(
-                            text("reconstruct")
-                                .font(styles::mono(9.5))
-                                .color(p.ink3),
                         ),
                 ),
         )
@@ -483,7 +431,6 @@ fn output_pane(s: &State, p: &Palette) -> El {
 }
 
 fn tab_strip(s: &State, p: &Palette) -> El {
-    let active = s.tab.label();
     let diagnostics = s
         .report
         .as_ref()
@@ -497,8 +444,8 @@ fn tab_strip(s: &State, p: &Palette) -> El {
             .unwrap_or(0);
     row()
         .w_full()
-        .h(46.0)
-        .px(8.0)
+        .h(38.0)
+        .px(16.0)
         .fill(p.s0)
         .child(
             row()
@@ -507,7 +454,7 @@ fn tab_strip(s: &State, p: &Palette) -> El {
                 .min_w(0.0)
                 .role("tablist")
                 .scroll_x()
-                .scroll_edge_fade(22.0)
+                .scroll_edge_fade(18.0)
                 .children(Tab::all().map(|tab| {
                     let count = match tab {
                         Tab::Diagnostics => Some(diagnostics),
@@ -517,19 +464,11 @@ fn tab_strip(s: &State, p: &Palette) -> El {
                     theme::tab(tab.label(), tab.label(), count, s.tab == tab, p)
                 })),
         )
-        .child(theme::divider(p, false).h(24.0))
-        .child(
-            el().key(format!("tab-reveal-{active}"))
-                .w(0.0)
-                .h(0.0)
-                .on_mount(move |_s: &mut State, tx: &mut rune::Tx| {
-                    tx.scroll_into_view(format!("result-tab-{active}"));
-                }),
-        )
+        .child(theme::divider(p, false).h(20.0))
         .child(
             row()
-                .gap(2.0)
-                .px(8.0)
+                .gap(1.0)
+                .px(4.0)
                 .items_center()
                 .child(
                     theme::icon_button(
@@ -576,7 +515,7 @@ fn active_tab(s: &State, p: &Palette) -> El {
 }
 
 fn result_strip(s: &State, p: &Palette) -> El {
-    let (state, title, sub) = verdict(s);
+    let (state, title) = verdict(s);
     let tone = match state {
         "verified" => p.ok,
         "rejected" | "error" => p.red2,
@@ -585,7 +524,6 @@ fn result_strip(s: &State, p: &Palette) -> El {
         _ => p.ink3,
     };
     let report = s.report.as_ref();
-    let idle = report.is_none();
     let input_bytes = report.map(|r| r.input_bytes).unwrap_or(0);
     let output_bytes = report.map(|r| r.output_bytes).unwrap_or(0);
     let delta = if input_bytes > 0 && output_bytes > 0 {
@@ -594,184 +532,167 @@ fn result_strip(s: &State, p: &Palette) -> El {
     } else {
         String::new()
     };
-    let saved = if input_bytes > 0 {
-        (output_bytes as f64 / input_bytes as f64).clamp(0.02, 1.0) as f32
+    let delta_tone = if output_bytes > input_bytes {
+        p.amber
     } else {
-        0.0
+        p.ok
     };
-    row()
-        .w_full()
-        .h(84.0)
-        .px(16.0)
-        .items_center()
-        .fill(p.s1)
-        .border_sides([0.0, 0.0, 0.0, 2.0], tone.alpha(0.55))
-        .child(
-            row()
-                .gap(13.0)
-                .items_center()
-                .grow(1.0)
-                .max_w(305.0)
-                .min_w(0.0)
-                .child(
-                    el().w(30.0)
-                        .h(30.0)
-                        .center()
-                        .radius(15.0)
-                        .border(1.0, tone.alpha(0.35))
-                        .fill(tone.alpha(0.08))
-                        .child({
-                            let lamp = el().w(8.0).h(8.0).radius(4.0).fill(tone);
-                            if state == "running" {
-                                lamp.sequence(rune::Sequence::new(theme::LAMP).repeating())
-                            } else {
-                                lamp
-                            }
-                        }),
-                )
-                .child(
-                    col()
-                        .gap(1.0)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .child(text("STATUS").font(styles::micro()).color(p.ink3))
-                        .child(text(title).font(styles::title()).color(tone).truncate())
-                        .child(text(sub).font(styles::small()).color(p.ink3).truncate()),
-                ),
+    let payload = if report.is_none() {
+        "\u{2014}".to_string()
+    } else {
+        format!(
+            "{}  \u{2192}  {}",
+            format::bytes(input_bytes),
+            format::bytes(output_bytes)
         )
-        .child(theme::divider(p, false).h(48.0))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(7.0)
-                .px(14.0)
+    };
+    let percent = s
+        .progress
+        .as_ref()
+        .map(|progress| (progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u64)
+        .unwrap_or(0);
+    let running_extra = if s.running {
+        vec![
+            el().h(18.0)
+                .px(6.0)
+                .center()
+                .radius(4.0)
+                .border(1.0, p.hair)
+                .fill(p.s0)
                 .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(text("PAYLOAD").font(styles::micro()).color(p.ink3))
-                        .children(if delta.is_empty() {
-                            Vec::new()
+                    text(format!("{percent}%"))
+                        .font(styles::mono(9.0))
+                        .color(p.ink2),
+                ),
+            el().key("stop")
+                .role("button")
+                .label("Stop the run")
+                .focusable(true)
+                .h(22.0)
+                .px(7.0)
+                .center()
+                .radius(5.0)
+                .motion(theme::motion::HOVER)
+                .hover(p.s2)
+                .press(p.s3)
+                .on_press(|s: &mut State| s.stop())
+                .child(text("Stop").font(TextStyle::new(10.0, 550.0)).color(p.ink2)),
+        ]
+    } else {
+        Vec::new()
+    };
+    col().w_full().child(
+        row()
+            .w_full()
+            .h(52.0)
+            .px(14.0)
+            .items_center()
+            .fill(p.s1)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(9.0)
+                    .items_center()
+                    .child({
+                        let lamp = el().w(8.0).h(8.0).radius(4.0).fill(tone);
+                        if s.running {
+                            lamp.sequence(rune::Sequence::new(theme::LAMP).repeating())
                         } else {
-                            vec![el()
-                                .h(19.0)
-                                .px(6.0)
-                                .center()
-                                .radius(5.0)
-                                .border(1.0, p.ok.alpha(0.24))
-                                .fill(p.ok.alpha(0.09))
-                                .child(text(delta).font(styles::mono(10.0)).color(p.ok))]
-                        }),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .items_center()
-                        .child(
-                            text(if idle {
-                                "\u{2014}".to_string()
-                            } else {
-                                format::bytes(input_bytes)
-                            })
-                            .font(styles::mono(12.0))
-                            .color(if idle { p.ink3 } else { p.ink2 })
+                            lamp
+                        }
+                    })
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .grow(1.0)
                             .min_w(0.0)
-                            .truncate(),
-                        )
-                        .children(if idle {
-                            Vec::new()
-                        } else {
-                            vec![
-                                theme::icon(Icon::Chevron, 11.0, p.ink3).rotate(-1.5708),
-                                text(format::bytes(output_bytes))
-                                    .font(styles::mono(12.0))
-                                    .color(p.ink)
+                            .child(text("STATUS").font(styles::micro()).color(p.ink3))
+                            .child(text(title).font(styles::title()).color(tone).truncate()),
+                    )
+                    .children(running_extra),
+            )
+            .child(theme::divider(p, false).h(24.0))
+            .child(
+                col()
+                    .w(162.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .px(12.0)
+                    .child(text("PAYLOAD").font(styles::micro()).color(p.ink3))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(7.0)
+                            .items_center()
+                            .child(
+                                text(payload)
+                                    .font(TextStyle::new(11.5, 400.0).mono())
+                                    .color(if report.is_none() { p.ink3 } else { p.ink })
                                     .min_w(0.0)
                                     .truncate(),
-                            ]
-                        }),
-                )
-                .children(if idle {
-                    Vec::new()
-                } else {
-                    vec![el().w_full().h(3.0).radius(2.0).fill(p.s3).child(
-                        el().h(3.0)
-                            .w_frac(saved)
-                            .radius(2.0)
-                            .gradient(p.ok.alpha(0.45), p.ok)
-                            .frame_motion(theme::motion::SETTLE)
-                            .child(
-                                el().absolute(-1.0, 0.0)
-                                    .w(3.0)
-                                    .h(3.0)
-                                    .radius(1.5)
-                                    .fill(Color::WHITE.alpha(0.9))
-                                    .shadow(0.0, 3.0, p.ok.alpha(0.8)),
-                            ),
-                    )]
-                }),
-        )
-        .child(theme::divider(p, false).h(48.0))
-        .child(kpi(
-            p,
-            "Changes",
-            report
-                .map(|r| format::num(r.transform.total_changes))
-                .unwrap_or_else(|| "\u{2014}".into()),
-        ))
-        .child(kpi(
-            p,
-            "Time",
-            report
-                .map(|r| format::ms(r.timings.total_ms))
-                .unwrap_or_else(|| "\u{2014}".into()),
-        ))
+                            )
+                            .children(if delta.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![text(delta)
+                                    .font(TextStyle::new(9.5, 500.0).mono())
+                                    .color(delta_tone)]
+                            }),
+                    ),
+            )
+            .child(theme::divider(p, false).h(24.0))
+            .child(kpi(
+                p,
+                "Changes",
+                report
+                    .map(|r| format::num(r.transform.total_changes))
+                    .unwrap_or_else(|| "\u{2014}".into()),
+                60.0,
+            ))
+            .child(theme::divider(p, false).h(24.0))
+            .child(kpi(
+                p,
+                "Time",
+                report
+                    .map(|r| format::ms(r.timings.total_ms))
+                    .unwrap_or_else(|| "\u{2014}".into()),
+                68.0,
+            )),
+    )
 }
 
-fn kpi(p: &Palette, label: &str, value: String) -> El {
+fn kpi(p: &Palette, label: &str, value: String, width: f32) -> El {
     col()
         .gap(4.0)
-        .w(84.0)
-        .pl(14.0)
+        .w(width)
+        .min_w(0.0)
+        .pl(12.0)
         .child(
             text(label.to_uppercase())
                 .font(styles::micro())
                 .color(p.ink3),
         )
-        .child(text(value).font(styles::metric()).color(p.ink).truncate())
+        .child(
+            text(value)
+                .font(TextStyle::new(14.0, 600.0).mono())
+                .color(p.ink)
+                .truncate(),
+        )
 }
 
-fn verdict(s: &State) -> (&'static str, &'static str, &'static str) {
+fn verdict(s: &State) -> (&'static str, &'static str) {
     if s.running {
-        return ("running", "Working...", "Running the engine.");
+        return ("running", "Working...");
     }
     let Some(report) = &s.report else {
-        return if s.source.text.trim().is_empty() {
-            ("idle", "Ready", "Open a script or drop one to begin.")
-        } else {
-            ("idle", "Ready", "Press Reconstruct to see the outcome.")
-        };
+        return ("idle", "Ready");
     };
     match report.status.as_str() {
-        "verified" => (
-            "verified",
-            "Verified",
-            "Output reproduces the original's behaviour.",
-        ),
-        "rejected" => (
-            "rejected",
-            "Rejected",
-            "Rewrite failed verification. Faithful reprint shown.",
-        ),
-        "error" => ("error", "Error", "The script could not be processed."),
-        _ => (
-            "unverified",
-            "Unverified",
-            "Verification was off or inconclusive.",
-        ),
+        "verified" => ("verified", "Verified"),
+        "rejected" => ("rejected", "Rejected"),
+        "error" => ("error", "Error"),
+        _ => ("unverified", "Unverified"),
     }
 }
 
@@ -783,78 +704,56 @@ fn statusbar(s: &State, p: &Palette) -> El {
         Tone::Idle => p.ink3,
     };
     let progress_text = s.progress.as_ref().map(|progress| {
-        let mut value = format!(
-            "{}%  {}",
-            (progress.fraction * 100.0).round() as u64,
-            progress.stage
-        );
+        let mut value = format!("{}%", (progress.fraction * 100.0).round() as u64);
         if !progress.detail.is_empty() {
             value.push_str("  ·  ");
             value.push_str(&progress.detail);
         }
         value
     });
+    // The engine reports stage names in lower case; the status line is a
+    // sentence, so give it a capital.
+    let status = {
+        let mut chars = s.status.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
     row()
         .w_full()
-        .h(32.0)
-        .px(16.0)
-        .gap(9.0)
+        .h(26.0)
+        .px(14.0)
+        .gap(8.0)
         .items_center()
         .fill(p.s0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.hair)
         .child({
-            let lamp = el().w(7.0).h(7.0).radius(3.5).fill(dot);
+            let lamp = el().w(6.0).h(6.0).radius(3.0).fill(dot);
             if s.running {
                 lamp.sequence(rune::Sequence::new(theme::LAMP).repeating())
             } else {
                 lamp
             }
         })
-        .child(
-            text(s.status.clone())
-                .font(styles::small())
-                .color(p.ink2)
-                .truncate(),
-        )
-        .children(
-            progress_text
-                .map(|value| {
-                    vec![el()
-                        .h(20.0)
-                        .px(8.0)
-                        .center()
-                        .radius(99.0)
-                        .border(1.0, p.hair)
-                        .fill(p.s2)
-                        .child(text(value).font(styles::mono(10.0)).color(p.ink))]
-                })
-                .unwrap_or_default(),
-        )
-        .children(if s.running {
+        .child(text(status).font(styles::small()).color(p.ink2).truncate())
+        .children(progress_text.into_iter().flat_map(|value| {
             vec![el()
-                .h(22.0)
-                .px(8.0)
+                .h(18.0)
+                .px(7.0)
                 .center()
-                .radius(6.0)
-                .hover(p.s2)
-                .on_press(|s: &mut State| s.stop())
-                .child(text("Stop waiting").font(styles::small()).color(p.ink2))]
-        } else {
-            Vec::new()
-        })
+                .radius(99.0)
+                .border(1.0, p.hair)
+                .fill(p.s2)
+                .child(text(value).font(styles::mono(9.5)).color(p.ink2))]
+        }))
         .child(el().grow(1.0))
-        .child(theme::kbd(p, "Ctrl + Enter"))
-        .child(text("reconstruct").font(styles::mono(9.5)).color(p.ink3))
-        .child(el().w(6.0))
-        .child(theme::kbd(p, "Ctrl + O"))
-        .child(text("open").font(styles::mono(9.5)).color(p.ink3))
-        .child(theme::divider(p, false).h(14.0).mx(4.0))
         .child(el().w(5.0).h(5.0).radius(2.5).fill(p.ok.alpha(0.7)))
         .child(text("LOCAL").font(styles::micro()).color(p.ink3))
-        .child(theme::divider(p, false).h(14.0))
+        .child(theme::divider(p, false).h(12.0).mx(2.0))
         .child(
             text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                .font(styles::mono(10.0))
+                .font(styles::mono(9.5))
                 .color(p.ink3),
         )
 }
@@ -884,7 +783,10 @@ fn toast_view(toast: &super::state::Toast, p: &Palette) -> El {
                 .transition(
                     rune::Transition::offset(0.0, 14.0)
                         .combined(rune::Transition::opacity())
-                        .springs(rune::SpringPair::new(theme::motion::ENTER, theme::motion::HOVER)),
+                        .springs(rune::SpringPair::new(
+                            theme::motion::ENTER,
+                            theme::motion::HOVER,
+                        )),
                 )
                 .child(
                     el().w(26.0)
