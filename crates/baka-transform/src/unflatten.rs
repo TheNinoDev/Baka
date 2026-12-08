@@ -3831,7 +3831,6 @@ fn trace_path(
                 let (branch, end) = trace_nested_fork(
                     fork,
                     &current,
-                    stop,
                     seen,
                     &states,
                     shape,
@@ -3844,7 +3843,11 @@ fn trace_path(
                 match end {
                     ForkEnd::Merge(merge) => {
                         if stop.contains(&merge) {
-                            states.push((merge.clone(), stmts.len()));
+                            // The merge arm belongs to the other path and is
+                            // emitted by the main trace, not this one. Record
+                            // only the states this path actually ran: a marker
+                            // for an arm that was never emitted would make the
+                            // main trace treat the merge as a back edge.
                             return Some(PathTrace {
                                 stmts,
                                 states,
@@ -3909,7 +3912,6 @@ fn trace_path(
 fn trace_nested_fork(
     fork: ForkAction,
     current: &State,
-    stop: &BTreeSet<State>,
     seen: &BTreeSet<State>,
     states: &[(State, usize)],
     shape: &Shape,

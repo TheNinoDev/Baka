@@ -135,6 +135,13 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A nested fork on an outer else path no longer keeps its dispatcher**: when
+  the inner choice recombined at a state the outer then path also visited, that
+  merge was recorded as an arm the nested path had already emitted even though
+  the trace stopped before it. The main trace then saw the state twice and
+  refused the whole loop. The merge now stays with the main trace, which emits
+  its arm once after the outer branch, and the mirrored nested-fork case
+  linearises like the then-path case.
 - **A preserved effect-helper call refuses a state-reading extra argument**: when
   a dispatcher update is kept as `state = helper(state, ...)`, every extra
   argument was emitted verbatim while the loop that carried the state was
