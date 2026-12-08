@@ -70,7 +70,9 @@ impl Palette {
         match name {
             "verified" | "match" | "supported" | "ok" => self.ok,
             "error" | "high" | "critical" | "failed" | "mismatch" | "nondeterministic" => self.red2,
-            "warning" | "medium" | "low" | "partial" | "detected" | "inconclusive" => self.amber,
+            "warning" | "medium" | "low" | "partial" | "detected" | "inconclusive"
+            | "unverified" => self.amber,
+            "planned" => hex("#8ab4ff"),
             _ => self.ink2,
         }
     }
@@ -225,15 +227,22 @@ impl Icon {
                     w,
                     color,
                 ),
-            Icon::Flag => base
-                .stroke(vec![[5.0, 21.0], [5.0, 4.0]], w, color)
-                .stroke(
-                    vec![[5.0, 4.0], [16.0, 4.0], [14.0, 7.0], [16.0, 10.0], [5.0, 10.0]],
-                    w,
-                    color,
-                ),
-            Icon::Search => ring(base, 10.5, 10.5, 7.0, 7.0, w, color)
-                .stroke(vec![[16.0, 16.0], [20.0, 20.0]], w, color),
+            Icon::Flag => base.stroke(vec![[5.0, 21.0], [5.0, 4.0]], w, color).stroke(
+                vec![
+                    [5.0, 4.0],
+                    [16.0, 4.0],
+                    [14.0, 7.0],
+                    [16.0, 10.0],
+                    [5.0, 10.0],
+                ],
+                w,
+                color,
+            ),
+            Icon::Search => ring(base, 10.5, 10.5, 7.0, 7.0, w, color).stroke(
+                vec![[16.0, 16.0], [20.0, 20.0]],
+                w,
+                color,
+            ),
             Icon::Bolt => base.fill(
                 vec![
                     [13.0, 2.0],
@@ -270,20 +279,38 @@ impl Icon {
                 ),
             Icon::Copy => base
                 .stroke(
-                    vec![[9.0, 9.0], [20.0, 9.0], [20.0, 20.0], [9.0, 20.0], [9.0, 9.0]],
+                    vec![
+                        [9.0, 9.0],
+                        [20.0, 9.0],
+                        [20.0, 20.0],
+                        [9.0, 20.0],
+                        [9.0, 9.0],
+                    ],
                     w,
                     color,
                 )
                 .stroke(vec![[5.0, 15.0], [5.0, 4.0], [16.0, 4.0]], w, color),
             Icon::Min => base.stroke(vec![[5.0, 12.0], [19.0, 12.0]], 1.4, color),
             Icon::Max => base.stroke(
-                vec![[6.0, 6.0], [18.0, 6.0], [18.0, 18.0], [6.0, 18.0], [6.0, 6.0]],
+                vec![
+                    [6.0, 6.0],
+                    [18.0, 6.0],
+                    [18.0, 18.0],
+                    [6.0, 18.0],
+                    [6.0, 6.0],
+                ],
                 1.4,
                 color,
             ),
             Icon::Restore => base
                 .stroke(
-                    vec![[8.0, 18.0], [18.0, 18.0], [18.0, 8.0], [8.0, 8.0], [8.0, 18.0]],
+                    vec![
+                        [8.0, 18.0],
+                        [18.0, 18.0],
+                        [18.0, 8.0],
+                        [8.0, 8.0],
+                        [8.0, 18.0],
+                    ],
                     1.4,
                     color,
                 )
@@ -413,24 +440,14 @@ fn ghost_base(key: &str, label: &str, p: &Palette) -> El {
 
 /// A borderless button for secondary actions.
 pub fn ghost_button(key: &str, label: &str, p: &Palette) -> El {
-    ghost_base(key, label, p).child(
-        text(label)
-            .font(styles::ui())
-            .color(p.ink2)
-            .a11y_hidden(),
-    )
+    ghost_base(key, label, p).child(text(label).font(styles::ui()).color(p.ink2).a11y_hidden())
 }
 
 /// A borderless button with a leading icon.
 pub fn ghost_icon_button(key: &str, kind: Icon, label: &str, p: &Palette) -> El {
     ghost_base(key, label, p)
         .child(icon(kind, 14.0, p.ink3))
-        .child(
-            text(label)
-                .font(styles::ui())
-                .color(p.ink2)
-                .a11y_hidden(),
-        )
+        .child(text(label).font(styles::ui()).color(p.ink2).a11y_hidden())
 }
 
 /// A small square icon button.
@@ -450,42 +467,55 @@ pub fn icon_button(key: &str, kind: Icon, label: &str, p: &Palette) -> El {
 }
 
 /// One tab of the output tab strip: a label with the crimson underline.
-pub fn tab(key: &str, label: &str, active: bool, p: &Palette) -> El {
+pub fn tab(key: &str, label: &str, count: Option<usize>, active: bool, p: &Palette) -> El {
     let tab_name = label.to_string();
+    let mut label_row = row().grow(1.0).min_h(0.0).items_center().gap(6.0).child(
+        text(label)
+            .font(if active {
+                TextStyle::new(12.5, 600.0)
+            } else {
+                TextStyle::new(12.5, 450.0)
+            })
+            .color(if active { p.ink } else { p.ink3 })
+            .a11y_hidden(),
+    );
+    if let Some(count) = count.filter(|count| *count > 0) {
+        // The count is part of the tab's accessible name, so screen readers
+        // hear which tab carries diagnostics.
+        label_row = label_row.child(badge(count, p));
+    }
     col()
         .key(format!("result-tab-{key}"))
         .role("tab")
-        .label(label)
+        .label(if let Some(count) = count.filter(|count| *count > 0) {
+            format!("{label} ({count})")
+        } else {
+            label.to_string()
+        })
+        .checked(active)
         .focusable(true)
         .h_full()
         .px(12.0)
         .justify_end()
         .fill(if active { p.s1 } else { Color::TRANSPARENT })
         .hover(if active { p.s1 } else { p.hover })
-        .on_press(move |s: &mut State| {
-            s.show_tab(crate::desktop::state::Tab::from_name(&tab_name))
-        })
-        .child(
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .items_center()
-                .child(
-                    text(label)
-                        .font(if active {
-                            TextStyle::new(12.5, 600.0)
-                        } else {
-                            TextStyle::new(12.5, 450.0)
-                        })
-                        .color(if active { p.ink } else { p.ink3 })
-                        .a11y_hidden(),
-                ),
-        )
+        .on_press(move |s: &mut State| s.show_tab(crate::desktop::state::Tab::from_name(&tab_name)))
+        .child(label_row)
         .child(el().w_full().h(2.0).radius(2.0).fill(if active {
             p.red
         } else {
             Color::TRANSPARENT
         }))
+}
+
+/// A small count pill used by tabs and lists.
+pub fn badge(count: usize, p: &Palette) -> El {
+    el().h(15.0).px(5.0).center().radius(5.0).fill(p.s3).child(
+        text(format::usz(count))
+            .font(TextStyle::new(9.5, 600.0).mono())
+            .color(p.ink2)
+            .a11y_hidden(),
+    )
 }
 
 /// The on/off knob used by settings rows.
@@ -522,6 +552,10 @@ pub fn toggle_row(
 ) -> El {
     row()
         .key(key)
+        .role("switch")
+        .label(label)
+        .checked(on)
+        .focusable(true)
         .w_full()
         .padding(9.0)
         .px(10.0)
@@ -539,17 +573,8 @@ pub fn toggle_row(
                 .gap(2.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(
-                    text(label)
-                        .font(TextStyle::new(12.5, 500.0))
-                        .color(p.ink),
-                )
-                .child(
-                    text(help)
-                        .font(styles::small())
-                        .color(p.ink3)
-                        .wrap(),
-                ),
+                .child(text(label).font(TextStyle::new(12.5, 500.0)).color(p.ink))
+                .child(text(help).font(styles::small()).color(p.ink3).wrap()),
         )
         .child(switch(on, p))
 }
@@ -565,6 +590,7 @@ pub fn segmented<V: Copy + PartialEq + 'static>(
     row()
         .key(key)
         .self_start()
+        .role("radiogroup")
         .flex_wrap()
         .gap(2.0)
         .padding(2.0)
@@ -575,8 +601,9 @@ pub fn segmented<V: Copy + PartialEq + 'static>(
             let on = value == current;
             let mut segment = el()
                 .key(format!("{key}-{label}"))
-                .role("button")
+                .role("radio")
                 .label(label)
+                .checked(on)
                 .focusable(true)
                 .h(26.0)
                 .px(10.0)
@@ -1106,6 +1133,8 @@ pub fn step_slider(key: &str, steps: u64, p: &Palette, set: fn(&mut State, u64))
     el().key(key)
         .role("slider")
         .label("Sandbox step budget")
+        .range_value(fraction as f64, 0.0, 1.0)
+        .range_step(0.001)
         .focusable(true)
         .focus_ring(2.0, 2.0, p.red.alpha(0.35))
         .w_full()

@@ -66,11 +66,7 @@ fn shell(p: &Palette, key: &str, title: &str, width: f32, height: f32, body: El,
                 .px(24.0)
                 .items_center()
                 .justify_between()
-                .child(
-                    text("Esc closes")
-                        .font(styles::mono(9.5))
-                        .color(p.ink3),
-                )
+                .child(text("Esc closes").font(styles::mono(9.5)).color(p.ink3))
                 .child(footer),
         )
 }
@@ -117,6 +113,7 @@ fn dialog_head(p: &Palette, title: &str, eyebrow: Option<&str>) -> El {
 fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
     let tabs = row()
         .key("settings-tabs")
+        .role("tablist")
         .w_full()
         .h(44.0)
         .px(22.0)
@@ -132,6 +129,7 @@ fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
                         .key(format!("settings-tab-{}", item.label()))
                         .role("tab")
                         .label(item.label())
+                        .checked(active)
                         .focusable(true)
                         .h_full()
                         .justify_end()
@@ -142,17 +140,11 @@ fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
                             s.dialog = Dialog::Settings(item);
                         })
                         .child(
-                            row()
-                                .grow(1.0)
-                                .items_center()
-                                .child(
-                                    text(item.label())
-                                        .font(TextStyle::new(
-                                            12.5,
-                                            if active { 600.0 } else { 450.0 },
-                                        ))
-                                        .color(if active { p.ink } else { p.ink3 }),
-                                ),
+                            row().grow(1.0).items_center().child(
+                                text(item.label())
+                                    .font(TextStyle::new(12.5, if active { 600.0 } else { 450.0 }))
+                                    .color(if active { p.ink } else { p.ink3 }),
+                            ),
                         )
                         .child(el().w_full().h(2.0).radius(2.0).fill(if active {
                             p.red
@@ -231,11 +223,7 @@ fn general_settings(s: &State, p: &Palette) -> El {
                             .gap(7.0)
                             .grow(1.0)
                             .min_w(0.0)
-                            .child(
-                                text("STYLE")
-                                    .font(styles::micro())
-                                    .color(p.ink3),
-                            )
+                            .child(text("STYLE").font(styles::micro()).color(p.ink3))
                             .child(theme::segmented(
                                 "opt-mode",
                                 vec![
@@ -252,11 +240,7 @@ fn general_settings(s: &State, p: &Palette) -> El {
                     .child(
                         col()
                             .gap(7.0)
-                            .child(
-                                text("DIALECT")
-                                    .font(styles::micro())
-                                    .color(p.ink3),
-                            )
+                            .child(text("DIALECT").font(styles::micro()).color(p.ink3))
                             .child(theme::segmented(
                                 "opt-dialect",
                                 vec![
@@ -1346,15 +1330,18 @@ fn capabilities_dialog(p: &Palette) -> El {
                 .pb(14.0)
                 .gap(8.0)
                 .items_center()
+                .child(text("INPUT FORMATS").font(styles::micro()).color(p.ink3))
                 .child(
-                    text("INPUT FORMATS")
-                        .font(styles::micro())
-                        .color(p.ink3),
-                )
-                .child(theme::chips(
-                    p,
-                    capabilities::FORMATS.iter().map(|f| f.to_string()).collect(),
-                ).grow(1.0).min_w(0.0)),
+                    theme::chips(
+                        p,
+                        capabilities::FORMATS
+                            .iter()
+                            .map(|f| f.to_string())
+                            .collect(),
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                ),
         )
         .child(el().w_full().h(1.0).fill(p.hair))
         .child(
@@ -1408,12 +1395,18 @@ fn capabilities_dialog(p: &Palette) -> El {
                                         .color(p.ink2)
                                         .wrap(),
                                 )
-                                .children(capability.limit.clone().map(|limit| {
-                                    vec![text(format!("Limit: {limit}"))
-                                        .font(styles::small())
-                                        .color(p.ink3)
-                                        .wrap()]
-                                }).unwrap_or_default()),
+                                .children(
+                                    capability
+                                        .limit
+                                        .clone()
+                                        .map(|limit| {
+                                            vec![text(format!("Limit: {limit}"))
+                                                .font(styles::small())
+                                                .color(p.ink3)
+                                                .wrap()]
+                                        })
+                                        .unwrap_or_default(),
+                                ),
                         )
                 })),
         )

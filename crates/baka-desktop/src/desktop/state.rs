@@ -407,6 +407,9 @@ pub struct State {
     pub ai_device: u8,
     pub ai_threads: u32,
 
+    /// Fraction of the workspace width given to the input pane.
+    pub split: f32,
+
     // Running job.
     pub running: bool,
     pub cancel: Option<CancelToken>,
@@ -481,6 +484,7 @@ impl Default for State {
             ai_provider: AiProvider::Embedded,
             ai_device: 0,
             ai_threads: 0,
+            split: 0.465,
             running: false,
             cancel: None,
             progress: None,
@@ -536,6 +540,7 @@ impl State {
             state.ai_device = stored.ai_device;
             state.ai_threads = stored.ai_threads;
             state.model_path = TextEdit::new(stored.model_path);
+            state.split = stored.split.clamp(0.2, 0.8);
         }
         state
     }
@@ -557,6 +562,7 @@ impl State {
             ai_device: self.ai_device,
             ai_threads: self.ai_threads,
             model_path: self.model_path.text.clone(),
+            split: self.split,
         });
     }
 
@@ -690,6 +696,12 @@ pub mod storage {
         pub ai_device: u8,
         pub ai_threads: u32,
         pub model_path: String,
+        #[serde(default = "default_split")]
+        pub split: f32,
+    }
+
+    fn default_split() -> f32 {
+        0.465
     }
 
     fn path() -> Option<std::path::PathBuf> {

@@ -160,7 +160,12 @@ fn metrics_row(_p: &Palette, tiles: Vec<El>) -> El {
     for tile in tiles {
         row_tiles.push(tile.grow(1.0).min_w(0.0));
         if row_tiles.len() == 4 {
-            rows.push(row().w_full().gap(8.0).children(std::mem::take(&mut row_tiles)));
+            rows.push(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .children(std::mem::take(&mut row_tiles)),
+            );
         }
     }
     if !row_tiles.is_empty() {
@@ -441,8 +446,12 @@ fn code_hero(s: &State, p: &Palette) -> El {
         vec![
             theme::ghost_icon_button("hero-open", Icon::Folder, "Open file", p)
                 .on_press_tx(super::engine::open_file),
-            theme::ghost_icon_button("hero-url", Icon::Globe, "Load URL", p)
-                .on_press(|s: &mut State| s.dialog = super::state::Dialog::Url),
+            theme::ghost_icon_button("hero-url", Icon::Globe, "Load URL", p).on_press_tx(
+                |s: &mut State, tx: &mut rune::Tx| {
+                    s.dialog = super::state::Dialog::Url;
+                    tx.focus_when_shown("url-input", true);
+                },
+            ),
         ]
     };
     col()
@@ -678,11 +687,21 @@ pub fn analysis_tab(s: &State, p: &Palette) -> El {
                 return analysis_report(p, report);
             }
         }
-        return theme::empty_icon(p, Icon::Graph, "No analysis yet", "Run Analyze or Reconstruct.");
+        return theme::empty_icon(
+            p,
+            Icon::Graph,
+            "No analysis yet",
+            "Run Analyze or Reconstruct.",
+        );
     }
     match &s.report {
         Some(report) => report_analysis(p, report),
-        None => theme::empty_icon(p, Icon::Graph, "No analysis yet", "Run Analyze or Reconstruct."),
+        None => theme::empty_icon(
+            p,
+            Icon::Graph,
+            "No analysis yet",
+            "Run Analyze or Reconstruct.",
+        ),
     }
 }
 
@@ -1023,7 +1042,7 @@ fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
                 ("Chunk", None, false),
                 ("Bytes", Some(70.0), true),
                 ("Line", Some(60.0), true),
-                ("Risk", Some(60.0), true),
+                ("Risk", Some(130.0), true),
                 ("Capabilities", Some(90.0), true),
             ],
             {

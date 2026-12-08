@@ -6,10 +6,14 @@ pub fn bytes(n: u64) -> String {
         n if n < 1024 => format!("{n} B"),
         n if n < 1024 * 1024 => {
             let k = n as f64 / 1024.0;
+            // 1_048_575 bytes rounds to "1024 KB"; show the unit it reached.
+            if k.round() >= 1024.0 {
+                return format!("{:.1} MB", n as f64 / (1024.0 * 1024.0));
+            }
             if n < 10 * 1024 {
                 format!("{k:.1} KB")
             } else {
-                format!("{k:.0} KB")
+                format!("{:.0} KB", k.round())
             }
         }
         n => format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)),
@@ -23,10 +27,16 @@ pub fn ms(n: f64) -> String {
     }
     if n < 1.0 {
         "<1 ms".into()
-    } else if n < 1000.0 {
-        format!("{} ms", n.round() as u64)
     } else {
-        format!("{:.2} s", n / 1000.0)
+        // 999.6 ms rounds to "1000 ms"; switch to seconds at the boundary.
+        let rounded = n.round();
+        if rounded >= 1000.0 && n < 1000.0 {
+            format!("{:.2} s", n / 1000.0)
+        } else if n < 1000.0 {
+            format!("{} ms", rounded as u64)
+        } else {
+            format!("{:.2} s", n / 1000.0)
+        }
     }
 }
 
