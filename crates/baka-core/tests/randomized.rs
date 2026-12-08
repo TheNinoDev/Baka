@@ -696,6 +696,125 @@ fn build_state_guarded_return_family(rng: &mut Rng) -> Program {
         expected: format!("early:|{expected}"),
     }
 }
+
+/// A two-variable dispatcher: a control flag guards the loop while a separate
+/// state local selects the arm. Every write of the flag is the trailing falsy
+/// statement of its block, so the loop is plain control flow and both locals
+/// disappear with the sequence they selected.
+///
+/// The flag starts at a random truthy literal and the exit stores `false` or
+/// `nil`; the state order is shuffled so the arms are not in visit order. One
+/// variant exits through the default arm, one through a `break` and leaves the
+/// flag untouched.
+fn build_flag_family(rng: &mut Rng) -> Program {
+    let shift = 1 + rng.below(4) as u8;
+    let count = 2 + rng.below(4) as usize;
+    let variant = rng.below(3);
+    let mut states: Vec<usize> = (1..=count).collect();
+    rng.shuffle(&mut states);
+    let entry = states.iter().position(|s| *s == 1).expect("state 1");
+    states.swap(0, entry);
+    // The arms are emitted in a third order, so their textual sequence is
+    // independent of the states the dispatcher actually visits.
+    let mut next_of = vec![0usize; count + 1];
+    for (index, s) in states.iter().enumerate() {
+        next_of[*s] = states.get(index + 1).copied().unwrap_or(0);
+    }
+    let mut arm_order = states.clone();
+    rng.shuffle(&mut arm_order);
+    let flag = if rng.below(2) == 0 { "alive" } else { "running" };
+    let state = if rng.below(2) == 0 { "pc" } else { "step" };
+    let start_flag = match rng.below(3) {
+        0 => "true",
+        1 => "1",
+        _ => "\"yes\"",
+    };
+    let stop_flag = if rng.below(2) == 0 { "false" } else { "nil" };
+
+    let mut source = String::new();
+    source.push_str(&format!(
+        "local function dec(s)\n  local out = {{}}\n  for i = 1, #s do\n    out[i] = string.char(string.byte(s, i) - {shift})\n  end\n  return table.concat(out)\nend\n\n"
+    ));
+    let mut expected_acc = 0i64;
+    let mut expected_text = String::new();
+    let mut payload = |source: &mut String, rng: &mut Rng, indent: &str| {
+        let add = rng.range(1, 50);
+        expected_acc += add;
+        source.push_str(&format!("{indent}acc = acc + {}\n", obf_int(rng, add)));
+        if rng.below(2) == 0 {
+            let w = word(rng);
+            source.push_str(&format!(
+                "{indent}text = text .. dec(\"{}\")\n",
+                encode(&w, shift)
+            ));
+            expected_text.push_str(&w);
+        }
+    };
+
+    if rng.below(2) == 0 {
+        source.push_str(&format!("local {flag}, {state} = {start_flag}, {}\n", states[0]));
+    } else {
+        source.push_str(&format!("local {flag} = {start_flag}\nlocal {state} = {}\n", states[0]));
+    }
+    source.push_str("local acc = 0\nlocal text = \"\"\n");
+    source.push_str(&format!("while {flag} do\n"));
+
+    match variant {
+        0 => {
+            // Every arm stores its successor and the arm of the final visit
+            // state clears the flag.
+            for (index, s) in arm_order.iter().enumerate() {
+                let keyword = if index == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} {state} == {s} then\n"));
+                payload(&mut source, rng, "    ");
+                if next_of[*s] == 0 {
+                    source.push_str(&format!("    {flag} = {stop_flag}\n"));
+                } else {
+                    source.push_str(&format!("    {state} = {}\n", next_of[*s]));
+                }
+            }
+            source.push_str("  end\n");
+        }
+        1 => {
+            // The final visit state has no branch, so it reaches the default
+            // arm, which clears the flag after its own work.
+            let mut branch_order = states[..count - 1].to_vec();
+            rng.shuffle(&mut branch_order);
+            for (index, s) in branch_order.iter().enumerate() {
+                let keyword = if index == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} {state} == {s} then\n"));
+                payload(&mut source, rng, "    ");
+                source.push_str(&format!("    {state} = {}\n", next_of[*s]));
+            }
+            source.push_str("  else\n");
+            payload(&mut source, rng, "    ");
+            source.push_str(&format!("    {flag} = {stop_flag}\n"));
+            source.push_str("  end\n");
+        }
+        _ => {
+            // The flag is never stored; a break after the final arm's work is
+            // the only loop exit.
+            for (index, s) in arm_order.iter().enumerate() {
+                let keyword = if index == 0 { "if" } else { "elseif" };
+                source.push_str(&format!("  {keyword} {state} == {s} then\n"));
+                payload(&mut source, rng, "    ");
+                if next_of[*s] == 0 {
+                    source.push_str("    break\n");
+                } else {
+                    source.push_str(&format!("    {state} = {}\n", next_of[*s]));
+                }
+            }
+            source.push_str("  end\n");
+        }
+    }
+    source.push_str("end\n");
+    source.push_str("return tostring(acc) .. \"|\" .. text\n");
+    Program {
+        source,
+        expected: format!("{expected_acc}|{expected_text}"),
+    }
+}
+
 /// Emit a balanced binary-search dispatch over `keys`, the sorted state
 /// values. `test` is the expression the comparisons read and `target` is the
 /// place the successor is stored; they differ when the loop keeps the state in
@@ -2185,6 +2304,85 @@ fn randomized_state_families_round_trip() {
         assert_eq!(
             after, program.expected,
             "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_flag_families_round_trip() {
+    // A dispatcher whose loop condition is a separate control flag: the flag
+    // must vanish with the loop while the selected arms keep their order and
+    // their effects. A flag read, capture or non-trailing store is covered by
+    // the pipeline refusals; here every generated shape is recoverable.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    for case in 0..cases(24) {
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul(case + 1)
+            .rotate_left(29)
+            ^ 0xF1A6_5EED;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_flag_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value
+{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}
+--- source ---
+{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified
+--- source ---
+{}
+--- output ---
+{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            !report.code.contains("while") && !report.code.contains("repeat"),
+            "seed {seed}: the flag dispatcher was not reconstructed
+--- output ---
+{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("dec("),
+            "seed {seed}: the decoder was not evaluated
+--- output ---
+{}",
+            report.code
+        );
+        assert!(
+            report.code.contains(&quoted(&program.expected)),
+            "seed {seed}: the state sequence was not folded to its value
+--- output ---
+{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour
+--- output ---
+{}",
             report.code
         );
     }
