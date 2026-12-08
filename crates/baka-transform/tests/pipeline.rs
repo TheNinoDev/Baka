@@ -983,10 +983,13 @@ return go(true, true), go(true, false), go(false, true)"#;
     assert_eq!(signature(&transformed), signature(&original));
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    // Both outer paths rejoin at state 7, and the nested branch already
+    // rejoins there, so the shared tail is emitted once after the outer
+    // branch instead of inside either side.
     assert_eq!(
         code.matches("out = out .. \"z\"").count(),
-        2,
-        "the shared tail must run once per outer path:\n{code}"
+        1,
+        "the shared tail was dropped or duplicated:\n{code}"
     );
     let sig = signature(&transformed);
     assert!(sig.contains("acfz"), "{sig}");
