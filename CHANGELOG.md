@@ -136,6 +136,13 @@ semantic versioning once the engine leaves 0.x.
   An update is now only lifted when the wrapper declares no locals; otherwise
   the assignment stays with the arm and the dispatcher is preserved, which is
   always safe.
+- **The and-or state fork reads the tree Lua actually builds**: `state = cond
+  and A or B` parses as `(cond and A) or B` because `and` binds tighter than
+  `or`, but the fork reader looked for `cond and (A or B)`. The documented
+  recovery therefore never fired. It now matches the left-parenthesised tree
+  and still requires `A` to be a truthy literal, so both targets are placed and
+  the condition runs once in the branch header; a falsy middle value keeps the
+  dispatcher.
 - **Native desktop follow-ups**: the issue form reported that nothing was
   attached when an upload had failed; it now names the failed file and reason,
   keeps Create disabled while uploads are in flight, refuses a second

@@ -991,6 +991,80 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn unflattens_a_fork_whose_target_is_the_and_or_idiom() {
+    // Lua binds `and` tighter than `or`, so `not flag and 2 or 3` parses as
+    // `(not flag and 2) or 3`. With a truthy `then` literal it selects
+    // between two states exactly like the two-arm branch, and the condition
+    // still runs once in the branch header.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc ~= 0 do
+    if pc == 1 then
+      out = out .. "a"
+      pc = not flag and 2 or 3
+    elseif pc == 2 then
+      out = out .. "b"
+      pc = 0
+    elseif pc == 3 then
+      out = out .. "c"
+      pc = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "logical fork survived:\n{code}");
+    assert!(sig.contains(r#""ac", "ab""#), "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_cell_fork_whose_target_is_the_and_or_idiom() {
+    let src = r#"local function go(flag)
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    if state[1] == 1 then
+      out = out .. "a"
+      state[1] = not flag and 2 or 3
+    elseif state[1] == 2 then
+      out = out .. "b"
+      state[1] = 0
+    elseif state[1] == 3 then
+      out = out .. "c"
+      state[1] = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "logical cell fork survived:\n{code}");
+    assert!(sig.contains(r#""ac", "ab""#), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_a_fork_whose_and_or_target_is_not_a_truthy_literal() {
+    // `flag and false or 3` always yields 3, so the expression is not a
+    // two-target fork; treating the falsy middle value as one would change
+    // the state on the truthy path.
+    let src = r#"local flag = false
+local pc = 1
+while pc ~= 0 do
+  if pc == 1 then
+    pc = flag and false or 3
+  else
+    pc = 0
+  end
+end
+return pc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a falsy and-or target was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
 fn unflattens_a_conditional_fork_in_a_cell_dispatcher() {
     let src = r#"local function go(flag)
   local state = { 1 }

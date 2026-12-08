@@ -4094,22 +4094,27 @@ fn ternary_fork(stmt: &Statement, source: StateSource) -> Option<(Expr, Expr, Ex
     if rest.is_some() {
         return None;
     }
+    // Lua binds `and` tighter than `or`, so the idiom is parsed as
+    // `(cond and a) or b`, not `cond and (a or b)`.
     let Expr::Binary {
-        op: BinOp::And,
-        lhs: cond,
-        rhs,
+        op: BinOp::Or,
+        lhs,
+        rhs: else_value,
     } = &next
     else {
         return None;
     };
     let Expr::Binary {
-        op: BinOp::Or,
-        lhs: then_value,
-        rhs: else_value,
-    } = rhs.as_ref()
+        op: BinOp::And,
+        lhs: cond,
+        rhs: then_value,
+    } = lhs.as_ref()
     else {
         return None;
     };
+    // A truthy `a` makes the expression `cond and a or b` equal to
+    // `if cond then a else b`: the `cond` truthy, `a` falsy case of the
+    // logical operator cannot happen, so the branch is equivalent.
     if !state_key(then_value)?.truthy() {
         return None;
     }
