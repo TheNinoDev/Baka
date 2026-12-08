@@ -991,6 +991,116 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn unflattens_a_fork_whose_target_is_the_and_or_idiom() {
+    // Lua binds `and` tighter than `or`, so `not flag and 2 or 3` parses as
+    // `(not flag and 2) or 3`. With a truthy `then` literal it selects
+    // between two states exactly like the two-arm branch, and the condition
+    // still runs once in the branch header.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc ~= 0 do
+    if pc == 1 then
+      out = out .. "a"
+      pc = not flag and 2 or 3
+    elseif pc == 2 then
+      out = out .. "b"
+      pc = 0
+    elseif pc == 3 then
+      out = out .. "c"
+      pc = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    // The unflatten pass runs alone, so the parameter cannot be folded and the
+    // fork reader is the only thing that can remove the loop.
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the and-or fork was not recovered:\n{code}");
+    assert!(!code.contains("while"), "logical fork survived:\n{code}");
+    assert_eq!(signature(&run(&code)), signature(&run(src)), "{code}");
+}
+
+#[test]
+fn unflattens_a_cell_fork_whose_target_is_the_and_or_idiom() {
+    let src = r#"local function go(flag)
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    if state[1] == 1 then
+      out = out .. "a"
+      state[1] = not flag and 2 or 3
+    elseif state[1] == 2 then
+      out = out .. "b"
+      state[1] = 0
+    elseif state[1] == 3 then
+      out = out .. "c"
+      state[1] = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the and-or cell fork was not recovered:\n{code}");
+    assert!(!code.contains("while"), "logical cell fork survived:\n{code}");
+    assert_eq!(signature(&run(&code)), signature(&run(src)), "{code}");
+}
+
+#[test]
+fn unflattens_a_fork_where_one_side_rejoins_at_the_other_target() {
+    // A range-tree arm forks on a runtime value: the taken side runs the init
+    // arm and lands on the other side's target. The branch keeps only the
+    // work before that target, and the shared arm runs once after it.
+    let src = r#"local function go(flag)
+  local K = flag
+  local c2 = 150
+  local out = ""
+  while c2 ~= 134 do
+    if c2 <= 150 then
+      c2 = not K and 161 or 164
+    else
+      if c2 <= 161 then
+        out = out .. "i"
+        K = true
+        c2 = 164
+      else
+        out = out .. "w"
+        c2 = 134
+      end
+    end
+  end
+  return out, K
+end
+return go(false), go(true)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the rejoining fork was refused:\n{code}");
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(signature(&run(&code)), signature(&run(src)), "{code}");
+}
+
+#[test]
+fn keeps_a_fork_whose_and_or_target_is_not_a_truthy_literal() {
+    // `flag and false or 3` always yields 3, so the expression is not a
+    // two-target fork; treating the falsy middle value as one would change
+    // the state on the truthy path.
+    let src = r#"local flag = false
+local pc = 1
+while pc ~= 0 do
+  if pc == 1 then
+    pc = flag and false or 3
+  else
+    pc = 0
+  end
+end
+return pc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a falsy and-or target was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
 fn unflattens_a_conditional_fork_in_a_cell_dispatcher() {
     let src = r#"local function go(flag)
   local state = { 1 }
@@ -1199,6 +1309,33 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn unflattens_a_cell_arm_that_returns_from_a_later_state() {
+    // The return is reached with state 2, after the arm for state 1 already
+    // ran. The printed program must keep both effects and stop at the return.
+    let src = r#"local function go()
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    local s = state[1]
+    if s == 1 then
+      out = out .. "a"
+      state[1] = 2
+    elseif s == 2 then
+      out = out .. "b"
+      return out .. "!"
+    else
+      state[1] = 0
+    end
+  end
+  return out
+end
+return go()"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "returning cell arm survived:\n{code}");
+    assert!(sig.contains(r#""ab!""#), "wrong result: {sig}");
+}
+
+#[test]
 fn keeps_a_guarded_return_that_reads_a_later_state() {
     // The return observes the state of the visit it runs in, not the entry
     // state, so the substitution has to use the state the trace carried into
@@ -1224,6 +1361,74 @@ return go(true), go(false)"#;
     let (code, sig) = check_passes(src);
     assert!(!code.contains("while"), "dispatcher remains:\n{code}");
     assert!(sig.contains(r#"2, "ab""#), "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_a_guard_scope_when_its_update_reads_a_local() {
+    // The store sits in a do block that declares `tag`, and the consumed
+    // update reads it. The trace would print the call after the block, where
+    // `tag` is out of scope, so the dispatcher has to stay.
+    let src = r#"PREFIX = "x"
+local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  end
+  out = out .. tag
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  if s == 1 then
+    do
+      local tag = PREFIX .. "a"
+      s = step(s, tag)
+    end
+  elseif s == 2 then
+    s = 0
+  end
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "the update escaped the guard scope: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    assert!(
+        signature(&run(&code)).contains(r#""xa", 0"#),
+        "the preserved program changed behaviour: {code}"
+    );
+}
+
+#[test]
+fn unflattens_a_guard_update_that_reads_a_local_in_its_arm() {
+    // The guard resolves into the arm's own block, so the local `tag` and the
+    // update that reads it are printed at the same level and the scope holds.
+    let src = r#"PREFIX = "x"
+local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  end
+  out = out .. tag
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  if s == 1 then
+    if s == 1 then
+      local tag = PREFIX .. "a"
+      s = step(s, tag)
+    end
+  elseif s == 2 then
+    s = 0
+  end
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the guard arm was not recovered:\n{code}");
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(signature(&run(&code)), signature(&run(src)), "{code}");
 }
 
 #[test]
@@ -6409,14 +6614,45 @@ fn unflattens_a_cell_dispatcher_with_a_closed_conditional_update() {
 }
 
 #[test]
-fn refuses_a_cell_dispatcher_with_an_unknown_conditional_update() {
+fn unflattens_a_cell_dispatcher_with_an_unknown_conditional_fork() {
+    // The condition reads a runtime value, but `flag and 2 or 3` selects
+    // between two literal states, so the update is a two-way fork the trace
+    // can emit and follow one path from.
+    let src = r#"local function go(flag)
+  local state = {1}
+  local out = ""
+  while state[1] ~= 0 do
+    if state[1] == 1 then
+      out = out .. "a"
+      state[1] = flag and 2 or 3
+    elseif state[1] == 2 then
+      out = out .. "b"
+      state[1] = 0
+    elseif state[1] == 3 then
+      out = out .. "c"
+      state[1] = 0
+    end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the conditional fork was refused:\n{code}");
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(signature(&run(&code)), signature(&run(src)), "{code}");
+}
+
+#[test]
+fn refuses_a_cell_dispatcher_with_a_falsy_and_or_target() {
+    // `flag and false or 2` always stores 2: the middle operand is falsy, so
+    // the expression is not a two-target fork and the loop has to stay.
     let (code, _) = check_passes(
         r#"local state = {1}
            local out = ""
            while state[1] ~= 0 do
              if state[1] == 1 then
                out = out .. "a"
-               state[1] = FLAG and 2 or 0
+               state[1] = FLAG and false or 2
              elseif state[1] == 2 then
                out = out .. "b"
                state[1] = 0

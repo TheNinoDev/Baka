@@ -639,8 +639,9 @@ fn effect_update(
     // were; the helper's literal mapping cannot depend on them because the
     // dispatch chain compares the state parameter alone. An argument that reads
     // the state would observe the value this visit carries, which the recovered
-    // code no longer writes, so the call is refused unless it is the state
-    // parameter itself. The cell path applies the same rule.
+    // code does not necessarily hold at that point, so the call is refused
+    // unless it is the state parameter itself. The cell path applies the same
+    // rule.
     for arg in &args[1..] {
         let probe = Statement::new(StmtKind::Expr(arg.clone()), Span::default());
         let mut reads = BTreeMap::new();
@@ -1901,6 +1902,7 @@ fn trace(
                 if targets.len() == 1
                     && matches!(&targets[0], Place::Var(v) if *v == pc)
                     && values.len() == 1
+                    && !update_escapes_wrapper(&residual, &values[0])
                 {
                     let value = values[0].clone();
                     seq.pop();
@@ -1983,6 +1985,9 @@ fn trace(
                     || !matches!(&targets[0], Place::Var(v) if *v == pc)
                     || values.len() != 1
                 {
+                    return None;
+                }
+                if update_escapes_wrapper(&residual, &values[0]) {
                     return None;
                 }
                 let step = match next_state(
@@ -2571,6 +2576,11 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
             if let Some(residual) = inner_residual {
                 rest.push(residual);
             }
+            // Lifting the assignment out of the wrapper also lifts the value
+            // the trace consumes, but a local declared before it stays visible
+            // inside this block only. The callers refuse a consumed update that
+            // reads such a local (`update_escapes_wrapper`); a surviving target
+            // is appended back into this block instead.
             let residual = if rest.is_empty() {
                 None
             } else {
@@ -2616,6 +2626,43 @@ fn state_value_is_closed(e: &Expr, source: StateSource) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a consumed next-state expression reads a local declared inside the
+/// residual wrapper that is emitted before it.
+///
+/// `split_state_update` may look through a `do ... end` wrapper, but the trace
+/// prints the consumed update after that wrapper: a local declared in it would
+/// be out of scope at the call. A surviving target is appended back inside the
+/// wrapper, so only the next-state expression can escape. Any local declared
+/// anywhere in the residual is a conservative superset of the ones in scope at
+/// the original update, which was the wrapper's last statement.
+fn update_escapes_wrapper(residual: &Option<Statement>, next: &Expr) -> bool {
+    let Some(Statement {
+        kind: StmtKind::Do(block),
+        ..
+    }) = residual
+    else {
+        return false;
+    };
+    let mut declared: BTreeSet<VarId> = BTreeSet::new();
+    baka_analysis::walk::each_block(block, &mut |b| {
+        for st in &b.stmts {
+            if let StmtKind::Local { vars, .. } = &st.kind {
+                declared.extend(vars.iter().copied());
+            }
+        }
+    });
+    if declared.is_empty() {
+        return false;
+    }
+    let probe = Block::new(vec![Statement::new(
+        StmtKind::Expr(next.clone()),
+        Span::default(),
+    )]);
+    let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+    count_reads_block(&probe, &mut reads);
+    declared.iter().any(|v| reads.contains_key(v))
 }
 
 /// Split a multiple assignment that writes the dispatcher state into the
@@ -3932,6 +3979,9 @@ fn branch_store(block: &Block, source: StateSource) -> Option<BranchStore> {
     let span = last.span;
     let (residual, targets, values) = split_state_update(&last)?;
     let (next, rest) = split_state_assign(targets, values, source)?;
+    if update_escapes_wrapper(&residual, &next) {
+        return None;
+    }
     let mut residual = residual;
     if let Some((targets, values)) = rest {
         let assign = Statement::new(StmtKind::Assign { targets, values }, span);
@@ -4085,22 +4135,27 @@ fn ternary_fork(stmt: &Statement, source: StateSource) -> Option<(Expr, Expr, Ex
     if rest.is_some() {
         return None;
     }
+    // Lua binds `and` tighter than `or`, so the idiom is parsed as
+    // `(cond and a) or b`, not `cond and (a or b)`.
     let Expr::Binary {
-        op: BinOp::And,
-        lhs: cond,
-        rhs,
+        op: BinOp::Or,
+        lhs,
+        rhs: else_value,
     } = &next
     else {
         return None;
     };
     let Expr::Binary {
-        op: BinOp::Or,
-        lhs: then_value,
-        rhs: else_value,
-    } = rhs.as_ref()
+        op: BinOp::And,
+        lhs: cond,
+        rhs: then_value,
+    } = lhs.as_ref()
     else {
         return None;
     };
+    // A truthy `a` makes the expression `cond and a or b` equal to
+    // `if cond then a else b`: the `cond` truthy, `a` falsy case of the
+    // logical operator cannot happen, so the branch is equivalent.
     if !state_key(then_value)?.truthy() {
         return None;
     }
@@ -4162,6 +4217,9 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
                 let span = last.span;
                 let (residual, targets, values) = split_state_update(last)?;
                 let (next, rest) = split_state_assign(targets, values, source)?;
+                if update_escapes_wrapper(&residual, &next) {
+                    return None;
+                }
                 let index = seq.len() - 1;
                 seq.remove(index);
                 let mut residual = residual;

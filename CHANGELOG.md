@@ -120,7 +120,7 @@ semantic versioning once the engine leaves 0.x.
   argument was emitted verbatim while the loop that carried the state was
   removed. An argument that read the state therefore observed whatever value
   the recovered code happened to hold there instead of the visit's state, which
-  changed the program even though the helper's literal mapping was followed.
+  could change the program even though the helper's literal mapping was followed.
   Such an argument now keeps the dispatcher, exactly as the cell path already
   refused an argument that read the state cell.
 - **A resolved redundant guard around a return stays printable**: resolving an
@@ -129,6 +129,20 @@ semantic versioning once the engine leaves 0.x.
   a return. The body now stays in its own `do` block, so the printed program
   parses even with dead-code elimination disabled, and the statement after the
   return stays unreachable exactly as it was in the source.
+- **A resolved guard's update no longer escapes its local scope**: a resolved
+  guard body that declares a local and ends in a state update was wrapped in
+  `do ... end`, but splitting the update off the arm lifted its expression out
+  of that block, leaving the declared local out of scope in the emitted call.
+  The consumed expression now keeps the dispatcher when it reads a local the
+  wrapper declares; a surviving target is appended back inside the wrapper,
+  and an update that reads nothing declared there is still lifted.
+- **The and-or state fork reads the tree Lua actually builds**: `state = cond
+  and A or B` parses as `(cond and A) or B` because `and` binds tighter than
+  `or`, but the fork reader looked for `cond and (A or B)`. The documented
+  recovery therefore never fired. It now matches the left-parenthesised tree
+  and still requires `A` to be a truthy literal, so both targets are placed and
+  the condition runs once in the branch header; a falsy middle value keeps the
+  dispatcher.
 - **Native desktop follow-ups**: the issue form reported that nothing was
   attached when an upload had failed; it now names the failed file and reason,
   keeps Create disabled while uploads are in flight, refuses a second
