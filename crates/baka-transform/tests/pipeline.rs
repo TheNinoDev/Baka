@@ -1273,6 +1273,33 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn unflattens_a_cell_arm_that_returns_from_a_later_state() {
+    // The return is reached with state 2, after the arm for state 1 already
+    // ran. The printed program must keep both effects and stop at the return.
+    let src = r#"local function go()
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    local s = state[1]
+    if s == 1 then
+      out = out .. "a"
+      state[1] = 2
+    elseif s == 2 then
+      out = out .. "b"
+      return out .. "!"
+    else
+      state[1] = 0
+    end
+  end
+  return out
+end
+return go()"#;
+    let (code, sig) = check_passes(src);
+    assert!(!code.contains("while"), "returning cell arm survived:\n{code}");
+    assert!(sig.contains(r#""ab!""#), "wrong result: {sig}");
+}
+
+#[test]
 fn keeps_a_guarded_return_that_reads_a_later_state() {
     // The return observes the state of the visit it runs in, not the entry
     // state, so the substitution has to use the state the trace carried into
