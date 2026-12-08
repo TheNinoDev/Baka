@@ -1,6 +1,6 @@
 //! The window: title bar, toolbar, workspace split, result strip and status bar.
 
-use rune::{col, el, row, text, Align, Color, Cx, El};
+use rune::{col, el, row, text, Align, Color, Cx, El, TextStyle};
 
 use super::format;
 use super::state::{Dialog, SettingsTab, State, Tab, Tone};
@@ -30,8 +30,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.dialog != Dialog::None {
         root = root.child(super::dialogs::dialog(s, &p));
     }
-    if let Some(toast) = &s.toast {
-        root = root.child(toast_view(toast, &p));
+    // A modal owns the window: its toast waits until the dialog closes.
+    if s.dialog == Dialog::None {
+        if let Some(toast) = &s.toast {
+            root = root.child(toast_view(toast, &p));
+        }
     }
     root
 }
@@ -129,6 +132,7 @@ fn window_button(
         .w(46.0)
         .h_full()
         .center()
+        .motion(theme::motion::HOVER)
         .hover(if danger { p.red.alpha(0.9) } else { p.hover })
         .press(if danger { p.red } else { p.press })
         .on_press_tx(action)
@@ -191,12 +195,14 @@ fn toolbar(s: &State, p: &Palette) -> El {
         .child(theme::divider(p, false).h(24.0).mx(2.0))
         .child(
             theme::button_icon("analyze", Icon::Search, "Analyze", false, p)
+                .opacity(if busy { 0.5 } else { 1.0 })
                 .disabled(busy)
                 .on_press(super::engine::analyze),
         )
         .child(
             theme::button_icon("run", Icon::Bolt, "Reconstruct", true, p)
                 .child(theme::kbd_on_primary("Ctrl \u{21b5}"))
+                .opacity(if busy { 0.5 } else { 1.0 })
                 .disabled(busy)
                 .on_press(super::engine::reconstruct),
         )
@@ -212,12 +218,24 @@ fn progress(s: &State, p: &Palette) -> El {
         .as_ref()
         .map(|progress| progress.fraction.clamp(0.0, 1.0))
         .unwrap_or(0.0);
-    el().w_full().h(2.0).fill(Color::TRANSPARENT).child(
-        el().h(2.0)
-            .w_frac(fraction)
-            .gradient(p.red, p.red2)
-            .shadow(0.0, 4.0, p.red.alpha(0.55)),
-    )
+    let fill = el()
+        .h(2.0)
+        .w_frac(fraction)
+        .gradient(p.red, p.red2)
+        .shadow(0.0, 6.0, p.red.alpha(0.7))
+        .frame_motion(theme::motion::SETTLE)
+        .child(
+            el().absolute(-1.0, 0.0)
+                .w(3.0)
+                .h(2.0)
+                .fill(Color::WHITE.alpha(0.9))
+                .shadow(0.0, 3.0, p.red),
+        );
+    el().w_full()
+        .h(2.0)
+        .fill(Color::TRANSPARENT)
+        .animate_layout()
+        .child(fill)
 }
 
 fn work(s: &State, p: &Palette, window_width: f32) -> El {
@@ -242,6 +260,8 @@ fn splitter(s: &State, p: &Palette, window_width: f32) -> El {
         .h_full()
         .min_h(0.0)
         .fill(p.bg)
+        .cursor(rune::Cursor::ResizeColumn)
+        .motion(theme::motion::HOVER)
         .hover(p.hover)
         .on_drag(
             move |s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| match d.phase {
@@ -346,58 +366,58 @@ fn input_pane(s: &State, p: &Palette) -> El {
 }
 
 fn input_hero(s: &State, p: &Palette) -> El {
-    let tile = match s.logo.as_ref() {
+    let mark = match s.logo.as_ref() {
         Some(logo) => el()
-            .w(64.0)
-            .h(64.0)
+            .w(58.0)
+            .h(58.0)
             .center()
-            .radius(18.0)
-            .fill(p.s2)
+            .radius(16.0)
+            .linear_gradient(
+                std::f32::consts::PI,
+                [(0.0, p.s3), (1.0, p.s1)],
+            )
             .border(1.0, p.hair2)
-            .shadow(0.0, 22.0, Color::BLACK.alpha(0.5))
-            .child(el().w(42.0).h(42.0).pixels(logo)),
+            .shadow(0.0, 24.0, Color::BLACK.alpha(0.55))
+            .child(el().w(38.0).h(38.0).pixels(logo)),
         None => el()
-            .w(64.0)
-            .h(64.0)
+            .w(58.0)
+            .h(58.0)
             .center()
-            .radius(18.0)
+            .radius(16.0)
             .fill(p.s2)
             .border(1.0, p.hair2)
-            .child(theme::icon(Icon::File, 26.0, p.ink3)),
+            .child(theme::icon(Icon::File, 24.0, p.ink3)),
     };
+    let reticle = theme::stage_reticle(p, 128.0, mark, false);
     el().key("input-hero")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .radial_gradient(
-            [0.5, 0.42],
-            460.0,
-            [
-                (0.0, p.red.alpha(0.08)),
-                (0.62, p.red.alpha(0.025)),
-                (1.0, Color::TRANSPARENT),
-            ],
-        )
         .center()
         .on_press_tx(|_s: &mut State, tx: &mut rune::Tx| tx.focus("source", true))
+        .child(theme::stage_field(p, false))
         .child(
             col()
                 .items_center()
                 .gap(10.0)
                 .max_w(470.0)
-                .child(tile)
+                .child(reticle)
                 .child(
                     text("Drop a script to begin")
-                        .font(styles::display())
+                        .font(styles::display_brand(25.0))
                         .color(p.ink)
-                        .pt(8.0),
+                        .text_gradient(rune::Gradient::linear_deg(
+                            180.0,
+                            [(0.0, Color::WHITE), (0.52, p.ink), (1.0, p.ink2)],
+                        ))
+                        .pt(18.0),
                 )
                 .child(
                     text("Paste Lua or Luau anywhere in this pane, open a file, or drop one from Explorer.")
-                        .w(400.0)
+                        .w(420.0)
                         .align(Align::Center)
                         .wrap()
-                        .font(styles::small())
+                        .font(TextStyle::new(12.5, 400.0).lh(19.0))
                         .color(p.ink3),
                 )
                 .child(
@@ -585,6 +605,7 @@ fn result_strip(s: &State, p: &Palette) -> El {
         .px(16.0)
         .items_center()
         .fill(p.s1)
+        .border_sides([0.0, 0.0, 0.0, 2.0], tone.alpha(0.55))
         .child(
             row()
                 .gap(13.0)
@@ -599,7 +620,14 @@ fn result_strip(s: &State, p: &Palette) -> El {
                         .radius(15.0)
                         .border(1.0, tone.alpha(0.35))
                         .fill(tone.alpha(0.08))
-                        .child(el().w(8.0).h(8.0).radius(4.0).fill(tone)),
+                        .child({
+                            let lamp = el().w(8.0).h(8.0).radius(4.0).fill(tone);
+                            if state == "running" {
+                                lamp.sequence(rune::Sequence::new(theme::LAMP).repeating())
+                            } else {
+                                lamp
+                            }
+                        }),
                 )
                 .child(
                     col()
@@ -673,7 +701,16 @@ fn result_strip(s: &State, p: &Palette) -> El {
                         el().h(3.0)
                             .w_frac(saved)
                             .radius(2.0)
-                            .gradient(p.ok.alpha(0.45), p.ok),
+                            .gradient(p.ok.alpha(0.45), p.ok)
+                            .frame_motion(theme::motion::SETTLE)
+                            .child(
+                                el().absolute(-1.0, 0.0)
+                                    .w(3.0)
+                                    .h(3.0)
+                                    .radius(1.5)
+                                    .fill(Color::WHITE.alpha(0.9))
+                                    .shadow(0.0, 3.0, p.ok.alpha(0.8)),
+                            ),
                     )]
                 }),
         )
@@ -765,7 +802,14 @@ fn statusbar(s: &State, p: &Palette) -> El {
         .items_center()
         .fill(p.s0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.hair)
-        .child(el().w(7.0).h(7.0).radius(3.5).fill(dot))
+        .child({
+            let lamp = el().w(7.0).h(7.0).radius(3.5).fill(dot);
+            if s.running {
+                lamp.sequence(rune::Sequence::new(theme::LAMP).repeating())
+            } else {
+                lamp
+            }
+        })
         .child(
             text(s.status.clone())
                 .font(styles::small())
@@ -832,9 +876,16 @@ fn toast_view(toast: &super::state::Toast, p: &Palette) -> El {
                 .px(14.0)
                 .gap(11.0)
                 .radius(12.0)
+                .border_sides([0.0, 0.0, 0.0, 2.0], tone.alpha(0.6))
                 .fill(p.s2)
                 .border(1.0, p.hair2)
                 .shadow(12.0, 40.0, p.shadow)
+                .motion(theme::motion::ENTER)
+                .transition(
+                    rune::Transition::offset(0.0, 14.0)
+                        .combined(rune::Transition::opacity())
+                        .springs(rune::SpringPair::new(theme::motion::ENTER, theme::motion::HOVER)),
+                )
                 .child(
                     el().w(26.0)
                         .h(26.0)

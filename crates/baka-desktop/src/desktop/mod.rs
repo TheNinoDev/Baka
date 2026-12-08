@@ -40,7 +40,13 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         s.logo = theme::brand_logo();
         return true;
     }
-    s.poll()
+    if s.poll() {
+        // A toast that timed out is removed in a poll, which the runtime would
+        // apply at once; ask for its exit so the notice leaves as it arrived.
+        tx.animated();
+        return true;
+    }
+    false
 }
 
 fn on_key(s: &mut State, key: &KeyEvent, _tx: &mut Tx) -> bool {
