@@ -6982,6 +6982,29 @@ print(table.concat(out, ","))"#;
 }
 
 #[test]
+fn replays_a_live_standard_global_read() {
+    // `type` and `pairs` are live out of the region, but a function value
+    // cannot be serialised as a literal. Each binding's only definition is the
+    // global read itself, and nothing the region can contain assigns a global,
+    // so the replay reads the same globals the probe saw.
+    let (code, _sig) = check_prefix(
+        r#"local t = type
+local p = pairs
+local q = 0
+local s = 0
+while q ~= 6 do
+  if q == 2 then s = s + 1 end
+  q = q + 2
+end
+local host = game
+return t(q) .. t(p), q, s, host"#,
+    );
+    assert!(!code.contains("while"), "the closed loop survived:\n{code}");
+    assert!(code.contains("type"), "the standard function was lost:\n{code}");
+    assert!(code.contains("pairs"), "the standard function was lost:\n{code}");
+}
+
+#[test]
 fn folds_a_region_after_a_live_closure() {
     // The closure is live out of the first region, so the literal replay cannot
     // rebuild it. It stays in the neutral prefix and the computation after it is

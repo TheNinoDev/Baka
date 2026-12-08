@@ -255,6 +255,10 @@ Next:
   returning. A state declared next to unrelated locals seeds from its own slot.
 - A closed region reads back a fresh literal metatable through `getmetatable`,
   so a prototype read folds instead of ending the region.
+- A closed region replays a live local whose only definition is a global read as
+  that same read, so a captured standard function such as `type`, `pairs` or
+  `getmetatable` no longer ends the region: no statement the region accepts can
+  assign a global, so the replayed read yields the value the probe saw.
 
 ### v0.15.2 patch release
 

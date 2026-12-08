@@ -457,18 +457,22 @@ header therefore stays while the decoder after it is recovered, and a later
 fixpoint round may recover another region after the same host statement.
 Primitives, tables whose contents are entirely literal and whose identity is not
 shared with another live local, and aliases of a pristine library path are
-supported. This recovers the common shape where an inline bytecode interpreter
-or decoder runs before or after the script touches `game`, `load` or another
-host dependency. A table may receive a metatable built from literals and other
-fresh local constructors (`setmetatable(t, { __index = proto })`); the replayed
-local keeps it. Reading it back with `getmetatable(t)` on such a fresh table
-folds as well, because the metatable is either absent or the literal one the
-region installed; a library table, a table built elsewhere, or a metatable that
-would stay shared with another live local refuses. A shared, captured, weak or
-non-literal metatable refuses, because the suffix could observe the identity or
-an implicit metamethod call. Each probe runs under the request's sandbox step budget, so
-raising `max_steps` lets a heavier region fold and the verification profiles
-check it under the same allowance.
+supported. A live local whose only definition is a global read is replayed as
+that same read: no statement a checked region accepts assigns a global, so a
+captured standard function such as `type`, `pairs` or `getmetatable` stays in
+the live set instead of ending the fold. This recovers the common shape where an
+inline bytecode interpreter or decoder runs before or after the script touches
+`game`, `load` or another host dependency. A table may receive a metatable
+built from literals and other fresh local constructors
+(`setmetatable(t, { __index = proto })`); the replayed local keeps it. Reading it
+back with `getmetatable(t)` on such a fresh table folds as well, because the
+metatable is either absent or the literal one the region installed; a library
+table, a table built elsewhere, or a metatable that would stay shared with
+another live local refuses. A shared, captured, weak or non-literal metatable
+refuses, because the suffix could observe the identity or an implicit metamethod
+call. Each probe runs under the request's sandbox step budget, so raising
+`max_steps` lets a heavier region fold and the verification profiles check it
+under the same allowance.
 
 Deterministic array builders fold too: `table.insert`, `table.remove`,
 `table.move`, `rawset` and single-argument `table.sort` are executed when
