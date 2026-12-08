@@ -634,11 +634,22 @@ fn effect_update(
     if args.is_empty() || !matches!(&args[0], Expr::Var(v) if *v == pc) {
         return None;
     }
-    let next = info.apply(state);
     // Only the state argument becomes a literal. Every other argument is kept
     // verbatim, so its evaluation order and side effects stay exactly as they
     // were; the helper's literal mapping cannot depend on them because the
-    // dispatch chain compares the state parameter alone.
+    // dispatch chain compares the state parameter alone. An argument that reads
+    // the state would observe the value this visit carries, which the recovered
+    // code no longer writes, so the call is refused unless it is the state
+    // parameter itself. The cell path applies the same rule.
+    for arg in &args[1..] {
+        let probe = Statement::new(StmtKind::Expr(arg.clone()), Span::default());
+        let mut reads = BTreeMap::new();
+        count_reads_block(&Block::new(vec![probe]), &mut reads);
+        if reads.get(&pc).copied().unwrap_or(0) != 0 {
+            return None;
+        }
+    }
+    let next = info.apply(state);
     let mut args = args.clone();
     args[0] = Expr::Const(state.literal());
     Some((Expr::Call { func: func.clone(), args }, next))
@@ -2221,7 +2232,8 @@ fn resolve_state_guards(block: &Block, pc: VarId, key: &State) -> (Block, u32) {
     let mut out: Vec<Statement> = Vec::new();
     let mut reads = 0u32;
     let mut known: Option<State> = Some(key.clone());
-    for st in &block.stmts {
+    for (index, st) in block.stmts.iter().enumerate() {
+        let is_last = index + 1 == block.stmts.len();
         match &st.kind {
             StmtKind::If { branches, else_block } if known.is_some() => {
                 let Some(current) = known.as_ref() else { unreachable!() };
@@ -2250,11 +2262,7 @@ fn resolve_state_guards(block: &Block, pc: VarId, key: &State) -> (Block, u32) {
                     reads += used;
                     let (inner, inner_reads) = resolve_state_guards(body, pc, current);
                     reads += inner_reads;
-                    if inner.stmts.iter().any(|s| matches!(s.kind, StmtKind::Local { .. })) {
-                        out.push(Statement::new(StmtKind::Do(inner), st.span));
-                    } else {
-                        out.extend(inner.stmts);
-                    }
+                    push_resolved(&mut out, inner, st.span, is_last);
                     if block_writes_var(body, pc) {
                         known = None;
                     }
@@ -2265,11 +2273,7 @@ fn resolve_state_guards(block: &Block, pc: VarId, key: &State) -> (Block, u32) {
                     if let Some(body) = else_block {
                         let (inner, inner_reads) = resolve_state_guards(body, pc, current);
                         reads += inner_reads;
-                        if inner.stmts.iter().any(|s| matches!(s.kind, StmtKind::Local { .. })) {
-                            out.push(Statement::new(StmtKind::Do(inner), st.span));
-                        } else {
-                            out.extend(inner.stmts);
-                        }
+                        push_resolved(&mut out, inner, st.span, is_last);
                         if block_writes_var(body, pc) {
                             known = None;
                         }
@@ -2284,11 +2288,10 @@ fn resolve_state_guards(block: &Block, pc: VarId, key: &State) -> (Block, u32) {
             StmtKind::Do(inner) => {
                 let (resolved, inner_reads) = resolve_state_guards(inner, pc, known.as_ref().unwrap_or(key));
                 reads += inner_reads;
-                let has_locals = resolved.stmts.iter().any(|s| matches!(s.kind, StmtKind::Local { .. }));
-                if has_locals || contains_label_or_goto(&resolved) {
+                if contains_label_or_goto(&resolved) {
                     out.push(Statement::new(StmtKind::Do(resolved), st.span));
                 } else {
-                    out.extend(resolved.stmts);
+                    push_resolved(&mut out, resolved, st.span, is_last);
                 }
                 if block_writes_var(inner, pc) {
                     known = None;
@@ -2303,6 +2306,29 @@ fn resolve_state_guards(block: &Block, pc: VarId, key: &State) -> (Block, u32) {
         }
     }
     (Block::new(out), reads)
+}
+
+/// Append a resolved guard body without moving a top-level `return` out of its
+/// block. A resolved guard can end in `return`, which the parser only accepts
+/// as the last statement of a block; splicing it in front of the arm's
+/// remaining statements would produce an unprintable block until dead-code
+/// elimination ran. A `do` wrapper keeps the return last in its own block and
+/// leaves the statements after it unreachable on that path, exactly as they
+/// were before the guard was resolved.
+fn push_resolved(out: &mut Vec<Statement>, inner: Block, span: Span, is_last: bool) {
+    let has_locals = inner
+        .stmts
+        .iter()
+        .any(|s| matches!(s.kind, StmtKind::Local { .. }));
+    let ends_in_return = matches!(
+        inner.stmts.last().map(|s| &s.kind),
+        Some(StmtKind::Return { .. })
+    );
+    if has_locals || (ends_in_return && !is_last) {
+        out.push(Statement::new(StmtKind::Do(inner), span));
+    } else {
+        out.extend(inner.stmts);
+    }
 }
 
 fn state_condition(cond: &Expr, pc: VarId, known: &State) -> Option<bool> {
@@ -3257,7 +3283,9 @@ fn stmt_reads_cell(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool
 fn cell_stmt_unsafe(st: &Statement, cell: &Cell, snapshot: Option<VarId>) -> bool {
     // A guarded early `return` is allowed for the same reason as the scalar
     // case: it exits the same enclosing function at the same trace position.
-    // Its reads of the cell or snapshot are still refused by stmt_reads_cell.
+    // Exact reads of the cell or snapshot were replaced with the literal state
+    // before this runs; a read that survives substitution is refused by
+    // stmt_reads_cell at the call site.
     let unsafe_control = contains_kind(&Block::new(vec![st.clone()]), |kind| {
         matches!(
             kind,
