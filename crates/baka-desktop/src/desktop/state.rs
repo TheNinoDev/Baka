@@ -458,6 +458,8 @@ pub struct State {
     pub report_dialect: usize,
     pub report_attach_input: bool,
     pub report_attach_output: bool,
+    /// An issue submission is uploading its attachments.
+    pub issue_busy: bool,
 }
 
 impl Default for State {
@@ -520,6 +522,7 @@ impl Default for State {
             report_dialect: 0,
             report_attach_input: false,
             report_attach_output: false,
+            issue_busy: false,
         }
     }
 }
