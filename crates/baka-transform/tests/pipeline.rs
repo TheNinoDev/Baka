@@ -792,6 +792,82 @@ return go(true), go(false)"#;
     assert!(sig.contains("ace") && sig.contains("bde"), "{sig}");
 }
 
+
+#[test]
+fn unflattens_a_fork_whose_then_path_runs_past_the_merge() {
+    // The then path visits states 2 and 3 before the shared state 4; the else
+    // path jumps straight to 4. The trace must cut the then side at state 4 and
+    // emit the shared arm once after the branch, never twice.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 5 end
+    elseif pc == 2 then out = out .. "c" pc = 3
+    elseif pc == 3 then out = out .. "d" pc = 4
+    elseif pc == 5 then out = out .. "e" pc = 4
+    elseif pc == 4 then out = out .. "f" pc = 6
+    else break end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(
+        code.matches("out = out .. \"f\"").count(),
+        1,
+        "the merge arm was dropped or duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("acdf") && sig.contains("bef"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_fork_whose_else_path_runs_past_the_merge() {
+    // The then path reaches the shared state 4 directly, the else path runs
+    // through state 5 first. The then side of the emitted branch is empty, so
+    // it is written behind the negated condition and the merge follows.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 4 else out = out .. "b" pc = 5 end
+    elseif pc == 5 then out = out .. "e" pc = 4
+    elseif pc == 4 then out = out .. "f" pc = 6
+    else break end
+  end
+  return out
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(
+        code.contains("not flag"),
+        "the empty then side was not negated:\n{code}"
+    );
+    assert_eq!(
+        code.matches("out = out .. \"f\"").count(),
+        1,
+        "the merge arm was dropped or duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("af") && sig.contains("bef"), "{sig}");
+}
 #[test]
 fn unflattens_a_conditional_fork_that_exits_at_the_same_state() {
     // Both paths store the loop-exit state 0 after their own work, so the
