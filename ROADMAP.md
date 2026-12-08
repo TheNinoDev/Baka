@@ -48,7 +48,7 @@ fixed.
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, a literal table stream whose one constructor holds literal keys and values with no repeat and no escape, a numeric `for` header with literal start, limit and step, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
 | Coroutine suspension | PARTIAL | eager execution, simulation note |
-| Native desktop window | DONE | Tauri window hosting the bundled workspace against an ephemeral loopback API |
+| Native desktop window | DONE | Rune window drawn on the GPU with the engine in process; no webview or loopback server on the Windows desktop |
 | Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
 
 ## Next milestones

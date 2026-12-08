@@ -11,12 +11,13 @@ result by executing the original and the output side by side in a sandbox.
 
 It ships as a single BAKA.exe with three front ends that share one engine:
 
-- desktop: `BAKA ui` opens the bundled workspace in its own native window;
+- desktop: `BAKA ui` opens the workspace in its own native window, drawn by
+  Rune on the GPU with the engine running in process;
 - headless: `BAKA serve` exposes the JSON API;
 - terminal: `BAKA deobfuscate | analyze | verify | run | fetch | bench`.
 
 The same `baka-desktop` crate also builds the Android package, which hosts the
-identical workspace in the system Android WebView and runs the same engine on a
+browser workspace in the system Android WebView and runs the same engine on a
 loopback port. The standard APK has no model; the AI APK embeds SmolLM2 and runs
 it on the CPU.
 
@@ -40,9 +41,10 @@ No network service, language model or cloud API is involved in reconstruction
    the code, not after it.
 7. **Portability.** The release artefact is one executable with embedded assets.
    Do not add runtime dependencies on Node, Python, a JIT or a bundled browser
-   engine. The desktop window uses the operating system webview through Tauri
-   (WebView2 on Windows); the engine remains fully usable without it through
-   the CLI and the headless API.
+   engine. The desktop window is a native Rune application drawn on the GPU with
+   the engine in process; it needs no webview. Android hosts the HTML workspace
+   in the system WebView. The engine remains fully usable without a window
+   through the CLI and the headless API.
 
 ## Session workflow (mandatory)
 
@@ -88,7 +90,7 @@ No network service, language model or cloud API is involved in reconstruction
 | `baka-core` | engine orchestration, report schema, capabilities, engine tests |
 | `baka-api` | axum router, job store, server-sent events, embedded workspace assets |
 | `baka-cli` | argument parsing, terminal output, launcher, benchmark suite |
-| `baka-desktop` | Tauri desktop window and Android package that host the workspace against a loopback API (tracked project in `gen/android`) |
+| `baka-desktop` | native Rune desktop window with the engine in process, and the Android package that hosts the HTML workspace against a loopback API (tracked project in `gen/android`) |
 | `baka-ui` | static HTML/CSS/JS compiled into the binary |
 
 Dependency direction is acyclic: parser -> ir -> analysis -> transform -> codegen
@@ -305,8 +307,8 @@ A new pass must:
 - Roblox raycasts, terrain and physics return documented empty results.
 - Luau `buffer` values use native byte order and truncating integer writes,
   matching Luau; allocation is capped by the sandbox string budget.
-- The desktop window requires the system WebView2 runtime on Windows. Without
-  it, `BAKA ui` reports the missing runtime and the CLI and headless API remain
+- The desktop window requires a working GPU and a desktop session. When it
+  cannot open, `BAKA ui` reports the error and the CLI and headless API remain
   fully functional.
 - The Android package requires Android 7.0 (API 24) or newer and is installed
   outside Google Play. It refuses the in-app update routes; updates are newer

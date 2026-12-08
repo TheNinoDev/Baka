@@ -26,10 +26,11 @@ baka-diagnostics <──┴─────────────────�
                                                         baka-ui (assets)
 ```
 
-`baka-desktop` sits beside `baka-cli` above `baka-api`: it starts an ephemeral
-loopback server and hosts the same workspace in a native Tauri window on
-Windows or in the system Android WebView. The Android build compiles the crate
-as a shared library that the generated JNI launcher loads.
+`baka-desktop` sits beside `baka-cli`: on a non-Android desktop it draws the
+workspace with Rune and calls the engine crates in process, with no server or
+webview; on Android it starts an ephemeral loopback server and hosts the HTML
+workspace in the system Android WebView. The Android build compiles the crate as
+a shared library that the generated JNI launcher loads.
 `baka-update` is a leaf crate used by `baka-api` and `baka-cli`; it reads the
 fixed GitHub release channel and never touches the engine or the sandbox.
 `baka-rename` is an optional side crate used by `baka-core` only for the
@@ -294,13 +295,15 @@ rejects binary content.
   installs it, then restarts the same front end. The apply route requires a
   loopback peer, a same-origin request (loopback name or `BAKA_ALLOWED_HOST`), a
   JSON content type and the install lock; it refuses concurrent installs.
-- The UI is static HTML/CSS/JS compiled with `include_str!`. It never talks to a
-  third party; the only requests it makes are to the local engine, which in turn
-  may ask GitHub for release metadata when the update check runs.
-- `baka-desktop` starts the same API on an ephemeral loopback port, then opens a
-  Tauri window pointed at the workspace. Embedded assets are served by
-  `baka-api`, so the desktop build does not depend on a browser or an external
-  frontend server. Closing the window ends the process.
+- The browser workspace is static HTML/CSS/JS compiled with `include_str!`. It
+  never talks to a third party; the only requests it makes are to the local
+  engine, which in turn may ask GitHub for release metadata when the update
+  check runs.
+- On a non-Android desktop the window is not a browser page. `baka-desktop`
+  renders its views with Rune and calls `baka-core` and the surrounding engine
+  crates directly on worker threads, so no loopback server, local HTTP hop or
+  webview sits between the UI and the engine. Closing the window ends the
+  process.
 - On Android the server starts inside `setup`, once the application cache
   directory is known. `BAKA_MODEL_CACHE` points the rename backend there,
   because the process temporary directory is not writable on the platform; the
@@ -354,9 +357,10 @@ not wait on the network repeatedly. `BAKA version`, `BAKA --version` and every
 other interactive command print a one-line suggestion; `BAKA version` reuses a
 cached success but retries a cached failure, so a machine that was offline
 refreshes as soon as it is asked again. `BAKA update` installs after confirmation
-(`--check` and `--json` only report). The desktop workspace checks at startup and
-the About dialog installs from the same API endpoint. The new process starts
-with the old command line, so a server rebinds its port and a double-clicked
+(`--check` and `--json` only report). The desktop window checks at startup and
+the About dialog installs the verified image in process through `baka-update`;
+the HTTP API exposes the same check and install, and a restarted server rebinds
+its port. The new process starts with the old command line, so a double-clicked
 window reopens as `BAKA ui`. It reports that its command line parsed before the
 parent exits; a child that fails or never reports is killed, and the parent stays
 alive with an honest restart error. A packaged Android build refuses the update
@@ -368,17 +372,18 @@ operating system verifies against the same signing key.
 `cargo build --release` produces a single `BAKA.exe` with the assets and the
 engine inside. The default release profile uses thin LTO, one codegen unit and
 stripped symbols. A build script embeds the application manifest (Common
-Controls 6, per-monitor DPI awareness, Windows 10/11) and the window icon;
-Common Controls 6 is mandatory because Tauri's dialogs import
-`TaskDialogIndirect`, which the version 5 library in `System32` does not export.
+Controls 6, per-monitor DPI awareness, Windows 10/11). Rune loads
+`TaskDialogIndirect` dynamically for its native message dialogs and falls back
+to `MessageBoxW` when ComCtl32 v6 is unavailable, so the manifest selects the
+native dialog rather than preventing a loader failure.
 
 The executable links the Microsoft C runtime (`VCRUNTIME140`), which ships with
-Windows or the Visual C++ redistributable, and the optional desktop window uses
-the system WebView2 runtime. No Node, Python, browser engine or separate asset
-directory is involved; the CLI and headless API need no WebView at all. The
-binary is currently built and benchmarked on Windows; the source is
-platform-neutral and Linux/macOS builds are a packaging task, not an
-architectural one.
+Windows or the Visual C++ redistributable. The desktop window is drawn by Rune
+on the GPU and needs no webview; the Android package uses the system WebView.
+No Node, Python, browser engine or separate asset directory is involved; the
+CLI and headless API need no window at all. The binary is currently built and
+benchmarked on Windows; the source is platform-neutral and Linux/macOS builds
+are a packaging task, not an architectural one.
 
 The Android package is built by `cargo tauri android build` from the same crate
 with `crate-type = ["staticlib", "cdylib", "rlib"]`. The generated project under
