@@ -133,9 +133,9 @@ semantic versioning once the engine leaves 0.x.
   guard body that declares a local and ends in a state update was wrapped in
   `do ... end`, but splitting the update off the arm lifted its expression out
   of that block, leaving the declared local out of scope in the emitted call.
-  An update is now only lifted when the wrapper declares no locals; otherwise
-  the assignment stays with the arm and the dispatcher is preserved, which is
-  always safe.
+  The consumed expression now keeps the dispatcher when it reads a local the
+  wrapper declares; a surviving target is appended back inside the wrapper,
+  and an update that reads nothing declared there is still lifted.
 - **The and-or state fork reads the tree Lua actually builds**: `state = cond
   and A or B` parses as `(cond and A) or B` because `and` binds tighter than
   `or`, but the fork reader looked for `cond and (A or B)`. The documented

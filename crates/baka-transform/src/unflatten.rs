@@ -1902,6 +1902,7 @@ fn trace(
                 if targets.len() == 1
                     && matches!(&targets[0], Place::Var(v) if *v == pc)
                     && values.len() == 1
+                    && !update_escapes_wrapper(&residual, &values[0])
                 {
                     let value = values[0].clone();
                     seq.pop();
@@ -1984,6 +1985,9 @@ fn trace(
                     || !matches!(&targets[0], Place::Var(v) if *v == pc)
                     || values.len() != 1
                 {
+                    return None;
+                }
+                if update_escapes_wrapper(&residual, &values[0]) {
                     return None;
                 }
                 let step = match next_state(
@@ -2572,14 +2576,11 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
             if let Some(residual) = inner_residual {
                 rest.push(residual);
             }
-            // Lifting the assignment out of the wrapper would also lift the
-            // value the trace consumes, but a local declared before it stays
-            // visible inside this block only. Keeping the statement preserves
-            // the scope; the arm then writes the state and the dispatcher is
-            // refused for it, which is always safe.
-            if rest.iter().any(|st| matches!(st.kind, StmtKind::Local { .. })) {
-                return None;
-            }
+            // Lifting the assignment out of the wrapper also lifts the value
+            // the trace consumes, but a local declared before it stays visible
+            // inside this block only. The callers refuse a consumed update that
+            // reads such a local (`update_escapes_wrapper`); a surviving target
+            // is appended back into this block instead.
             let residual = if rest.is_empty() {
                 None
             } else {
@@ -2625,6 +2626,43 @@ fn state_value_is_closed(e: &Expr, source: StateSource) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a consumed next-state expression reads a local declared inside the
+/// residual wrapper that is emitted before it.
+///
+/// `split_state_update` may look through a `do ... end` wrapper, but the trace
+/// prints the consumed update after that wrapper: a local declared in it would
+/// be out of scope at the call. A surviving target is appended back inside the
+/// wrapper, so only the next-state expression can escape. Any local declared
+/// anywhere in the residual is a conservative superset of the ones in scope at
+/// the original update, which was the wrapper's last statement.
+fn update_escapes_wrapper(residual: &Option<Statement>, next: &Expr) -> bool {
+    let Some(Statement {
+        kind: StmtKind::Do(block),
+        ..
+    }) = residual
+    else {
+        return false;
+    };
+    let mut declared: BTreeSet<VarId> = BTreeSet::new();
+    baka_analysis::walk::each_block(block, &mut |b| {
+        for st in &b.stmts {
+            if let StmtKind::Local { vars, .. } = &st.kind {
+                declared.extend(vars.iter().copied());
+            }
+        }
+    });
+    if declared.is_empty() {
+        return false;
+    }
+    let probe = Block::new(vec![Statement::new(
+        StmtKind::Expr(next.clone()),
+        Span::default(),
+    )]);
+    let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+    count_reads_block(&probe, &mut reads);
+    declared.iter().any(|v| reads.contains_key(v))
 }
 
 /// Split a multiple assignment that writes the dispatcher state into the
@@ -3941,6 +3979,9 @@ fn branch_store(block: &Block, source: StateSource) -> Option<BranchStore> {
     let span = last.span;
     let (residual, targets, values) = split_state_update(&last)?;
     let (next, rest) = split_state_assign(targets, values, source)?;
+    if update_escapes_wrapper(&residual, &next) {
+        return None;
+    }
     let mut residual = residual;
     if let Some((targets, values)) = rest {
         let assign = Statement::new(StmtKind::Assign { targets, values }, span);
@@ -4176,6 +4217,9 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
                 let span = last.span;
                 let (residual, targets, values) = split_state_update(last)?;
                 let (next, rest) = split_state_assign(targets, values, source)?;
+                if update_escapes_wrapper(&residual, &next) {
+                    return None;
+                }
                 let index = seq.len() - 1;
                 seq.remove(index);
                 let mut residual = residual;
