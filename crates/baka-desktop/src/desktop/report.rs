@@ -430,18 +430,37 @@ pub fn code_tab(s: &State, p: &Palette) -> El {
 /// to start a run. It fills the pane instead of leaving a dark void.
 fn code_hero(s: &State, p: &Palette) -> El {
     let has_source = !s.source.text.is_empty();
-    let tile = el()
-        .w(60.0)
-        .h(60.0)
+    let (title, hint) = if s.running {
+        (
+            "Run in flight",
+            "The result appears here as soon as the engine finishes this pass.",
+        )
+    } else if has_source {
+        (
+            "Ready to reconstruct",
+            "Press Reconstruct. The engine proves every rewrite before it prints anything.",
+        )
+    } else {
+        (
+            "No reconstruction yet",
+            "Open a Lua or Luau script, drop one on the window, or paste it into the input pane.",
+        )
+    };
+    let mark = el()
+        .w(56.0)
+        .h(56.0)
         .center()
-        .radius(17.0)
-        .fill(p.s2)
+        .radius(15.0)
+        .linear_gradient(std::f32::consts::PI, [(0.0, p.s3), (1.0, p.s1)])
         .border(1.0, p.hair2)
-        .shadow(0.0, 20.0, Color::BLACK.alpha(0.45))
-        .child(theme::icon(Icon::Code, 24.0, p.ink2));
+        .shadow(0.0, 22.0, Color::BLACK.alpha(0.5))
+        .child(theme::icon(Icon::Code, 22.0, p.ink2));
+    let reticle = theme::stage_reticle(p, 120.0, mark, s.running);
     let actions = if has_source {
         vec![
             theme::button_icon("hero-run", Icon::Bolt, "Reconstruct", true, p)
+                .opacity(if s.running { 0.5 } else { 1.0 })
+                .disabled(s.running)
                 .on_press(super::engine::reconstruct),
         ]
     } else {
@@ -456,59 +475,53 @@ fn code_hero(s: &State, p: &Palette) -> El {
             ),
         ]
     };
-    col()
+    el().key("result-hero")
         .w_full()
         .h_full()
-        .radial_gradient(
-            [0.5, 0.42],
-            440.0,
-            [
-                (0.0, p.red.alpha(0.06)),
-                (0.62, p.red.alpha(0.02)),
-                (1.0, Color::TRANSPARENT),
-            ],
-        )
         .center()
-        .gap(9.0)
-        .padding(40.0)
-        .child(tile)
+        .child(theme::stage_field(p, s.running))
         .child(
-            text(if has_source {
-                "Ready to reconstruct"
-            } else {
-                "No reconstruction yet"
-            })
-            .font(styles::display())
-            .color(p.ink)
-            .pt(7.0),
-        )
-        .child(
-            text(if has_source {
-                "Press Reconstruct. The engine proves every rewrite before it prints anything."
-            } else {
-                "Open a Lua or Luau script, drop one on the window, or paste it into the input pane."
-            })
-            .max_w(430.0)
-            .align(Align::Center)
-            .wrap()
-            .font(styles::small())
-            .color(p.ink3),
-        )
-        .child(row().gap(6.0).pt(9.0).children(actions))
-        .child(
-            row()
-                .gap(8.0)
+            col()
                 .items_center()
-                .pt(5.0)
-                .child(theme::kbd(p, "Ctrl + Enter"))
+                .gap(9.0)
+                .max_w(470.0)
+                .padding(40.0)
+                .child(reticle)
                 .child(
-                    text("reconstruct")
-                        .font(styles::mono(9.5))
+                    text(title)
+                        .font(styles::display_brand(23.0))
+                        .color(p.ink)
+                        .text_gradient(rune::Gradient::linear_deg(
+                            180.0,
+                            [(0.0, Color::WHITE), (0.52, p.ink), (1.0, p.ink2)],
+                        ))
+                        .pt(16.0),
+                )
+                .child(
+                    text(hint)
+                        .w(420.0)
+                        .align(Align::Center)
+                        .wrap()
+                        .font(TextStyle::new(12.5, 400.0).lh(19.0))
                         .color(p.ink3),
                 )
-                .child(el().w(10.0))
-                .child(theme::kbd(p, "Ctrl + O"))
-                .child(text("open").font(styles::mono(9.5)).color(p.ink3)),
+                .child(theme::pipeline(p).pt(10.0))
+                .child(row().gap(6.0).pt(8.0).children(actions))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .pt(6.0)
+                        .child(theme::kbd(p, "Ctrl + Enter"))
+                        .child(
+                            text("reconstruct")
+                                .font(styles::mono(9.5))
+                                .color(p.ink3),
+                        )
+                        .child(el().w(10.0))
+                        .child(theme::kbd(p, "Ctrl + O"))
+                        .child(text("open").font(styles::mono(9.5)).color(p.ink3)),
+                ),
         )
 }
 

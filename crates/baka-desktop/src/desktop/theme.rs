@@ -133,7 +133,43 @@ pub mod styles {
             .family(rune::Family::Named("Baka Sans"))
             .tracking(size * 0.18)
     }
+
+    /// The Baka Sans display face: the brand voice for headlines, untracked.
+    pub fn display_brand(size: f32) -> TextStyle {
+        TextStyle::new(size, 450.0)
+            .family(rune::Family::Named("Baka Sans"))
+            .tracking(size * 0.005)
+    }
 }
+
+/// The workspace's motion language: one settle spring for every surface,
+/// a quicker one for pointer feedback, and an entry spring with the faintest
+/// overshoot for panels that arrive.
+pub mod motion {
+    use rune::Spring;
+
+    /// Pointer feedback: hover, press and focus fills.
+    pub const HOVER: Spring = Spring::new(0.16, 0.0);
+    /// The default state change: tabs, toggles, badges, dividers.
+    pub const SETTLE: Spring = Spring::new(0.28, 0.0);
+    /// A panel arriving or leaving.
+    pub const ENTER: Spring = Spring::new(0.34, 0.06);
+}
+
+/// The status lamp's pulse while the engine runs: on, dim, on.
+pub const LAMP: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(1.0),
+    rune::Beat::new(0.7).opacity(0.32).easing(rune::Easing::EASE_IN_OUT),
+    rune::Beat::new(1.4).opacity(1.0).easing(rune::Easing::EASE_IN_OUT),
+];
+
+/// One slow survey revolution of the brand reticle while a run is in flight.
+pub const SCAN: &[rune::Beat] = &[
+    rune::Beat::new(0.0).rotate(0.0),
+    rune::Beat::new(14.0)
+        .rotate(std::f32::consts::TAU)
+        .easing(rune::Easing::LINEAR),
+];
 
 // ---------------------------------------------------------------- iconography
 
@@ -371,6 +407,7 @@ fn button_base(key: &str, label: &str, primary: bool, p: &Palette) -> El {
         .center()
         .radius(9.0)
         .focus_ring(2.0, 2.0, p.red.alpha(0.45))
+        .motion(motion::HOVER)
         .hover(if primary {
             Color::WHITE.alpha(0.1)
         } else {
@@ -434,6 +471,7 @@ fn ghost_base(key: &str, label: &str, p: &Palette) -> El {
         .center()
         .radius(8.0)
         .focus_ring(2.0, 1.0, p.red.alpha(0.4))
+        .motion(motion::HOVER)
         .hover(p.s2)
         .press(p.s3)
 }
@@ -461,6 +499,7 @@ pub fn icon_button(key: &str, kind: Icon, label: &str, p: &Palette) -> El {
         .center()
         .radius(8.0)
         .focus_ring(2.0, 1.0, p.red.alpha(0.4))
+        .motion(motion::HOVER)
         .hover(p.s2)
         .press(p.s3)
         .child(icon(kind, 14.5, p.ink3))
@@ -498,14 +537,20 @@ pub fn tab(key: &str, label: &str, count: Option<usize>, active: bool, p: &Palet
         .px(12.0)
         .justify_end()
         .fill(if active { p.s1 } else { Color::TRANSPARENT })
+        .motion(motion::SETTLE)
         .hover(if active { p.s1 } else { p.hover })
         .on_press(move |s: &mut State| s.show_tab(crate::desktop::state::Tab::from_name(&tab_name)))
         .child(label_row)
-        .child(el().w_full().h(2.0).radius(2.0).fill(if active {
-            p.red
+        .child(if active {
+            el().w_full()
+                .h(2.0)
+                .radius(2.0)
+                .fill(p.red)
+                .matched("result-tab-underline")
+                .matched_motion(rune::Curve::tween(0.22, rune::Easing::EASE_OUT))
         } else {
-            Color::TRANSPARENT
-        }))
+            el().w_full().h(2.0)
+        })
 }
 
 /// A small count pill used by tabs and lists.
@@ -531,12 +576,14 @@ pub fn switch(on: bool, p: &Palette) -> El {
     } else {
         track.fill(p.s3)
     };
+    let track = track.motion(motion::SETTLE);
     track.child(
         el().w(12.0)
             .h(12.0)
             .radius(6.0)
             .fill(if on { Color::WHITE } else { p.ink3 })
             .shadow(1.0, 3.0, Color::BLACK.alpha(0.45))
+            .motion(motion::SETTLE)
             .absolute(if on { 17.0 } else { 3.0 }, 2.0),
     )
 }
@@ -563,6 +610,7 @@ pub fn toggle_row(
         .items_center()
         .justify_between()
         .radius(9.0)
+        .motion(motion::HOVER)
         .hover(p.s2.alpha(0.7))
         .on_press(move |s: &mut State| {
             flip(s);
@@ -612,6 +660,7 @@ pub fn segmented<V: Copy + PartialEq + 'static>(
                 .focus_ring(2.0, 1.0, p.red.alpha(0.35))
                 .fill(if on { p.s3 } else { Color::TRANSPARENT })
                 .border(1.0, if on { p.hair2 } else { Color::TRANSPARENT })
+                .motion(motion::SETTLE)
                 .hover(if on { p.s3 } else { p.hover })
                 .on_press(move |s: &mut State| {
                     set(s, value);
@@ -652,6 +701,7 @@ pub fn field(
         .fill(p.bg)
         .border(1.0, p.hair2)
         .focus_ring(2.0, 1.0, p.red.alpha(0.28))
+        .motion(motion::HOVER)
         .on_edit(get);
     if single_line {
         input = input.single_line();
@@ -883,6 +933,166 @@ pub fn table(p: &Palette, headers: &[(&str, Option<f32>, bool)], rows: Vec<Vec<S
         }))
 }
 
+// ---------------------------------------------------------------- stage craft
+
+/// A faint survey field for the empty-state stages: concentric instrument
+/// rings, a sparse lattice of survey dots and a soft crimson bloom over the
+/// pane's own base. It is procedural and static, so it costs one draw and no
+/// animation frames.
+const FIELD_WGSL: &str = r#"
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let src = rune_sample_srgb(in.uv);
+    let size = max(u_rune.size, vec2<f32>(2.0));
+    let px = in.uv * size;
+    let p = (px - size * vec2<f32>(0.5, 0.44)) / size.y;
+    let r = length(p);
+
+    let rings = 1.0 - smoothstep(0.0, 0.055, abs(fract(r * 18.0) - 0.5));
+    let halo = (1.0 - smoothstep(0.04, 0.66, r)) * smoothstep(0.01, 0.10, r);
+
+    let cell = floor(px / 30.0);
+    let cell_uv = fract(px / 30.0) - vec2<f32>(0.5);
+    let speck = 1.0 - smoothstep(0.02, 0.09, length(cell_uv));
+    let hashed = fract(sin(dot(cell, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let dots = speck * step(0.86, hashed) * (1.0 - smoothstep(0.15, 0.70, r));
+
+    let bloom = exp(-dot(p, p) * 14.0);
+    let beam = exp(-pow(abs(p.x * 0.65 + p.y * 0.75 + 0.06), 2.0) * 260.0);
+
+    // While a run is in flight the field is swept by one soft horizontal
+    // scan; idle stages leave the clock off and the sweep at zero.
+    let scan = rune_param(0u);
+    let delta = (in.uv.y - fract(u_rune.time * 0.10)) * size.y;
+    let band = exp(-delta * delta / 900.0) * scan;
+    let edge = (1.0 - smoothstep(0.0, 1.5, abs(delta))) * scan;
+
+    var rgb = src.rgb;
+    rgb += vec3<f32>(1.0, 0.28, 0.34) * bloom * 0.085;
+    rgb += vec3<f32>(0.62, 0.68, 0.80) * rings * halo * 0.055;
+    rgb += vec3<f32>(0.82, 0.87, 0.98) * dots * 0.11;
+    rgb += vec3<f32>(0.55, 0.60, 0.70) * beam * 0.035;
+    rgb += vec3<f32>(1.0, 0.60, 0.64) * band * 0.035;
+    rgb += vec3<f32>(1.0, 0.74, 0.76) * edge * 0.06;
+    rgb *= 1.0 - smoothstep(0.42, 1.05, length(p * vec2<f32>(0.90, 1.15))) * 0.28;
+    return rune_from_srgb(vec4<f32>(rgb, src.a));
+}
+"#;
+
+/// The stage backdrop behind an empty pane: the base wash plus the survey
+/// field when the renderer can run element shaders. Draws nothing on its own
+/// if shaders are unavailable beyond the base wash. A sweeping stage opts the
+/// shader into the render clock; an idle one costs no frames.
+pub fn stage_field(p: &Palette, sweeping: bool) -> El {
+    let shader = rune::ElementShader::new(rune::ShaderSpec::new(FIELD_WGSL))
+        .uniform_f32(if sweeping { 1.0 } else { 0.0 })
+        .clock(sweeping);
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .radial_gradient(
+            [0.5, 0.44],
+            470.0,
+            [
+                (0.0, p.red.alpha(0.075)),
+                (0.55, p.red.alpha(0.022)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
+        .shader(shader)
+        .a11y_hidden()
+}
+
+/// The brand reticle: a hairline ring with survey ticks and four crimson
+/// arcs, drawn as vectors around a centred mark.
+pub fn reticle(p: &Palette, size: f32, tone: Color) -> El {
+    let units = 120.0;
+    let c = units * 0.5;
+    let mut ring = Vec::with_capacity(97);
+    for index in 0..=96 {
+        let angle = index as f32 / 96.0 * std::f32::consts::TAU;
+        ring.push([c + 54.0 * angle.cos(), c + 54.0 * angle.sin()]);
+    }
+    let mut ticks = rune::Path::new();
+    for index in 0..48 {
+        let angle = index as f32 / 48.0 * std::f32::consts::TAU;
+        let major = index % 12 == 0;
+        let (outer, inner) = if major { (54.0, 45.0) } else { (54.0, 49.5) };
+        ticks = ticks
+            .move_to([c + outer * angle.cos(), c + outer * angle.sin()])
+            .line_to([c + inner * angle.cos(), c + inner * angle.sin()]);
+    }
+    let mut shape = Shape::new()
+        .view_box(units, units)
+        .stroke(ring, 0.8, p.hair2)
+        .stroke_path(&ticks, 0.8, LineCap::Round, p.hair2);
+    for quadrant in 0..4 {
+        let start = quadrant as f32 * std::f32::consts::FRAC_PI_2 + 0.10;
+        let mut arc = Vec::with_capacity(9);
+        for step in 0..=8 {
+            let angle = start + step as f32 / 8.0 * 0.25;
+            arc.push([c + 60.0 * angle.cos(), c + 60.0 * angle.sin()]);
+        }
+        shape = shape.stroke(arc, 1.2, tone.alpha(0.55));
+    }
+    el().w(size).h(size).shape(shape).a11y_hidden()
+}
+
+/// A reticle with the engine's crimson bloom and a centred mark: the stage
+/// plaque both empty panes wear.
+pub fn stage_reticle(p: &Palette, size: f32, mark: El, scanning: bool) -> El {
+    let ember = el()
+        .absolute(0.0, 0.0)
+        .w(size)
+        .h(size)
+        .radial_gradient(
+            [0.5, 0.5],
+            size * 0.5,
+            [(0.0, p.red.alpha(0.10)), (1.0, Color::TRANSPARENT)],
+        );
+    let ring = reticle(p, size, p.red).absolute(0.0, 0.0);
+    let ring = if scanning {
+        ring.sequence(rune::Sequence::new(SCAN).repeating())
+    } else {
+        ring
+    };
+    el().w(size).h(size).center().child(ember).child(ring).child(mark)
+}
+
+/// The three-step recovery rail shown under the result hero.
+pub fn pipeline(p: &Palette) -> El {
+    fn step(p: &Palette, label: &str, tone: Color) -> El {
+        col()
+            .items_center()
+            .gap(6.0)
+            .child(el().w(6.0).h(6.0).radius(3.0).fill(tone))
+            .child(text(label).font(styles::micro()).color(p.ink3))
+    }
+    fn link(p: &Palette) -> El {
+        row()
+            .pb(13.0)
+            .child(
+                el().w(46.0)
+                    .h(1.0)
+                    .fill(p.hair2)
+                    .radial_gradient(
+                        [0.5, 0.5],
+                        26.0,
+                        [(0.0, p.hair2), (1.0, Color::TRANSPARENT)],
+                    ),
+            )
+    }
+    row()
+        .items_end()
+        .gap(10.0)
+        .child(step(p, "PARSE", p.red.alpha(0.85)))
+        .child(link(p))
+        .child(step(p, "PROVE", p.red))
+        .child(link(p))
+        .child(step(p, "PRINT", p.red.alpha(0.85)))
+}
+
 /// A read-only, syntax-highlighted code field. `spans` are cached by the
 /// caller so a view rebuild does not tokenize the whole document again.
 pub fn code_view(edit: &TextEdit, spans: Vec<Span>, p: &Palette) -> El {
@@ -914,31 +1124,47 @@ pub fn empty(p: &Palette, title: &str, hint: &str) -> El {
     empty_icon(p, Icon::Code, title, hint)
 }
 
-/// An empty-tab hint with its own glyph.
+/// An empty-tab hint with its own glyph, staged like the two first-run
+/// panes so every empty surface speaks the same instrument language.
 pub fn empty_icon(p: &Palette, kind: Icon, title: &str, hint: &str) -> El {
-    col()
-        .w_full()
+    let mark = el()
+        .w(40.0)
+        .h(40.0)
+        .center()
+        .radius(11.0)
+        .linear_gradient(std::f32::consts::PI, [(0.0, p.s3), (1.0, p.s1)])
+        .border(1.0, p.hair2)
+        .shadow(0.0, 14.0, Color::BLACK.alpha(0.45))
+        .child(icon(kind, 18.0, p.ink2));
+    el().w_full()
         .h_full()
         .center()
-        .gap(11.0)
-        .padding(40.0)
+        .child(stage_field(p, false))
         .child(
-            el().w(44.0)
-                .h(44.0)
-                .center()
-                .radius(12.0)
-                .fill(p.s2)
-                .border(1.0, p.hair)
-                .child(icon(kind, 20.0, p.ink3)),
-        )
-        .child(text(title).font(styles::display()).color(p.ink2))
-        .child(
-            text(hint)
-                .max_w(360.0)
-                .align(Align::Center)
-                .wrap()
-                .font(styles::small())
-                .color(p.ink3),
+            col()
+                .items_center()
+                .gap(10.0)
+                .padding(40.0)
+                .max_w(470.0)
+                .child(stage_reticle(p, 112.0, mark, false))
+                .child(
+                    text(title)
+                        .font(styles::display_brand(20.0))
+                        .color(p.ink2)
+                        .text_gradient(rune::Gradient::linear_deg(
+                            180.0,
+                            [(0.0, p.ink), (1.0, p.ink3)],
+                        ))
+                        .pt(14.0),
+                )
+                .child(
+                    text(hint)
+                        .max_w(360.0)
+                        .align(Align::Center)
+                        .wrap()
+                        .font(styles::small())
+                        .color(p.ink3),
+                ),
         )
 }
 

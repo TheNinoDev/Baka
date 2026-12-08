@@ -26,9 +26,18 @@ pub fn dialog(s: &State, p: &Palette) -> El {
         .w_full()
         .h_full()
         .center()
-        .fill(Color::BLACK.alpha(0.66))
+        .fill(Color::BLACK.alpha(0.62))
+        .backdrop_blur(14.0)
         .modal(true, |s: &mut State| s.dialog = Dialog::None)
-        .child(panel)
+        .child(
+            panel
+                .motion(theme::motion::ENTER)
+                .transition(
+                    rune::Transition::scale(0.97)
+                        .combined(rune::Transition::blur(2.0))
+                        .springs(rune::SpringPair::new(theme::motion::ENTER, theme::motion::HOVER)),
+                ),
+        )
 }
 
 /// A dialog shell: title row, scrolling body, footer.
@@ -38,7 +47,7 @@ fn shell(p: &Palette, key: &str, title: &str, width: f32, height: f32, body: El,
         .role("dialog")
         .label(title)
         .w(width)
-        .h(height)
+        .h_frac(0.92)
         .max_h(height)
         .radius(16.0)
         .border(1.0, p.hair2)
@@ -101,6 +110,7 @@ fn dialog_head(p: &Palette, title: &str, eyebrow: Option<&str>) -> El {
                 .center()
                 .radius(8.0)
                 .focus_ring(2.0, 1.0, p.red.alpha(0.4))
+                .motion(theme::motion::HOVER)
                 .hover(p.s2)
                 .press(p.s3)
                 .on_press(|s: &mut State| s.dialog = Dialog::None)
@@ -134,6 +144,7 @@ fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
                         .h_full()
                         .justify_end()
                         .px(12.0)
+                        .motion(theme::motion::SETTLE)
                         .hover(if active { Color::TRANSPARENT } else { p.hover })
                         .on_press(move |s: &mut State| {
                             s.settings_tab = item;
@@ -146,11 +157,16 @@ fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
                                     .color(if active { p.ink } else { p.ink3 }),
                             ),
                         )
-                        .child(el().w_full().h(2.0).radius(2.0).fill(if active {
-                            p.red
+                        .child(if active {
+                            el().w_full()
+                                .h(2.0)
+                                .radius(2.0)
+                                .fill(p.red)
+                                .matched("settings-tab-underline")
+                                .matched_motion(rune::Curve::tween(0.2, rune::Easing::EASE_OUT))
                         } else {
-                            Color::TRANSPARENT
-                        }))
+                            el().w_full().h(2.0)
+                        })
                 }),
         );
     let body = match tab {
@@ -163,7 +179,7 @@ fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
         .role("dialog")
         .label("Settings")
         .w(780.0)
-        .h(640.0)
+        .h_frac(0.92)
         .max_h(640.0)
         .radius(16.0)
         .border(1.0, p.hair2)
@@ -1339,7 +1355,7 @@ fn capabilities_dialog(p: &Palette) -> El {
         .role("dialog")
         .label("Capability matrix")
         .w(800.0)
-        .h(620.0)
+        .h_frac(0.92)
         .max_h(620.0)
         .radius(16.0)
         .border(1.0, p.hair2)
