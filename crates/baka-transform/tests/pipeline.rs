@@ -840,7 +840,7 @@ fn unflattens_a_fork_whose_else_path_runs_past_the_merge() {
   local out = ""
   while true do
     if pc == 1 then
-      if flag then out = out .. "a" pc = 4 else out = out .. "b" pc = 5 end
+      if flag then pc = 4 else out = out .. "b" pc = 5 end
     elseif pc == 5 then out = out .. "e" pc = 4
     elseif pc == 4 then out = out .. "f" pc = 6
     else break end
@@ -866,7 +866,10 @@ return go(true), go(false)"#;
         "the merge arm was dropped or duplicated:\n{code}"
     );
     let sig = signature(&transformed);
-    assert!(sig.contains("af") && sig.contains("bef"), "{sig}");
+    assert!(
+        sig.contains("\"f\", \"bef\""),
+        "both calls must reach the merge once: {sig}"
+    );
 }
 #[test]
 fn unflattens_a_conditional_fork_that_exits_at_the_same_state() {
