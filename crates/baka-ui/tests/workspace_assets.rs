@@ -136,6 +136,30 @@ fn the_brand_font_and_logo_ship_inside_the_binary() {
 }
 
 #[test]
+fn loaded_code_depth_and_environment_identity_are_exposed() {
+    let html = baka_ui::INDEX.text();
+    let js = baka_ui::JS.text();
+    for id in ["opt-depth", "opt-place-id", "opt-game-id"] {
+        assert!(
+            html.contains(&format!("id=\"{id}\"")),
+            "the workspace no longer exposes {id}"
+        );
+    }
+    assert!(
+        js.contains("dynamic_depth: Math.max(0, Math.min(4"),
+        "the workspace no longer sends the loaded-code depth"
+    );
+    assert!(
+        js.contains("chunk.recovered"),
+        "the Runtime tab does not render a reconstructed captured chunk"
+    );
+    assert!(
+        js.contains("chunk.recovery_error"),
+        "the Runtime tab hides a failed chunk reconstruction"
+    );
+}
+
+#[test]
 fn the_sandbox_step_budget_is_a_logarithmic_slider() {
     let html = baka_ui::INDEX.text();
     let js = baka_ui::JS.text();

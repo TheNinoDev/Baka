@@ -1150,6 +1150,20 @@ fn roblox_json() {
 }
 
 #[test]
+fn roblox_game_identity_is_configurable() {
+    let config = RuntimeConfig {
+        place_id: 424_242,
+        game_id: 987_654_321,
+        ..RuntimeConfig::default()
+    };
+    let result = execute("return game.PlaceId, game.GameId", &config).expect("parse");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let values = result.returned_json();
+    assert_eq!(values[0], 424242.0);
+    assert_eq!(values[1], 987654321.0);
+}
+
+#[test]
 fn roblox_utf8_graphemes_and_normalization() {
     // Roblox extends the Luau surface with UAX #29 grapheme clusters and
     // canonical normalization. The cluster boundaries are byte positions and
