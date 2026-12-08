@@ -451,15 +451,15 @@ fn run_desktop(from_shell: bool) -> u8 {
         Ok(()) => EXIT_OK,
         Err(e) => {
             let message = format!(
-                "Could not open the desktop window: {e}\n\nInstall the Microsoft Edge WebView2 runtime, or run `BAKA serve` and open the printed address in a browser."
+                "Could not open the desktop window: {e}\n\nBAKA draws its window with the GPU. Check that a graphics driver and a desktop session are available; every terminal command works without the window (`BAKA guide` lists them)."
             );
             if from_shell {
                 console::alert("BAKA could not start", &message);
             } else {
                 console::show();
                 eprintln!("error: could not open the desktop window: {e}");
-                eprintln!("hint: install the Microsoft Edge WebView2 runtime, or run");
-                eprintln!("      `BAKA serve` and open the printed address in a browser.");
+                eprintln!("hint: BAKA draws its window with the GPU; check the graphics driver and");
+                eprintln!("      the desktop session. Every terminal command works without it.");
             }
             EXIT_FAIL
         }
