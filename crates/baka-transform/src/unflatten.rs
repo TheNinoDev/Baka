@@ -1907,7 +1907,7 @@ fn trace(
                 if targets.len() == 1
                     && matches!(&targets[0], Place::Var(v) if *v == pc)
                     && values.len() == 1
-                    && !update_escapes_wrapper(&residual, &values[0])
+                    && !split_escapes_wrapper(&residual, &values[0], &None)
                 {
                     let value = values[0].clone();
                     seq.pop();
@@ -1992,7 +1992,7 @@ fn trace(
                 {
                     return None;
                 }
-                if update_escapes_wrapper(&residual, &values[0]) {
+                if split_escapes_wrapper(&residual, &values[0], &None) {
                     return None;
                 }
                 let step = match next_state(
@@ -2584,7 +2584,7 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
             // Lifting the assignment out of the wrapper also lifts the value
             // the trace consumes, but a local declared before it stays visible
             // inside this block only. The callers refuse a consumed update that
-            // reads such a local (`update_escapes_wrapper`); a surviving target
+            // reads such a local (`split_escapes_wrapper`); a surviving target
             // is appended back into this block instead.
             let residual = if rest.is_empty() {
                 None
@@ -2633,16 +2633,22 @@ fn state_value_is_closed(e: &Expr, source: StateSource) -> bool {
     }
 }
 
-/// Whether a consumed next-state expression reads a local declared inside the
-/// residual wrapper that is emitted before it.
+/// Whether the split would move a value or a surviving target out of the
+/// scope that declares it.
 ///
 /// `split_state_update` may look through a `do ... end` wrapper, but the trace
-/// prints the consumed update after that wrapper: a local declared in it would
-/// be out of scope at the call. A surviving target is appended back inside the
-/// wrapper, so only the next-state expression can escape. Any local declared
-/// anywhere in the residual is a conservative superset of the ones in scope at
-/// the original update, which was the wrapper's last statement.
-fn update_escapes_wrapper(residual: &Option<Statement>, next: &Expr) -> bool {
+/// prints the consumed update after that wrapper and appends the surviving
+/// assignment to the wrapper's own block. A local declared anywhere in the
+/// wrapper is out of scope for the consumed update. A local declared in a
+/// nested block of the wrapper is also out of scope for the appended
+/// assignment, where reading it would fall back to a global and writing it
+/// would create one; a local declared in the wrapper's top-level block is
+/// still visible.
+fn split_escapes_wrapper(
+    residual: &Option<Statement>,
+    next: &Expr,
+    rest: &Option<(Vec<Place>, Vec<Expr>)>,
+) -> bool {
     let Some(Statement {
         kind: StmtKind::Do(block),
         ..
@@ -2661,13 +2667,38 @@ fn update_escapes_wrapper(residual: &Option<Statement>, next: &Expr) -> bool {
     if declared.is_empty() {
         return false;
     }
-    let probe = Block::new(vec![Statement::new(
-        StmtKind::Expr(next.clone()),
+    // A local declared directly in the wrapper's block is visible where the
+    // surviving assignment is appended; one declared in a nested block is not.
+    let mut top: BTreeSet<VarId> = BTreeSet::new();
+    for st in &block.stmts {
+        if let StmtKind::Local { vars, .. } = &st.kind {
+            top.extend(vars.iter().copied());
+        }
+    }
+    let nested: BTreeSet<VarId> = declared.difference(&top).copied().collect();
+    let mut reads: BTreeSet<VarId> = BTreeSet::new();
+    value_vars(next, &mut reads);
+    if reads.iter().any(|v| declared.contains(v)) {
+        return true;
+    }
+    let Some((targets, values)) = rest else {
+        return false;
+    };
+    let probe = Statement::new(
+        StmtKind::Assign {
+            targets: targets.clone(),
+            values: values.clone(),
+        },
         Span::default(),
-    )]);
-    let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
-    count_reads_block(&probe, &mut reads);
-    declared.iter().any(|v| reads.contains_key(v))
+    );
+    let mut rest_reads: BTreeSet<VarId> = BTreeSet::new();
+    stmt_value_vars(&probe, &mut rest_reads);
+    if rest_reads.iter().any(|v| nested.contains(v)) {
+        return true;
+    }
+    targets
+        .iter()
+        .any(|target| matches!(target, Place::Var(v) if nested.contains(v)))
 }
 
 /// Split a multiple assignment that writes the dispatcher state into the
@@ -2682,6 +2713,13 @@ fn update_escapes_wrapper(residual: &Option<Statement>, next: &Expr) -> bool {
 /// that both write the state are ambiguous, and an update that reads anything
 /// but the state is refused when another target survives because it would be
 /// resolved after that assignment.
+///
+/// A value list ending in a call, method call or vararg expands into every
+/// target past the explicit values, so a state that is one of those extra
+/// results is unknown and cannot be consumed. When the state has an explicit
+/// value before the expanding tail, removing it keeps the tail in the last
+/// position and every remaining target still receives the same result; adding
+/// the nil padding would instead truncate the call to one value.
 fn split_state_assign(
     targets: Vec<Place>,
     values: Vec<Expr>,
@@ -2700,6 +2738,17 @@ fn split_state_assign(
         }
     }
     let index = state_index?;
+    let expands = matches!(
+        values.last(),
+        Some(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)
+    );
+    // The state is an extra result of the tail, or it is the tail itself while
+    // later targets consume more of its results: either way the remaining
+    // targets would lose the values the call produced for them.
+    if expands && (index >= values.len() || (index + 1 == values.len() && index + 1 < targets.len()))
+    {
+        return None;
+    }
     let next = values.get(index).cloned().unwrap_or_else(Expr::nil);
     let mut rest_targets = targets;
     let mut rest_values = values;
@@ -2707,8 +2756,12 @@ fn split_state_assign(
     if index < rest_values.len() {
         rest_values.remove(index);
     }
-    while rest_values.len() < rest_targets.len() {
-        rest_values.push(Expr::nil());
+    // An expanding tail still fills the remaining targets; padding it would
+    // turn the last expression into one that is no longer in tail position.
+    if !expands {
+        while rest_values.len() < rest_targets.len() {
+            rest_values.push(Expr::nil());
+        }
     }
     let rest = if rest_targets.is_empty() {
         None
@@ -4094,7 +4147,7 @@ fn branch_store(block: &Block, source: StateSource) -> Option<BranchStore> {
     let span = last.span;
     let (residual, targets, values) = split_state_update(&last)?;
     let (next, rest) = split_state_assign(targets, values, source)?;
-    if update_escapes_wrapper(&residual, &next) {
+    if split_escapes_wrapper(&residual, &next, &rest) {
         return None;
     }
     let mut residual = residual;
@@ -4332,7 +4385,7 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
                 let span = last.span;
                 let (residual, targets, values) = split_state_update(last)?;
                 let (next, rest) = split_state_assign(targets, values, source)?;
-                if update_escapes_wrapper(&residual, &next) {
+                if split_escapes_wrapper(&residual, &next, &rest) {
                     return None;
                 }
                 let index = seq.len() - 1;

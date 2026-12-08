@@ -6494,6 +6494,144 @@ fn unflattens_a_state_update_that_reads_the_state() {
 }
 
 #[test]
+fn refuses_a_state_fed_by_the_second_result_of_a_call() {
+    // `x, s = f()` gives the state the second return value. The split cannot
+    // see that value, and assuming nil would follow a different branch, so the
+    // dispatcher has to stay.
+    let src = r#"local function f() return 10, 2 end
+local s = 1
+local x = 0
+local y = 0
+while s ~= 0 do
+  if s == 1 then
+    x, s = f()
+  elseif s == 2 then
+    y = 99
+    s = 0
+  else
+    s = 0
+  end
+end
+return x, y"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "an unknown extra return was traced: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
+    assert!(
+        signature(&run(&code)).contains("10, 99"),
+        "the preserved program changed behaviour: {code}"
+    );
+}
+
+#[test]
+fn keeps_an_expanding_tail_when_the_state_has_an_explicit_value() {
+    // Removing the explicit state value from `s, x, y = 2, f()` must leave
+    // `x, y = f()`; padding it with nil would truncate the call to one value.
+    let src = r#"local function f() return 10, 20 end
+local s = 1
+local x, y = 0, 0
+while s ~= 0 do
+  if s == 1 then
+    s, x, y = 2, f()
+  elseif s == 2 then
+    s = 0
+  end
+end
+return x, y"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the expanding tail refused the split: {code}");
+    assert!(!code.contains("while"), "the dispatcher survived: {code}");
+    assert!(
+        signature(&run(&code)).contains("10, 20"),
+        "the surviving assignment truncated the call: {code}"
+    );
+}
+
+#[test]
+fn refuses_a_surviving_value_that_reads_a_nested_wrapper_local() {
+    // The update value `x + 1` belongs to the inner do block. Lifting the
+    // surviving assignment to the outer wrapper would read a global instead,
+    // so the dispatcher has to stay.
+    let src = r#"x = 999
+local function go()
+  local s = 1
+  local t = 0
+  while s ~= 0 do
+    if s == 1 then
+      do
+        do
+          local x = 41
+          s, t = 2, x + 1
+        end
+      end
+    elseif s == 2 then
+      s = 0
+    end
+  end
+  return t
+end
+return go()"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a nested value escaped its wrapper: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
+    assert!(
+        signature(&run(&code)).contains("42"),
+        "the preserved program changed behaviour: {code}"
+    );
+}
+
+#[test]
+fn refuses_a_surviving_target_declared_in_a_nested_wrapper() {
+    // The surviving target `t` is declared in the inner do block. Appending
+    // its assignment to the outer wrapper would write a global, so the
+    // dispatcher has to stay.
+    let src = r#"local s = 1
+local out = ""
+while s ~= 0 do
+  if s == 1 then
+    do
+      do
+        local t
+        s, t = 2, "x"
+      end
+    end
+  elseif s == 2 then
+    out = out .. "b"
+    s = 0
+  end
+end
+return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a nested target escaped its wrapper: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn unflattens_a_surviving_assignment_that_reads_a_visible_wrapper_local() {
+    // The local `x` is declared directly in the wrapper, so the surviving
+    // assignment stays in the same block and reads the value it always read.
+    let src = r#"local s = 1
+local out = 0
+while s ~= 0 do
+  if s == 1 then
+    do
+      local x = 41
+      s, out = 2, x + 1
+    end
+  elseif s == 2 then
+    s = 0
+  end
+end
+return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the visible local refused the split: {code}");
+    assert!(!code.contains("while"), "the dispatcher survived: {code}");
+    assert!(
+        signature(&run(&code)).contains("42"),
+        "the surviving assignment changed behaviour: {code}"
+    );
+}
+
+#[test]
 fn keeps_the_scope_of_a_surviving_target() {
     // The local tag lives inside the do block. Lifting the surviving assignment
     // out of the block would write a global instead, so it stays inside and the
