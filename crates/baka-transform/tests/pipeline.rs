@@ -6983,12 +6983,14 @@ print(table.concat(out, ","))"#;
 
 #[test]
 fn replays_a_live_standard_global_read() {
-    // `type` and `select` are live out of the region, but a function value
-    // cannot be serialised as a literal. Each binding's only definition is the
-    // global read itself, and nothing the region can contain assigns a global,
-    // so the replay reads the same globals the probe saw.
+    // `type`, `next` and `select` are live out of the region, but a function
+    // value cannot be serialised as a literal. Each binding's only definition is
+    // the global read itself, and nothing the region can contain assigns a
+    // global, so the replay reads the same globals the probe saw. `next` is a
+    // read-only alias here: calling it is still refused.
     let (code, _sig) = check_prefix(
         r#"local t = type
+local n = next
 local p = select
 local q = 0
 local s = 0
@@ -6997,10 +6999,11 @@ while q ~= 6 do
   q = q + 2
 end
 local host = game
-return t(q) .. t(p), q, s, host"#,
+return t(q) .. t(n) .. t(p), q, s, host"#,
     );
     assert!(!code.contains("while"), "the closed loop survived:\n{code}");
     assert!(code.contains("type"), "the standard function was lost:\n{code}");
+    assert!(code.contains("next"), "the standard function was lost:\n{code}");
     assert!(code.contains("select"), "the standard function was lost:\n{code}");
 }
 

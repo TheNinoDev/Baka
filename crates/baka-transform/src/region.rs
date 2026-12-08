@@ -1617,6 +1617,12 @@ fn callback_global_ok(name: &str) -> bool {
 fn global_read_ok(name: &str) -> bool {
     ALLOWED_GLOBALS.contains(&name)
         || ABORT_GLOBALS.contains(&name)
+        // Taking the value of a standard function executes nothing; only a call
+        // runs it, and every call is still gated by `call_path_ok`. A loader
+        // aliases `next` and `pairs` next to the other standard functions, so
+        // the aliases must stay in the neutral prefix even though calling them
+        // is refused (their iteration order is unspecified).
+        || matches!(name, "next" | "pairs")
         // Output and numeric conversion are deterministic on primitives; a
         // table representation is caught later by the identity check.
         || matches!(name, "print" | "load" | "loadstring" | "tostring" | "tonumber")
