@@ -1643,6 +1643,112 @@ return out, s"#;
 }
 
 #[test]
+fn unflattens_a_fork_whose_target_is_an_effect_helper() {
+    // One fork branch stores the literal returned by a helper that also does
+    // work. The call must run inside that branch, after its effects and before
+    // the target arm, exactly where the original store evaluated it.
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  end
+  out = out .. "b"
+  return 0
+end
+local pc = 1
+while pc ~= 0 do
+  if pc == 1 then
+    out = out .. "1"
+    if out ~= "" then pc = step(pc) else pc = 3 end
+  elseif pc == 2 then
+    out = out .. "2"
+    pc = 0
+  elseif pc == 3 then
+    out = out .. "3"
+    pc = 0
+  end
+end
+return out, pc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the fork blocked the trace: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    assert!(code.contains("step("), "the helper call was dropped: {code}");
+    assert!(
+        signature(&run(&code)).contains(r#""1a2", 0"#),
+        "the helper target ran in the wrong branch: {code}"
+    );
+}
+
+#[test]
+fn unflattens_a_cell_fork_whose_target_is_an_effect_helper() {
+    let src = r#"local out = ""
+local function step(s)
+  if s == 1 then
+    out = out .. "a"
+    return 2
+  end
+  out = out .. "b"
+  return 0
+end
+local state = { 1 }
+while state[1] ~= 0 do
+  local s = state[1]
+  if s == 1 then
+    out = out .. "1"
+    if out ~= "" then state[1] = step(s) else state[1] = 3 end
+  elseif s == 2 then
+    out = out .. "2"
+    state[1] = 0
+  elseif s == 3 then
+    out = out .. "3"
+    state[1] = 0
+  end
+end
+return out, state[1]"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the cell fork blocked the trace: {code}");
+    assert!(!code.contains("while"), "dispatcher remains: {code}");
+    assert!(code.contains("step("), "the helper call was dropped: {code}");
+    assert!(
+        signature(&run(&code)).contains(r#""1a2", 0"#),
+        "the helper target ran in the wrong branch: {code}"
+    );
+}
+
+#[test]
+fn refuses_a_fork_helper_whose_extra_argument_reads_the_state() {
+    let src = r#"local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  end
+  out = out .. tag
+  return 0
+end
+local pc = 1
+while pc ~= 0 do
+  if pc == 1 then
+    out = out .. "1"
+    if out ~= "" then pc = step(pc, pc) else pc = 3 end
+  elseif pc == 2 then
+    pc = 0
+  elseif pc == 3 then
+    pc = 0
+  end
+end
+return out, pc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a state-reading fork target was accepted: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    assert!(
+        signature(&run(&code)).contains(r#""11", 0"#),
+        "the refusal changed the program: {code}"
+    );
+}
+
+#[test]
 fn unflattens_a_dispatcher_through_consecutive_effect_helper_ifs() {
     let src = r#"local out = ""
 local function step(s)
