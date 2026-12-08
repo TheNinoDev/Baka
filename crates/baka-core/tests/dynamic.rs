@@ -89,7 +89,7 @@ print(f())
 fn a_loader_inside_a_captured_chunk_is_followed_at_depth_two() {
     let source = r#"
 local arg = ...
-local loader = "return load(\"return \" .. tostring((...)))()"
+local loader = "return load(\"return \" .. tostring((...)))()--" .. tostring(arg or "")
 local f = load(loader)
 return f
 "#;
@@ -149,6 +149,10 @@ return f
 
 #[test]
 fn environment_identity_reaches_the_loader_probe() {
+    // The annotation makes this a Luau chunk, and the Luau surface hides the
+    // Lua-only `load` exactly as Roblox does. A Roblox loader therefore uses
+    // `loadstring`; the probe must observe the chunk only when the configured
+    // place passes the gate.
     let source = r#"
 local place: number = game.PlaceId
 if place ~= 424242 then
@@ -156,7 +160,7 @@ if place ~= 424242 then
 end
 local arg = ...
 local payload = "return " .. tostring(arg or 7)
-print(load(payload)())
+print(loadstring(payload)())
 "#;
     let with_place = EngineOptions {
         verify: false,
