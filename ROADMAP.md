@@ -9,7 +9,7 @@ implemented yet, so the input is preserved unchanged; RESEARCH = a question
 inside a planned milestone that still needs investigation before its design is
 fixed.
 
-## Current state (v0.16.0)
+## Current state (v0.17.0)
 
 | Area | Status | Evidence |
 | --- | --- | --- |
@@ -230,6 +230,30 @@ Next:
 - Documentation: generated API schema, screenshots in the README.
 
 ## Completed milestones
+
+### v0.17.0 dispatch-shape release
+
+- A dispatcher arm may contain its own `repeat`, `while` or `for` with a
+  `break` or `continue`; the control statement stays bound to the nested loop,
+  so only a jump outside every nested loop keeps the dispatcher.
+- A state stored and tested as an offset from an invariant local
+  (`local base = c[22] - 65371; local state = 24 + base; while state ~= 26 + base`)
+  is rebased to absolute values when every use is a comparison with `base + k`
+  or a whole-variable store of one; a written base, a captured or outliving
+  state, a value use or a jump keeps the loop.
+- A loop that tests a control flag while its arms advance a separate state local
+  is traced: a trailing falsy store into the flag ends the trace and the flag
+  disappears with the loop.
+- A trailing conditional update whose paths store different next states, meet a
+  second fork, or return from the enclosing function is emitted as one branch
+  and the trace continues from the merge state.
+- An arm may read the state as a value or a table key; every read is replaced
+  with the literal state the visit carried.
+- A numeric-`for` dispatch loop is lifted, a closure invoked in place is
+  inlined, a literal instruction stream held in the loop's constructor is
+  decoded, the Windows window runs natively on Rune, and the workspace ships an
+  Android package, one-click sharing and issue reporting and a logarithmic
+  step-budget slider.
 
 ### v0.16.0 capability release
 
