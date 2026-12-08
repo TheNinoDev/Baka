@@ -610,7 +610,10 @@ binary-search tree of ordered comparisons (`<`, `<=`, `>`, `>=`) instead of one
 equality test per state, which is how a compiled switch is often lowered; the
 tree is evaluated against the traced state and only the selected leaf is
 emitted. A leaf may end by returning from the enclosing function instead of
-storing a next state; the return is emitted and the trace stops. A scalar
+storing a next state; the return is emitted and the trace stops. A guarded
+early `return` before the arm's state store is emitted in place too: it leaves
+the same enclosing function the loop did, and a read of the state inside it is
+replaced with the literal the visit carried. A scalar
 dispatcher uses the same selector, and its initial value may be one target of a
 declaration that also defines unrelated locals (`local marker, state, name =
 "m", 3, "n"`): the seed is taken from the state's own position, and a target
@@ -642,17 +645,18 @@ writes that state back after the recovered block.
 
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
-refused, as are jumps, data-dependent dispatch and a binary-search arm test
-whose state or bound is not an integer. A pure transition helper with an extra
-parameter, a non-literal comparison or a conditional or computed return is
-preserved, as is a helper loop that contains a missing branch or map key, a
-cycle or a non-literal exit test, a helper that captures the dispatcher state,
-an effect helper argument that would read the state cell after the loop is
-removed, an update that does not fold for the state the trace reaches, and a
-handler closure that is also called outside the dispatcher. A fork is preserved
-when a path is cyclic, when the two paths leave the loop at different states,
-when a path contains a second fork, when a fork target is an effect helper, or
-when the dispatcher has a trailing guard. A handler table that mixes state-assignment and return-form
+refused, as are jumps, a guarded `break`, `goto` or label inside an arm,
+data-dependent dispatch and a binary-search arm test whose state or bound is
+not an integer. A pure transition helper with an extra parameter, a non-literal
+comparison or a conditional or computed return is preserved, as is a helper loop
+that contains a missing branch or map key, a cycle or a non-literal exit test, a
+helper that captures the dispatcher state, an effect helper argument that would
+read the state cell after the loop is removed, an update that does not fold for
+the state the trace reaches, and a handler closure that is also called outside
+the dispatcher. A fork is preserved when a path is cyclic, when the two paths
+leave the loop at different states, when a path contains a second fork, when a
+fork target is an effect helper, or when the dispatcher has a trailing guard.
+A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or
 non-empty, when the field key is computed, or when a handler mentions the root.
