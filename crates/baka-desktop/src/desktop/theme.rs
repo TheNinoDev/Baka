@@ -453,7 +453,7 @@ pub fn icon_button(key: &str, kind: Icon, label: &str, p: &Palette) -> El {
 pub fn tab(key: &str, label: &str, active: bool, p: &Palette) -> El {
     let tab_name = label.to_string();
     col()
-        .key(key)
+        .key(format!("result-tab-{key}"))
         .role("tab")
         .label(label)
         .focusable(true)
@@ -670,12 +670,14 @@ pub fn kv(p: &Palette, pairs: Vec<(&str, String)>) -> El {
     let count = pairs.len();
     col()
         .w_full()
+        .min_w(0.0)
         .radius(11.0)
         .border(1.0, p.hair)
         .fill(p.s1)
         .children(pairs.into_iter().enumerate().map(move |(index, (k, v))| {
             let mut row = row()
                 .w_full()
+                .min_w(0.0)
                 .padding(9.0)
                 .px(13.0)
                 .gap(16.0)
@@ -687,6 +689,7 @@ pub fn kv(p: &Palette, pairs: Vec<(&str, String)>) -> El {
                 .child(
                     text(v)
                         .grow(1.0)
+                        .min_w(0.0)
                         .wrap_anywhere()
                         .font(styles::mono_small())
                         .color(p.ink),

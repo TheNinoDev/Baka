@@ -438,17 +438,33 @@ fn output_pane(s: &State, p: &Palette) -> El {
 }
 
 fn tab_strip(s: &State, p: &Palette) -> El {
+    let active = s.tab.label();
     row()
         .w_full()
         .h(46.0)
         .px(8.0)
         .fill(p.s0)
         .child(
-            row().grow(1.0).h_full().min_w(0.0).children(
-                Tab::all().map(|tab| theme::tab(tab.label(), tab.label(), s.tab == tab, p)),
-            ),
+            row()
+                .grow(1.0)
+                .h_full()
+                .min_w(0.0)
+                .scroll_x()
+                .scroll_edge_fade(22.0)
+                .children(
+                    Tab::all().map(|tab| theme::tab(tab.label(), tab.label(), s.tab == tab, p)),
+                ),
         )
         .child(theme::divider(p, false).h(24.0))
+        .child(
+            el()
+                .key(format!("tab-reveal-{active}"))
+                .w(0.0)
+                .h(0.0)
+                .on_mount(move |_s: &mut State, tx: &mut rune::Tx| {
+                    tx.scroll_into_view(format!("result-tab-{active}"));
+                }),
+        )
         .child(
             row()
                 .gap(2.0)
@@ -525,14 +541,15 @@ fn result_strip(s: &State, p: &Palette) -> El {
     row()
         .w_full()
         .h(84.0)
-        .px(20.0)
+        .px(16.0)
         .items_center()
         .fill(p.s1)
         .child(
             row()
                 .gap(13.0)
                 .items_center()
-                .w(305.0)
+                .grow(1.0)
+                .max_w(305.0)
                 .min_w(0.0)
                 .child(
                     el().w(30.0)
@@ -568,7 +585,7 @@ fn result_strip(s: &State, p: &Palette) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(7.0)
-                .px(22.0)
+                .px(14.0)
                 .child(
                     row()
                         .w_full()
@@ -584,7 +601,7 @@ fn result_strip(s: &State, p: &Palette) -> El {
                         } else {
                             vec![el()
                                 .h(19.0)
-                                .px(7.0)
+                                .px(6.0)
                                 .center()
                                 .radius(5.0)
                                 .border(1.0, p.ok.alpha(0.24))
@@ -598,7 +615,8 @@ fn result_strip(s: &State, p: &Palette) -> El {
                 )
                 .child(
                     row()
-                        .gap(8.0)
+                        .w_full()
+                        .gap(6.0)
                         .items_center()
                         .child(
                             text(if idle {
@@ -607,7 +625,9 @@ fn result_strip(s: &State, p: &Palette) -> El {
                                 format::bytes(input_bytes)
                             })
                             .font(styles::mono(12.0))
-                            .color(if idle { p.ink3 } else { p.ink2 }),
+                            .color(if idle { p.ink3 } else { p.ink2 })
+                            .min_w(0.0)
+                            .truncate(),
                         )
                         .children(if idle {
                             Vec::new()
@@ -616,11 +636,9 @@ fn result_strip(s: &State, p: &Palette) -> El {
                                 theme::icon(Icon::Chevron, 11.0, p.ink3).rotate(-1.5708),
                                 text(format::bytes(output_bytes))
                                     .font(styles::mono(12.0))
-                                    .color(p.ink),
-                                text("reconstructed")
-                                    .font(styles::small())
-                                    .color(p.ink3)
-                                    .pl(2.0),
+                                    .color(p.ink)
+                                    .min_w(0.0)
+                                    .truncate(),
                             ]
                         }),
                 )
@@ -660,14 +678,14 @@ fn result_strip(s: &State, p: &Palette) -> El {
 fn kpi(p: &Palette, label: &str, value: String) -> El {
     col()
         .gap(4.0)
-        .w(92.0)
-        .pl(18.0)
+        .w(84.0)
+        .pl(14.0)
         .child(
             text(label.to_uppercase())
                 .font(styles::micro())
                 .color(p.ink3),
         )
-        .child(text(value).font(styles::metric()).color(p.ink))
+        .child(text(value).font(styles::metric()).color(p.ink).truncate())
 }
 
 fn verdict(s: &State) -> (&'static str, &'static str, &'static str) {
