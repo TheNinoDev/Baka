@@ -576,8 +576,12 @@ contract as Luau.
 While/if, repeat/until and backward-goto state machines driven by a literal
 program counter are traced and rebuilt as straight-line code when the trace is
 unambiguous, including a `while true` loop whose exit test trails the branch
-chain. The state may be an integer, string, boolean or nil scalar local
-(including a truthiness test such as `while state do`), or a literal cell of a
+chain. A two-variable form tests a control flag in the loop condition while the
+state lives in another local (`while alive do ... alive = false ... end`): the
+trailing falsy store ends the trace, and the flag is removed with the loop when
+it is read only by the condition. The state may be an integer, string, boolean
+or nil scalar local (including a truthiness test such as `while state do`), or
+a literal cell of a
 fresh local table read through a snapshot local, tested directly in the
 conditions, or used as the loop's exit test. A next state may be a literal, a
 closed expression over the current state (arithmetic, bitwise, shift,
@@ -655,8 +659,9 @@ writes that state back after the recovered block.
 Limit: requires a finite, statically traceable transition set. A transition
 table that is captured, mutated or observed outside the consumed update is
 refused, as are jumps, a guarded `break`, `goto` or label inside an arm,
-data-dependent dispatch and a binary-search arm test whose state or bound is
-not an integer. A pure transition helper with an extra parameter, a non-literal
+data-dependent dispatch, a control flag that is read by an arm, captured by a
+closure or stored anywhere but as the trailing falsy statement of its block,
+and a binary-search arm test whose state or bound is not an integer. A pure transition helper with an extra parameter, a non-literal
 comparison or a conditional or computed return is preserved, as is a helper loop
 that contains a missing branch or map key, a cycle or a non-literal exit test, a
 helper that captures the dispatcher state, an effect helper argument that would

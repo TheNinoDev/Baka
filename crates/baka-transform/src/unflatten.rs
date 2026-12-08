@@ -1345,6 +1345,11 @@ fn unflatten_block(
         let mut replacement: Option<(Source, Block)> = None;
         let mut scalar_shape: Option<(Shape, &Block, Option<VarId>)> = None;
         let mut cell_shape: Option<(Shape, &Block, Cell)> = None;
+        // A two-variable dispatcher tests a control flag in the loop
+        // condition instead of the state. The flag ending an arm is the loop
+        // exit, so it is recorded here and every arm parser treats a trailing
+        // falsy store into it as the arm's stop.
+        let mut stop_flag: Option<VarId> = None;
         match &st.kind {
             StmtKind::While { cond, body } => {
                 if matches!(cond, Expr::Const(Literal::Bool(true))) {
@@ -1357,7 +1362,24 @@ fn unflatten_block(
                         scalar_shape = Some((Shape::WhileTrue, body, None));
                     }
                 } else if let Some((pc, test)) = parse_exit(cond, true) {
-                    scalar_shape = Some((Shape::WhileTest(test), body, Some(pc)));
+                    if matches!(test, ExitWhen::Falsy)
+                        && pending.get(&pc).is_some_and(|state| state.truthy())
+                        && !captured.contains(&pc)
+                        && reads.get(&pc).copied().unwrap_or(0) == 1
+                        && flag_stores_are_terminal(body, pc)
+                    {
+                        // `while alive do ... alive = false ... end`: the
+                        // condition local is a control flag, not the state.
+                        // It is read only by the condition (a function-wide
+                        // count of one), so no arm observes it and removing
+                        // the loop cannot change an observable value. The
+                        // dispatcher state is a separate local that the trace
+                        // follows as if the loop were `while true`.
+                        stop_flag = Some(pc);
+                        scalar_shape = Some((Shape::WhileTrue, body, None));
+                    } else {
+                        scalar_shape = Some((Shape::WhileTest(test), body, Some(pc)));
+                    }
                 } else if let Some((cell, test)) = parse_cell_exit(cond, true) {
                     cell_shape = Some((Shape::WhileTest(test), body, cell));
                 }
@@ -1375,6 +1397,7 @@ fn unflatten_block(
             let candidates: Vec<(VarId, State)> = pending
                 .iter()
                 .filter(|(pc, _)| cond_var.map(|cv| cv == **pc).unwrap_or(true))
+                .filter(|(pc, _)| Some(**pc) != stop_flag)
                 .map(|(pc, v)| (*pc, v.clone()))
                 .collect();
             for (pc, initial) in candidates {
@@ -1383,19 +1406,45 @@ fn unflatten_block(
                 // the tables that still hold known literal cells and try them
                 // when the direct trace fails.
                 if !captured.contains(&pc) {
-                    let mut traced = trace(body, pc, &initial, &shape, None, captured, transition_fns, effect_fns);
+                    let mut traced = trace(
+                        body,
+                        pc,
+                        &initial,
+                        &shape,
+                        None,
+                        captured,
+                        transition_fns,
+                        effect_fns,
+                        stop_flag,
+                    );
                     if traced.is_none() {
                         // A compiled switch keys its arms through a tree of
                         // ordered comparisons instead of one equality test per
                         // state. The leaf is selected per visit, so a
                         // transition map cannot be applied to a static key.
-                        traced = trace_tree(body, pc, &initial, &shape, transition_fns, effect_fns);
+                        traced = trace_tree(
+                            body,
+                            pc,
+                            &initial,
+                            &shape,
+                            transition_fns,
+                            effect_fns,
+                            stop_flag,
+                        );
                     }
                     if traced.is_none() {
                         for (table, cells) in transition_maps(&pending_cells, captured) {
-                            if let Some(found) =
-                                trace(body, pc, &initial, &shape, Some((table, &cells)), captured, transition_fns, effect_fns)
-                            {
+                            if let Some(found) = trace(
+                                body,
+                                pc,
+                                &initial,
+                                &shape,
+                                Some((table, &cells)),
+                                captured,
+                                transition_fns,
+                                effect_fns,
+                                stop_flag,
+                            ) {
                                 traced = Some(found);
                                 break;
                             }
@@ -1814,6 +1863,7 @@ fn trace(
     captured: &BTreeSet<VarId>,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
+    stop_flag: Option<VarId>,
 ) -> Option<(Vec<Statement>, u64, State)> {
     let (branches, else_block): (&[(Expr, Block)], Option<&Block>) =
         match &body.stmts.first()?.kind {
@@ -1924,6 +1974,14 @@ fn trace(
         }
         let end = match jumped {
             Some(end) => end,
+            None if shared_update.is_none()
+                && stop_flag.is_some_and(|flag| {
+                    seq.last().is_some_and(|st| flag_false_statement(st, flag))
+                }) =>
+            {
+                seq.pop();
+                FallbackEnd::Stop
+            }
             None => match seq.last().map(|s| &s.kind) {
                 Some(StmtKind::Break) => {
                     seq.pop();
@@ -1940,6 +1998,9 @@ fn trace(
             },
         };
         if seq.iter().any(|s| stmt_unsafe_for_unflatten(s, pc)) {
+            return None;
+        }
+        if stop_flag.is_some_and(|flag| seq.iter().any(|st| statement_writes_var(st, flag))) {
             return None;
         }
         // Reads of the state inside the arm are substituted with the literal
@@ -1986,6 +2047,19 @@ fn trace(
                 StmtKind::Return { .. } => next = Some(Next::Return),
                 _ => {}
             }
+        }
+        // An arm that stores a falsy value into the loop's control flag ends
+        // the dispatcher exactly as a break: nothing follows the store, and
+        // the condition fails before the next iteration.
+        // Only without a shared update: otherwise the update still runs after
+        // the branch clears the flag, and skipping it would drop its effects.
+        if next.is_none()
+            && shared_update.is_none()
+            && stop_flag
+                .is_some_and(|flag| seq.last().is_some_and(|st| flag_false_statement(st, flag)))
+        {
+            seq.pop();
+            next = Some(Next::Stop);
         }
         if next.is_none() && shared_update.is_none() {
             let consumed = seq.last().and_then(|last| {
@@ -2066,6 +2140,9 @@ fn trace(
             return None;
         }
         let seq = Block::new(seq);
+        if stop_flag.is_some_and(|flag| seq.stmts.iter().any(|st| statement_writes_var(st, flag))) {
+            return None;
+        }
         let mut handler_reads: BTreeMap<VarId, u32> = BTreeMap::new();
         count_reads_block(&seq, &mut handler_reads);
         consumed_reads += handler_reads.get(&pc).copied().unwrap_or(0);
@@ -4058,6 +4135,7 @@ fn dispatch_if(
     stmt: &Statement,
     source: StateSource,
     arms: &mut Vec<DispatchArm>,
+    stop_flag: Option<VarId>,
 ) -> Option<DispatchNode> {
     let StmtKind::If {
         branches,
@@ -4069,7 +4147,7 @@ fn dispatch_if(
     if branches.is_empty() {
         return None;
     }
-    dispatch_chain(branches, else_block.as_ref(), 0, source, arms)
+    dispatch_chain(branches, else_block.as_ref(), 0, source, arms, stop_flag)
 }
 
 fn dispatch_chain(
@@ -4078,12 +4156,13 @@ fn dispatch_chain(
     index: usize,
     source: StateSource,
     arms: &mut Vec<DispatchArm>,
+    stop_flag: Option<VarId>,
 ) -> Option<DispatchNode> {
     let Some((cond, block)) = branches.get(index) else {
-        return dispatch_block(else_block?, source, arms);
+        return dispatch_block(else_block?, source, arms, stop_flag);
     };
     let test = state_test(cond, source)?;
-    let then = dispatch_block(block, source, arms)?;
+    let then = dispatch_block(block, source, arms, stop_flag)?;
     // `elseif` is a test nested in the previous test's default branch.
     let otherwise = if index + 1 < branches.len() || else_block.is_some() {
         Some(Box::new(dispatch_chain(
@@ -4092,6 +4171,7 @@ fn dispatch_chain(
             index + 1,
             source,
             arms,
+            stop_flag,
         )?))
     } else {
         None
@@ -4109,6 +4189,7 @@ fn dispatch_block(
     block: &Block,
     source: StateSource,
     arms: &mut Vec<DispatchArm>,
+    stop_flag: Option<VarId>,
 ) -> Option<DispatchNode> {
     if let [stmt] = block.stmts.as_slice() {
         if let StmtKind::If { branches, .. } = &stmt.kind {
@@ -4117,11 +4198,11 @@ fn dispatch_block(
                 .and_then(|entry| state_test(&entry.0, source))
                 .is_some();
             if names_state {
-                return dispatch_if(stmt, source, arms);
+                return dispatch_if(stmt, source, arms, stop_flag);
             }
         }
     }
-    let arm = dispatch_arm(block, source)?;
+    let arm = dispatch_arm(block, source, stop_flag)?;
     arms.push(arm);
     Some(DispatchNode::Arm(arms.len() - 1))
 }
@@ -4423,94 +4504,193 @@ fn return_fork(
     }
 }
 
+/// Whether a statement stores a falsy constant into the loop's control flag.
+///
+/// The store is the loop's exit in a two-variable dispatcher: it is the last
+/// statement of the arm, so the condition fails before the next iteration and
+/// removing the loop leaves nothing else to run.
+fn flag_false_statement(st: &Statement, flag: VarId) -> bool {
+    let StmtKind::Assign { targets, values } = &st.kind else {
+        return false;
+    };
+    matches!(targets.as_slice(), [Place::Var(v)] if *v == flag)
+        && matches!(
+            values.as_slice(),
+            [Expr::Const(Literal::Bool(false) | Literal::Nil)]
+        )
+}
+
+/// Whether a statement assigns the variable, directly or in a nested block.
+fn statement_writes_var(st: &Statement, var: VarId) -> bool {
+    let mut written: BTreeSet<VarId> = BTreeSet::new();
+    crate::constprop::assigned_vars_in_stmt(st, &mut written);
+    written.contains(&var)
+}
+
+/// Whether every write to a loop's control flag is a trailing falsy store of
+/// its own block, and no nested loop writes it.
+///
+/// This is the cheap half of the proof: it rejects a store that runs before
+/// other work in its block, and any store inside a nested loop, where the next
+/// test of the flag belongs to that loop. The arm parsers finish the proof by
+/// refusing any store that survives into an emitted arm, so a store hidden
+/// behind a nested statement cannot be traced past either.
+fn flag_stores_are_terminal(block: &Block, flag: VarId) -> bool {
+    let last = block.stmts.len();
+    for (index, st) in block.stmts.iter().enumerate() {
+        let direct = match &st.kind {
+            StmtKind::Assign { targets, .. } => targets
+                .iter()
+                .any(|t| matches!(t, Place::Var(v) if *v == flag)),
+            StmtKind::Local { vars, .. } => vars.contains(&flag),
+            _ => false,
+        };
+        if direct {
+            if index + 1 != last || !flag_false_statement(st, flag) {
+                return false;
+            }
+            continue;
+        }
+        match &st.kind {
+            StmtKind::Do(inner) => {
+                if !flag_stores_are_terminal(inner, flag) {
+                    return false;
+                }
+            }
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, inner) in branches {
+                    if !flag_stores_are_terminal(inner, flag) {
+                        return false;
+                    }
+                }
+                if let Some(inner) = else_block {
+                    if !flag_stores_are_terminal(inner, flag) {
+                        return false;
+                    }
+                }
+            }
+            StmtKind::While { .. }
+            | StmtKind::Repeat { .. }
+            | StmtKind::NumericFor { .. }
+            | StmtKind::GenericFor { .. } => {
+                if statement_writes_var(st, flag) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Reduce one leaf to its payload and the way it leaves the dispatcher.
-fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
+fn dispatch_arm(
+    block: &Block,
+    source: StateSource,
+    stop_flag: Option<VarId>,
+) -> Option<DispatchArm> {
     if contains_goto(block) || contains_continue(block) || contains_label(block) {
         return None;
     }
     let mut seq = block.stmts.clone();
-    let end = match seq.last().map(|st| &st.kind) {
-        Some(StmtKind::Break) => {
-            seq.pop();
-            ArmEnd::Stop
-        }
-        // A trailing return ends the enclosing function exactly as it did
-        // inside the loop, so it is kept and the trace stops after it.
-        Some(StmtKind::Return { .. }) => ArmEnd::Return,
-        _ => {
-            let last = seq.last()?;
-            // A conditional update keeps its branches as one effect and
-            // continues with the state every path stores.
-            if let Some((effects, next)) = conditional_update(last, source) {
-                let index = seq.len() - 1;
-                seq.remove(index);
-                if let Some(effects) = effects {
-                    seq.insert(index, effects);
-                }
-                ArmEnd::Update(Expr::Const(next.literal()))
-            } else if let Some((cond, then_effects, else_effects, then_next, else_next)) =
-                conditional_fork(last, source)
-            {
-                let index = seq.len() - 1;
-                seq.remove(index);
-                ArmEnd::Fork {
-                    cond,
-                    then_effects,
-                    else_effects,
-                    then_next,
-                    else_next,
-                }
-            } else if let Some((cond, store_effects, store_next, return_block, store_in_then)) =
-                return_fork(last, source)
-            {
-                let index = seq.len() - 1;
-                seq.remove(index);
-                ArmEnd::ReturnFork {
-                    cond,
-                    store_effects,
-                    store_next,
-                    return_block,
-                    store_in_then,
-                }
-            } else if let Some((cond, then_next, else_next)) = ternary_fork(last, source) {
-                let index = seq.len() - 1;
-                seq.remove(index);
-                ArmEnd::Fork {
-                    cond,
-                    then_effects: None,
-                    else_effects: None,
-                    then_next,
-                    else_next,
-                }
-            } else {
-                let span = last.span;
-                let (residual, targets, values) = split_state_update(last)?;
-                let (next, rest) = split_state_assign(targets, values, source)?;
-                if split_escapes_wrapper(&residual, &next, &rest) {
-                    return None;
-                }
-                let index = seq.len() - 1;
-                seq.remove(index);
-                let mut residual = residual;
-                if let Some((targets, values)) = rest {
-                    let assign = Statement::new(StmtKind::Assign { targets, values }, span);
-                    // A surviving target keeps the scope of the wrapper its
-                    // assignment was written in, so it is appended to the
-                    // residual block instead of being lifted to the outer
-                    // level.
-                    match &mut residual {
-                        Some(Statement {
-                            kind: StmtKind::Do(block),
-                            ..
-                        }) => block.stmts.push(assign),
-                        Some(_) => return None,
-                        None => seq.push(assign),
+    // A trailing falsy store into the loop's control flag is the loop exit:
+    // nothing follows it, so the arm's effects stay and the write is dropped
+    // with the loop. It is handled before the generic match, but the arm still
+    // goes through the safety checks below.
+    let flag_stop =
+        stop_flag.is_some_and(|flag| seq.last().is_some_and(|st| flag_false_statement(st, flag)));
+    if flag_stop {
+        seq.pop();
+    }
+    let end = if flag_stop {
+        ArmEnd::Stop
+    } else {
+        match seq.last().map(|st| &st.kind) {
+            Some(StmtKind::Break) => {
+                seq.pop();
+                ArmEnd::Stop
+            }
+            // A trailing return ends the enclosing function exactly as it did
+            // inside the loop, so it is kept and the trace stops after it.
+            Some(StmtKind::Return { .. }) => ArmEnd::Return,
+            _ => {
+                let last = seq.last()?;
+                // A conditional update keeps its branches as one effect and
+                // continues with the state every path stores.
+                if let Some((effects, next)) = conditional_update(last, source) {
+                    let index = seq.len() - 1;
+                    seq.remove(index);
+                    if let Some(effects) = effects {
+                        seq.insert(index, effects);
                     }
+                    ArmEnd::Update(Expr::Const(next.literal()))
+                } else if let Some((cond, then_effects, else_effects, then_next, else_next)) =
+                    conditional_fork(last, source)
+                {
+                    let index = seq.len() - 1;
+                    seq.remove(index);
+                    ArmEnd::Fork {
+                        cond,
+                        then_effects,
+                        else_effects,
+                        then_next,
+                        else_next,
+                    }
+                } else if let Some((cond, store_effects, store_next, return_block, store_in_then)) =
+                    return_fork(last, source)
+                {
+                    let index = seq.len() - 1;
+                    seq.remove(index);
+                    ArmEnd::ReturnFork {
+                        cond,
+                        store_effects,
+                        store_next,
+                        return_block,
+                        store_in_then,
+                    }
+                } else if let Some((cond, then_next, else_next)) = ternary_fork(last, source) {
+                    let index = seq.len() - 1;
+                    seq.remove(index);
+                    ArmEnd::Fork {
+                        cond,
+                        then_effects: None,
+                        else_effects: None,
+                        then_next,
+                        else_next,
+                    }
+                } else {
+                    let span = last.span;
+                    let (residual, targets, values) = split_state_update(last)?;
+                    let (next, rest) = split_state_assign(targets, values, source)?;
+                    if split_escapes_wrapper(&residual, &next, &rest) {
+                        return None;
+                    }
+                    let index = seq.len() - 1;
+                    seq.remove(index);
+                    let mut residual = residual;
+                    if let Some((targets, values)) = rest {
+                        let assign = Statement::new(StmtKind::Assign { targets, values }, span);
+                        // A surviving target keeps the scope of the wrapper its
+                        // assignment was written in, so it is appended to the
+                        // residual block instead of being lifted to the outer
+                        // level.
+                        match &mut residual {
+                            Some(Statement {
+                                kind: StmtKind::Do(block),
+                                ..
+                            }) => block.stmts.push(assign),
+                            Some(_) => return None,
+                            None => seq.push(assign),
+                        }
+                    }
+                    if let Some(residual) = residual {
+                        seq.insert(index, residual);
+                    }
+                    ArmEnd::Update(next)
                 }
-                if let Some(residual) = residual {
-                    seq.insert(index, residual);
-                }
-                ArmEnd::Update(next)
             }
         }
     };
@@ -4523,6 +4703,11 @@ fn dispatch_arm(block: &Block, source: StateSource) -> Option<DispatchArm> {
         &seq[..]
     };
     if checked.iter().any(|st| stmt_unsafe_state(st, source)) {
+        return None;
+    }
+    // Only the trailing store consumed above may touch the flag. A surviving
+    // one would clear it while the trace keeps following the state.
+    if stop_flag.is_some_and(|flag| seq.iter().any(|st| statement_writes_var(st, flag))) {
         return None;
     }
     Some(DispatchArm {
@@ -4575,7 +4760,7 @@ fn trace_cell(
         substitute_cell_reads(block, cell, snapshot, state);
         !branch_reads_stale_cell(block, cell, snapshot)
     };
-    let tree = dispatch_if(&body.stmts[skip], source, &mut arms)?;
+    let tree = dispatch_if(&body.stmts[skip], source, &mut arms, None)?;
     if !shape.supports(initial) {
         return None;
     }
@@ -4806,6 +4991,7 @@ fn trace_tree(
     shape: &Shape,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
+    stop_flag: Option<VarId>,
 ) -> Option<(Vec<Statement>, u64, State)> {
     if matches!(shape, Shape::WhileGuard(_)) {
         return None;
@@ -4837,7 +5023,7 @@ fn trace_tree(
         return None;
     }
     let mut arms: Vec<DispatchArm> = Vec::new();
-    let tree = dispatch_if(dispatch, var_source, &mut arms)?;
+    let tree = dispatch_if(dispatch, var_source, &mut arms, stop_flag)?;
     if !shape.supports(initial) {
         return None;
     }

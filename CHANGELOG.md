@@ -7,6 +7,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A dispatcher may keep its state beside a control flag**: a loop such as
+  `while alive do` whose arms advance a separate state local and clear
+  `alive` on exit used to keep the whole loop. A trailing `alive = false` is
+  now the arm's exit, the effects before it stay in place, and the flag
+  disappears with the loop when it is read only by the condition. A flag read
+  by an arm, captured by a closure, cleared before another store, or stored
+  anywhere but as the trailing falsy statement of its block keeps the
+  dispatcher.
 - **A same-state conditional update no longer keeps its dispatcher**: a
   trailing `if` whose every path stores the same literal next state, and whose
   branches still do work, is reduced to the conditional effect it performs, and
