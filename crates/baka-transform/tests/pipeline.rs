@@ -7079,6 +7079,180 @@ fn unflattens_a_nested_dispatcher_with_inner_side_effects() {
 }
 
 #[test]
+fn unflattens_a_dispatcher_that_ends_through_a_control_flag() {
+    // The loop tests a flag while the arms advance a separate state local.
+    // The arm that clears the flag is the loop exit, so the dispatcher is a
+    // straight-line sequence and the flag disappears with the loop.
+    let (code, sig) = check_passes(
+        r#"local alive = true
+           local pc = 1
+           local out = 0
+           while alive do
+             if pc == 1 then
+               out = out + 1
+               pc = 2
+             elseif pc == 2 then
+               out = out + 10
+               alive = false
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("11"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_flag_dispatcher_with_an_ordered_test_tree() {
+    // The same two-variable shape with ordered comparisons instead of one
+    // equality test per state.
+    let (code, sig) = check_passes(
+        r#"local alive, pc = true, 1
+           local out = 0
+           while alive do
+             if pc <= 5 then
+               if pc < 3 then
+                 if pc == 1 then
+                   out = out + 10
+                   pc = 2
+                 else
+                   out = out + 20
+                   pc = 5
+                 end
+               else
+                 out = out + 30
+                 alive = false
+               end
+             else
+               out = out + 40
+               alive = false
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("60"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_flag_dispatcher_that_exits_through_its_default_arm() {
+    // The flag is cleared in the else arm, which is the dispatcher default:
+    // a state with no matching branch reaches it and the loop stops there.
+    let (code, sig) = check_passes(
+        r#"local alive = true
+           local pc = 1
+           local out = 0
+           while alive do
+             if pc == 1 then
+               out = out + 1
+               pc = 2
+             else
+               out = out + 10
+               alive = false
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("11"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_control_flag_loop_that_breaks() {
+    // The flag is never stored: the loop is exited by a break and the state
+    // local still advances, so the flag is pure loop control.
+    let (code, sig) = check_passes(
+        r#"local alive = true
+           local pc = 1
+           local out = 0
+           while alive do
+             if pc == 1 then
+               out = out + 1
+               pc = 2
+             elseif pc == 2 then
+               out = out + 10
+               break
+             end
+           end
+           return out"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("11"), "{sig}");
+}
+
+#[test]
+fn keeps_a_flag_loop_whose_flag_is_read_by_an_arm() {
+    // A read flag is part of the program state, not loop control: removing the
+    // loop would freeze the value the arm observes.
+    let src = r#"local alive = true
+local pc = 1
+local out = 0
+while alive do
+  if pc == 1 then
+    if alive then out = out + 1 end
+    pc = 2
+  elseif pc == 2 then
+    alive = false
+  end
+end
+return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a read flag was treated as loop control: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
+    assert!(signature(&run(&code)).contains("1"), "{code}");
+}
+
+#[test]
+fn keeps_a_flag_loop_that_clears_the_flag_before_its_state_store() {
+    // `alive = false` runs before the arm stores its next state, so the loop
+    // exits after that arm even though the state says another arm runs. A
+    // trailing-store rewrite would follow the wrong state.
+    let src = r#"local alive = true
+local pc = 1
+local out = 0
+while alive do
+  if pc == 1 then
+    alive = false
+    out = out + 1
+    pc = 2
+  elseif pc == 2 then
+    out = out + 10
+    alive = false
+  end
+end
+return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a mid-arm flag clear was accepted: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
+    assert!(signature(&run(&code)).contains("1"), "{code}");
+}
+
+#[test]
+fn keeps_a_flag_loop_whose_flag_is_captured() {
+    // A closure observes the flag, so the loop cannot be removed: the closure
+    // would no longer see the clear that ends the loop.
+    let src = r#"local alive = true
+local pc = 1
+local out = 0
+local function stop() alive = false end
+while alive do
+  if pc == 1 then
+    out = out + 1
+    stop()
+    pc = 2
+  elseif pc == 2 then
+    out = out + 10
+    alive = false
+  end
+end
+return out"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a captured flag was treated as loop control: {code}");
+    assert!(code.contains("while"), "the dispatcher was unflattened: {code}");
+    assert!(signature(&run(&code)).contains("1"), "{code}");
+}
+
+#[test]
 fn unflattens_a_truthiness_terminated_dispatcher() {
     let (code, _) = check_passes(
         r#"local state = 1
