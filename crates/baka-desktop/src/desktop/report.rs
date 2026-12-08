@@ -60,7 +60,15 @@ fn trace_name(level: TraceLevel) -> &'static str {
 }
 
 fn event_name(kind: TraceKind) -> String {
-    format!("{kind:?}").to_lowercase()
+    // The serde name keeps the underscore between two words, which a Debug
+    // lower-case would lose ("globalread").
+    match kind {
+        TraceKind::GlobalRead => "global_read".into(),
+        TraceKind::GlobalWrite => "global_write".into(),
+        TraceKind::TableWrite => "table_write".into(),
+        TraceKind::TableRead => "table_read".into(),
+        _ => format!("{kind:?}").to_lowercase(),
+    }
 }
 
 pub fn support_name(support: baka_core::Support) -> &'static str {
@@ -294,14 +302,25 @@ impl State {
     pub fn apply_verification(&mut self, result: Result<VerificationReport, CoreDiagnostics>) {
         match result {
             Ok(report) => {
+                let verified = report.status == VerifyStatus::Verified;
                 self.toast(
                     format!("Verification {}.", verify_name(report.status)),
-                    false,
+                    !verified,
                 );
                 self.verification = Some(report);
                 self.tab = Tab::Verify;
-                self.status = "Verification complete".into();
-                self.tone = super::state::Tone::Ok;
+                self.status = format!(
+                    "Verification {}.",
+                    self.verification
+                        .as_ref()
+                        .map(|v| verify_name(v.status))
+                        .unwrap_or("finished")
+                );
+                self.tone = if verified {
+                    super::state::Tone::Ok
+                } else {
+                    super::state::Tone::Warn
+                };
             }
             Err(bag) => {
                 let message = bag
@@ -309,6 +328,8 @@ impl State {
                     .first()
                     .map(|d| d.message.clone())
                     .unwrap_or_else(|| "verification failed".into());
+                self.status = format!("Verification failed - {message}");
+                self.tone = super::state::Tone::Warn;
                 self.toast(message, true);
             }
         }
@@ -317,8 +338,25 @@ impl State {
     pub fn apply_trace(&mut self, result: Result<SandboxReport, CoreDiagnostics>) {
         match result {
             Ok(report) => {
-                self.status = format!("Trace complete - {} steps", report.steps);
-                self.tone = super::state::Tone::Ok;
+                // A sandbox report is also an outcome: an error, unsupported
+                // operation, exceeded budget or timeout is a finished run that
+                // did not complete, not a success.
+                let ok = report.status == "completed" && report.error.is_none();
+                self.status = if ok {
+                    format!("Trace complete - {} steps", report.steps)
+                } else {
+                    format!("Trace {} - {} steps", report.status, report.steps)
+                };
+                self.tone = if ok {
+                    super::state::Tone::Ok
+                } else {
+                    super::state::Tone::Warn
+                };
+                if !ok {
+                    if let Some(error) = &report.error {
+                        self.toast(error.clone(), true);
+                    }
+                }
                 self.trace = Some(report);
                 self.tab = Tab::Runtime;
             }
@@ -328,6 +366,8 @@ impl State {
                     .first()
                     .map(|d| d.message.clone())
                     .unwrap_or_else(|| "the sandbox run failed".into());
+                self.status = format!("Trace failed - {message}");
+                self.tone = super::state::Tone::Warn;
                 self.toast(message, true);
             }
         }
@@ -342,15 +382,27 @@ impl State {
                 self.rename_added = added;
                 self.rename_removed = removed;
                 self.rename_too_large = too_large;
-                if let Some(reason) = &outcome.unavailable {
+                let unavailable = outcome.unavailable.clone();
+                self.status = match &unavailable {
+                    Some(reason) => format!("Renaming unavailable - {reason}"),
+                    None => "Naming pass complete".into(),
+                };
+                self.tone = if unavailable.is_some() {
+                    super::state::Tone::Warn
+                } else {
+                    super::state::Tone::Ok
+                };
+                if let Some(reason) = &unavailable {
                     self.toast(format!("Renaming was unavailable: {reason}"), true);
                 }
                 self.rename = Some(outcome);
                 self.tab = Tab::Rename;
-                self.status = "Naming pass complete".into();
-                self.tone = super::state::Tone::Ok;
             }
-            Err(error) => self.toast(error, true),
+            Err(error) => {
+                self.status = format!("Renaming failed - {error}");
+                self.tone = super::state::Tone::Warn;
+                self.toast(error, true);
+            }
         }
     }
 }
@@ -739,6 +791,16 @@ fn analysis_report(p: &Palette, report: &AnalysisReport) -> El {
                     .collect(),
             )],
         ));
+        if report.calls.len() > 250 {
+            body.push(
+                text(format!(
+                    "Showing the first 250 of {} call edges.",
+                    report.calls.len()
+                ))
+                .font(styles::small())
+                .color(p.ink3),
+            );
+        }
     }
 
     if !report.literals.strings.is_empty() {
@@ -771,6 +833,16 @@ fn analysis_report(p: &Palette, report: &AnalysisReport) -> El {
                     .collect(),
             )],
         ));
+        if report.literals.strings.len() > 200 {
+            body.push(
+                text(format!(
+                    "Showing the first 200 of {} string literals.",
+                    report.literals.strings.len()
+                ))
+                .font(styles::small())
+                .color(p.ink3),
+            );
+        }
     }
 
     if !report.globals.is_empty() {
@@ -801,6 +873,24 @@ fn analysis_report(p: &Palette, report: &AnalysisReport) -> El {
     col().w_full().padding(18.0).gap(24.0).children(body)
 }
 
+/// One row per literal load chunk, nested chunks included.
+fn loaded_rows(rows: &mut Vec<Vec<String>>, chunks: &[baka_analysis::LoadedChunk], depth: usize) {
+    for chunk in chunks {
+        rows.push(vec![
+            if depth == 0 { "load" } else { "nested load" }.to_string(),
+            chunk.bytes.to_string(),
+            if chunk.line > 0 {
+                chunk.line.to_string()
+            } else {
+                "-".into()
+            },
+            format!("{}/100 ({})", chunk.score, risk_name(chunk.level)),
+            chunk.capabilities.len().to_string(),
+        ]);
+        loaded_rows(rows, &chunk.loaded, depth + 1);
+    }
+}
+
 /// Behaviour assessment of the analysed source.
 fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
     let level = risk_name(risk.level);
@@ -829,7 +919,7 @@ fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
                     },
                 )
                 .child(
-                    text(risk.score.to_string())
+                    text(format!("{}/100", risk.score))
                         .font(styles::metric())
                         .color(p.ink),
                 ),
@@ -877,7 +967,11 @@ fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
                 .iter()
                 .map(|capability| {
                     vec![
-                        format!("{:?}", capability.category).to_lowercase(),
+                        match capability.category {
+                            baka_analysis::Category::DynamicCode => "dynamic_code".to_string(),
+                            baka_analysis::Category::AntiAnalysis => "anti_analysis".to_string(),
+                            other => format!("{other:?}").to_lowercase(),
+                        },
                         capability.api.clone(),
                         severity_name(capability.severity).to_string(),
                         capability.line.to_string(),
@@ -932,22 +1026,11 @@ fn risk_section(p: &Palette, risk: &baka_analysis::RiskReport) -> El {
                 ("Risk", Some(60.0), true),
                 ("Capabilities", Some(90.0), true),
             ],
-            risk.loaded
-                .iter()
-                .map(|chunk| {
-                    vec![
-                        "load".to_string(),
-                        chunk.bytes.to_string(),
-                        if chunk.line > 0 {
-                            chunk.line.to_string()
-                        } else {
-                            "-".into()
-                        },
-                        format!("{}/100", chunk.score),
-                        chunk.capabilities.len().to_string(),
-                    ]
-                })
-                .collect(),
+            {
+                let mut rows = Vec::new();
+                loaded_rows(&mut rows, &risk.loaded, 0);
+                rows
+            },
         ));
     }
     if !risk.notes.is_empty() {
@@ -1206,8 +1289,13 @@ pub fn verify_tab(s: &State, p: &Palette) -> El {
                         .gap(6.0)
                         .child(
                             text(format!(
-                                "{} - {}{}",
+                                "{}{} - {}{}",
                                 case.profile,
+                                if case.varargs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", case.varargs.join(", "))
+                                },
                                 verdict_name(case.verdict),
                                 case.detail
                                     .as_deref()
@@ -1367,7 +1455,7 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
                     t.counters.calls, t.counters.stdlib_calls
                 ),
             ));
-            pairs.push(("Returns", format::num(t.counters.returns)));
+            pairs.push(("Return count", format::num(t.counters.returns)));
             pairs.push((
                 "Globals",
                 format!(
