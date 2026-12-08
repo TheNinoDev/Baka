@@ -732,6 +732,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-072 | A fork path that reached a second fork kept the whole dispatcher | fixed: the second choice is traced on both sides and emitted as a nested branch at the position the first path reached it, the shared state it reaches continues the trace, and its two sides may leave the loop at the same state; a nested fork whose sides leave at different states is still preserved |
 | F-073 | A trailing fork whose one side returned from the enclosing function kept the whole dispatcher | fixed: the return is emitted on its side of the branch after that side's effects, with every state read replaced by the visit's literal, and the trace continues from the state the other side stores; a returning side that writes the state, jumps, contains another return, or is met while tracing a fork path still keeps the loop |
 | F-074 | A loop that tested a control flag while its arms advanced a separate state local kept the whole dispatcher | fixed: a trailing falsy store into the flag ends the trace and the flag is removed with the loop; a flag read by an arm, captured by a closure or stored anywhere but as the trailing falsy statement of its block still keeps the loop |
+| F-075 | A nested fork met on an outer else path kept the whole dispatcher when its merge was a state the then path also visited | fixed: the merge arm is emitted by the main trace and is no longer recorded as emitted by the nested path |
 
 ## How to use this file
 

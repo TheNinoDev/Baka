@@ -998,6 +998,50 @@ return go(true, true), go(true, false), go(false, true)"#;
 }
 
 #[test]
+fn unflattens_a_fork_whose_else_path_reaches_a_second_fork() {
+    // The mirror image of the previous test: the second choice is met on the
+    // outer else path, and both of its sides rejoin at state 7, which the
+    // outer then path also visits. State 7 is therefore an outer stop state
+    // while the nested fork is traced; it must not be recorded as emitted by
+    // the nested path, or the main trace refuses the merge it already emits.
+    let src = r#"local function go(flag, inner)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then out = out .. "c" pc = 6
+    elseif pc == 3 then
+      if inner then out = out .. "d" pc = 4 else out = out .. "e" pc = 5 end
+    elseif pc == 4 then out = out .. "f" pc = 7
+    elseif pc == 5 then out = out .. "g" pc = 7
+    elseif pc == 6 then out = out .. "h" pc = 7
+    elseif pc == 7 then out = out .. "z" pc = 8
+    else break end
+  end
+  return out
+end
+return go(true, false), go(false, true), go(false, false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(
+        code.matches("out = out .. \"z\"").count(),
+        1,
+        "the shared tail was dropped or duplicated:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("achz"), "{sig}");
+    assert!(sig.contains("bdfz"), "{sig}");
+    assert!(sig.contains("begz"), "{sig}");
+}
+
+#[test]
 fn unflattens_a_cell_fork_whose_path_reaches_a_second_fork() {
     // The same nested choice with the state held in a fresh table cell.
     let src = r#"local function go(flag, inner)
