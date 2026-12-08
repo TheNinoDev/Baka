@@ -639,8 +639,9 @@ fn effect_update(
     // were; the helper's literal mapping cannot depend on them because the
     // dispatch chain compares the state parameter alone. An argument that reads
     // the state would observe the value this visit carries, which the recovered
-    // code no longer writes, so the call is refused unless it is the state
-    // parameter itself. The cell path applies the same rule.
+    // code does not necessarily hold at that point, so the call is refused
+    // unless it is the state parameter itself. The cell path applies the same
+    // rule.
     for arg in &args[1..] {
         let probe = Statement::new(StmtKind::Expr(arg.clone()), Span::default());
         let mut reads = BTreeMap::new();
@@ -2570,6 +2571,14 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
             let mut rest: Vec<Statement> = block.stmts[..block.stmts.len() - 1].to_vec();
             if let Some(residual) = inner_residual {
                 rest.push(residual);
+            }
+            // Lifting the assignment out of the wrapper would also lift the
+            // value the trace consumes, but a local declared before it stays
+            // visible inside this block only. Keeping the statement preserves
+            // the scope; the arm then writes the state and the dispatcher is
+            // refused for it, which is always safe.
+            if rest.iter().any(|st| matches!(st.kind, StmtKind::Local { .. })) {
+                return None;
             }
             let residual = if rest.is_empty() {
                 None

@@ -1227,6 +1227,42 @@ return go(true), go(false)"#;
 }
 
 #[test]
+fn keeps_a_guard_scope_when_its_update_reads_a_local() {
+    // The resolved guard declares `tag` and the arm's state update reads it.
+    // Lifting the call out of the guard's `do` block would leave `tag` out of
+    // scope, so the dispatcher has to stay.
+    let src = r#"PREFIX = "x"
+local out = ""
+local function step(s, tag)
+  if s == 1 then
+    out = out .. tag
+    return 2
+  end
+  out = out .. tag
+  return 0
+end
+local s = 1
+while s ~= 0 do
+  if s == 1 then
+    if s == 1 then
+      local tag = PREFIX .. "a"
+      s = step(s, tag)
+    end
+  elseif s == 2 then
+    s = 0
+  end
+end
+return out, s"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "the update escaped the guard scope: {code}");
+    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    assert!(
+        signature(&run(&code)).contains(r#""xa", 0"#),
+        "the preserved program changed behaviour: {code}"
+    );
+}
+
+#[test]
 fn stops_at_a_returning_default_arm() {
     // The default arm is reached from a later state and leaves the function,
     // so the trace must stop there instead of looking for another store.
