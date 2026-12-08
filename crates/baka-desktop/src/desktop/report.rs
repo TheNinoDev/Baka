@@ -8,11 +8,11 @@ use baka_core::{AnalysisOutcome, AnalysisReport, DeobfuscateReport, RenameOutcom
 use baka_diagnostics::DiagnosticBag as CoreDiagnostics;
 use baka_runtime::{TraceKind, TraceLevel};
 use baka_verify::{CaseVerdict, VerificationReport, VerifyStatus};
-use rune::{col, el, row, text, El};
+use rune::{col, el, row, text, Align, Color, El, TextStyle};
 
 use super::format;
 use super::state::{diff_rows, DiffKind, RunKind, State, Tab, TraceSel};
-use super::theme::{self, styles, Palette};
+use super::theme::{self, styles, Icon, Palette};
 
 fn severity_name(severity: Severity) -> &'static str {
     match severity {
@@ -77,15 +77,21 @@ pub fn support_name(support: baka_core::Support) -> &'static str {
 fn tab_header(p: &Palette, title: &str, sub: &str, action: El) -> El {
     row()
         .w_full()
-        .gap(14.0)
-        .items_center()
+        .gap(16.0)
+        .items_start()
         .justify_between()
         .child(
             col()
-                .gap(3.0)
+                .gap(4.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(text(title).font(styles::label()).color(p.ink3))
+                .child(
+                    row()
+                        .gap(9.0)
+                        .items_center()
+                        .child(el().w(2.5).h(13.0).radius(1.5).fill(p.red))
+                        .child(text(title).font(styles::title()).color(p.ink)),
+                )
                 .child(
                     text(sub.to_string())
                         .font(styles::small())
@@ -100,32 +106,62 @@ fn tab_header(p: &Palette, title: &str, sub: &str, action: El) -> El {
 fn empty_hint(p: &Palette, title: &str, hint: &str) -> El {
     col()
         .w_full()
-        .padding(48.0)
+        .padding(46.0)
         .items_center()
-        .gap(5.0)
-        .child(text(title).font(styles::body()).color(p.ink2))
-        .child(text(hint).font(styles::small()).color(p.ink3))
+        .gap(10.0)
+        .child(
+            el().w(38.0)
+                .h(38.0)
+                .center()
+                .radius(11.0)
+                .fill(p.s2)
+                .border(1.0, p.hair)
+                .child(theme::icon(Icon::Info, 17.0, p.ink3)),
+        )
+        .child(text(title).font(styles::display()).color(p.ink2))
+        .child(
+            text(hint)
+                .max_w(420.0)
+                .align(Align::Center)
+                .wrap()
+                .font(styles::small())
+                .color(p.ink3),
+        )
 }
 
 /// One metric tile.
 fn metric(p: &Palette, label: &str, value: String) -> El {
     col()
-        .w(118.0)
+        .min_w(0.0)
         .padding(12.0)
-        .gap(6.0)
+        .gap(5.0)
         .radius(10.0)
         .border(1.0, p.hair)
-        .fill(p.s1)
+        .fill(p.s2)
         .child(
             text(label.to_uppercase())
-                .font(styles::label())
+                .font(styles::micro())
                 .color(p.ink3),
         )
         .child(text(value).font(styles::metric()).color(p.ink))
 }
 
 fn metrics_row(_p: &Palette, tiles: Vec<El>) -> El {
-    row().w_full().flex_wrap().gap(8.0).children(tiles)
+    let mut rows = Vec::new();
+    let mut row_tiles = Vec::new();
+    for tile in tiles {
+        row_tiles.push(tile.grow(1.0).min_w(0.0));
+        if row_tiles.len() == 4 {
+            rows.push(row().w_full().gap(8.0).children(std::mem::take(&mut row_tiles)));
+        }
+    }
+    if !row_tiles.is_empty() {
+        while row_tiles.len() < 4 {
+            row_tiles.push(el().grow(1.0));
+        }
+        rows.push(row().w_full().gap(8.0).children(row_tiles));
+    }
+    col().w_full().gap(8.0).children(rows)
 }
 
 /// A finding row with its severity badge.
@@ -139,18 +175,24 @@ fn finding(
 ) -> El {
     row()
         .w_full()
-        .gap(14.0)
-        .padding(10.0)
+        .gap(13.0)
+        .padding(11.0)
+        .px(13.0)
         .items_start()
         .border(1.0, p.hair)
-        .radius(8.0)
+        .fill(p.s1)
+        .radius(10.0)
         .child(theme::severity_badge(p, severity))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
-                .child(text(title.to_string()).font(styles::body()).color(p.ink))
+                .gap(3.0)
+                .child(
+                    text(title.to_string())
+                        .font(TextStyle::new(13.0, 550.0))
+                        .color(p.ink),
+                )
                 .child(
                     text(detail.to_string())
                         .wrap_anywhere()
@@ -316,13 +358,95 @@ impl State {
 /// The Result tab.
 pub fn code_tab(s: &State, p: &Palette) -> El {
     if s.code_edit.text.is_empty() {
-        return theme::empty(
-            p,
-            "No reconstruction yet",
-            "Press Reconstruct or Ctrl + Enter.",
-        );
+        return code_hero(s, p);
     }
-    theme::code_view(&s.code_edit, p)
+    col()
+        .w_full()
+        .min_h(0.0)
+        .scroll_x()
+        .child(theme::code_view(&s.code_edit, p))
+}
+
+/// The first-run state of the result pane: what to do next, with the two ways
+/// to start a run. It fills the pane instead of leaving a dark void.
+fn code_hero(s: &State, p: &Palette) -> El {
+    let has_source = !s.source.text.is_empty();
+    let tile = el()
+        .w(60.0)
+        .h(60.0)
+        .center()
+        .radius(17.0)
+        .fill(p.s2)
+        .border(1.0, p.hair2)
+        .shadow(0.0, 20.0, Color::BLACK.alpha(0.45))
+        .child(theme::icon(Icon::Code, 24.0, p.ink2));
+    let actions = if has_source {
+        vec![
+            theme::button_icon("hero-run", Icon::Bolt, "Reconstruct", true, p)
+                .on_press(super::engine::reconstruct),
+        ]
+    } else {
+        vec![
+            theme::ghost_icon_button("hero-open", Icon::Folder, "Open file", p)
+                .on_press_tx(super::engine::open_file),
+            theme::ghost_icon_button("hero-url", Icon::Globe, "Load URL", p)
+                .on_press(|s: &mut State| s.dialog = super::state::Dialog::Url),
+        ]
+    };
+    col()
+        .w_full()
+        .h_full()
+        .radial_gradient(
+            [0.5, 0.42],
+            440.0,
+            [
+                (0.0, p.red.alpha(0.06)),
+                (0.62, p.red.alpha(0.02)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
+        .center()
+        .gap(9.0)
+        .padding(40.0)
+        .child(tile)
+        .child(
+            text(if has_source {
+                "Ready to reconstruct"
+            } else {
+                "No reconstruction yet"
+            })
+            .font(styles::display())
+            .color(p.ink)
+            .pt(7.0),
+        )
+        .child(
+            text(if has_source {
+                "Press Reconstruct. The engine proves every rewrite before it prints anything."
+            } else {
+                "Open a Lua or Luau script, drop one on the window, or paste it into the input pane."
+            })
+            .max_w(430.0)
+            .align(Align::Center)
+            .wrap()
+            .font(styles::small())
+            .color(p.ink3),
+        )
+        .child(row().gap(6.0).pt(9.0).children(actions))
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .pt(5.0)
+                .child(theme::kbd(p, "Ctrl + Enter"))
+                .child(
+                    text("reconstruct")
+                        .font(styles::mono(9.5))
+                        .color(p.ink3),
+                )
+                .child(el().w(10.0))
+                .child(theme::kbd(p, "Ctrl + O"))
+                .child(text("open").font(styles::mono(9.5)).color(p.ink3)),
+        )
 }
 
 /// The Diff tab.
@@ -343,27 +467,25 @@ pub fn diff_tab(s: &State, p: &Palette) -> El {
     }
     let summary = row()
         .w_full()
-        .padding(10.0)
-        .gap(18.0)
+        .padding(9.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
         .border(1.0, p.hair)
         .fill(p.s1)
-        .child(
-            text(format!("+{} added", s.diff_added))
-                .font(styles::small())
-                .color(p.ok),
-        )
-        .child(
-            text(format!("-{} removed", s.diff_removed))
-                .font(styles::small())
-                .color(p.red2),
-        )
+        .child(diff_stat(format!("+{} added", s.diff_added), p.ok))
+        .child(diff_stat(
+            format!("\u{2212}{} removed", s.diff_removed),
+            p.red2,
+        ))
         .child(
             text(format!(
                 "{} unchanged",
                 s.diff.len().saturating_sub(s.diff_added + s.diff_removed)
             ))
-            .font(styles::small())
-            .color(p.ink2),
+            .font(styles::mono(10.0))
+            .color(p.ink3)
+            .pl(4.0),
         );
     let mut rows = Vec::new();
     let mut index = 0;
@@ -405,6 +527,16 @@ pub fn diff_tab(s: &State, p: &Palette) -> El {
     col().w_full().gap(0.0).child(summary).children(rows)
 }
 
+fn diff_stat(label: String, color: Color) -> El {
+    el().h(22.0)
+        .px(8.0)
+        .center()
+        .radius(5.0)
+        .border(1.0, color.alpha(0.22))
+        .fill(color.alpha(0.08))
+        .child(text(label).font(styles::mono(10.0)).color(color))
+}
+
 fn diff_row(p: &Palette, line: &super::state::DiffLine) -> El {
     let (fill, sign, sign_color) = match line.kind {
         DiffKind::Same => (rune::Color::TRANSPARENT, " ", p.ink3),
@@ -416,7 +548,7 @@ fn diff_row(p: &Palette, line: &super::state::DiffLine) -> El {
         .items_start()
         .fill(fill)
         .border_sides(
-            [3.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 3.0],
             if line.kind == DiffKind::Same {
                 rune::Color::TRANSPARENT
             } else {
@@ -477,8 +609,9 @@ pub fn diagnostics_tab(s: &State, p: &Palette) -> El {
         .or_else(|| s.analysis.as_ref().map(|outcome| &outcome.diagnostics));
     match bag {
         Some(bag) if !bag.items.is_empty() => diagnostics_list(p, bag),
-        _ => theme::empty(
+        _ => theme::empty_icon(
             p,
+            Icon::Info,
             "No diagnostics",
             "The engine reported nothing for this run.",
         ),
@@ -490,21 +623,21 @@ pub fn analysis_tab(s: &State, p: &Palette) -> El {
     if s.last_kind == RunKind::Analyze {
         if let Some(outcome) = &s.analysis {
             if let Some(report) = &outcome.report {
-                return analysis_report(p, report, outcome.elapsed_ms);
+                return analysis_report(p, report);
             }
         }
-        return theme::empty(p, "No analysis yet", "Run Analyze or Reconstruct.");
+        return theme::empty_icon(p, Icon::Graph, "No analysis yet", "Run Analyze or Reconstruct.");
     }
     match &s.report {
         Some(report) => report_analysis(p, report),
-        None => theme::empty(p, "No analysis yet", "Run Analyze or Reconstruct."),
+        None => theme::empty_icon(p, Icon::Graph, "No analysis yet", "Run Analyze or Reconstruct."),
     }
 }
 
 /// Full analysis of a source text.
-fn analysis_report(p: &Palette, report: &AnalysisReport, elapsed_ms: f64) -> El {
+fn analysis_report(p: &Palette, report: &AnalysisReport) -> El {
     let m = &report.metrics;
-    let mut tiles = vec![
+    let tiles = vec![
         metric(p, "Functions", format::usz(report.functions.len())),
         metric(p, "Lines", format::num(m.lines)),
         metric(p, "Statements", format::num(m.statements)),
@@ -522,7 +655,6 @@ fn analysis_report(p: &Palette, report: &AnalysisReport, elapsed_ms: f64) -> El 
         ),
         metric(p, "Score", format!("{}/100", m.obfuscation_score)),
     ];
-    tiles.push(metric(p, "Elapsed", format::ms(elapsed_ms)));
     let mut body = vec![metrics_row(p, tiles)];
 
     if !report.findings.is_empty() {
@@ -1148,7 +1280,7 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
         p,
         "Runtime",
         "Runs the input in the sandbox and records calls, globals, output and every text chunk passed to load or loadstring.",
-        theme::button("trace-run", "Run with trace", false, p)
+        theme::button_icon("trace-run", Icon::Play, "Run with trace", false, p)
             .disabled(s.running)
             .on_press(super::engine::trace),
     );
@@ -1442,7 +1574,12 @@ pub fn rename_tab(s: &State, p: &Palette) -> El {
                     )
                     .child(rename_button(s, p)),
             )
-            .child(theme::empty(p, "No renaming yet", "Reconstruct a script, then rename its locals."));
+            .child(theme::empty_icon(
+        p,
+        Icon::File,
+        "No renaming yet",
+        "Reconstruct a script, then rename its locals.",
+    ));
     };
     let mut pills = vec![
         format!("Namer: {}", outcome.namer),

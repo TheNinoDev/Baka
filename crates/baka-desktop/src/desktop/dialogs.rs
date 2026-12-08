@@ -5,11 +5,11 @@
 //! declared modal, so Escape closes it and the workspace behind it is inert.
 
 use baka_core::capabilities;
-use rune::{col, el, row, text, text_input, Color, El, FileDialogOptions, TextEdit};
+use rune::{col, el, row, text, text_input, Color, El, FileDialogOptions, TextEdit, TextStyle};
 
 use super::format;
 use super::state::{AiProvider, DialectSel, Dialog, Mode, SettingsTab, State};
-use super::theme::{self, styles, Palette};
+use super::theme::{self, styles, Icon, Palette};
 
 /// The open modal, if any.
 pub fn dialog(s: &State, p: &Palette) -> El {
@@ -26,7 +26,7 @@ pub fn dialog(s: &State, p: &Palette) -> El {
         .w_full()
         .h_full()
         .center()
-        .fill(Color::BLACK.alpha(0.55))
+        .fill(Color::BLACK.alpha(0.66))
         .modal(true, |s: &mut State| s.dialog = Dialog::None)
         .child(panel)
 }
@@ -40,86 +40,127 @@ fn shell(p: &Palette, key: &str, title: &str, width: f32, height: f32, body: El,
         .w(width)
         .h(height)
         .max_h(height)
-        .radius(14.0)
+        .radius(16.0)
         .border(1.0, p.hair2)
         .fill(p.s1)
-        .shadow(16.0, 48.0, p.shadow)
-        .child(
-            row()
-                .w_full()
-                .padding(22.0)
-                .pb(10.0)
-                .items_start()
-                .justify_between()
-                .child(
-                    col()
-                        .gap(5.0)
-                        .child(text("BAKA").font(styles::label()).color(p.ink3))
-                        .child(text(title).font(styles::heading()).color(p.ink)),
-                )
-                .child(
-                    el().w(30.0)
-                        .h(30.0)
-                        .center()
-                        .radius(7.0)
-                        .hover(p.hover)
-                        .on_press(|s: &mut State| s.dialog = Dialog::None)
-                        .child(text("\u{2715}").font(styles::mono(12.0)).color(p.ink2)),
-                ),
-        )
+        .shadow(20.0, 60.0, p.shadow)
+        .child(dialog_head(p, title, None))
         .child(el().w_full().h(1.0).fill(p.hair))
         .child(
             col()
+                .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll_xy()
-                .padding(22.0)
-                .gap(16.0)
+                .min_w(0.0)
+                .scroll(rune::ScrollSpec::default())
+                .scroll_edge_fade(16.0)
+                .padding(26.0)
+                .gap(20.0)
                 .child(body),
         )
         .child(el().w_full().h(1.0).fill(p.hair))
         .child(
             row()
                 .w_full()
-                .padding(14.0)
-                .px(22.0)
-                .justify_end()
-                .gap(8.0)
+                .padding(15.0)
+                .px(24.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Esc closes")
+                        .font(styles::mono(9.5))
+                        .color(p.ink3),
+                )
                 .child(footer),
+        )
+}
+
+/// The modal head: a brand rule, a tracked eyebrow and the title, with the
+/// close affordance on the right. The rule is the only crimson in the chrome.
+fn dialog_head(p: &Palette, title: &str, eyebrow: Option<&str>) -> El {
+    row()
+        .w_full()
+        .padding(24.0)
+        .pb(16.0)
+        .items_start()
+        .justify_between()
+        .child(
+            col()
+                .gap(6.0)
+                .child(el().w(28.0).h(2.0).radius(1.0).fill(p.red))
+                .child(
+                    text(eyebrow.unwrap_or("BAKA").to_uppercase())
+                        .font(styles::micro())
+                        .color(p.ink3),
+                )
+                .child(text(title).font(styles::heading()).color(p.ink)),
+        )
+        .child(
+            el().key("dialog-close")
+                .role("button")
+                .label("Close")
+                .focusable(true)
+                .w(30.0)
+                .h(30.0)
+                .center()
+                .radius(8.0)
+                .focus_ring(2.0, 1.0, p.red.alpha(0.4))
+                .hover(p.s2)
+                .press(p.s3)
+                .on_press(|s: &mut State| s.dialog = Dialog::None)
+                .child(theme::icon(Icon::Close, 12.0, p.ink2)),
         )
 }
 
 // ---------------------------------------------------------------- settings
 
 fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
-    let tabs = row().gap(2.0).px(18.0).items_end().children(
-        [SettingsTab::General, SettingsTab::Ai, SettingsTab::About]
-            .into_iter()
-            .map(|item| {
-                let active = item == tab;
-                col()
-                    .key(format!("settings-tab-{}", item.label()))
-                    .role("tab")
-                    .label(item.label())
-                    .focusable(true)
-                    .px(12.0)
-                    .py(9.0)
-                    .on_press(move |s: &mut State| {
-                        s.settings_tab = item;
-                        s.dialog = Dialog::Settings(item);
-                    })
-                    .child(text(item.label()).font(styles::button()).color(if active {
-                        p.ink
-                    } else {
-                        p.ink3
-                    }))
-                    .child(el().w_full().h(2.0).radius(2.0).fill(if active {
-                        p.red
-                    } else {
-                        Color::TRANSPARENT
-                    }))
-            }),
-    );
+    let tabs = row()
+        .key("settings-tabs")
+        .w_full()
+        .h(44.0)
+        .px(22.0)
+        .gap(2.0)
+        .items_end()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.hair)
+        .children(
+            [SettingsTab::General, SettingsTab::Ai, SettingsTab::About]
+                .into_iter()
+                .map(|item| {
+                    let active = item == tab;
+                    col()
+                        .key(format!("settings-tab-{}", item.label()))
+                        .role("tab")
+                        .label(item.label())
+                        .focusable(true)
+                        .h_full()
+                        .justify_end()
+                        .px(12.0)
+                        .hover(if active { Color::TRANSPARENT } else { p.hover })
+                        .on_press(move |s: &mut State| {
+                            s.settings_tab = item;
+                            s.dialog = Dialog::Settings(item);
+                        })
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .items_center()
+                                .child(
+                                    text(item.label())
+                                        .font(TextStyle::new(
+                                            12.5,
+                                            if active { 600.0 } else { 450.0 },
+                                        ))
+                                        .color(if active { p.ink } else { p.ink3 }),
+                                ),
+                        )
+                        .child(el().w_full().h(2.0).radius(2.0).fill(if active {
+                            p.red
+                        } else {
+                            Color::TRANSPARENT
+                        }))
+                }),
+        );
     let body = match tab {
         SettingsTab::General => general_settings(s, p),
         SettingsTab::Ai => ai_settings(s, p),
@@ -129,52 +170,46 @@ fn settings(s: &State, p: &Palette, tab: SettingsTab) -> El {
         .key("settings-dialog")
         .role("dialog")
         .label("Settings")
-        .w(760.0)
-        .h(620.0)
-        .radius(14.0)
+        .w(780.0)
+        .h(640.0)
+        .max_h(640.0)
+        .radius(16.0)
         .border(1.0, p.hair2)
         .fill(p.s1)
-        .shadow(16.0, 48.0, p.shadow)
-        .child(
-            row()
-                .w_full()
-                .padding(20.0)
-                .pb(12.0)
-                .items_start()
-                .justify_between()
-                .child(
-                    col()
-                        .gap(5.0)
-                        .child(text("BAKA").font(styles::label()).color(p.ink3))
-                        .child(text("Settings").font(styles::heading()).color(p.ink)),
-                )
-                .child(
-                    el().w(30.0)
-                        .h(30.0)
-                        .center()
-                        .radius(7.0)
-                        .hover(p.hover)
-                        .on_press(|s: &mut State| s.dialog = Dialog::None)
-                        .child(text("\u{2715}").font(styles::mono(12.0)).color(p.ink2)),
-                ),
-        )
+        .shadow(20.0, 60.0, p.shadow)
+        .child(dialog_head(p, "Settings", None))
         .child(tabs)
-        .child(el().w_full().h(1.0).fill(p.hair))
         .child(
             col()
+                .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll_xy()
-                .padding(20.0)
-                .gap(22.0)
+                .min_w(0.0)
+                .scroll(rune::ScrollSpec::default())
+                .scroll_edge_fade(16.0)
+                .padding(24.0)
+                .gap(28.0)
                 .child(body),
         )
         .child(el().w_full().h(1.0).fill(p.hair))
         .child(
-            row().w_full().padding(14.0).px(22.0).justify_end().child(
-                theme::button("settings-close", "Close", false, p)
-                    .on_press(|s: &mut State| s.dialog = Dialog::None),
-            ),
+            row()
+                .w_full()
+                .padding(15.0)
+                .px(24.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Changes apply to the next run")
+                        .font(styles::small())
+                        .color(p.ink3),
+                )
+                .child(
+                    row().gap(8.0).items_center().child(
+                        theme::button("settings-close", "Close", false, p)
+                            .on_press(|s: &mut State| s.dialog = Dialog::None),
+                    ),
+                ),
         )
 }
 
@@ -182,45 +217,61 @@ fn general_settings(s: &State, p: &Palette) -> El {
     let o = &s.options;
     col()
         .w_full()
-        .gap(22.0)
+        .gap(28.0)
         .child(theme::section(
             p,
             "Output",
             vec![
-                theme::labelled(
-                    p,
-                    "Style",
-                    theme::segmented(
-                        "opt-mode",
-                        vec![
-                            ("Clean", Mode::Clean),
-                            ("Faithful", Mode::Faithful),
-                            ("Aggressive", Mode::Aggressive),
-                            ("Analysis", Mode::Analysis),
-                        ],
-                        o.mode,
-                        p,
-                        |s, value| s.options.mode = value,
+                row()
+                    .w_full()
+                    .gap(18.0)
+                    .items_start()
+                    .child(
+                        col()
+                            .gap(7.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text("STYLE")
+                                    .font(styles::micro())
+                                    .color(p.ink3),
+                            )
+                            .child(theme::segmented(
+                                "opt-mode",
+                                vec![
+                                    ("Clean", Mode::Clean),
+                                    ("Faithful", Mode::Faithful),
+                                    ("Aggressive", Mode::Aggressive),
+                                    ("Analysis", Mode::Analysis),
+                                ],
+                                o.mode,
+                                p,
+                                |s, value| s.options.mode = value,
+                            )),
+                    )
+                    .child(
+                        col()
+                            .gap(7.0)
+                            .child(
+                                text("DIALECT")
+                                    .font(styles::micro())
+                                    .color(p.ink3),
+                            )
+                            .child(theme::segmented(
+                                "opt-dialect",
+                                vec![
+                                    ("Match input", DialectSel::Match),
+                                    ("Lua", DialectSel::Lua),
+                                    ("Luau", DialectSel::Luau),
+                                ],
+                                o.dialect,
+                                p,
+                                |s, value| s.options.dialect = value,
+                            )),
                     ),
-                ),
                 theme::labelled(
                     p,
-                    "Dialect",
-                    theme::segmented(
-                        "opt-dialect",
-                        vec![
-                            ("Match input", DialectSel::Match),
-                            ("Lua", DialectSel::Lua),
-                            ("Luau", DialectSel::Luau),
-                        ],
-                        o.dialect,
-                        p,
-                        |s, value| s.options.dialect = value,
-                    ),
-                ),
-                theme::labelled(
-                    p,
-                    "Indent",
+                    "Indent width",
                     theme::segmented(
                         "opt-indent",
                         vec![("2", 2u32), ("3", 3u32), ("4", 4u32)],
@@ -229,20 +280,20 @@ fn general_settings(s: &State, p: &Palette) -> El {
                         |s, value| s.options.indent = value,
                     ),
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-blank",
                     "Keep blank lines",
                     "Preserve the input's blank-line grouping",
                     o.blank_lines,
-                    p,
                     |s| s.options.blank_lines = !s.options.blank_lines,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-types",
                     "Emit Luau types",
                     "Keep type annotations in Luau output",
                     o.emit_types,
-                    p,
                     |s| s.options.emit_types = !s.options.emit_types,
                 ),
             ],
@@ -251,92 +302,92 @@ fn general_settings(s: &State, p: &Palette) -> El {
             p,
             "Pipeline",
             vec![
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-verify",
                     "Verify",
                     "Run original and output, compare",
                     o.verify,
-                    p,
                     |s| s.options.verify = !s.options.verify,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-differential",
                     "Differential run",
                     "Several deterministic profiles",
                     o.differential && o.verify,
-                    p,
                     |s| s.options.differential = !s.options.differential,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-evaluate",
                     "Evaluate decoders",
                     "Execute proven string decoders",
                     o.evaluate_calls,
-                    p,
                     |s| s.options.evaluate_calls = !s.options.evaluate_calls,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-region",
                     "Fold closed regions",
                     "Collapse closed setup code",
                     o.closed_region,
-                    p,
                     |s| s.options.closed_region = !s.options.closed_region,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-inline",
                     "Inline helpers",
                     "Inline single-use wrappers",
                     o.inline,
-                    p,
                     |s| s.options.inline = !s.options.inline,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-handlers",
                     "Summarize handlers",
                     "Copy stable dispatch-table handler bodies",
                     o.handler_summary,
-                    p,
                     |s| s.options.handler_summary = !s.options.handler_summary,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-unroll",
                     "Unroll short loops",
                     "Literal bounds only",
                     o.unroll,
-                    p,
                     |s| s.options.unroll = !s.options.unroll,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-whole",
                     "Fold whole program",
                     "Closed, pure chunks only",
                     o.whole_program,
-                    p,
                     |s| s.options.whole_program = !s.options.whole_program,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-analysis",
                     "Initial analysis",
                     "Facts and risk findings before rewriting",
                     o.analysis,
-                    p,
                     |s| s.options.analysis = !s.options.analysis,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-dynamic",
                     "Probe dynamic loaders",
                     "Capture chunks the script builds at runtime",
                     o.dynamic,
-                    p,
                     |s| s.options.dynamic = !s.options.dynamic,
                 ),
-                theme::toggle_row(
+                paint_row(
+                    p,
                     "opt-fallback",
                     "Faithful fallback",
                     "Keep the input when verification fails",
                     o.fallback_on_mismatch,
-                    p,
                     |s| s.options.fallback_on_mismatch = !s.options.fallback_on_mismatch,
                 ),
             ],
@@ -383,6 +434,51 @@ fn general_settings(s: &State, p: &Palette) -> El {
         ))
 }
 
+/// A settings row that flips one paint switch, aligned with the labelled
+/// controls above it.
+fn paint_row(
+    p: &Palette,
+    key: &str,
+    label: &str,
+    help: &str,
+    on: bool,
+    flip: fn(&mut State),
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .padding(9.0)
+        .px(10.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .radius(9.0)
+        .border(1.0, Color::TRANSPARENT)
+        .hover(p.s2.alpha(0.7))
+        .on_press(move |s: &mut State| {
+            flip(s);
+            s.save(true);
+        })
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(label.to_string())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(p.ink),
+                )
+                .child(
+                    text(help.to_string())
+                        .font(styles::small())
+                        .color(p.ink3)
+                        .wrap(),
+                ),
+        )
+        .child(theme::switch(on, p))
+}
+
 fn stepper(
     p: &Palette,
     key: &str,
@@ -395,15 +491,22 @@ fn stepper(
     row()
         .key(key)
         .w_full()
-        .padding(6.0)
+        .padding(9.0)
+        .px(10.0)
         .gap(14.0)
         .items_center()
+        .radius(9.0)
+        .hover(p.s2.alpha(0.5))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(1.0)
-                .child(text(label.to_string()).font(styles::small()).color(p.ink))
+                .gap(2.0)
+                .child(
+                    text(label.to_string())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(p.ink),
+                )
                 .child(
                     text(help.to_string())
                         .font(styles::small())
@@ -418,9 +521,9 @@ fn stepper(
                 .child(step_button(p, format!("{key}-minus"), "-", minus))
                 .child(
                     text(value)
-                        .w(110.0)
+                        .w(116.0)
                         .center()
-                        .font(styles::mono(12.0))
+                        .font(styles::mono(12.5))
                         .color(p.ink),
                 )
                 .child(step_button(p, format!("{key}-plus"), "+", plus)),
@@ -429,12 +532,13 @@ fn stepper(
 
 fn step_button(p: &Palette, key: String, glyph: &str, action: fn(&mut State)) -> El {
     el().key(key)
-        .w(26.0)
-        .h(26.0)
+        .w(27.0)
+        .h(27.0)
         .center()
-        .radius(6.0)
+        .radius(7.0)
         .fill(p.s2)
         .border(1.0, p.hair2)
+        .shadow(1.0, 5.0, Color::BLACK.alpha(0.25))
         .hover(p.s3)
         .press(p.s2)
         .on_press(move |s: &mut State| {
@@ -449,85 +553,253 @@ fn step_button(p: &Palette, key: String, glyph: &str, action: fn(&mut State)) ->
 }
 
 fn ai_settings(s: &State, p: &Palette) -> El {
-    col().w_full().gap(22.0)
-        .child(theme::section(p, "Naming provider", vec![
-            theme::labelled(p, "Provider", theme::segmented(
-                "ai-provider",
-                vec![("Local - embedded model", AiProvider::Embedded), ("Local - GGUF file", AiProvider::Gguf)],
-                s.ai_provider,
-                p,
-                |s, value| s.ai_provider = value,
-            )),
-            text(match s.ai_provider {
-                AiProvider::Embedded => "The embedded model runs on this machine. Source text never leaves it.",
-                AiProvider::Gguf => "Your .gguf file runs on this machine. Source text never leaves it.",
-            }).font(styles::small()).color(p.ink3),
-        ]))
-        .child(theme::section(p, "Local model", vec![
-            theme::labelled(p, "Device", theme::segmented(
-                "ai-device",
-                vec![("Auto", 0u8), ("CPU", 1), ("GPU", 2)],
-                s.ai_device,
-                p,
-                |s, value| s.ai_device = value,
-            )),
-            stepper(p, "ai-threads", "Threads", if s.ai_threads == 0 { "Automatic".into() } else { s.ai_threads.to_string() }, "Worker threads of the model (0 = automatic)", |s| s.ai_threads = s.ai_threads.saturating_sub(1), |s| s.ai_threads = (s.ai_threads + 1).min(256)),
-        ]))
-        .child(theme::section(p, "GGUF model file", vec![
-            row().w_full().gap(8.0).items_center()
-                .child(theme::field("ai-model-path", &s.model_path, "C:\\models\\model.gguf", styles::mono(12.0), true, p, |s: &mut State| &mut s.model_path).grow(1.0).min_w(0.0))
-                .child(
-                    theme::button("ai-browse", "Browse", false, p)
-                        .on_press_tx(|_s: &mut State, tx: &mut rune::Tx| {
-                            tx.open_file(
-                                FileDialogOptions {
-                                    title: "Choose a GGUF naming model".into(),
-                                    filters: vec![("GGUF models".into(), vec!["gguf".into()])],
-                                    ..FileDialogOptions::default()
-                                },
-                                |s: &mut State, result, _tx| {
-                                    if let Ok(Some(path)) = result {
-                                        s.model_path.replace_text(path.to_string_lossy().into_owned());
-                                    }
-                                },
-                            );
-                        }),
+    col()
+        .w_full()
+        .gap(28.0)
+        .child(theme::section(
+            p,
+            "Naming provider",
+            vec![
+                col()
+                    .gap(8.0)
+                    .child(theme::segmented(
+                        "ai-provider",
+                        vec![
+                            ("Local - embedded model", AiProvider::Embedded),
+                            ("Local - GGUF file", AiProvider::Gguf),
+                        ],
+                        s.ai_provider,
+                        p,
+                        |s, value| s.ai_provider = value,
+                    ))
+                    .child(
+                        text(match s.ai_provider {
+                            AiProvider::Embedded => "The embedded model runs on this machine. Source text never leaves it.",
+                            AiProvider::Gguf => "Your .gguf file runs on this machine. Source text never leaves it.",
+                        })
+                        .font(styles::small())
+                        .color(p.ink3)
+                        .wrap(),
+                    ),
+            ],
+        ))
+        .child(theme::section(
+            p,
+            "Local model",
+            vec![
+                theme::labelled(
+                    p,
+                    "Device",
+                    theme::segmented(
+                        "ai-device",
+                        vec![("Auto", 0u8), ("CPU", 1), ("GPU", 2)],
+                        s.ai_device,
+                        p,
+                        |s, value| s.ai_device = value,
+                    ),
                 ),
-            text("Only .gguf files are accepted. The file is loaded locally for the explicit rename action.")
-                .font(styles::small()).color(p.ink3),
-        ]))
-        .child(text("Keys are never stored by the native app; remote providers stay in the web workspace.")
-            .font(styles::small()).color(p.ink3))
+                stepper(
+                    p,
+                    "ai-threads",
+                    "Threads",
+                    if s.ai_threads == 0 {
+                        "Automatic".into()
+                    } else {
+                        s.ai_threads.to_string()
+                    },
+                    "Worker threads of the model (0 = automatic)",
+                    |s| s.ai_threads = s.ai_threads.saturating_sub(1),
+                    |s| s.ai_threads = (s.ai_threads + 1).min(256),
+                ),
+            ],
+        ))
+        .child(theme::section(
+            p,
+            "GGUF model file",
+            vec![
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        theme::field(
+                            "ai-model-path",
+                            &s.model_path,
+                            "C:\\models\\model.gguf",
+                            styles::mono(12.0),
+                            true,
+                            p,
+                            |s: &mut State| &mut s.model_path,
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        theme::button_icon("ai-browse", Icon::Folder, "Browse", false, p)
+                            .on_press_tx(|_s: &mut State, tx: &mut rune::Tx| {
+                                tx.open_file(
+                                    FileDialogOptions {
+                                        title: "Choose a GGUF naming model".into(),
+                                        filters: vec![(
+                                            "GGUF models".into(),
+                                            vec!["gguf".into()],
+                                        )],
+                                        ..FileDialogOptions::default()
+                                    },
+                                    |s: &mut State, result, _tx| {
+                                        if let Ok(Some(path)) = result {
+                                            s.model_path.replace_text(
+                                                path.to_string_lossy().into_owned(),
+                                            );
+                                        }
+                                    },
+                                );
+                            }),
+                    ),
+                text("Only .gguf files are accepted. The file is loaded locally for the explicit rename action.")
+                    .font(styles::small())
+                    .color(p.ink3)
+                    .wrap(),
+            ],
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .padding(12.0)
+                .px(14.0)
+                .radius(10.0)
+                .border(1.0, p.hair)
+                .fill(p.s0)
+                .items_start()
+                .child(theme::icon(Icon::Shield, 14.0, p.ink3))
+                .child(
+                    text("Keys are never stored by the native app; remote providers stay in the web workspace.")
+                        .grow(1.0)
+                        .wrap()
+                        .font(styles::small())
+                        .color(p.ink2),
+                ),
+        )
 }
 
 fn about_settings(s: &State, p: &Palette) -> El {
     let version = env!("CARGO_PKG_VERSION");
-    col().w_full().gap(22.0)
+    col()
+        .w_full()
+        .gap(28.0)
         .child(
-            col().gap(8.0)
-                .child(row().gap(8.0).items_center().child(text("BAKA").font(styles::heading()).color(p.ink)).child(text(version).font(styles::mono(12.0)).color(p.ink2)))
-                .child(text("Semantic reconstruction for Lua and Luau. Input stays on this machine: it is parsed into an IR, rewritten only when the proof holds, and checked beside the original in the sandbox.").font(styles::small()).color(p.ink2).wrap()),
+            row()
+                .w_full()
+                .gap(16.0)
+                .items_start()
+                .child(
+                    col()
+                        .gap(6.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .gap(10.0)
+                                .items_end()
+                                .child(
+                                    text("BAKA")
+                                        .font(styles::brand(22.0))
+                                        .color(p.ink),
+                                )
+                                .child(
+                                    text(format!("v{version}"))
+                                        .font(styles::mono(10.5))
+                                        .color(p.ink3)
+                                        .pb(2.0),
+                                ),
+                        )
+                        .child(
+                            text("Semantic reconstruction for Lua and Luau. Input stays on this machine: it is parsed into an IR, rewritten only when the proof holds, and checked beside the original in the sandbox.")
+                                .font(styles::small())
+                                .color(p.ink2)
+                                .wrap(),
+                        ),
+                )
+                .child(theme::tag(p, "standard build")),
         )
         .child(
-            row().gap(24.0).w_full().padding(12.0).border(1.0, p.hair).radius(10.0)
-                .child(col().gap(4.0).grow(1.0).child(text("ENGINE").font(styles::label()).color(p.ink3)).child(text(version).font(styles::mono(12.0)).color(p.ink)))
-                .child(col().gap(4.0).grow(1.0).child(text("CHANNEL").font(styles::label()).color(p.ink3)).child(text("standard build").font(styles::mono(12.0)).color(p.ink))),
+            row()
+                .w_full()
+                .gap(1.0)
+                .radius(11.0)
+                .border(1.0, p.hair)
+                .fill(p.s1)
+                .child(about_stat(p, "ENGINE", format!("v{version}")))
+                .child(el().w(1.0).h(52.0).fill(p.hair))
+                .child(about_stat(p, "CHANNEL", "standard".into()))
+                .child(el().w(1.0).h(52.0).fill(p.hair))
+                .child(about_stat(p, "RUNTIME", "native".into())),
         )
-        .child(text(s.update_line.clone()).font(styles::small()).color(if s.update.is_some() { p.ok } else { p.ink2 }).wrap())
-        .child(theme::section(p, "Engine", vec![
-            theme::button("about-capabilities", "Capability matrix", false, p)
-                .on_press(|s: &mut State| s.dialog = Dialog::Capabilities),
-            text("Generated from the engine's own constants. Nothing there is a marketing claim.").font(styles::small()).color(p.ink3),
-        ]))
         .child(
-            row().gap(8.0)
-                .child(theme::ghost_button("about-check", "Check for updates", p).on_press(|s: &mut State| super::engine::check_update(s)))
-                .children(if s.update.as_ref().is_some_and(|u| u.available) {
-                    vec![theme::button("about-install", "Update now", true, p).on_press(|s: &mut State| super::engine::install_update(s))]
-                } else {
-                    Vec::new()
-                }),
+            text(s.update_line.clone())
+                .font(styles::small())
+                .color(if s.update.is_some() { p.ok } else { p.ink2 })
+                .wrap(),
         )
+        .child(theme::section(
+            p,
+            "Engine",
+            vec![
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        theme::button_icon(
+                            "about-capabilities",
+                            Icon::Graph,
+                            "Capability matrix",
+                            false,
+                            p,
+                        )
+                        .on_press(|s: &mut State| s.dialog = Dialog::Capabilities),
+                    )
+                    .child(
+                        theme::ghost_icon_button(
+                            "about-check",
+                            Icon::Download,
+                            "Check for updates",
+                            p,
+                        )
+                        .on_press(|s: &mut State| super::engine::check_update(s)),
+                    )
+                    .children(if s.update.as_ref().is_some_and(|u| u.available) {
+                        vec![theme::button_icon(
+                            "about-install",
+                            Icon::Upload,
+                            "Update now",
+                            true,
+                            p,
+                        )
+                        .on_press(|s: &mut State| super::engine::install_update(s))]
+                    } else {
+                        Vec::new()
+                    }),
+                text("Generated from the engine's own constants. Nothing there is a marketing claim.")
+                    .font(styles::small())
+                    .color(p.ink3)
+                    .wrap(),
+            ],
+        ))
+}
+
+fn about_stat(p: &Palette, label: &str, value: String) -> El {
+    col()
+        .grow(1.0)
+        .padding(13.0)
+        .px(16.0)
+        .gap(4.0)
+        .child(
+            text(label.to_uppercase())
+                .font(styles::micro())
+                .color(p.ink3),
+        )
+        .child(text(value).font(styles::mono(13.0)).color(p.ink))
 }
 
 // ---------------------------------------------------------------- url fetch
@@ -537,19 +809,53 @@ fn url_dialog(s: &State, p: &Palette) -> El {
         p,
         "url-dialog",
         "Fetch a script",
-        480.0,
-        300.0,
-        col().w_full().gap(12.0)
-            .child(text("Public HTTP(S) only. Private and loopback addresses are refused. The body is never executed during fetch.").font(styles::small()).color(p.ink2).wrap())
+        500.0,
+        320.0,
+        col()
+            .w_full()
+            .gap(14.0)
             .child(
-                theme::field("url-input", &s.url_input, "Paste a URL or any text that contains one", styles::mono(12.0), true, p, |s: &mut State| &mut s.url_input)
-                    .w_full()
-                    .on_submit(|s: &mut State, _tx| super::engine::fetch_url(s)),
+                text("Public HTTP(S) only. Private and loopback addresses are refused. The body is never executed during fetch.")
+                    .font(styles::small())
+                    .color(p.ink2)
+                    .wrap(),
             )
-            .child(text("Enter fetches; the server validates the host before any request.").font(styles::small()).color(p.ink3)),
-        row().gap(8.0)
-            .child(theme::ghost_button("url-cancel", "Cancel", p).on_press(|s: &mut State| { s.url_input.replace_text(""); s.dialog = Dialog::None; }))
-            .child(theme::button("url-confirm", "Fetch", true, p).on_press(|s: &mut State| super::engine::fetch_url(s))),
+            .child(
+                theme::field(
+                    "url-input",
+                    &s.url_input,
+                    "Paste a URL or any text that contains one",
+                    styles::mono(12.0),
+                    true,
+                    p,
+                    |s: &mut State| &mut s.url_input,
+                )
+                .w_full()
+                .on_submit(|s: &mut State, _tx| super::engine::fetch_url(s)),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(theme::icon(Icon::Shield, 12.0, p.ink3))
+                    .child(
+                        text("The server validates the host before any request.")
+                            .font(styles::small())
+                            .color(p.ink3),
+                    ),
+            ),
+        row()
+            .gap(8.0)
+            .child(
+                theme::ghost_button("url-cancel", "Cancel", p).on_press(|s: &mut State| {
+                    s.url_input.replace_text("");
+                    s.dialog = Dialog::None;
+                }),
+            )
+            .child(
+                theme::button_icon("url-confirm", Icon::Globe, "Fetch", true, p)
+                    .on_press(|s: &mut State| super::engine::fetch_url(s)),
+            ),
     )
 }
 
@@ -560,27 +866,51 @@ fn share_dialog(s: &State, p: &Palette) -> El {
         p,
         "share-dialog",
         "Paste uploaded",
-        480.0,
-        300.0,
-        col().w_full().gap(12.0)
-            .child(text("Anyone with this link can read the text. Unlisted pastes are not shown in public listings.").font(styles::small()).color(p.ink2).wrap())
+        500.0,
+        320.0,
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(
+                text("Anyone with this link can read the text. Unlisted pastes are not shown in public listings.")
+                    .font(styles::small())
+                    .color(p.ink2)
+                    .wrap(),
+            )
             .child(
                 text_input(&s.share_url, styles::mono(12.0))
                     .key("share-url")
                     .label("Paste link")
                     .read_only(true)
                     .w_full()
-                    .h(32.0)
-                    .px(9.0)
-                    .radius(7.0)
-                    .fill(p.s2)
+                    .h(34.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(p.bg)
                     .border(1.0, p.hair2)
                     .on_edit(|s: &mut State| &mut s.share_url),
             ),
-        row().gap(8.0)
-            .child(theme::ghost_button("share-copy", "Copy link", p).on_press_tx(|s: &mut State, tx: &mut rune::Tx| { tx.copy(s.share_url.text.clone()); s.toast("Link copied.", false); }))
-            .child(theme::ghost_button("share-open", "Open", p).on_press_tx(|s: &mut State, tx: &mut rune::Tx| { let _ = tx.open_url(&s.share_url.text); }))
-            .child(theme::button("share-done", "Done", true, p).on_press(|s: &mut State| s.dialog = Dialog::None)),
+        row()
+            .gap(8.0)
+            .child(
+                theme::ghost_icon_button("share-copy", Icon::Copy, "Copy link", p).on_press_tx(
+                    |s: &mut State, tx: &mut rune::Tx| {
+                        tx.copy(s.share_url.text.clone());
+                        s.toast("Link copied.", false);
+                    },
+                ),
+            )
+            .child(
+                theme::ghost_icon_button("share-open", Icon::Globe, "Open", p).on_press_tx(
+                    |s: &mut State, tx: &mut rune::Tx| {
+                        let _ = tx.open_url(&s.share_url.text);
+                    },
+                ),
+            )
+            .child(
+                theme::button("share-done", "Done", true, p)
+                    .on_press(|s: &mut State| s.dialog = Dialog::None),
+            ),
     )
 }
 
@@ -600,41 +930,176 @@ fn report_dialog(s: &State, p: &Palette) -> El {
         p,
         "report-dialog",
         "Report an obfuscation issue",
-        600.0,
         620.0,
-        col().w_full().gap(12.0)
-            .child(text("BAKA fills the repository's issue form with this run and opens it in your browser. You review it and press Submit there.").font(styles::small()).color(p.ink2).wrap())
-            .child(theme::labelled(p, "Title", theme::field("report-title", &s.report_title, "Issue title", styles::body(), true, p, |s: &mut State| &mut s.report_title).w_full()))
+        640.0,
+        col()
+            .w_full()
+            .gap(16.0)
             .child(
-                row().w_full().gap(10.0)
-                    .child(theme::labelled(p, "Obfuscator (optional)", theme::field("report-obfuscator", &s.report_obfuscator, "Luraph, MoonSec, private", styles::body(), true, p, |s: &mut State| &mut s.report_obfuscator).grow(1.0).min_w(0.0)))
-                    .child(theme::labelled(p, "Version (optional)", theme::field("report-obf-version", &s.report_obf_version, "14.6.2", styles::body(), true, p, |s: &mut State| &mut s.report_obf_version).grow(1.0).min_w(0.0))),
+                text("BAKA fills the repository's issue form with this run and opens it in your browser. You review it and press Submit there.")
+                    .font(styles::small())
+                    .color(p.ink2)
+                    .wrap(),
             )
-            .child(theme::labelled(p, "Problem type", theme::segmented(
-                "report-type",
-                vec![("Wrong output", false), ("Error or fallback", true)],
-                s.report_type_error,
-                p,
-                |s, value| s.report_type_error = value,
-            )))
-            .child(theme::labelled(p, "Dialect", theme::segmented(
-                "report-dialect",
-                dialects.iter().enumerate().map(|(index, name)| (*name, index)).collect(),
-                s.report_dialect,
-                p,
-                |s, value| s.report_dialect = value,
-            )))
-            .child(theme::labelled(p, "What is wrong? (optional)", theme::field("report-notes", &s.report_notes, "What did you expect, and what did BAKA do?", styles::body(), false, p, |s: &mut State| &mut s.report_notes).w_full().h(80.0)))
             .child(
-                col().gap(4.0)
-                    .child(text("ATTACHMENTS").font(styles::label()).color(p.ink3))
-                    .child(theme::toggle_row("report-attach-input", "Input file", &if input.is_empty() { "No input yet".to_string() } else { format!("{} - {} lines", format::bytes(input.len() as u64), format::line_count(&input)) }, s.report_attach_input, p, |s| s.report_attach_input = !s.report_attach_input))
-                    .child(theme::toggle_row("report-attach-output", "Output file", &if output.is_empty() { "No output yet".to_string() } else { format!("{} - {} lines", format::bytes(output.len() as u64), format::line_count(&output)) }, s.report_attach_output, p, |s| s.report_attach_output = !s.report_attach_output))
-                    .child(text("Checked files are uploaded to pastefy.app as unlisted pastes and linked in the issue. Anyone with the link can read them. Never upload credentials or private data.").font(styles::small()).color(p.ink3).wrap()),
+                theme::labelled(
+                    p,
+                    "Title",
+                    theme::field(
+                        "report-title",
+                        &s.report_title,
+                        "Issue title",
+                        styles::body(),
+                        true,
+                        p,
+                        |s: &mut State| &mut s.report_title,
+                    )
+                    .w_full(),
+                ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_start()
+                    .child(
+                        theme::labelled(
+                            p,
+                            "Obfuscator (optional)",
+                            theme::field(
+                                "report-obfuscator",
+                                &s.report_obfuscator,
+                                "Luraph, MoonSec, private",
+                                styles::body(),
+                                true,
+                                p,
+                                |s: &mut State| &mut s.report_obfuscator,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        theme::labelled(
+                            p,
+                            "Version (optional)",
+                            theme::field(
+                                "report-obf-version",
+                                &s.report_obf_version,
+                                "14.6.2",
+                                styles::body(),
+                                true,
+                                p,
+                                |s: &mut State| &mut s.report_obf_version,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
+                    ),
+            )
+            .child(theme::labelled(
+                p,
+                "Problem type",
+                theme::segmented(
+                    "report-type",
+                    vec![("Wrong output", false), ("Error or fallback", true)],
+                    s.report_type_error,
+                    p,
+                    |s, value| s.report_type_error = value,
+                ),
+            ))
+            .child(theme::labelled(
+                p,
+                "Dialect",
+                theme::segmented(
+                    "report-dialect",
+                    dialects
+                        .iter()
+                        .enumerate()
+                        .map(|(index, name)| (*name, index))
+                        .collect(),
+                    s.report_dialect,
+                    p,
+                    |s, value| s.report_dialect = value,
+                ),
+            ))
+            .child(theme::labelled(
+                p,
+                "What is wrong? (optional)",
+                theme::field(
+                    "report-notes",
+                    &s.report_notes,
+                    "What did you expect, and what did BAKA do?",
+                    styles::body(),
+                    false,
+                    p,
+                    |s: &mut State| &mut s.report_notes,
+                )
+                .w_full()
+                .h(84.0),
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("ATTACHMENTS")
+                            .font(styles::micro())
+                            .color(p.ink3),
+                    )
+                    .child(theme::toggle_row(
+                        "report-attach-input",
+                        "Input file",
+                        &if input.is_empty() {
+                            "No input yet".to_string()
+                        } else {
+                            format!(
+                                "{} - {} lines",
+                                format::bytes(input.len() as u64),
+                                format::line_count(&input)
+                            )
+                        },
+                        s.report_attach_input,
+                        p,
+                        |s| s.report_attach_input = !s.report_attach_input,
+                    ))
+                    .child(theme::toggle_row(
+                        "report-attach-output",
+                        "Output file",
+                        &if output.is_empty() {
+                            "No output yet".to_string()
+                        } else {
+                            format!(
+                                "{} - {} lines",
+                                format::bytes(output.len() as u64),
+                                format::line_count(&output)
+                            )
+                        },
+                        s.report_attach_output,
+                        p,
+                        |s| s.report_attach_output = !s.report_attach_output,
+                    ))
+                    .child(
+                        text("Checked files are uploaded to pastefy.app as unlisted pastes and linked in the issue. Anyone with the link can read them. Never upload credentials or private data.")
+                            .font(styles::small())
+                            .color(p.ink3)
+                            .wrap(),
+                    ),
             ),
-        row().gap(8.0)
-            .child(theme::ghost_button("report-cancel", "Cancel", p).on_press(|s: &mut State| s.dialog = Dialog::None))
-            .child(theme::button("report-create", "Create on GitHub", true, p).on_press(create_issue)),
+        row()
+            .gap(8.0)
+            .child(
+                theme::ghost_button("report-cancel", "Cancel", p)
+                    .on_press(|s: &mut State| s.dialog = Dialog::None),
+            )
+            .child(
+                theme::button_icon("report-create", Icon::Flag, "Create on GitHub", true, p)
+                    .on_press(create_issue),
+            ),
     )
 }
 
@@ -862,86 +1327,79 @@ fn capabilities_dialog(p: &Palette) -> El {
         .key("cap-dialog")
         .role("dialog")
         .label("Capability matrix")
-        .w(780.0)
-        .h(600.0)
-        .radius(14.0)
+        .w(800.0)
+        .h(620.0)
+        .max_h(620.0)
+        .radius(16.0)
         .border(1.0, p.hair2)
         .fill(p.s1)
-        .shadow(16.0, 48.0, p.shadow)
+        .shadow(20.0, 60.0, p.shadow)
+        .child(dialog_head(
+            p,
+            "What the engine does",
+            Some("Capability matrix"),
+        ))
         .child(
             row()
                 .w_full()
-                .padding(22.0)
-                .pb(10.0)
-                .items_start()
-                .justify_between()
+                .px(24.0)
+                .pb(14.0)
+                .gap(8.0)
+                .items_center()
                 .child(
-                    col()
-                        .gap(5.0)
-                        .child(text("BAKA").font(styles::label()).color(p.ink3))
-                        .child(
-                            text("What the engine does")
-                                .font(styles::heading())
-                                .color(p.ink),
-                        ),
+                    text("INPUT FORMATS")
+                        .font(styles::micro())
+                        .color(p.ink3),
                 )
-                .child(
-                    el().w(30.0)
-                        .h(30.0)
-                        .center()
-                        .radius(7.0)
-                        .hover(p.hover)
-                        .on_press(|s: &mut State| s.dialog = Dialog::Settings(SettingsTab::About))
-                        .child(text("\u{2715}").font(styles::mono(12.0)).color(p.ink2)),
-                ),
-        )
-        .child(
-            text(format!(
-                "Input formats: {}",
-                capabilities::FORMATS.join(", ")
-            ))
-            .px(22.0)
-            .pb(10.0)
-            .font(styles::small())
-            .color(p.ink2),
+                .child(theme::chips(
+                    p,
+                    capabilities::FORMATS.iter().map(|f| f.to_string()).collect(),
+                ).grow(1.0).min_w(0.0)),
         )
         .child(el().w_full().h(1.0).fill(p.hair))
         .child(
             col()
+                .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll_xy()
-                .padding(22.0)
+                .min_w(0.0)
+                .scroll(rune::ScrollSpec::default())
+                .scroll_edge_fade(16.0)
+                .padding(24.0)
                 .gap(8.0)
                 .children(capabilities::matrix().into_iter().map(|capability| {
                     let support = super::report::support_name(capability.support);
+                    let tone = p.severity(support);
                     row()
                         .w_full()
                         .gap(14.0)
-                        .padding(10.0)
+                        .padding(11.0)
+                        .px(13.0)
                         .items_start()
                         .border(1.0, p.hair)
-                        .radius(8.0)
+                        .fill(p.s1)
+                        .radius(10.0)
                         .child(
-                            el().w(90.0)
+                            el().w(92.0)
                                 .h(20.0)
                                 .center()
                                 .radius(5.0)
-                                .fill(p.severity(support).alpha(0.13))
+                                .border(1.0, tone.alpha(0.22))
+                                .fill(tone.alpha(0.1))
                                 .child(
                                     text(support.to_uppercase())
                                         .font(styles::mono(9.0))
-                                        .color(p.severity(support)),
+                                        .color(tone),
                                 ),
                         )
                         .child(
                             col()
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .gap(2.0)
+                                .gap(3.0)
                                 .child(
                                     text(capability.title.clone())
-                                        .font(styles::body())
+                                        .font(TextStyle::new(13.0, 550.0))
                                         .color(p.ink),
                                 )
                                 .child(
@@ -950,26 +1408,31 @@ fn capabilities_dialog(p: &Palette) -> El {
                                         .color(p.ink2)
                                         .wrap(),
                                 )
-                                .children(
-                                    capability
-                                        .limit
-                                        .clone()
-                                        .map(|limit| {
-                                            vec![text(format!("Limit: {limit}"))
-                                                .font(styles::small())
-                                                .color(p.ink3)
-                                                .wrap()]
-                                        })
-                                        .unwrap_or_default(),
-                                ),
+                                .children(capability.limit.clone().map(|limit| {
+                                    vec![text(format!("Limit: {limit}"))
+                                        .font(styles::small())
+                                        .color(p.ink3)
+                                        .wrap()]
+                                }).unwrap_or_default()),
                         )
                 })),
         )
         .child(el().w_full().h(1.0).fill(p.hair))
         .child(
-            row().w_full().padding(14.0).px(22.0).justify_end().child(
-                theme::button("cap-close", "Close", false, p)
-                    .on_press(|s: &mut State| s.dialog = Dialog::None),
-            ),
+            row()
+                .w_full()
+                .padding(15.0)
+                .px(24.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Every row comes from capabilities.rs")
+                        .font(styles::mono(9.5))
+                        .color(p.ink3),
+                )
+                .child(
+                    theme::button("cap-close", "Close", false, p)
+                        .on_press(|s: &mut State| s.dialog = Dialog::None),
+                ),
         )
 }
