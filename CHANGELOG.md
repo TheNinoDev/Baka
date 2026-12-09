@@ -54,6 +54,16 @@ semantic versioning once the engine leaves 0.x.
   future change is checked against random lap counts, bounds and payload words
   instead of the committed shapes only.
 
+### Fixed
+
+- **A per-lap `local` in a recovered cycle no longer changes behaviour**: the
+  MIR keeps one cell per declaration, but printed Lua creates a fresh binding
+  every time a `local` statement runs. Emitting the repeated arm inside the
+  loop made the header, the repeating effects and the exit read the first
+  lap's value, so a cycle whose repeated region declares a local is refused
+  and the faithful reprint is the only output. A declaration hoist needs its
+  own proof.
+
 ## [0.17.0] - 2026-12-09
 
 This release turns the dispatch shapes that survived 0.16.0 into straight-line

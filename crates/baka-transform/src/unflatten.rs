@@ -4816,6 +4816,33 @@ enum CycleSide {
     },
 }
 
+/// Whether a block, or any block nested in it, declares a local.
+///
+/// The cycle emitters repeat one region in printed Lua while the MIR keeps a
+/// single cell per declaration. Printed Lua creates a fresh binding every time
+/// a `local` statement runs, so a hoisted condition or exit statement cannot
+/// observe a later lap's value, and a closure created before the next
+/// declaration keeps the old binding. Refusing every cycle whose emitted
+/// regions declare a local keeps the loop instead of printing different
+/// behaviour. A local that never crosses a lap is refused too, which is the
+/// safe side of the contract; hoisting the declaration would need its own
+/// proof.
+fn declares_a_local(block: &Block) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_block(block, &mut |b| {
+        found |= b
+            .stmts
+            .iter()
+            .any(|st| matches!(&st.kind, StmtKind::Local { .. }));
+    });
+    found
+}
+
+/// The [`declares_a_local`] check for a bare statement slice.
+fn declares_a_local_in(statements: &[Statement]) -> bool {
+    declares_a_local(&Block::new(statements.to_vec()))
+}
+
 /// Walk one side of a dispatcher fork without building a branch, stopping at
 /// the fork's own state or at a terminal arm.
 ///
@@ -4852,6 +4879,9 @@ fn trace_cycle_side(
             return None;
         }
         let (block, action) = arm_of(&current)?;
+        if declares_a_local(&block) {
+            return None;
+        }
         stmts.extend(block.stmts);
         match action {
             PathAction::Jump(next) => {
@@ -4905,6 +4935,17 @@ fn cyclic_fork(
     // A repeat loop tests after the body, so moving its condition to a while
     // header would test one lap too early. Refuse rather than change order.
     if shape.is_repeat() {
+        return None;
+    }
+    // The visit runs once before the loop and again on every lap, so a local
+    // declared there is hidden from the hoisted condition and the exit. The
+    // branch effects are duplicated or widened the same way.
+    if declares_a_local_in(visit_prefix) || declares_a_local_in(visit_body) {
+        return None;
+    }
+    if then_effects.as_ref().is_some_and(declares_a_local)
+        || else_effects.as_ref().is_some_and(declares_a_local)
+    {
         return None;
     }
     let then_side = trace_cycle_side(then_state, source, shape, &mut *arm_of)?;
@@ -4978,6 +5019,17 @@ fn cyclic_return_fork(
     span: Span,
 ) -> Option<Vec<Statement>> {
     if shape.is_repeat() {
+        return None;
+    }
+    // The visit closes every lap and the storing side repeats with the
+    // branch, so a local in either would be re-declared while the MIR keeps
+    // one cell.
+    if declares_a_local_in(visit_prefix) || declares_a_local_in(visit_body) {
+        return None;
+    }
+    if store_effects.as_ref().is_some_and(declares_a_local)
+        || declares_a_local(return_block)
+    {
         return None;
     }
     let CycleSide::Back(back) = trace_cycle_side(next_state, source, shape, arm_of)? else {
