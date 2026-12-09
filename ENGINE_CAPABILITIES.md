@@ -667,7 +667,13 @@ may call a function or raise. When the two paths store different states, both
 are followed through the dispatch tree: the branch is emitted once, each side
 keeps the arms it visits, the first state the second path also reaches becomes
 the merge that continues after the branch, and a fork where both paths leave
-the loop is accepted when they leave at the same state. Either fork target may
+the loop is accepted. When the paths leave at one state the state is written
+back after the block if a later read observes it; when they leave at different
+states each side writes its own value, or nothing when nothing reads the state
+after the loop. A fork met while following a path still needs both sides to
+leave at one state. A `while true` body whose first statement is the exit guard
+(`if pc == 0 then break end`) is traced as a header test, because the guard runs
+before the dispatch. Either fork target may
 be an effect helper call: the call stays inside the selected branch, after that
 branch's effects and before the target arm, with its state argument replaced by
 the visit's literal, and the trace continues from the literal it returns. A path
@@ -708,10 +714,10 @@ update that does not fold for the state the trace reaches, a resolved guard
 whose update reads a local it declares, and a handler closure that is also
 called outside the dispatcher. A fork is preserved when both paths return to the fork state,
 when a returning path meets a nested fork or a returning fork, when the
-dispatcher is a `repeat ... until` loop, when the two paths leave the loop at
-different states, when a nested fork's two sides leave the loop at different
-states, when a returning side writes the state or jumps out of the recovered
-region, or when the dispatcher has a trailing guard.
+dispatcher is a `repeat ... until` loop, when a fork met while following a path
+leaves the loop at two different states, when a returning side writes the state
+or jumps out of the recovered region, or when the dispatcher has a trailing
+guard.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or
