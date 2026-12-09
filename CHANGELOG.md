@@ -3,7 +3,16 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
-## [Unreleased]
+## [0.17.0] - 2026-12-09
+
+This release turns the dispatch shapes that survived 0.16.0 into straight-line
+code: arms that run their own loop, states stored as an offset from an
+invariant runtime base, two-variable control-flag loops, and conditional
+updates whose paths fork, nest or return from the enclosing function. It also
+adds a native Rune desktop window, an Android package, numeric-for dispatch
+lifting, in-place closure inlining, one-click sharing and issue reporting, and
+optional reconstruction of the code a loader builds at runtime with a
+configurable Roblox place and game identity.
 
 ### Added
 
@@ -25,18 +34,6 @@ semantic versioning once the engine leaves 0.x.
   API, CLI, desktop window and browser workspace expose the values; compile-time
   rewrite proofs keep the anonymous identity, because a folded constant must
   not depend on the caller's environment.
-
-## [0.17.0] - 2026-12-08
-
-This release turns the dispatch shapes that survived 0.16.0 into straight-line
-code: arms that run their own loop, states stored as an offset from an
-invariant runtime base, two-variable control-flag loops, and conditional
-updates whose paths fork, nest or return from the enclosing function. It also
-adds a native Rune desktop window, an Android package, numeric-for dispatch
-lifting, in-place closure inlining and one-click sharing and issue reporting.
-
-### Added
-
 - **A dispatcher arm may run its own loop**: an arm that contains a `repeat`,
   `while` or `for` with a `break` or `continue` used to keep the whole
   dispatcher, because any loop-control statement in an arm was treated as an
