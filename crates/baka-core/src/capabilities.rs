@@ -180,6 +180,13 @@ pub fn matrix() -> Vec<Capability> {
         Some("A truncating site keeps the helper when a dropped return calls, indexes, concatenates or performs arithmetic, because removing it could remove a side effect or an error. An expanding site keeps the helper when a parameter occurs more than once across the returned expressions, because the argument would be duplicated, or when the call supplies more arguments than the helper declares. A local that a closure writes is not movable, because that closure may reassign it before the substituted read. A call statement is rewritten only when the replacement is still a call statement, so no bare value is emitted as a statement."),
     );
     add(
+        "simplification",
+        "Structural simplification",
+        Support::Supported,
+        "Constant branches and repeat bodies whose test is always true are folded, empty if statements without a reachable effect are dropped, redundant truncation is removed, and algebraic identities are applied only when the operand is already a numeric literal because in Lua they also perform a type conversion. A goto that lands on the next label and a label no remaining jump reaches are removed, and a loop written as a label with a conditional back edge becomes a while when its control transfers exactly match. A counted while becomes a numeric for when the counter has a single block-local binding, a pure integer start and limit, exactly one trailing increment, and no other write, continue, goto or label in the body; the body may return, break or read the counter. A Lua float counter and a Luau negative-zero start are never converted, because a for would change an observable number identity.",
+        Some("A counted while is refused when a closure captures the counter, the body writes it anywhere else, the body contains continue, goto or a label, another statement in the block reads or writes it, the declaration or initializer cannot be split without moving a value, the bound is not a pure literal, or the counter is a Lua float. An empty if is kept when its condition is a call, a method call, arithmetic on variables, a table construction or an index that could invoke a metamethod."),
+    );
+    add(
         "loop-unrolling",
         "Bounded loop unrolling",
         Support::Partial,
