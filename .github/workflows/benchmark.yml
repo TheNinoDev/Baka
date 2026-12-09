@@ -44,5 +44,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: benchmark
-          path: bench.json
+          # The binary is the one the numbers were measured with. Attaching it
+          # lets a manual run double as a diagnostic build of an arbitrary
+          # commit, which is the only way to test a sample against main without
+          # cutting a release.
+          path: |
+            bench.json
+            target/release/BAKA.exe
           if-no-files-found: error
