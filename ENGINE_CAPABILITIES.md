@@ -633,7 +633,11 @@ literal table of single-return helpers indexed by the state and called with
 it (`s = step[s](s)`) resolves the same way when the table has one
 construction, one read and no index write, and every entry reads only its
 parameter and returns a literal. A single dispatch branch with a
-terminating default is also recovered, an arm that leaves the loop with a
+terminating default is also recovered, an arm whose last statement is a
+nested `if`/`elseif` chain that stores a next state on every path is traced
+path by path and emitted as nested branches when every leaf leaves the
+enclosing function (a leaf that breaks keeps the loop), an arm that leaves
+the loop with a
 `goto` to a label directly after it is treated like a `break` exit (a jump
 that lands anywhere else keeps the loop), a default arm that falls through to the
 shared update continues the trace as one more handler, and a default arm that

@@ -2151,6 +2151,80 @@ fn build_function_table_family(rng: &mut Rng) -> Program {
     }
 }
 
+/// The result of one call through the nested choice: the outer test decides
+/// between the fifth state and a nested elseif chain with three stores.
+fn choice_outcome(a: i64, b: i64, t: i64, t2: i64) -> i64 {
+    if a > b {
+        if a > t {
+            a * 2
+        } else if a > t2 {
+            a - 1
+        } else {
+            a + 3
+        }
+    } else {
+        a + 7
+    }
+}
+
+fn build_choice_tree_family(rng: &mut Rng) -> Program {
+    // The first arm selects its next state with an if/elseif tree whose
+    // leaves all lead to arms that return. The call values are chosen so that
+    // every leaf is exercised: below the outer bound, above the first nested
+    // test, between the two nested tests, and below both of them.
+    let b = rng.range(5, 20);
+    let t = b + rng.range(3, 8);
+    let t2 = b + rng.range(1, 2);
+    let a0 = rng.range(1, b);
+    let a1 = rng.range(t + 1, t + 20);
+    let a2 = rng.range(t2 + 1, t);
+    let a3 = rng.range(b + 1, t2);
+    let calls = [a0, a1, a2, a3];
+    let source = format!(
+        "local function run(a)\n\
+         local st = 1\n\
+         local r = a\n\
+         while true do\n\
+         if st == 1 then\n\
+         if r > {b} then\n\
+         if a > {t} then\n\
+         st = 2\n\
+         elseif a > {t2} then\n\
+         st = 3\n\
+         else\n\
+         st = 4\n\
+         end\n\
+         else\n\
+         st = 5\n\
+         end\n\
+         elseif st == 2 then\n\
+         r = r * 2\n\
+         st = 9\n\
+         elseif st == 3 then\n\
+         r = r - 1\n\
+         st = 9\n\
+         elseif st == 4 then\n\
+         r = r + 3\n\
+         st = 9\n\
+         elseif st == 5 then\n\
+         r = r + 7\n\
+         st = 9\n\
+         elseif st == 9 then\n\
+         return r\n\
+         end\n\
+         end\n\
+         end\n\
+         return tostring(run({})) .. \",\" .. tostring(run({})) .. \",\" .. tostring(run({})) .. \",\" .. tostring(run({}))\n",
+        calls[0], calls[1], calls[2], calls[3]
+    );
+    let expected = calls
+        .iter()
+        .map(|a| choice_outcome(*a, b, t, t2).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    Program { source, expected }
+}
+
 fn build_goto_exit_family(rng: &mut Rng) -> Program {
     // The last arm leaves the loop with a `goto` to a label directly after it,
     // so the exit is a break in disguise and the chain should be recovered as
@@ -2816,6 +2890,65 @@ fn randomized_goto_exit_families_round_trip() {
         );
     }
 }
+#[test]
+fn randomized_choice_tree_families_round_trip() {
+    // The first arm selects its next state through a nested if/elseif tree,
+    // every leaf reaches an arm that returns, and the calls exercise every
+    // leaf, so the whole dispatcher has to collapse into the branches.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(12) {
+        let seed = 0xD1B5_4A32_D192_ED03u64
+            .wrapping_mul(case + 1)
+            .rotate_left(11)
+            ^ 0x2545_F491_4F6C_DD1D;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_choice_tree_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("while") && !report.code.contains("st == 1"),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
 #[test]
 fn randomized_return_cycle_families_round_trip() {
     // The cycle closes through the storing side of a return fork, so the

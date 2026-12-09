@@ -4408,6 +4408,23 @@ fn stmt_unsafe_state(st: &Statement, source: StateSource) -> bool {
     }
 }
 
+/// One side of a nested next-state choice: the effects that run on that side
+/// before the nested test, then the state it stores or another choice below
+/// it.
+struct NextChoice {
+    cond: Expr,
+    then_effects: Option<Block>,
+    else_effects: Option<Block>,
+    then_target: Box<NextTarget>,
+    else_target: Box<NextTarget>,
+}
+
+/// A next state, or a runtime condition that selects between two of them.
+enum NextTarget {
+    State(Expr),
+    Choice(Box<NextChoice>),
+}
+
 /// How an emitted leaf leaves the dispatcher.
 enum ArmEnd {
     /// The arm stores the next state. A range leaf can be entered with any
@@ -4428,6 +4445,10 @@ enum ArmEnd {
         then_next: Expr,
         else_next: Expr,
     },
+    /// A nested `if` chain whose every path stores a next state. Deeper than
+    /// a [`ArmEnd::Fork`], so each path is traced and emitted in its own
+    /// branch; every path must leave the enclosing function.
+    Choice(Box<NextChoice>),
     /// One side of a trailing `if` stores the next state while the other
     /// returns from the enclosing function. The return stays on its side of
     /// the branch, at the position the original evaluated it, and the trace
@@ -4804,6 +4825,126 @@ fn fork_branch(
     Some((build_if(cond, then_body, else_body, span), end, emitted))
 }
 
+/// Emit one nested state choice as a runtime condition with one branch per
+/// leaf. Each leaf must begin a path that leaves the enclosing function,
+/// because the recovered branch replaces the loop and cannot fall through.
+#[allow(clippy::too_many_arguments)]
+fn emit_choice(
+    choice: &NextChoice,
+    pc: VarId,
+    state: &State,
+    shape: &Shape,
+    seen: &BTreeSet<State>,
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
+    span: Span,
+    emitted: &mut Vec<State>,
+    depth: u32,
+) -> Option<Statement> {
+    if depth > 8 {
+        return None;
+    }
+    let then_body = emit_choice_side(
+        &choice.then_target,
+        choice.then_effects.as_ref(),
+        pc,
+        state,
+        shape,
+        seen,
+        &mut *arm_of,
+        prepare,
+        transition_fns,
+        effect_fns,
+        span,
+        &mut *emitted,
+        depth,
+    )?;
+    let else_body = emit_choice_side(
+        &choice.else_target,
+        choice.else_effects.as_ref(),
+        pc,
+        state,
+        shape,
+        seen,
+        &mut *arm_of,
+        prepare,
+        transition_fns,
+        effect_fns,
+        span,
+        &mut *emitted,
+        depth,
+    )?;
+    Some(build_if(choice.cond.clone(), then_body, else_body, span))
+}
+
+/// Emit one side of a [`NextChoice`]: its own effects, then either the path
+/// its stored state starts or the nested choice below it.
+#[allow(clippy::too_many_arguments)]
+fn emit_choice_side(
+    target: &NextTarget,
+    effects: Option<&Block>,
+    pc: VarId,
+    state: &State,
+    shape: &Shape,
+    seen: &BTreeSet<State>,
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
+    span: Span,
+    emitted: &mut Vec<State>,
+    depth: u32,
+) -> Option<Vec<Statement>> {
+    let mut body = effects
+        .map(|block| block.stmts.clone())
+        .unwrap_or_default();
+    match target {
+        NextTarget::State(expr) => {
+            let (next, store) = resolve_fork_store(expr, pc, state, transition_fns, effect_fns)?;
+            if let Some(store) = store {
+                body.push(store);
+            }
+            let path = trace_path(
+                &next,
+                &BTreeSet::new(),
+                seen,
+                shape,
+                &mut *arm_of,
+                prepare,
+                depth + 1,
+                span,
+            )?;
+            // The recovered branch replaces the loop, so it must not fall
+            // through: every leaf has to leave the enclosing function.
+            if !matches!(path.end, PathEnd::Return) {
+                return None;
+            }
+            for (state, _) in &path.states {
+                emitted.push(state.clone());
+            }
+            body.extend(path.stmts);
+        }
+        NextTarget::Choice(nested) => {
+            body.push(emit_choice(
+                nested,
+                pc,
+                state,
+                shape,
+                seen,
+                arm_of,
+                prepare,
+                transition_fns,
+                effect_fns,
+                span,
+                emitted,
+                depth + 1,
+            )?);
+        }
+    }
+    Some(body)
+}
 /// One side of a fork whose cycle comes back to the state the fork was met at.
 enum CycleSide {
     /// The side reaches its own fork state again after these statements.
@@ -5402,6 +5543,88 @@ fn conditional_fork(
     ))
 }
 
+/// The next state one branch stores, or a nested runtime choice that selects
+/// it.
+///
+/// A nested `if` must be the branch's last statement, so the statements before
+/// it run on that side before the test, exactly where the original ran them.
+fn branch_target(block: &Block, source: StateSource) -> Option<(Option<Block>, NextTarget)> {
+    if let Some(store) = branch_store(block, source) {
+        return Some((store.effects, NextTarget::State(store.value)));
+    }
+    let (last, effects) = block.stmts.split_last()?;
+    let choice = conditional_choice(last, source)?;
+    let effects = if effects.is_empty() {
+        None
+    } else {
+        let effects = Block::new(effects.to_vec());
+        // The side's own statements run before the nested test, so they may
+        // not leave the dispatcher or write the state behind the trace's back.
+        if effects.stmts.iter().any(|st| stmt_unsafe_state(st, source)) {
+            return None;
+        }
+        Some(effects)
+    };
+    Some((effects, NextTarget::Choice(choice)))
+}
+
+/// A trailing `if` whose every path stores a next state and whose paths are
+/// themselves choices, such as
+///
+/// ~~~lua
+/// if r > 10 then
+///   if a > 2 then state = 2 else state = 3 end
+/// else
+///   state = 4
+/// end
+/// ~~~
+///
+/// A two-way choice is handled by [`conditional_fork`], which can rejoin its
+/// paths. This deeper form emits one branch per path, so the trace only
+/// accepts it when every path leaves the enclosing function.
+fn conditional_choice(stmt: &Statement, source: StateSource) -> Option<Box<NextChoice>> {
+    let StmtKind::If {
+        branches,
+        else_block,
+    } = &stmt.kind
+    else {
+        return None;
+    };
+    if branches.is_empty() {
+        return None;
+    }
+    let else_block = else_block.as_ref()?;
+    let (else_effects, else_target) = branch_target(else_block, source)?;
+    choice_from_branches(branches, else_effects, else_target, source)
+}
+
+/// Build one [`NextChoice`] per test of an `if`/`elseif` chain, folding the
+/// chain from the first test down to the final `else`.
+fn choice_from_branches(
+    branches: &[(Expr, Block)],
+    else_effects: Option<Block>,
+    else_target: NextTarget,
+    source: StateSource,
+) -> Option<Box<NextChoice>> {
+    let ((cond, then_block), rest) = branches.split_first()?;
+    let (then_effects, then_target) = branch_target(then_block, source)?;
+    // An `elseif` has no statements between the failing test and the next one,
+    // so the final `else` side keeps its effects at the innermost level only.
+    let (else_effects, else_target) = if rest.is_empty() {
+        (else_effects, else_target)
+    } else {
+        let nested = choice_from_branches(rest, else_effects, else_target, source)?;
+        (None, NextTarget::Choice(nested))
+    };
+    Some(Box::new(NextChoice {
+        cond: cond.clone(),
+        then_effects,
+        else_effects,
+        then_target: Box::new(then_target),
+        else_target: Box::new(else_target),
+    }))
+}
+
 /// A trailing assignment of the form `state = <cond> and <a> or <b>`.
 ///
 /// Lua returns `a` only when `cond` is truthy and `a` itself is truthy, so
@@ -5660,6 +5883,10 @@ fn dispatch_arm(
                         then_next,
                         else_next,
                     }
+                } else if let Some(choice) = conditional_choice(last, source) {
+                    let index = seq.len() - 1;
+                    seq.remove(index);
+                    ArmEnd::Choice(choice)
                 } else if let Some((cond, store_effects, store_next, return_block, store_in_then)) =
                     return_fork(last, source)
                 {
@@ -5933,7 +6160,7 @@ fn trace_cell(
                         }
                         ArmEnd::Stop => PathAction::Stop,
                         ArmEnd::Return => PathAction::Return,
-                        ArmEnd::ReturnFork { .. } => return None,
+                        ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
                     };
                     Some((block, action))
                 };
@@ -6038,6 +6265,9 @@ fn trace_cell(
                 out.push(branch.stmts.pop()?);
                 state = next_state;
             }
+            // A nested choice needs the scalar trace's path builder; a cell
+            // dispatcher keeps its loop instead of guessing at one.
+            ArmEnd::Choice(_) => return None,
             // The arm's own break or return ends the dispatcher.
             ArmEnd::Stop | ArmEnd::Return => break,
         }
@@ -6216,7 +6446,7 @@ fn trace_tree(
                 }
                 ArmEnd::Stop => PathAction::Stop,
                 ArmEnd::Return => PathAction::Return,
-                ArmEnd::ReturnFork { .. } => return None,
+                ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
             };
             Some((path_block, action))
         };
@@ -6373,6 +6603,38 @@ fn trace_tree(
                 }
                 out.push(branch.stmts.pop()?);
                 state = next_state;
+            }
+            // A nested choice emits one branch per stored state. Every path
+            // must return, so the recovered code cannot fall through and no
+            // state value follows it.
+            ArmEnd::Choice(choice) => {
+                let mut emitted: Vec<State> = Vec::new();
+                let mut branch = Block::new(vec![emit_choice(
+                    choice,
+                    pc,
+                    &state,
+                    shape,
+                    &seen,
+                    &mut arm_of,
+                    &prepare,
+                    transition_fns,
+                    effect_fns,
+                    Span::default(),
+                    &mut emitted,
+                    0,
+                )?]);
+                substitute_state_reads(&mut branch, pc, &state);
+                let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+                count_reads_block(&branch, &mut reads);
+                if reads.get(&pc).copied().unwrap_or(0) != 0 {
+                    return None;
+                }
+                out.push(branch.stmts.pop()?);
+                count += emitted.len() as u64;
+                if count > 1024 {
+                    return None;
+                }
+                return Some((out, count, None));
             }
             // The arm's own break or return ends the dispatcher.
             ArmEnd::Stop | ArmEnd::Return => break,
