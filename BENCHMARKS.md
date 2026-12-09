@@ -13,11 +13,12 @@ binary itself, so they can be reproduced without extra tooling.
 | OS | Windows 11 Pro |
 | Rust | 1.98.0 |
 | Profile | release (thin LTO, 1 codegen unit, stripped) |
-| Binary | BAKA.exe, 38.8 MiB (40,643,584 bytes, release v0.17.0) |
+| Binary | BAKA.exe, 38.8 MiB (40,699,392 bytes, release v0.17.0) |
 
 The v0.17.0 executable is larger than the 0.16.0 build (19.3 MiB) because it
-links the native desktop host that `BAKA ui` opens. The figure is the release
-artefact the archives ship, built by CI from the 0.17.0 tree (run 48175263614).
+links the native desktop host that `BAKA ui` opens. The figure is the shipped
+asset: the release workflow built the 0.17.0 tree (run 48198467933) and the
+standard `BAKA-v0.17.0-win64.zip` archive contains that exact executable.
 
 Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
 developer binary (the only one that ships `bench`), runs five repetitions and
