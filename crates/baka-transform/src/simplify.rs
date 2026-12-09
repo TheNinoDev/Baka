@@ -66,15 +66,15 @@ pub fn run(module: &mut Module) -> SimplifyStats {
 ///
 /// Converting a `while` counter into a `for` control variable replaces one
 /// shared cell with a fresh cell per iteration. That is unobservable only when
-/// no closure can name the cell.
+/// no closure can name the cell. The lowering records every captured binding
+/// per function, so this is the same cheap list the unroll and reduction
+/// passes use; a capture left in an unreachable closure only refuses a safe
+/// rewrite, never accepts an unsafe one.
 fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
-    let facts = baka_analysis::collect(module);
-    (0..module.vars.len())
-        .filter(|id| {
-            let var = &facts.vars[*id];
-            var.captured || var.captured_write
-        })
-        .map(|id| id as VarId)
+    module
+        .functions
+        .iter()
+        .flat_map(|function| function.upvalues.iter().copied())
         .collect()
 }
 
