@@ -5908,7 +5908,11 @@ return acc"#,
 
 #[test]
 fn refuses_to_unroll_a_while_loop_with_a_break() {
-    let (code, _) = check_passes(
+    // The start store is not adjacent to the loop (the accumulator sits
+    // between them), so the counted-while canonicalisation now owns this
+    // shape. Target the unroll pass directly to prove it refuses a body with
+    // a break; the loop may otherwise become a numeric for.
+    let (code, loops) = unroll_only(
         r#"local pc = 1
 local acc = 0
 while pc <= 3 do
@@ -5918,7 +5922,8 @@ while pc <= 3 do
 end
 return acc"#,
     );
-    assert!(code.contains("while"), "a loop with break was unrolled:\n{code}");
+    assert_eq!(loops, 0, "a loop with break was unrolled:\n{code}");
+    assert!(code.contains("while"), "a loop with break was rewritten:\n{code}");
 }
 
 #[test]
