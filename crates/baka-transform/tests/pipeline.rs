@@ -691,10 +691,10 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_conditional_update_that_only_stores_the_next_state() {
-    // Both paths only store the same state. Dropping the if would also drop
-    // its condition, which may call a function or raise, so the dispatcher is
-    // kept intact instead.
+fn unflattens_a_conditional_update_that_only_stores_the_next_state() {
+    // Both paths only store the same state. The condition may call a function
+    // or raise, so it must survive; the nested choice keeps it in front of the
+    // duplicated continuation and the dispatcher collapses.
     let src = r#"local function go()
   local pc = 1
   local log = ""
@@ -712,9 +712,14 @@ fn keeps_a_conditional_update_that_only_stores_the_next_state() {
 end
 return go()"#;
     let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a store-only conditional was dropped:\n{code}");
-    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+    assert_eq!(dispatchers, 1, "the store-only conditional was not recovered:\n{code}");
+    assert!(!code.contains("while"), "the dispatcher survived:\n{code}");
     assert!(code.contains("mark()"), "condition was dropped:\n{code}");
+    assert_eq!(
+        code.matches("return log").count(),
+        2,
+        "the continuation was not emitted per path:\n{code}"
+    );
 }
 
 #[test]
@@ -7022,8 +7027,11 @@ fn keeps_a_nested_state_choice_when_a_path_does_not_return() {
     // One leaf leaves the dispatcher with a break instead of returning, so the
     // branch would fall out of the loop rather than out of the function. The
     // choice cannot be emitted as a branch and the loop must stay.
+    // The value carries a runtime-dependent term: with a plain literal the
+    // constant folder resolves the whole example before the structural pass
+    // can decide, which would test the folder instead of the refusal.
     let src = r#"local st = 1
-local r = 5
+local r = 5 + #_G
 while true do
   if st == 1 then
     if r > 10 then
