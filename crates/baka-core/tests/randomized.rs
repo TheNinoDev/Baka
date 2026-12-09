@@ -2084,6 +2084,42 @@ end
     }
 }
 
+fn build_arm_local_cycle_family(rng: &mut Rng) -> Program {
+    // The repeated arm declares a local before the cycle test. The MIR
+    // keeps one cell, but printed Lua binds a fresh one on every lap, so a
+    // recovered loop would read the first lap's value in its test and its
+    // body. The dispatcher has to stay and the faithful reprint has to run.
+    // The loop stays at the module top level: a call would be evaluated by
+    // the call pass before the structural boundary could be observed.
+    let limit = rng.range(2, 15);
+    let source = format!(
+        "local LIMIT = {limit}\n\
+         local state = 1\n\
+         local n = 1\n\
+         local acc = 0\n\
+         while state ~= -1 do\n\
+         if state <= 2 then\n\
+         local p = n + 1\n\
+         n = p\n\
+         if n <= LIMIT then\n\
+         acc = acc + p\n\
+         state = 1\n\
+         else\n\
+         state = -1\n\
+         end\n\
+         else\n\
+         return acc\n\
+         end\n\
+         end\n\
+         return tostring(acc)"
+    );
+    let expected = limit * (limit + 1) / 2 - 1;
+    Program {
+        source,
+        expected: expected.to_string(),
+    }
+}
+
 fn build_function_table_family(rng: &mut Rng) -> Program {
     // The transition map is a fresh literal table of pure helpers, one per
     // working state, and the state is both the index and the argument.
@@ -2591,6 +2627,67 @@ fn randomized_cycle_families_round_trip() {
         assert!(
             !report.code.contains("state <=") && !report.code.contains("state ~="),
             "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_arm_local_cycles_stay_verified() {
+    // A repeated arm that declares a local cannot be printed as a loop: the
+    // MIR reuses one cell, while printed Lua binds a fresh one on every lap.
+    // The reconstruction must refuse the cycle, keep the dispatcher and still
+    // verify and run its output. This is the printed-code guard for that
+    // boundary.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(12) {
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul(case + 1)
+            .rotate_left(29)
+            ^ 0x5DEE_CE66_D1D5_1D2F;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_arm_local_cycle_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the reprint was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert_eq!(
+            report.transform.unflattened_dispatchers, 0,
+            "seed {seed}: a cycle with an arm-local was recovered\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains("while"),
+            "seed {seed}: the dispatcher disappeared without recovery\n--- output ---\n{}",
             report.code
         );
 

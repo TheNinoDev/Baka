@@ -701,8 +701,11 @@ a scalar state and for a table-cell state, whose back-edge store disappears
 with the flattened tree. A fork whose one side returns from the function is a
 `while true` whose only exit is that return; when its storing side re-enters
 the fork the whole dispatcher becomes the loop, with the per-lap payload work
-kept and every state store dropped. A fork whose both sides repeat the same
-state keeps the dispatcher.
+kept and every state store dropped. A cycle whose repeated region declares a
+local is kept: the MIR keeps one cell per declaration, while printed Lua
+binds a fresh one every lap, so the emitted loop would read the first lap's
+value; hoisting the declaration needs its own proof. A fork whose both sides
+repeat the same state keeps the dispatcher.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
@@ -728,8 +731,8 @@ called outside the dispatcher. A fork is preserved when both paths return to the
 when a returning path meets a nested fork or a returning fork, when the
 dispatcher is a `repeat ... until` loop, when a fork met while following a path
 leaves the loop at two different states, when a returning side writes the state
-or jumps out of the recovered region, or when the dispatcher has a trailing
-guard.
+or jumps out of the recovered region, when the repeated region declares a
+local, or when the dispatcher has a trailing guard.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or

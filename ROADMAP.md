@@ -767,6 +767,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-075 | A nested fork met on an outer else path kept the whole dispatcher when its merge was a state the then path also visited | fixed: the merge arm is emitted by the main trace and is no longer recorded as emitted by the nested path |
 | F-076 | A dispatcher arm that contained its own loop with a `break` or `continue` kept the whole dispatcher | fixed: a loop-control statement inside a loop nested in the arm stays bound to that loop and no longer refuses the arm, so a decode or retry loop inside a handler is copied with it; a `break` or `continue` outside every nested loop, or a `goto` or label anywhere in the arm, still keeps the dispatcher |
 | F-077 | A dispatcher whose state was stored and tested as an offset from a runtime base local kept the whole loop | fixed: when the base is invariant and every state use is a comparison with `base + k` or a store of one, the loop is rebased to absolute values and recovered; a written base, a captured state, a read after the loop or a value use still keeps the loop |
+| F-079 | A recovered cycle reprinted an arm-local declaration inside the loop, so the header, the repeating effects and the exit observed the first lap's value | fixed: a cycle whose repeated region declares a local is refused and the dispatcher kept; hoisting the declaration into the enclosing block is future work, because the initializer must not capture the hoisted cell and every nested declaration has to leave its own scope |
 
 ## How to use this file
 

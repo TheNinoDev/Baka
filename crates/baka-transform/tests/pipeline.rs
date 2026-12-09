@@ -6687,6 +6687,41 @@ fn unflattens_a_cycle_whose_lap_reads_the_counter() {
 }
 
 #[test]
+fn keeps_a_cycle_whose_arm_declares_a_local() {
+    // Printed Lua creates a fresh binding every time a `local` runs, while
+    // the MIR keeps one cell per declaration. Emitting the repeated
+    // declaration inside the loop made the loop test and the work arm read
+    // the first lap's value, so the form is refused until a declaration
+    // hoist can be proven.
+    let src = r#"local LIMIT = 4
+local state = 1
+local n = 1
+local acc = 0
+while state ~= -1 do
+  if state <= 2 then
+    local p = n + 1
+    n = p
+    if n <= LIMIT then
+      acc = acc + p
+      state = 1
+    else
+      state = -1
+    end
+  else
+    return acc
+  end
+end
+return acc"#;
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 0, "a cycle with an arm-local was recovered: {stats:?}");
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[9]|[]", "wrong result: {sig}\n{code}");
+    assert!(code.contains("while"), "the loop disappeared:\n{code}");
+    assert!(code.contains("local p"), "the arm-local disappeared:\n{code}");
+}
+
+#[test]
 fn unflattens_a_cycle_with_a_runtime_bound() {
     // A bound computed at run time cannot be unrolled, but the cycle still
     // becomes a plain loop: its condition is evaluated exactly where the
