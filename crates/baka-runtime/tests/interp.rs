@@ -3479,6 +3479,31 @@ fn library_surface_follows_the_dialect() {
 }
 
 #[test]
+fn luau_debug_info_reports_the_c_function_source() {
+    // Luau spells the source of a C function `[C]`, not Lua 5.4's `=[C]`.
+    // Scripts probe this exact string to tell the environments apart, so both
+    // the value and its length are observable behaviour.
+    let luau = luau_returns(
+        r#"local source, line = debug.info(print, "sl")
+           return source, line, #source, debug.info(print, "s")"#,
+    );
+    assert_eq!(luau[0], "[C]");
+    assert_eq!(luau[1], -1);
+    assert_eq!(luau[2], 3);
+    assert_eq!(luau[3], "[C]");
+
+    // The Lua accessor keeps the two spellings it documents: `source` carries
+    // the leading `=` and `short_src` does not.
+    let lua = lua_returns(
+        r#"local info = debug.getinfo(print, "S")
+           return info.source, info.short_src, info.currentline"#,
+    );
+    assert_eq!(lua[0], "=[C]");
+    assert_eq!(lua[1], "[C]");
+    assert_eq!(lua[2], -1);
+}
+
+#[test]
 fn lua_legacy_aliases_follow_the_surface() {
     // The parser reports one Lua dialect for 5.1-5.4. A 5.1 script that calls
     // table.getn, table.foreach, string.gfind or math.mod must still run, and an

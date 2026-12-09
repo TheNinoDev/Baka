@@ -63,6 +63,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **Luau `debug.info` reports a C function's source as `[C]`**: the
+  runtime returned Lua 5.4's `=[C]` spelling, so a script that probes the
+  environment through `debug.info(fn, "s")` observed the wrong byte and the
+  wrong length and took its anti-tamper path. The Luau accessor now returns
+  `[C]`; the Lua `debug.getinfo` table keeps `=[C]` for `source` and
+  `[C]` for `short_src`. A runtime test asserts both spellings.
 - **A per-lap `local` in a recovered cycle no longer changes behaviour**: the
   MIR keeps one cell per declaration, but printed Lua creates a fresh binding
   every time a `local` statement runs. Emitting the repeated arm inside the
