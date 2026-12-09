@@ -5656,7 +5656,7 @@ fn trace_tree(
             return None;
         }
         out.extend(prefix.stmts.iter().cloned());
-        out.extend(block.stmts);
+        out.extend(block.stmts.iter().cloned());
         count += 1;
         if count > 1024 {
             return None;
