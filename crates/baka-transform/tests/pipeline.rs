@@ -6815,6 +6815,38 @@ end"#;
 }
 
 #[test]
+fn unflattens_a_cycle_that_closes_through_a_return_fork() {
+    // The returning side is the only exit, and the storing side runs a second
+    // arm that re-enters the fork, so one lap is a `while true` whose test is
+    // the returning side's condition. The state variable is dead after it, so
+    // no state write follows the loop.
+    let src = r#"local st = 1
+local r = 7
+while true do
+  if st == 1 then
+    r = r + 2
+    if r > 15 then
+      return r
+    else
+      st = 2
+    end
+  elseif st == 2 then
+    r = r * 3
+    st = 1
+  end
+end"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("29"), "wrong result: {sig}\n{code}");
+    assert!(!code.contains("st == 1"), "the dispatcher survived:\n{code}");
+    assert!(!code.contains("st = 2"), "a state store survived:\n{code}");
+    assert!(
+        code.contains("while true"),
+        "the cycle did not become a loop with a return exit:\n{code}"
+    );
+    assert_eq!(code.matches("while").count(), 1, "unexpected loop:\n{code}");
+}
+
+#[test]
 fn unflattens_a_multi_target_state_update() {
     // Lua evaluates every value before it assigns any target, so the tag keeps
     // its own value while the state target is consumed by the trace. The update

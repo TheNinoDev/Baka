@@ -7,6 +7,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A cycle that closes through the storing side of a return fork is
+  recovered**: when one side of a trailing conditional update returns from
+  the function and the storing side runs one or more arms before it
+  re-enters the fork, the dispatcher becomes a `while true` whose only exit
+  is that return. The state stores disappear with the flattened tree and the
+  lap keeps its payload work, so a bound that is only known at run time stays
+  a run-time test. The randomized return-cycle generator covers random
+  starts, steps, factors and bounds.
 - **A counted cycle whose dispatcher state lives in a table cell is
   recovered**: the same back-edge fork that already became a loop for a scalar
   state now rebuilds the cell dispatcher as a loop too. The repeating side's

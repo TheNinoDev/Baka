@@ -2084,6 +2084,31 @@ end
     }
 }
 
+fn build_return_cycle_family(rng: &mut Rng) -> Program {
+    // A payload loop whose exit is the returning side of a fork and whose
+    // storing side runs one more arm before it re-enters the fork. The state
+    // machine is a `while true` with the return as its only exit.
+    let start = rng.range(1, 20);
+    let add = rng.range(1, 9);
+    let factor = rng.range(2, 4);
+    let limit = start + add + rng.range(1, 9);
+    let mut value = start;
+    loop {
+        value += add;
+        if value > limit {
+            break;
+        }
+        value *= factor;
+    }
+    let source = format!(
+        "local st = 1\nlocal r = {start}\nwhile true do\n  if st == 1 then\n    r = r + {add}\n    if r > {limit} then\n      return tostring(r)\n    else\n      st = 2\n    end\n  elseif st == 2 then\n    r = r * {factor}\n    st = 1\n  end\nend\n"
+    );
+    Program {
+        source,
+        expected: value.to_string(),
+    }
+}
+
 fn build_cell_cycle_family(rng: &mut Rng) -> Program {
     let word = word(rng);
     let step = rng.range(1, 6);
@@ -2506,6 +2531,66 @@ fn randomized_cycle_families_round_trip() {
         );
         assert!(
             !report.code.contains("state <=") && !report.code.contains("state ~="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_return_cycle_families_round_trip() {
+    // The cycle closes through the storing side of a return fork, so the
+    // recovered loop can only leave through the return. Prefix and
+    // whole-program evaluation stay off so the structural pass is what
+    // recovers the loop.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(12) {
+        let seed = 0x7F4A_7C15_9E37_79B9u64
+            .wrapping_mul(case + 1)
+            .rotate_left(13)
+            ^ 0x5DEE_CE66;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_return_cycle_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("st == 1"),
             "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
             report.code
         );
