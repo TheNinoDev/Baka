@@ -18,8 +18,9 @@ semantic versioning once the engine leaves 0.x.
   a Lua float and a Luau negative zero are not), exactly one trailing
   `i = i + 1`, no other write,
   `continue`, `goto` or label in the body, and no read or write of the counter
-  anywhere else in the block; a jump between the start store and the loop also
-  refuses. A closure that captures the counter, a
+  anywhere else in the block; a jump between the start store and the loop, a
+  condition of an enclosing `repeat` that reads the counter, or a start store
+  that assigns the counter in more than one target slot also refuses. A closure that captures the counter, a
   multi-target initializer that cannot be split without moving a value, or a
   declaration slot whose value cannot be dropped keeps the `while`.
 - **A dispatcher arm that chooses its next state through a nested
