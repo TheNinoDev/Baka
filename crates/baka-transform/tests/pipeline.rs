@@ -3533,6 +3533,54 @@ return acc"#;
 }
 
 #[test]
+fn unflattens_a_dispatcher_whose_transition_table_holds_helpers() {
+    // The update after the dispatch calls one of a fresh table's pure
+    // helpers: the transition map is written as functions, not as literals.
+    let src = r#"local step = {
+  [1] = function() return 2 end,
+  [2] = function() return 3 end,
+}
+local st = 1
+local r = 5
+while true do
+  if st == 1 then
+    r = r + 1
+  elseif st == 2 then
+    r = r * 2
+  elseif st == 3 then
+    return r
+  end
+  st = step[st](st)
+end"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("12"), "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the dispatcher survived:\n{code}");
+    assert!(!code.contains("step["), "the transition table survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_dispatcher_whose_transition_table_is_written() {
+    // The table is written after its constructor, so an entry can change
+    // before the dispatch runs; the call is not a fact and the loop stays.
+    let src = r#"local step = { [1] = function() return 2 end }
+local st = 1
+local r = 5
+step[1] = function() return 3 end
+while true do
+  if st == 1 then
+    r = r + 1
+  elseif st == 2 then
+    return r
+  elseif st == 3 then
+    return -r
+  end
+  st = step[st](st)
+end"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("while"), "a written table was used:\n{code}");
+}
+
+#[test]
 fn unflattens_a_dispatcher_whose_transition_is_a_second_dispatcher() {
     // The helper is not a flat match: it runs its own literal state machine
     // until the exit state and returns that state.
