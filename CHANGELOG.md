@@ -14,6 +14,9 @@ semantic versioning once the engine leaves 0.x.
   header. The cycle is not unrolled, so a bound that is only known at run time
   stays a run-time test and a counter read inside the lap keeps its per-lap
   value. A fork whose both sides repeat the same state keeps the dispatcher.
+- The randomized state-family suite grows a counted-cycle generator, so every
+  future change is checked against random lap counts, bounds and payload words
+  instead of the committed shapes only.
 
 ## [0.17.0] - 2026-12-09
 
