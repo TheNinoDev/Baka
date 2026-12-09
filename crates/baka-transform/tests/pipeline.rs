@@ -691,10 +691,10 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_conditional_update_that_only_stores_the_next_state() {
-    // Both paths only store the same state. Dropping the if would also drop
-    // its condition, which may call a function or raise, so the dispatcher is
-    // kept intact instead.
+fn unflattens_a_conditional_update_that_only_stores_the_next_state() {
+    // Both paths only store the same state. The condition may call a function
+    // or raise, so it must survive; the nested choice keeps it in front of the
+    // duplicated continuation and the dispatcher collapses.
     let src = r#"local function go()
   local pc = 1
   local log = ""
@@ -712,9 +712,14 @@ fn keeps_a_conditional_update_that_only_stores_the_next_state() {
 end
 return go()"#;
     let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a store-only conditional was dropped:\n{code}");
-    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+    assert_eq!(dispatchers, 1, "the store-only conditional was not recovered:\n{code}");
+    assert!(!code.contains("while"), "the dispatcher survived:\n{code}");
     assert!(code.contains("mark()"), "condition was dropped:\n{code}");
+    assert_eq!(
+        code.matches("return log").count(),
+        2,
+        "the continuation was not emitted per path:\n{code}"
+    );
 }
 
 #[test]
@@ -6975,6 +6980,80 @@ return r"#;
     let (code, _sig) = check_passes(src);
     assert!(code.contains("while"), "a skipping goto was normalised:\n{code}");
     assert!(code.contains("goto"), "the jump was rewritten:\n{code}");
+}
+#[test]
+fn unflattens_a_dispatcher_with_a_nested_state_choice() {
+    // The first arm picks its next state with a nested `if` chain, so one
+    // runtime test selects between two further tests. Every leaf leads to an
+    // arm that returns, so each path is emitted in its own branch and the
+    // dispatcher disappears.
+    let src = r#"local function run(a)
+  local st = 1
+  local r = a
+  while true do
+    if st == 1 then
+      if r > 10 then
+        if a > 2 then
+          st = 2
+        else
+          st = 3
+        end
+      else
+        st = 4
+      end
+    elseif st == 2 then
+      r = r * 2
+      st = 9
+    elseif st == 3 then
+      r = r - 1
+      st = 9
+    elseif st == 4 then
+      r = r + 4
+      st = 9
+    elseif st == 9 then
+      return r
+    end
+  end
+end
+return tostring(run(1)) .. "," .. tostring(run(20)) .. "," .. tostring(run(3))"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("5,40,7"), "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the dispatcher survived:\n{code}");
+    assert!(!code.contains("st == 1"), "the dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_nested_state_choice_when_a_path_does_not_return() {
+    // One leaf leaves the dispatcher with a break instead of returning, so the
+    // branch would fall out of the loop rather than out of the function. The
+    // choice cannot be emitted as a branch and the loop must stay.
+    // The value carries a runtime-dependent term: with a plain literal the
+    // constant folder resolves the whole example before the structural pass
+    // can decide, which would test the folder instead of the refusal.
+    let src = r#"local st = 1
+local r = 5 + #_G
+while true do
+  if st == 1 then
+    if r > 10 then
+      if r > 20 then
+        st = 2
+      else
+        st = 3
+      end
+    else
+      st = 4
+    end
+  elseif st == 2 then
+    return r
+  elseif st == 3 then
+    break
+  elseif st == 4 then
+    return r + 1
+  end
+end
+return r"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("while"), "a non-returning path was recovered:\n{code}");
 }
 #[test]
 fn unflattens_a_multi_target_state_update() {

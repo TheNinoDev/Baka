@@ -7,6 +7,13 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A dispatcher arm that chooses its next state through a nested
+  condition tree is recovered**: when an arm ends in an `if`/`elseif`
+  chain whose every path stores a state, each path is traced from the
+  state it stores and emitted in its own branch, so a flattened switch
+  whose first arm selects among several further handlers collapses. The
+  form is accepted only when every leaf leaves the enclosing function; a
+  leaf that breaks keeps the loop.
 - **A dispatcher that leaves its loop through a forward `goto` is
   recovered**: when an exit arm jumps to a label directly after the loop,
   the jump leaves the loop exactly where a `break` would, so the trace
