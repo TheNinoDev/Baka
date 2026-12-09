@@ -317,8 +317,12 @@ jobs:
       - name: Publish assets and notes
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so gh cannot infer the repository from
+          # git. Name it explicitly instead of failing with "not a git
+          # repository" after both builds already succeeded.
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           ls -l assets assets/android
-          gh release upload "$TAG" assets/*.zip assets/android/*.apk --clobber
-          gh release edit "$TAG" --title "BAKA $TAG" --notes-file assets/release-notes.md
+          gh release upload "$TAG" assets/*.zip assets/android/*.apk --clobber --repo "$GH_REPO"
+          gh release edit "$TAG" --title "BAKA $TAG" --notes-file assets/release-notes.md --repo "$GH_REPO"
