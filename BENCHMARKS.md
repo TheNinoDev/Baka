@@ -22,8 +22,10 @@ standard `BAKA-v0.17.0-win64.zip` archive contains that exact executable.
 
 Reproduce with the `Benchmark` workflow in GitHub Actions. It builds the
 developer binary (the only one that ships `bench`), runs five repetitions and
-uploads the JSON result as the `benchmark` artifact. A local run of an existing
-binary is allowed for diagnosis, never as release evidence.
+uploads the JSON result together with the measured executable as the
+`benchmark` artifact. A manual run therefore doubles as a diagnostic build of
+that commit. A local run of an existing binary is allowed for diagnosis, never
+as release evidence.
 
 ```powershell
 # Local diagnosis only:
