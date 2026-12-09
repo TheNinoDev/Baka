@@ -3,6 +3,21 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Changed
+
+- **A counted dispatcher cycle becomes a loop instead of keeping the
+  dispatcher**: when one side of a trailing conditional update returns to the
+  state the fork was met at and the other side leaves the loop, the repeating
+  side is emitted as the body of a `while` loop with the fork condition as its
+  header. The cycle is not unrolled, so a bound that is only known at run time
+  stays a run-time test and a counter read inside the lap keeps its per-lap
+  value. A fork whose both sides repeat the same state keeps the dispatcher.
+- The randomized state-family suite grows a counted-cycle generator, so every
+  future change is checked against random lap counts, bounds and payload words
+  instead of the committed shapes only.
+
 ## [0.17.0] - 2026-12-09
 
 This release turns the dispatch shapes that survived 0.16.0 into straight-line

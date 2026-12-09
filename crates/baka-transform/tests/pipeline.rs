@@ -6527,6 +6527,179 @@ fn keeps_a_range_tree_over_a_non_integer_state() {
     );
     assert!(code.contains("while"), "the string range was lifted:\n{code}");
 }
+
+#[test]
+fn unflattens_a_cycle_whose_lap_reads_the_counter() {
+    // The counter selects work on every lap and ends the cycle, so the
+    // recovered loop must keep reading it instead of replacing it with one
+    // literal. This is the shape a compiled switch uses for a counted loop.
+    let (code, sig) = check_passes(
+        r#"local e, Q = 1, 3
+           local acc = 0
+           local state = 1
+           while state ~= -1 do
+             if state <= 2 then
+               if state < 2 then
+                 e, Q = 1, 3
+                 state = 2
+               else
+                 if e <= Q then
+                   state = 3
+                 else
+                   state = 5
+                 end
+               end
+             else
+               if state <= 3 then
+                 acc = acc * 10 + e
+                 state = 4
+               elseif state <= 4 then
+                 e = e + 1
+                 state = 2
+               else
+                 return acc + e
+               end
+             end
+           end"#,
+    );
+    assert_eq!(sig, "Completed|[127]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("state <"), "the dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_cycle_with_a_runtime_bound() {
+    // A bound computed at run time cannot be unrolled, but the cycle still
+    // becomes a plain loop: its condition is evaluated exactly where the
+    // original evaluated it.
+    let (code, sig) = check_passes(
+        r#"local m = { 1, 2, 3 }
+           local e, Q = 1, #m
+           local acc = 0
+           local state = 1
+           while state ~= -1 do
+             if state <= 2 then
+               if state < 2 then
+                 e, Q = 1, #m
+                 state = 2
+               else
+                 if e <= Q then
+                   state = 3
+                 else
+                   state = 5
+                 end
+               end
+             else
+               if state <= 3 then
+                 acc = acc * 10 + e
+                 state = 4
+               elseif state <= 4 then
+                 e = e + 1
+                 state = 2
+               else
+                 return acc + e
+               end
+             end
+           end"#,
+    );
+    assert_eq!(sig, "Completed|[127]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("state <"), "the dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_cycle_that_leaves_through_a_break() {
+    // The loop ends through a break arm, so the state the arm carried is the
+    // value the code after the loop observes.
+    let (code, sig) = check_passes(
+        r#"local state = 0
+           local e, Q = 1, 3
+           local acc = 0
+           while state ~= -1 do
+             if state <= 0 then
+               e, Q = 1, 3
+               state = 1
+             elseif state <= 1 then
+               if e <= Q then
+                 state = 2
+               else
+                 state = 4
+               end
+             elseif state <= 2 then
+               acc = acc + e
+               e = e + 1
+               state = 1
+             else
+               break
+             end
+           end
+           return acc, e, state"#,
+    );
+    assert_eq!(
+        sig, "Completed|[6, 4, 4]|[]",
+        "wrong result: {sig}\n{code}"
+    );
+}
+
+#[test]
+fn unflattens_a_cycle_whose_looping_side_is_the_else_branch() {
+    // The leaving side is the `then` branch, so the recovered loop runs while
+    // the condition is false.
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local e, Q = 1, 3
+           local acc = 0
+           while state ~= -1 do
+             if state <= 1 then
+               e, Q = 1, 3
+               state = 2
+             elseif state <= 2 then
+               if e <= Q then
+                 state = 4
+               else
+                 state = 3
+               end
+             elseif state <= 3 then
+               acc = acc + e
+               e = e + 1
+               state = 2
+             else
+               return acc + e
+             end
+           end"#,
+    );
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("state <"), "the dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_cycle_whose_both_fork_sides_repeat() {
+    // Both sides return to the same state, so the fork is not a loop/exit
+    // choice and the dispatcher stays.
+    let (code, dispatchers) = unflatten_only(
+        r#"local state = 1
+           local e, Q = 1, 3
+           local acc = 0
+           while state ~= -1 do
+             if state <= 1 then
+               if e <= Q then
+                 state = 2
+               else
+                 state = 3
+               end
+             elseif state <= 2 then
+               acc = acc + 1
+               e = e + 1
+               state = 1
+             else
+               acc = acc + 2
+               e = e + 1
+               state = 1
+             end
+           end
+           return acc"#,
+    );
+    assert_eq!(dispatchers, 0, "a two-sided cycle was recovered: {code}");
+    assert!(code.contains("while"), "the dispatcher was removed: {code}");
+}
 #[test]
 fn unflattens_a_multi_target_state_update() {
     // Lua evaluates every value before it assigns any target, so the tag keeps

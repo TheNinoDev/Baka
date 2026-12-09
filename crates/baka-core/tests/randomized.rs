@@ -2019,6 +2019,71 @@ fn trace(case: u64, seed: u64) {
     }
 }
 
+/// A counted dispatcher cycle: the fork tests a counter, the lap increments it,
+/// and the work arm reads it, so the cycle must be rebuilt as a loop instead of
+/// being expanded with one literal counter value.
+fn build_cycle_family(rng: &mut Rng) -> Program {
+    let shift = 1 + rng.below(4) as u8;
+    let laps = 1 + rng.below(5) as i64;
+    let factor = rng.range(1, 9);
+    let word = if rng.below(2) == 0 {
+        Some(word(rng))
+    } else {
+        None
+    };
+    let mut source = String::new();
+    source.push_str(&format!(
+        "local function dec(s)\n  local out = {{}}\n  for i = 1, #s do\n    out[i] = string.char(string.byte(s, i) - {shift})\n  end\n  return table.concat(out)\nend\n\n"
+    ));
+    source.push_str(&format!(
+        "local e, Q = 1, {laps}\nlocal acc = 0\nlocal text = \"\"\nlocal state = 1\nwhile state ~= -1 do\n"
+    ));
+    source.push_str(
+        r#"  if state <= 2 then
+    if state < 2 then
+      e, Q = 1, LAPS
+      state = 2
+    else
+      if e <= Q then
+        state = 3
+      else
+        state = 5
+      end
+    end
+  else
+    if state <= 3 then
+      acc = acc + e * FACTOR
+"#,
+    );
+    if let Some(word) = &word {
+        source.push_str(&format!(
+            "      text = text .. dec(\"{}\")\n",
+            encode(word, shift)
+        ));
+    }
+    source.push_str(
+        r#"      state = 4
+    elseif state <= 4 then
+      e = e + 1
+      state = 2
+    else
+      return tostring(acc) .. "|" .. text .. "|" .. tostring(e)
+    end
+  end
+end
+"#,
+    );
+    // Fill the two placeholders with the generated values.
+    source = source.replace("LAPS", &laps.to_string());
+    source = source.replace("FACTOR", &factor.to_string());
+    let expected_acc = factor * (laps * (laps + 1) / 2);
+    let expected_text = word.map(|w| w.repeat(laps as usize)).unwrap_or_default();
+    Program {
+        source,
+        expected: format!("{expected_acc}|{expected_text}|{}", laps + 1),
+    }
+}
+
 /// Case count for one randomized family.
 ///
 /// The committed defaults keep the suite fast. `BAKA_FUZZ_CASES=N` reuses the
@@ -2322,6 +2387,66 @@ fn randomized_state_families_round_trip() {
         assert!(
             report.code.contains(&format!("\"{}\"", program.expected)),
             "seed {seed}: the state machine was not folded to its value\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_cycle_families_round_trip() {
+    // The counted cycle must become a loop (or be unrolled afterwards), but the
+    // flattened tree has to disappear in either case, and the counter the work
+    // arm reads has to keep its per-lap value. Prefix and whole-program
+    // evaluation stay off so the structural pass is what recovers the loop.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(24) {
+        let seed = 0xC2B2_AE3D_27D4_EB4Fu64
+            .wrapping_mul(case + 1)
+            .rotate_left(19)
+            ^ 0x0C1C_1E5A;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_cycle_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("state <=") && !report.code.contains("state ~="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
             report.code
         );
 

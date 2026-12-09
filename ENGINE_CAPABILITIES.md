@@ -680,6 +680,13 @@ trailing `state = cond and A or B` assignment is the same fork when `A` is a
 truthy literal and `B` is closed; the condition is evaluated once in the
 branch header.
 
+A fork whose one side returns to the fork's own state is the dispatcher's
+cycle: the repeating side becomes the body of a `while` loop, the fork
+condition becomes its header, and the leaving side is emitted after the loop.
+The cycle is not unrolled, so a bound computed at run time keeps its run-time
+test and a counter read inside the lap keeps its per-lap value. A fork whose
+both sides repeat the same state keeps the dispatcher.
+
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
 writes that state back after the recovered block.
@@ -699,11 +706,12 @@ helper that captures the dispatcher state, an effect helper argument that would
 read the dispatcher state or the state cell after the loop is removed, an
 update that does not fold for the state the trace reaches, a resolved guard
 whose update reads a local it declares, and a handler closure that is also
-called outside the dispatcher. A fork is preserved when a path is cyclic, when the two paths
-leave the loop at different states, when a nested fork's two sides
-leave the loop at different states, when a returning side writes the state,
-jumps out of the recovered region or contains another return, when a fork path
-reaches a returning fork, or when the dispatcher has a trailing guard.
+called outside the dispatcher. A fork is preserved when both paths return to the fork state,
+when a returning path meets a nested fork or a returning fork, when the
+dispatcher is a `repeat ... until` loop, when the two paths leave the loop at
+different states, when a nested fork's two sides leave the loop at different
+states, when a returning side writes the state or jumps out of the recovered
+region, or when the dispatcher has a trailing guard.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or

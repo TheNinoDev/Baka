@@ -36,6 +36,12 @@
 //! function. The return stays on its side of the branch, after that side's
 //! effects, and the trace continues from the state the other side stores.
 //!
+//! A fork whose one side returns to the fork's own state is the dispatcher's
+//! cycle: the repeating side becomes a `while` body, the fork condition the
+//! loop header, and the leaving side is emitted after the loop. The cycle is
+//! not unrolled, so a bound that is only known at run time stays a run-time
+//! test, and a counter the body reads keeps its per-lap value.
+//!
 //! The pass refuses a dispatcher when:
 //!   * the state variable or state table is captured by a closure,
 //!   * the state is read or written anywhere except the dispatch conditions
@@ -43,7 +49,8 @@
 //!   * a branch contains goto, continue, or a break other than the final one,
 //!     though a `return` that leaves the same enclosing function is kept,
 //!   * the paths of a fork leave the loop at different states,
-//!   * the trace would revisit a state (the original loop would not terminate),
+//!   * the trace would revisit a state, unless a fork's one side is a back
+//!     edge to that fork's own state and the other side leaves the loop,
 //!   * the trace exceeds the recovery budget.
 
 use baka_ir::*;
@@ -4470,6 +4477,158 @@ fn fork_branch(
     Some((build_if(cond, then_body, else_body, span), end, emitted))
 }
 
+/// One side of a fork whose cycle comes back to the state the fork was met at.
+enum CycleSide {
+    /// The side reaches its own fork state again after these statements.
+    Back(Vec<Statement>),
+    /// The side leaves the dispatcher after these statements. The state the
+    /// last visited arm held is what the dispatcher would leave behind.
+    Exit {
+        stmts: Vec<Statement>,
+        final_state: State,
+    },
+}
+
+/// Walk one side of a dispatcher fork without building a branch, stopping at
+/// the fork's own state or at a terminal arm.
+///
+/// This recognises the back edge of a dispatcher that loops until a condition
+/// ends it. The cycle is not expanded: the condition stays in the emitted loop,
+/// so the number of laps is decided at run time exactly as the original decided
+/// it. A side that meets another state fork refuses, because the loop body
+/// would then depend on a traced branch rather than a fixed sequence of arms.
+fn trace_cycle_side(
+    start: &State,
+    source: &State,
+    shape: &Shape,
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+) -> Option<CycleSide> {
+    if start == source {
+        return Some(CycleSide::Back(Vec::new()));
+    }
+    let mut stmts: Vec<Statement> = Vec::new();
+    let mut seen: BTreeSet<State> = BTreeSet::new();
+    let mut current = start.clone();
+    for _ in 0..64 {
+        if !shape.supports(&current) {
+            return None;
+        }
+        if shape.exited(&current) {
+            return Some(CycleSide::Exit {
+                stmts,
+                final_state: current,
+            });
+        }
+        if !seen.insert(current.clone()) {
+            // A different state repeats: the side is a cycle of its own, not a
+            // path back to this fork.
+            return None;
+        }
+        let (block, action) = arm_of(&current)?;
+        stmts.extend(block.stmts);
+        match action {
+            PathAction::Jump(next) => {
+                if next == *source {
+                    return Some(CycleSide::Back(stmts));
+                }
+                current = next;
+            }
+            PathAction::Emit(statement, next) => {
+                stmts.push(statement);
+                if next == *source {
+                    return Some(CycleSide::Back(stmts));
+                }
+                current = next;
+            }
+            PathAction::Stop | PathAction::Return => {
+                return Some(CycleSide::Exit {
+                    stmts,
+                    final_state: current,
+                });
+            }
+            PathAction::Fork(_) => return None,
+        }
+    }
+    None
+}
+
+/// Recover a fork whose one side is a back edge to the fork's own state.
+///
+/// The original dispatcher re-enters the same leaf after every lap, testing
+/// the fork condition before the lap runs. That is a plain `while`: the
+/// condition stays in the loop header, the repeating side becomes the body,
+/// and the leaving side is emitted after the loop. The dispatcher state is not
+/// read inside the recovered loop: every read of it was replaced with the
+/// literal its visit carried, and a surviving store only writes the visit's
+/// own state, so no emitted statement observes the removed variable.
+#[allow(clippy::too_many_arguments)]
+fn cyclic_fork(
+    cond: &Expr,
+    then_effects: &Option<Block>,
+    else_effects: &Option<Block>,
+    then_state: &State,
+    else_state: &State,
+    source: &State,
+    visit_prefix: &[Statement],
+    visit_body: &[Statement],
+    shape: &Shape,
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    span: Span,
+) -> Option<(Vec<Statement>, State)> {
+    // A repeat loop tests after the body, so moving its condition to a while
+    // header would test one lap too early. Refuse rather than change order.
+    if shape.is_repeat() {
+        return None;
+    }
+    let then_side = trace_cycle_side(then_state, source, shape, &mut *arm_of)?;
+    let else_side = trace_cycle_side(else_state, source, shape, &mut *arm_of)?;
+    let (loop_cond, loop_effects, loop_stmts, exit_effects, exit_stmts, final_state) =
+        match (then_side, else_side) {
+            (CycleSide::Back(then_stmts), CycleSide::Exit { stmts, final_state }) => (
+                cond.clone(),
+                then_effects.clone(),
+                then_stmts,
+                else_effects.clone(),
+                stmts,
+                final_state,
+            ),
+            (CycleSide::Exit { stmts, final_state }, CycleSide::Back(else_stmts)) => (
+                Expr::Unary {
+                    op: UnOp::Not,
+                    operand: Box::new(cond.clone()),
+                },
+                else_effects.clone(),
+                else_stmts,
+                then_effects.clone(),
+                stmts,
+                final_state,
+            ),
+            _ => return None,
+        };
+    // The first visit's prefix and pre-fork work were emitted before the fork.
+    // Every later visit runs them again before the condition, so they close
+    // the loop body, right after the back edge.
+    let mut body: Vec<Statement> = loop_effects
+        .map(|block| block.stmts)
+        .unwrap_or_default();
+    body.extend(loop_stmts);
+    body.extend(visit_prefix.iter().cloned());
+    body.extend(visit_body.iter().cloned());
+    let mut recovered = vec![Statement::new(
+        StmtKind::While {
+            cond: loop_cond,
+            body: Block::new(body),
+        },
+        span,
+    )];
+    let mut exit: Vec<Statement> = exit_effects
+        .map(|block| block.stmts)
+        .unwrap_or_default();
+    exit.extend(exit_stmts);
+    recovered.extend(exit);
+    Some((recovered, final_state))
+}
+
 /// Build the branch that runs one of two effect sequences. An empty branch is
 /// dropped and an empty `then` is emitted behind the negated condition, so the
 /// condition is still evaluated exactly once and in the original position.
@@ -5497,7 +5656,7 @@ fn trace_tree(
             return None;
         }
         out.extend(prefix.stmts.iter().cloned());
-        out.extend(block.stmts);
+        out.extend(block.stmts.iter().cloned());
         count += 1;
         if count > 1024 {
             return None;
@@ -5586,6 +5745,34 @@ fn trace_tree(
                     };
                     Some((path_block, action))
                 };
+                // A fork whose one side returns to this same state is the
+                // dispatcher's own cycle. Rebuild it as a plain loop instead
+                // of keeping the flattened dispatcher.
+                if let Some((recovered, final_state)) = cyclic_fork(
+                    cond,
+                    &then_effects,
+                    &else_effects,
+                    &then_state,
+                    &else_state,
+                    &state,
+                    &prefix.stmts,
+                    &block.stmts,
+                    shape,
+                    &mut arm_of,
+                    Span::default(),
+                ) {
+                    let mut recovered = Block::new(recovered);
+                    if !prepare(&mut recovered, &state) {
+                        return None;
+                    }
+                    out.extend(recovered.stmts);
+                    count += 1;
+                    if count > 1024 {
+                        return None;
+                    }
+                    state = final_state;
+                    break;
+                }
                 let (branch, end, emitted) = fork_branch(
                     cond.clone(),
                     then_effects,
