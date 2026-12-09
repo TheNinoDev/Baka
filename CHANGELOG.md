@@ -3,6 +3,29 @@
 All notable changes to BAKA. The format follows Keep a Changelog; versions use
 semantic versioning once the engine leaves 0.x.
 
+## [Unreleased]
+
+### Added
+
+- **A runtime loader can be followed past the first chunk**: the dynamic probe
+  already reported the text a script passed to `load` or `loadstring`. A
+  loaded-code depth now reconstructs every captured chunk as its own program
+  under the same rewrite and verification rules, and a chunk that is itself a
+  loader is probed again, so a loader chain is followed one stage per level.
+  Each reconstruction travels with its chunk as a full engine report with its
+  own status and diagnostics; it is evidence and is never injected into the
+  parent output. Depth is capped at four stages and sixteen reconstructed
+  chunks per request, a truncated chunk is reported but not reconstructed, and
+  a nested run that fails internally leaves the captured text in place with a
+  `recovery_error`.
+- **The probe and differential verification can use a game identity**:
+  `game.PlaceId` and `game.GameId` were hardcoded to zero in the simulated
+  DataModel. A request can now set both, so a loader that branches on its
+  hosting place or universe reaches the code it would build in that game. The
+  API, CLI, desktop window and browser workspace expose the values; compile-time
+  rewrite proofs keep the anonymous identity, because a folded constant must
+  not depend on the caller's environment.
+
 ## [0.17.0] - 2026-12-08
 
 This release turns the dispatch shapes that survived 0.16.0 into straight-line

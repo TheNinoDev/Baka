@@ -124,6 +124,13 @@ pub fn matrix() -> Vec<Capability> {
         Some("A custom environment must be a table; an explicit nil environment is modelled as a nil _ENV, so a global access raises. Binary chunks, loadfile and dofile are refused. At most 64 distinct chunks are compiled per run, and loaded-call nesting is bounded by the sandbox stack depth."),
     );
     add(
+        "loaded-code-depth",
+        "Loaded-code reconstruction",
+        Support::Partial,
+        "When deterministic rewriting leaves a load or loadstring unresolved, the runtime probe executes the original in the sandbox and captures the text chunks it builds. With a non-zero loaded-code depth every captured chunk is reconstructed as its own program under the same rules and verification, and a chunk that is itself a loader is probed again, so a chain of loaders is followed one stage per level. The reconstruction sits beside the captured text in the report and is never injected into the parent output. game.PlaceId and game.GameId can be set for the probe and for differential verification, so a loader that branches on the hosting place enters its real path instead of stopping.",
+        Some("Depth is capped at 4 stages below the input and at 16 reconstructed chunks per request. A chunk whose captured text is a prefix of a longer text is reported but not reconstructed, because the missing tail could change the program, and a chunk the sandbox refused to parse is kept as text. The nested reconstruction is evidence with its own status; the parent output remains the verified reconstruction of the input alone."),
+    );
+    add(
         "environments",
         "Per-function environments",
         Support::Partial,
@@ -239,8 +246,8 @@ pub fn matrix() -> Vec<Capability> {
         "roblox",
         "Roblox environment simulation",
         Support::Partial,
-        "Instances, properties, signals, vectors, CFrames, task scheduling, JSON and deterministic geometry stubs are available to analysis.",
-        Some("Raycasts, terrain and physics return documented empty results. Unknown members resolve to nil with a simulation note, never a fabricated value."),
+        "Instances, properties, signals, vectors, CFrames, task scheduling, JSON and deterministic geometry stubs are available to analysis. game.PlaceId and game.GameId report the identity configured for the request, so a loader that branches on its place or universe follows the same path it would in that game.",
+        Some("Raycasts, terrain and physics return documented empty results. Unknown members resolve to nil with a simulation note, never a fabricated value. Compile-time rewrite proofs keep the anonymous identity, because a folded constant must not depend on the caller's environment; differential verification and the loader probe use the configured values."),
     );
     add(
         "ai",

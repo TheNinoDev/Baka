@@ -381,8 +381,8 @@ Corpus rules and update policy are in
 
 The authoritative matrix lives in
 [ENGINE_CAPABILITIES.md](ENGINE_CAPABILITIES.md) and is printed by
-`BAKA-dev.exe capabilities`. It tracks 28 capabilities with explicit limits
-(10 supported, 17 partial, 1 unsupported) across parsing, MIR,
+`BAKA-dev.exe capabilities`. It tracks 29 capabilities with explicit limits
+(10 supported, 18 partial, 1 unsupported) across parsing, MIR,
 analysis, transforms, runtime fidelity, verification, fetching and the front
 ends. Planned means specified in the roadmap and not implemented yet; the input
 is preserved until it is.
@@ -413,7 +413,10 @@ Recovery highlights:
   numeric/while/repeat loops unrolled, backward-goto loops traced, single-use
   helpers inlined.
 - **Dynamic code** — `load`/`loadstring` of literal text executed in the sandbox
-  with closures, globals and recursion preserved.
+  with closures, globals and recursion preserved. A bounded probe captures the
+  chunks a script builds at runtime, and an optional loaded-code depth
+  reconstructs each captured chunk and follows a loader inside it one stage per
+  level.
 - **VM interpretation** — a closed interpreter that decodes a byte string and
   returns a primitive is executed and replaced by that primitive without an
   opcode table.

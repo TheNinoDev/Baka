@@ -26,6 +26,12 @@ pub struct RuntimeConfig {
     pub trace: TraceLevel,
     pub trace_cap: usize,
     pub roblox: bool,
+    /// Value of `game.PlaceId` in the simulated DataModel. Zero is the
+    /// anonymous place used by rewriting proofs; the loader probe and
+    /// verification use the request's configured identity.
+    pub place_id: i64,
+    /// Value of `game.GameId` in the simulated DataModel.
+    pub game_id: i64,
     pub capture_output: bool,
     /// Verification runs may approximate a standard input that is empty. This
     /// makes io.read return nil instead of reporting the API as unsupported;
@@ -58,6 +64,8 @@ impl Default for RuntimeConfig {
             trace: TraceLevel::Summary,
             trace_cap: 200_000,
             roblox: true,
+            place_id: 0,
+            game_id: 0,
             capture_output: true,
             simulate_host_io: false,
             print_limit: 20_000,

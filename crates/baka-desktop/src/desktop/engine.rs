@@ -37,6 +37,7 @@ pub fn reconstruct(s: &mut State) {
     if s.running {
         return;
     }
+    s.sync_identity();
     let source = s.source_text();
     if source.trim().is_empty() {
         s.toast("Paste a script first.", true);
@@ -138,6 +139,7 @@ pub fn verify(s: &mut State) {
         );
         return;
     }
+    s.sync_identity();
     let mut options = s.options.engine();
     // An explicit verification always runs the strongest check available.
     options.verify = true;
@@ -163,6 +165,7 @@ pub fn trace(s: &mut State) {
     if s.running {
         return;
     }
+    s.sync_identity();
     let source = s.source_text();
     if source.trim().is_empty() {
         s.toast("Paste a script first.", true);

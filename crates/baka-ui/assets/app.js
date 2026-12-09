@@ -1138,6 +1138,9 @@
       blank_lines: $("opt-blank").checked,
       emit_types: $("opt-types").checked,
       dynamic: $("opt-dynamic").checked,
+      dynamic_depth: Math.max(0, Math.min(4, Number($("opt-depth").value) || 0)),
+      place_id: Math.max(0, Math.floor(Number($("opt-place-id").value) || 0)),
+      game_id: Math.max(0, Math.floor(Number($("opt-game-id").value) || 0)),
       fallback_on_mismatch: $("opt-fallback").checked,
       indent: Number($("opt-indent").value) || 2,
       max_rounds: Math.max(1, Math.min(64, Number($("opt-rounds").value) || 16)),
@@ -2246,6 +2249,30 @@
       + (chunk.truncated ? " · prefix only" : "");
   }
 
+  function appendDynamicChunks(container, chunks, counter) {
+    (chunks || []).forEach(function (chunk) {
+      counter.value += 1;
+      var index = counter.value;
+      container.appendChild(chunkCard(chunk.code || "", index, chunkMeta(chunk)));
+      if (chunk.recovery_error) {
+        var problem = document.createElement("p");
+        problem.className = "dim";
+        problem.textContent = "Chunk " + index + " could not be reconstructed: " + chunk.recovery_error;
+        container.appendChild(problem);
+      }
+      if (chunk.recovered) {
+        counter.value += 1;
+        var rec = chunk.recovered;
+        var t = rec.transform || {};
+        var meta = "reconstruction of chunk " + index + " · " + (rec.status || "?") + " · "
+          + (rec.output_lines || 0) + " lines · " + fmtNum(t.total_changes || 0) + " rewrites"
+          + (rec.ok ? "" : " · output not confirmed");
+        container.appendChild(chunkCard(rec.code || "", counter.value, meta));
+        if (rec.dynamic && rec.dynamic.length) appendDynamicChunks(container, rec.dynamic, counter);
+      }
+    });
+  }
+
   function defaultRuntimeSub() {
     return "Runs the input in the sandbox and records calls, globals, output and every text chunk passed to load or loadstring.";
   }
@@ -2392,11 +2419,11 @@
       p.className = "dim";
       p.textContent = "Text passed to load or loadstring while the original ran in the sandbox. This is evidence; it is not part of the verified output.";
       cs.appendChild(p);
-      chunks.forEach(function (chunk, index) {
-        cs.appendChild(chunkCard(chunk.code || "", index + 1, chunkMeta(chunk)));
-      });
-      traceChunks.forEach(function (chunk, index) {
-        cs.appendChild(chunkCard(chunk.text || "", chunks.length + index + 1, chunkMeta(chunk)));
+      var counter = { value: 0 };
+      appendDynamicChunks(cs, chunks, counter);
+      traceChunks.forEach(function (chunk) {
+        counter.value += 1;
+        cs.appendChild(chunkCard(chunk.text || "", counter.value, chunkMeta(chunk)));
       });
       body.appendChild(cs);
     }
@@ -2419,7 +2446,13 @@
       cap = Math.max(64, Math.min(2000000, Math.floor(cap)));
       var trace = await api("/run", {
         source: source,
-        options: { trace: level, trace_cap: cap, analysis: false }
+        options: {
+          trace: level,
+          trace_cap: cap,
+          analysis: false,
+          place_id: Math.max(0, Math.floor(Number($("opt-place-id").value) || 0)),
+          game_id: Math.max(0, Math.floor(Number($("opt-game-id").value) || 0))
+        }
       }, 600000);
       if (seq !== state.runSeq) return;
       state.trace = trace;
@@ -2640,6 +2673,9 @@
       if (typeof o.blank_lines === "boolean") $("opt-blank").checked = o.blank_lines;
       if (typeof o.emit_types === "boolean") $("opt-types").checked = o.emit_types;
       if (typeof o.dynamic === "boolean") $("opt-dynamic").checked = o.dynamic;
+      if (typeof o.dynamic_depth === "number") $("opt-depth").value = String(o.dynamic_depth);
+      if (typeof o.place_id === "number") $("opt-place-id").value = String(o.place_id);
+      if (typeof o.game_id === "number") $("opt-game-id").value = String(o.game_id);
       if (typeof o.fallback_on_mismatch === "boolean") $("opt-fallback").checked = o.fallback_on_mismatch;
       if (typeof o.indent === "number") $("opt-indent").value = String(o.indent);
       if (typeof o.max_rounds === "number") $("opt-rounds").value = String(o.max_rounds);
@@ -3598,7 +3634,7 @@
   $("about-check").addEventListener("click", function () { checkUpdate(true, false); });
   $("about-install").addEventListener("click", installUpdate);
 
-  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-region", "opt-inline", "opt-handlers", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps", "opt-verify-ms"].forEach(function (id) {
+  ["opt-mode", "opt-dialect", "opt-verify", "opt-differential", "opt-analysis", "opt-evaluate", "opt-region", "opt-inline", "opt-handlers", "opt-unroll", "opt-whole", "opt-blank", "opt-types", "opt-dynamic", "opt-depth", "opt-place-id", "opt-game-id", "opt-fallback", "opt-indent", "opt-rounds", "opt-profiles", "opt-steps", "opt-verify-ms"].forEach(function (id) {
     $(id).addEventListener("change", function () {
       syncVerifyOptions();
       updateModeHint();

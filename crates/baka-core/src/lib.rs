@@ -80,6 +80,17 @@ pub struct EngineOptions {
     /// unresolved, execute the original in the sandbox and capture the chunks
     /// it builds. This is evidence, never a rewrite input.
     pub dynamic: bool,
+    /// How many levels of captured code to reconstruct after the probe. Zero
+    /// reports the captured text only; one reconstructs every chunk the input
+    /// loads; each further level reconstructs code those chunks load in turn.
+    /// Bounded by [`MAX_DYNAMIC_RECOVERY_DEPTH`] and
+    /// [`MAX_DYNAMIC_RECOVERY`].
+    pub dynamic_depth: u32,
+    /// `game.PlaceId` in the loader probe and in differential verification.
+    /// Zero keeps the anonymous place used by rewriting proofs.
+    pub place_id: i64,
+    /// `game.GameId` in the loader probe and in differential verification.
+    pub game_id: i64,
     /// Record sandbox tracing while `run` executes. Off for reconstruction and
     /// verification; the explicit environment log turns it on.
     pub trace: baka_runtime::TraceLevel,
@@ -105,6 +116,9 @@ impl Default for EngineOptions {
             fallback_on_mismatch: true,
             analysis: true,
             dynamic: true,
+            dynamic_depth: 0,
+            place_id: 0,
+            game_id: 0,
             trace: baka_runtime::TraceLevel::Off,
             trace_cap: 20_000,
         }
@@ -128,6 +142,8 @@ impl EngineOptions {
             max_steps: self.max_steps,
             max_case_ms: self.verify_case_ms.clamp(100, 60_000),
             max_profiles: self.compare_profiles.max(1),
+            place_id: self.place_id,
+            game_id: self.game_id,
             codegen: self.codegen(),
             ..VerifyConfig::default()
         }
@@ -211,6 +227,39 @@ pub struct DynamicChunk {
     pub truncated: bool,
     /// Captured source, capped by the sandbox.
     pub code: String,
+    /// Reconstruction of the captured text when `dynamic_depth` allowed it.
+    /// This is a full engine report for the chunk (its own diagnostics,
+    /// verification and, at a greater depth, the chunks it loads). It is never
+    /// injected into the parent output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered: Option<Box<DeobfuscateReport>>,
+    /// Set when a reconstruction was attempted and the engine failed
+    /// internally. The captured text stays available untouched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_error: Option<String>,
+}
+
+/// Deepest loaded-code reconstruction level a request may ask for. Each level
+/// runs the whole pipeline on another captured chunk, so the depth is bounded
+/// as well as the total number of reconstructions.
+pub const MAX_DYNAMIC_RECOVERY_DEPTH: u32 = 4;
+
+/// Most captured chunks reconstructed in one request, summed across every
+/// depth. The bound keeps an opt-in deep probe predictable.
+pub const MAX_DYNAMIC_RECOVERY: usize = 16;
+
+/// Request-wide accounting for loaded-code reconstruction. Only the shared
+/// remaining count lives here: every report derives its own skipped and failed
+/// counts from the chunks it actually saw, so a nested report never repeats a
+/// note that belongs to its parent.
+struct DynamicBudget {
+    remaining: usize,
+}
+
+impl DynamicBudget {
+    fn new() -> Self {
+        Self { remaining: MAX_DYNAMIC_RECOVERY }
+    }
 }
 
 /// Result of a deobfuscation request.
@@ -494,7 +543,13 @@ pub fn deobfuscate_with_cancel(
                         // caring about stage updates; the run continues.
                         let _ = sender.send(update.clone());
                     };
-                    deobfuscate_impl(source, options, &mut emit, &cancel)
+                    deobfuscate_impl(
+                        source,
+                        options,
+                        &mut emit,
+                        &cancel,
+                        &mut DynamicBudget::new(),
+                    )
                 })
                 .expect("failed to start the engine stack");
             for update in receiver.iter() {
@@ -623,6 +678,8 @@ fn dynamic_chunks(
         max_steps: options.max_steps,
         trace: baka_runtime::TraceLevel::Full,
         trace_cap: 2_000,
+        place_id: options.place_id,
+        game_id: options.game_id,
         ..Default::default()
     };
     let profiles = [
@@ -650,6 +707,8 @@ fn dynamic_chunks(
                 compiled: chunk.compiled,
                 truncated: chunk.truncated,
                 code: chunk.text.clone(),
+                recovered: None,
+                recovery_error: None,
             });
         }
         if out.len() >= 12 {
@@ -659,11 +718,77 @@ fn dynamic_chunks(
     out
 }
 
+/// Reconstruct captured chunks one level below the run that captured them.
+///
+/// The nested request uses the same options with one less level and shares the
+/// request-wide budget, so a chunk that is itself a loader is probed again
+/// without letting a chain of loaders multiply the work without bound.
+fn recover_captured_chunks(
+    chunks: Vec<DynamicChunk>,
+    options: &EngineOptions,
+    progress: &mut ProgressFn<'_>,
+    cancel: &CancelToken,
+    budget: &mut DynamicBudget,
+) -> Vec<DynamicChunk> {
+    let depth = options.dynamic_depth.min(MAX_DYNAMIC_RECOVERY_DEPTH);
+    if depth == 0 {
+        return chunks;
+    }
+    let total = chunks.len();
+    let mut out = Vec::with_capacity(total);
+    for (index, mut chunk) in chunks.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            // The caller returns a cancelled report right after this stage, so
+            // the unrecovered remainder is never presented as a result.
+            break;
+        }
+        if chunk.truncated {
+            // The captured text is only a prefix; the missing tail could hold
+            // the real program, so a reconstruction would describe a different
+            // chunk. Keep the evidence untouched.
+            out.push(chunk);
+            continue;
+        }
+        if !chunk.compiled {
+            out.push(chunk);
+            continue;
+        }
+        if budget.remaining == 0 {
+            out.push(chunk);
+            continue;
+        }
+        budget.remaining -= 1;
+        progress(&Progress {
+            stage: "dynamic",
+            fraction: 0.97,
+            detail: format!("reconstructing loaded code {}/{}", index + 1, total),
+        });
+        let mut nested = options.clone();
+        nested.dynamic_depth = depth - 1;
+        let mut ignore = |_: &Progress| {};
+        let attempt = catch_unwind(AssertUnwindSafe(|| {
+            deobfuscate_impl(&chunk.code, &nested, &mut ignore, cancel, budget)
+        }));
+        match attempt {
+            Ok(recovered) => chunk.recovered = Some(Box::new(recovered)),
+            Err(payload) => {
+                chunk.recovery_error = Some(format!(
+                    "The chunk reconstruction failed internally: {}",
+                    panic_message(&payload)
+                ));
+            }
+        }
+        out.push(chunk);
+    }
+    out
+}
+
 fn deobfuscate_impl(
     source: &str,
     options: &EngineOptions,
     progress: &mut ProgressFn<'_>,
     cancel: &CancelToken,
+    budget: &mut DynamicBudget,
 ) -> DeobfuscateReport {
     macro_rules! cancel_check {
         ($started:expr, $stage:expr) => {
@@ -900,10 +1025,48 @@ fn deobfuscate_impl(
         }));
         match probe {
             Ok(chunks) if !chunks.is_empty() => {
-                notes.push(format!(
-                    "The runtime probe captured {} text chunk(s) that the original builds and loads; they are evidence, not part of the verified output.",
-                    chunks.len()
-                ));
+                let captured = chunks.len();
+                let chunks = recover_captured_chunks(chunks, options, progress, cancel, budget);
+                let recovered = chunks.iter().filter(|c| c.recovered.is_some()).count();
+                let truncated = chunks.iter().filter(|c| c.truncated).count();
+                let failed = chunks.iter().filter(|c| c.recovery_error.is_some()).count();
+                let over_budget = chunks
+                    .iter()
+                    .filter(|c| {
+                        c.compiled && !c.truncated && c.recovered.is_none() && c.recovery_error.is_none()
+                    })
+                    .count();
+                if options.dynamic_depth == 0 {
+                    notes.push(format!(
+                        "The runtime probe captured {} text chunk(s) that the original builds and loads; they are evidence, not part of the verified output.",
+                        captured
+                    ));
+                } else {
+                    notes.push(format!(
+                        "The runtime probe captured {} text chunk(s) that the original builds and loads; {} were reconstructed. The captured text is evidence, not part of the verified output.",
+                        captured, recovered
+                    ));
+                }
+                if options.dynamic_depth > 0 {
+                    if truncated > 0 {
+                        notes.push(format!(
+                            "{} captured chunk(s) are prefixes of a longer text, so they were reported but not reconstructed.",
+                            truncated
+                        ));
+                    }
+                    if over_budget > 0 {
+                        notes.push(format!(
+                            "{} captured chunk(s) were left as text because the request reached its budget of {} reconstructed chunks.",
+                            over_budget, MAX_DYNAMIC_RECOVERY
+                        ));
+                    }
+                    if failed > 0 {
+                        notes.push(format!(
+                            "{} captured chunk(s) could not be reconstructed because the engine failed internally; the parent result is unaffected.",
+                            failed
+                        ));
+                    }
+                }
                 report.dynamic = chunks;
             }
             Ok(_) => notes.push(
@@ -1189,6 +1352,8 @@ fn run_sandboxed_impl(
         max_steps: options.max_steps,
         trace: options.trace,
         trace_cap: options.trace_cap,
+        place_id: options.place_id,
+        game_id: options.game_id,
         ..Default::default()
     };
     let result = match catch_unwind(AssertUnwindSafe(|| {

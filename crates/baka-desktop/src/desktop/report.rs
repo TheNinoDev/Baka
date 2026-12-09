@@ -1546,35 +1546,14 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
     }
 
     if !dynamic.is_empty() || !trace_chunks.is_empty() {
-        let mut children = vec![text("Text passed to load or loadstring while the original ran in the sandbox. This is evidence; it is not part of the verified output.").font(styles::small()).color(p.ink3)];
-        for (index, chunk) in dynamic.iter().enumerate() {
-            children.push(chunk_card(
-                p,
-                &chunk.code,
-                index + 1,
-                format!(
-                    "{} - {} lines - via {} - {}{}",
-                    format::bytes(chunk.bytes as u64),
-                    chunk.lines,
-                    if chunk.via_load { "load" } else { "loadstring" },
-                    if chunk.compiled {
-                        "compiled"
-                    } else {
-                        "refused"
-                    },
-                    if chunk.truncated {
-                        " - prefix only"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
-        }
+        let mut children = vec![text("Text passed to load or loadstring while the original ran in the sandbox. This is evidence; it is not part of the verified output. With loaded-code depth each captured chunk is also reconstructed below its captured text.").font(styles::small()).color(p.ink3)];
+        let mut next = 0;
+        dynamic_chunk_cards(p, dynamic, 0, &mut next, &mut children);
         for (index, chunk) in trace_chunks.iter().enumerate() {
             children.push(chunk_card(
                 p,
                 &chunk.text,
-                dynamic.len() + index + 1,
+                next + index + 1,
                 format!(
                     "{} - {} lines - via {} - {}{}",
                     format::bytes(chunk.bytes as u64),
@@ -1596,6 +1575,64 @@ pub fn runtime_tab(s: &State, p: &Palette) -> El {
         body.push(theme::section(p, "Chunks built at runtime", children));
     }
     col().w_full().padding(18.0).gap(24.0).children(body)
+}
+
+/// One captured chunk, its reconstruction when the depth allowed one, and
+/// the chunks that reconstruction captured in turn.
+fn dynamic_chunk_cards(
+    p: &Palette,
+    chunks: &[baka_core::DynamicChunk],
+    depth: usize,
+    next: &mut usize,
+    children: &mut Vec<El>,
+) {
+    for chunk in chunks {
+        *next += 1;
+        let index = *next;
+        children.push(chunk_card(
+            p,
+            &chunk.code,
+            index,
+            format!(
+                "{} - {} lines - via {} - {}{}{}",
+                format::bytes(chunk.bytes as u64),
+                chunk.lines,
+                if chunk.via_load { "load" } else { "loadstring" },
+                if chunk.compiled { "compiled" } else { "refused" },
+                if chunk.truncated { " - prefix only" } else { "" },
+                if depth == 0 {
+                    String::new()
+                } else {
+                    format!(" - depth {}", depth + 1)
+                }
+            ),
+        ));
+        if let Some(error) = &chunk.recovery_error {
+            children.push(
+                text(format!("Chunk {index} could not be reconstructed: {error}"))
+                    .font(styles::small())
+                    .color(p.amber),
+            );
+        }
+        if let Some(recovered) = &chunk.recovered {
+            *next += 1;
+            let recovered_index = *next;
+            children.push(chunk_card(
+                p,
+                &recovered.code,
+                recovered_index,
+                format!(
+                    "reconstruction of chunk {} - {} - {} lines - {} rewrites{}",
+                    index,
+                    recovered.status.as_str(),
+                    recovered.output_lines,
+                    recovered.transform.total_changes,
+                    if recovered.ok { "" } else { " - output not confirmed" }
+                ),
+            ));
+            dynamic_chunk_cards(p, &recovered.dynamic, depth + 1, next, children);
+        }
+    }
 }
 
 fn chunk_card(p: &Palette, code: &str, index: usize, meta: String) -> El {

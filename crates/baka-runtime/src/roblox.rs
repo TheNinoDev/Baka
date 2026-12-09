@@ -1598,7 +1598,12 @@ fn default_prop(i: &mut Interp, class: &str, name: &str) -> Option<Value> {
             _ => {}
         },
         "DataModel" => match name {
-            "PlaceId" | "GameId" | "CreatorId" | "PrivateServerOwnerId" | "MaxPlayers" => {
+            // The host identity is deliberately configurable: a loader that
+            // branches on its place or universe observes the request's value in
+            // the probe and in verification instead of a hardcoded zero.
+            "PlaceId" => return Some(Value::Int(i.config.place_id)),
+            "GameId" => return Some(Value::Int(i.config.game_id)),
+            "CreatorId" | "PrivateServerOwnerId" | "MaxPlayers" => {
                 return Some(Value::Int(0))
             }
             "PlaceVersion" => return Some(Value::Int(1)),

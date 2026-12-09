@@ -31,6 +31,10 @@ pub struct VerifyConfig {
     pub max_profiles: usize,
     /// Execute the original twice to detect nondeterminism.
     pub check_determinism: bool,
+    /// `game.PlaceId` in the simulated DataModel of every case.
+    pub place_id: i64,
+    /// `game.GameId` in the simulated DataModel of every case.
+    pub game_id: i64,
     /// Code generation settings used for the printer fixed-point check.
     pub codegen: baka_codegen::CodegenConfig,
 }
@@ -43,6 +47,8 @@ impl Default for VerifyConfig {
             max_case_ms: 4_000,
             max_profiles: 5,
             check_determinism: true,
+            place_id: 0,
+            game_id: 0,
             codegen: baka_codegen::CodegenConfig::default(),
         }
     }
@@ -350,6 +356,8 @@ fn run_sandbox(module: &Module, source: &str, inputs: &RunInputs, config: &Verif
         // that probes the host still reaches a comparable result. The
         // simulation note keeps both sides labelled.
         simulate_host_io: true,
+        place_id: config.place_id,
+        game_id: config.game_id,
         ..Default::default()
     };
     execute_module_with_inputs(module, source, &runtime, inputs)

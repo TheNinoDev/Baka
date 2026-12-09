@@ -194,8 +194,19 @@ CLI.
 | `max_steps` | int | 5000000 | 1000-500000000; bounds each sandbox run, including the closed-program evaluation and every verification profile |
 | `verify_case_ms` | int | 4000 | 100-60000; wall-clock limit for each differential verification run, because a heavy program can spend the step budget in seconds |
 | `dynamic` | bool | true | probe `load`/`loadstring` in the sandbox when a loader survives and return the captured chunks as evidence |
+| `dynamic_depth` | int | 0 | 0-4; reconstruct each captured chunk this many levels below the input. Zero keeps the captured text as evidence only |
+| `place_id` | int | 0 | `game.PlaceId` in the loader probe and differential verification; negative values clamp to 0 |
+| `game_id` | int | 0 | `game.GameId` in the loader probe and differential verification; negative values clamp to 0 |
 | `trace` | string | `off` | `off`, `summary` or `full`; `/run` only |
 | `trace_cap` | int | 20000 | 64-2000000 trace events kept |
+
+With `dynamic_depth` above zero the engine reconstructs at most 16 captured
+chunks per request, summed across every stage. A chunk that is itself a loader
+is probed again one stage lower, so `dynamic_depth: 2` follows one loader
+inside a captured chunk. A chunk whose captured text is a prefix of a longer
+text is reported but not reconstructed, and a chunk the sandbox refused to
+compile stays text. The reconstruction of a chunk has its own status and is
+never inserted into the parent output.
 
 Response: `DeobfuscateReport`.
 
@@ -212,7 +223,7 @@ Response: `DeobfuscateReport`.
 | `findings` | behavioural findings from analysis |
 | `metrics_before`, `metrics_after` | programme metrics |
 | `transform` | rounds, total changes, `evaluated_regions`, `evaluated_programs` and per-pass counters |
-| `dynamic` | text chunks the original built and loaded during the bounded probe; evidence, never injected |
+| `dynamic` | text chunks the original built and loaded during the bounded probe; evidence, never injected. With `dynamic_depth`, each compiled chunk also carries its own `recovered` engine report (and, deeper, its own `dynamic` chunks), while a truncated or failed chunk keeps its text with a `recovery_error` |
 | `rename` | always null during reconstruction; naming is an explicit action ([AI_USAGE.md](AI_USAGE.md)) |
 | `verification` | full verifier report, or null when disabled |
 | `fallback_used` | true when a failed rewrite was replaced by the reprint |

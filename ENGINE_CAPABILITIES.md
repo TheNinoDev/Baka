@@ -544,6 +544,27 @@ after the mode check, and `loadfile` and `dofile` are refused. At most 64
 distinct chunks are compiled per run; loaded-call nesting is bounded by that
 budget and the sandbox stack depth.
 
+### Loaded-code reconstruction - partial
+
+When deterministic rewriting leaves a `load` or `loadstring` call unresolved,
+the runtime probe executes the original in the sandbox and records the text
+chunks it builds. A non-zero loaded-code depth reconstructs each captured chunk
+as its own program under the same rewrite and verification rules; a chunk that
+is itself a loader is probed again, so a chain of loaders is followed one stage
+per level. Each reconstruction is attached to its chunk in the report as a full
+engine report with its own status, diagnostics, verification and, at a greater
+depth, its own captured chunks. `game.PlaceId` and `game.GameId` can be set
+for the probe and for differential verification, so a loader that branches on
+the hosting place follows the path it would take in that game.
+
+Limit: depth is capped at four stages below the input, and at most 16 chunks
+are reconstructed in one request across every stage. A chunk whose captured
+text is a prefix of a longer text is reported but not reconstructed, because
+the missing tail could change the program; a chunk the sandbox refused to parse
+is kept as text. Nested reconstructions are evidence with their own status and
+are never injected into the parent output; the parent output remains the
+verified reconstruction of the input alone.
+
 ### Per-function environments - partial
 
 `getfenv` and `setfenv` execute against live closures instead of reporting an

@@ -468,6 +468,13 @@ pub struct OptionsRequest {
     pub trace_cap: Option<usize>,
     /// Run the dynamic loader probe during reconstruction.
     pub dynamic: Option<bool>,
+    /// Reconstruct captured loaded code this many levels deep (0-4). Zero
+    /// reports the captured text as evidence only.
+    pub dynamic_depth: Option<u32>,
+    /// `game.PlaceId` in the probe and verification sandbox.
+    pub place_id: Option<i64>,
+    /// `game.GameId` in the probe and verification sandbox.
+    pub game_id: Option<i64>,
 }
 
 impl OptionsRequest {
@@ -572,6 +579,15 @@ impl OptionsRequest {
         }
         if let Some(v) = self.dynamic {
             options.dynamic = v;
+        }
+        if let Some(v) = self.dynamic_depth {
+            options.dynamic_depth = v.min(baka_core::MAX_DYNAMIC_RECOVERY_DEPTH);
+        }
+        if let Some(v) = self.place_id {
+            options.place_id = v.max(0);
+        }
+        if let Some(v) = self.game_id {
+            options.game_id = v.max(0);
         }
         Ok(options)
     }
@@ -1445,6 +1461,31 @@ mod tests {
         .unwrap();
         let options = request.to_engine().unwrap();
         assert_eq!(options.verify_case_ms, 100);
+    }
+
+    #[test]
+    fn loaded_code_depth_and_environment_identity_are_applied() {
+        let request: OptionsRequest = serde_json::from_value(serde_json::json!({
+            "dynamic_depth": 2,
+            "place_id": 1234567890,
+            "game_id": 987654321
+        }))
+        .unwrap();
+        let options = request.to_engine().unwrap();
+        assert_eq!(options.dynamic_depth, 2);
+        assert_eq!(options.place_id, 1_234_567_890);
+        assert_eq!(options.game_id, 987_654_321);
+
+        let request: OptionsRequest = serde_json::from_value(serde_json::json!({
+            "dynamic_depth": 99,
+            "place_id": -5,
+            "game_id": -1
+        }))
+        .unwrap();
+        let options = request.to_engine().unwrap();
+        assert_eq!(options.dynamic_depth, baka_core::MAX_DYNAMIC_RECOVERY_DEPTH);
+        assert_eq!(options.place_id, 0);
+        assert_eq!(options.game_id, 0);
     }
 
     #[test]
