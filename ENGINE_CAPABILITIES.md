@@ -1032,7 +1032,8 @@ the body writes it anywhere else, the body contains `continue`, `goto` or a
 label, another statement in the block reads or writes it, or the declaration
 or initializer cannot be split without moving a value. A Lua float counter is
 never converted, because a `for` would change its integer/float identity; an
-integral Luau numeral is accepted because Luau has a single number type.
+integral Luau numeral is accepted because Luau has a single number type,
+except a negative zero, whose sign an integer `0` would erase.
 
 ### Bounded loop unrolling - partial
 

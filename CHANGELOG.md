@@ -14,7 +14,8 @@ semantic versioning once the engine leaves 0.x.
   bounded decode loops that `unroll` refuses because of an early return. The
   rewrite requires a single block-local binding, a pure integer start and
   limit (an integral Luau number is accepted because Luau has one number type,
-  a Lua float is not), exactly one trailing `i = i + 1`, no other write,
+  a Lua float and a Luau negative zero are not), exactly one trailing
+  `i = i + 1`, no other write,
   `continue`, `goto` or label in the body, and no read or write of the counter
   anywhere else in the block. A closure that captures the counter, a
   multi-target initializer that cannot be split without moving a value, or a

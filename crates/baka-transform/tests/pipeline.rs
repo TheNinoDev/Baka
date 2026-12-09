@@ -15992,8 +15992,8 @@ fn canonicalizes_a_counted_while_with_a_shared_initializer() {
     // only the counter target and value may be removed.
     let (code, sig) = simplify_pass(
         r#"local e, Q
-e, Q = 1, 3
 local sum = 0
+e, Q = 1, 3
 while e <= 3 do
   sum = sum + Q + e
   e = e + 1
@@ -16056,6 +16056,22 @@ return sum"#,
     assert!(code.contains("for i = 1, 4 do"), "{code}");
     assert!(!code.contains("while"), "{code}");
     assert!(sig.contains("10"), "{sig}");
+}
+
+#[test]
+fn keeps_a_luau_counted_while_with_a_negative_zero_start() {
+    // -0.0 is a distinct Luau value (1 / -0.0 is -inf); an integer 0 would
+    // lose the sign on the first lap.
+    let (code, _sig) = simplify_pass(
+        r#"local i: number = -0.0
+local a = 0
+while i <= 2 do
+  a = a + 1 / i
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 2 do"), "{code}");
 }
 
 #[test]

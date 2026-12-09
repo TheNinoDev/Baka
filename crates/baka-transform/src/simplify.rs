@@ -298,7 +298,10 @@ fn integral_value(e: &Expr, luau: bool) -> Option<i64> {
         Literal::Int(value) => *value,
         Literal::Num(value) if luau => {
             let value = if negative { -*value } else { *value };
-            if !value.is_finite() || value.fract() != 0.0 {
+            // A negative zero is a distinct value (1 / -0.0 is -inf), and an
+            // integer 0 would lose that sign.
+            if !value.is_finite() || value.fract() != 0.0 || (value == 0.0 && value.is_sign_negative())
+            {
                 return None;
             }
             return Literal::Num(value).as_i64();
@@ -484,6 +487,7 @@ fn stmts_read_var(stmts: &[Statement], cell: VarId) -> bool {
         }
         StmtKind::Return { values } => values.iter().any(|e| expr_reads_var(e, cell)),
         StmtKind::Break
+        | StmtKind::Continue
         | StmtKind::Goto(_)
         | StmtKind::Label(_)
         | StmtKind::TypeAlias { .. } => false,
