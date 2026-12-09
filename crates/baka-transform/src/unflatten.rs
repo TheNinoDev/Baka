@@ -35,6 +35,8 @@
 //! One side of such a trailing `if` may instead return from the enclosing
 //! function. The return stays on its side of the branch, after that side's
 //! effects, and the trace continues from the state the other side stores.
+//! When that storing side runs one or more arms and re-enters the fork, the
+//! whole dispatcher is a `while true` whose only exit is that return.
 //!
 //! A fork whose one side returns to the fork's own state is the dispatcher's
 //! cycle: the repeating side becomes a `while` body, the fork condition the
@@ -4734,6 +4736,58 @@ fn cyclic_fork(
     Some((recovered, final_state))
 }
 
+/// Recover a cycle that closes through the storing side of a return fork.
+///
+/// The original re-enters the same state after that side's path, so one lap is
+/// a `while true`: the return stays on its side of the branch, the storing
+/// side's path follows the branch, and the visit's own statements close the
+/// lap. The loop never falls through, so no state write follows it.
+#[allow(clippy::too_many_arguments)]
+fn cyclic_return_fork(
+    cond: &Expr,
+    store_effects: &Option<Block>,
+    store: Option<Statement>,
+    return_block: &Block,
+    store_in_then: bool,
+    next_state: &State,
+    source: &State,
+    visit_prefix: &[Statement],
+    visit_body: &[Statement],
+    shape: &Shape,
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    span: Span,
+) -> Option<Vec<Statement>> {
+    if shape.is_repeat() {
+        return None;
+    }
+    let CycleSide::Back(back) = trace_cycle_side(next_state, source, shape, arm_of)? else {
+        return None;
+    };
+    let mut store_body: Vec<Statement> = store_effects
+        .clone()
+        .map(|block| block.stmts)
+        .unwrap_or_default();
+    if let Some(store) = store {
+        store_body.push(store);
+    }
+    let (then_body, else_body) = if store_in_then {
+        (store_body, return_block.stmts.clone())
+    } else {
+        (return_block.stmts.clone(), store_body)
+    };
+    let mut body = vec![build_if(cond.clone(), then_body, else_body, span)];
+    body.extend(back);
+    body.extend(visit_prefix.iter().cloned());
+    body.extend(visit_body.iter().cloned());
+    Some(vec![Statement::new(
+        StmtKind::While {
+            cond: Expr::Const(Literal::Bool(true)),
+            body: Block::new(body),
+        },
+        span,
+    )])
+}
+
 /// Build the branch that runs one of two effect sequences. An empty branch is
 /// dropped and an empty `then` is emitted behind the negated condition, so the
 /// condition is still evaluated exactly once and in the original position.
@@ -5830,6 +5884,71 @@ fn trace_tree(
         if count > 1024 {
             return None;
         }
+        let mut arm_of = |s: &State| -> Option<(Block, PathAction)> {
+            let arm = match tree.pick(s)? {
+                Pick::Arm(index) => arms.get(index)?,
+                Pick::Missed => return None,
+            };
+            let mut block = arm.block.clone();
+            substitute_state_reads(&mut block, pc, s);
+            let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+            count_reads_block(&block, &mut reads);
+            if reads.get(&pc).copied().unwrap_or(0) != 0 {
+                return None;
+            }
+            let mut path_block = prefix.clone();
+            path_block.stmts.extend(block.stmts);
+            let action = match &arm.end {
+                ArmEnd::Update(expr) =>
+                    match resolve_fork_store(expr, pc, s, transition_fns, effect_fns)? {
+                        (next, Some(store)) => PathAction::Emit(store, next),
+                        (next, None) => PathAction::Jump(next),
+                    },
+                ArmEnd::Fork {
+                    cond,
+                    then_effects,
+                    else_effects,
+                    then_next,
+                    else_next,
+                } => {
+                    let (then_state, then_store) = resolve_fork_store(
+                        then_next,
+                        pc,
+                        s,
+                        transition_fns,
+                        effect_fns,
+                    )?;
+                    let (else_state, else_store) = resolve_fork_store(
+                        else_next,
+                        pc,
+                        s,
+                        transition_fns,
+                        effect_fns,
+                    )?;
+                    if then_state == else_state {
+                        return None;
+                    }
+                    PathAction::Fork(ForkAction {
+                        cond: cond.clone(),
+                        then_effects: append_fork_store(
+                            then_effects.clone(),
+                            then_store,
+                        ),
+                        else_effects: append_fork_store(
+                            else_effects.clone(),
+                            else_store,
+                        ),
+                        then_state,
+                        else_state,
+                    })
+                }
+                ArmEnd::Stop => PathAction::Stop,
+                ArmEnd::Return => PathAction::Return,
+                ArmEnd::ReturnFork { .. } => return None,
+            };
+            Some((path_block, action))
+        };
+
         match &arm.end {
             ArmEnd::Update(expr) => {
                 state = resolve_next(expr, pc, &state, None, transition_fns, effect_fns, &mut out)?;
@@ -5850,70 +5969,6 @@ fn trace_tree(
                 }
                 let then_effects = append_fork_store(then_effects.clone(), then_store);
                 let else_effects = append_fork_store(else_effects.clone(), else_store);
-                let mut arm_of = |s: &State| -> Option<(Block, PathAction)> {
-                    let arm = match tree.pick(s)? {
-                        Pick::Arm(index) => arms.get(index)?,
-                        Pick::Missed => return None,
-                    };
-                    let mut block = arm.block.clone();
-                    substitute_state_reads(&mut block, pc, s);
-                    let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
-                    count_reads_block(&block, &mut reads);
-                    if reads.get(&pc).copied().unwrap_or(0) != 0 {
-                        return None;
-                    }
-                    let mut path_block = prefix.clone();
-                    path_block.stmts.extend(block.stmts);
-                    let action = match &arm.end {
-                        ArmEnd::Update(expr) =>
-                            match resolve_fork_store(expr, pc, s, transition_fns, effect_fns)? {
-                                (next, Some(store)) => PathAction::Emit(store, next),
-                                (next, None) => PathAction::Jump(next),
-                            },
-                        ArmEnd::Fork {
-                            cond,
-                            then_effects,
-                            else_effects,
-                            then_next,
-                            else_next,
-                        } => {
-                            let (then_state, then_store) = resolve_fork_store(
-                                then_next,
-                                pc,
-                                s,
-                                transition_fns,
-                                effect_fns,
-                            )?;
-                            let (else_state, else_store) = resolve_fork_store(
-                                else_next,
-                                pc,
-                                s,
-                                transition_fns,
-                                effect_fns,
-                            )?;
-                            if then_state == else_state {
-                                return None;
-                            }
-                            PathAction::Fork(ForkAction {
-                                cond: cond.clone(),
-                                then_effects: append_fork_store(
-                                    then_effects.clone(),
-                                    then_store,
-                                ),
-                                else_effects: append_fork_store(
-                                    else_effects.clone(),
-                                    else_store,
-                                ),
-                                then_state,
-                                else_state,
-                            })
-                        }
-                        ArmEnd::Stop => PathAction::Stop,
-                        ArmEnd::Return => PathAction::Return,
-                        ArmEnd::ReturnFork { .. } => return None,
-                    };
-                    Some((path_block, action))
-                };
                 // A fork whose one side returns to this same state is the
                 // dispatcher's own cycle. Rebuild it as a plain loop instead
                 // of keeping the flattened dispatcher.
@@ -5992,6 +6047,36 @@ fn trace_tree(
             } => {
                 let (next_state, store) =
                     resolve_fork_store(store_next, pc, &state, transition_fns, effect_fns)?;
+                // A cycle that closes through the storing side is a loop whose
+                // only exit is the return: the store disappears with the
+                // flattened tree and the lap repeats the visit's own work.
+                if let Some(recovered) = cyclic_return_fork(
+                    cond,
+                    store_effects,
+                    store.clone(),
+                    return_block,
+                    *store_in_then,
+                    &next_state,
+                    &state,
+                    &prefix.stmts,
+                    &block.stmts,
+                    shape,
+                    &mut arm_of,
+                    Span::default(),
+                ) {
+                    let mut recovered = Block::new(recovered);
+                    if !prepare(&mut recovered, &state) {
+                        return None;
+                    }
+                    out.extend(recovered.stmts);
+                    count += 1;
+                    if count > 1024 {
+                        return None;
+                    }
+                    // The recovered loop never falls through: its only exit
+                    // is the return on one side of the fork.
+                    return Some((out, count, None));
+                }
                 let mut store_body: Vec<Statement> =
                     store_effects.clone().map(|block| block.stmts).unwrap_or_default();
                 if let Some(store) = store {
