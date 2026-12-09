@@ -42,7 +42,11 @@
 //! cycle: the repeating side becomes a `while` body, the fork condition the
 //! loop header, and the leaving side is emitted after the loop. The cycle is
 //! not unrolled, so a bound that is only known at run time stays a run-time
-//! test, and a counter the body reads keeps its per-lap value.
+//! test, and a counter the body reads keeps its per-lap value. A top-level
+//! `local` in the repeated visit is hoisted before the loop and both copies
+//! become assignments, so the header and the lap body share the one cell the
+//! MIR keeps; a captured local, a `_ENV` binding or a declaration in a nested
+//! block keeps the dispatcher.
 //!
 //! A trailing `if` whose paths leave the loop at different states is a split
 //! exit: the recovered branch writes each side's own final state when a later
@@ -137,8 +141,29 @@ impl State {
     }
 }
 
+/// The literal value of an expression, folding the unary negation the parser
+/// keeps as a node.
+///
+/// `-1` is a literal state exactly as `1` is. The dispatcher trace must not
+/// depend on constant propagation having folded the node first: the isolated
+/// pass sees the lowered form, so a negative exit test, a negative initial
+/// state or a negative branch key would otherwise refuse the whole dispatcher.
+fn literal_value(e: &Expr) -> Option<Literal> {
+    match e {
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => match literal_value(operand)? {
+            Literal::Int(n) => Some(Literal::Int(n.wrapping_neg())),
+            Literal::Num(n) => Some(Literal::Num(-n)),
+            _ => None,
+        },
+        other => other.as_literal(),
+    }
+}
+
 fn state_key(e: &Expr) -> Option<State> {
-    match e.as_literal()? {
+    match literal_value(e)? {
         Literal::Nil => Some(State::Nil),
         Literal::Int(n) => Some(State::Int(n)),
         Literal::Num(n) => baka_ir::num::float_to_int(n).map(State::Int),
@@ -1384,6 +1409,7 @@ pub fn run(module: &mut Module) -> UnflattenStats {
         let no_fresh: BTreeSet<VarId> = BTreeSet::new();
         let no_installs: BTreeSet<HandlerRef> = BTreeSet::new();
         unflatten_block(
+            module,
             &mut body,
             &reads,
             &captured,
@@ -1544,7 +1570,7 @@ fn affine_of(e: &Expr, base: VarId) -> Option<i64> {
 }
 
 fn affine_constant(e: &Expr) -> Option<i64> {
-    match e.as_literal()? {
+    match literal_value(e)? {
         Literal::Int(n) => Some(n),
         Literal::Num(n) => baka_ir::num::float_to_int(n),
         _ => None,
@@ -1811,6 +1837,7 @@ fn field_install_ref(
 }
 
 fn unflatten_block(
+    module: &Module,
     b: &mut Block,
     reads: &BTreeMap<VarId, u32>,
     captured: &BTreeSet<VarId>,
@@ -1859,21 +1886,21 @@ fn unflatten_block(
         // Recurse into nested blocks first.
         match &mut st.kind {
             StmtKind::Do(inner) => {
-                unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats)
+                unflatten_block(module, inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats)
             }
             StmtKind::If { branches, else_block } => {
                 for (_, inner) in branches.iter_mut() {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats);
+                    unflatten_block(module, inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats);
                 }
                 if let Some(inner) = else_block {
-                    unflatten_block(inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats);
+                    unflatten_block(module, inner, reads, captured, &captured_by, &pending, &pending_cells, &fresh, handler_tables, &installed_now, transition_fns, effect_fns, stats);
                 }
             }
             StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, &no_installs, transition_fns, effect_fns, stats)
+                unflatten_block(module, body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, &no_installs, transition_fns, effect_fns, stats)
             }
             StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
-                unflatten_block(body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, &no_installs, transition_fns, effect_fns, stats)
+                unflatten_block(module, body, reads, captured, &captured_by, &none, &no_cells, &no_fresh, handler_tables, &no_installs, transition_fns, effect_fns, stats)
             }
             _ => {}
         }
@@ -1976,6 +2003,8 @@ fn unflatten_block(
                             &initial,
                             &shape,
                             reads,
+                            module,
+                            captured,
                             st.span,
                             transition_fns,
                             effect_fns,
@@ -2072,6 +2101,8 @@ fn unflatten_block(
                             &pending_cells,
                             &shape,
                             reads,
+                            module,
+                            captured,
                             st.span,
                             effect_fns,
                         )
@@ -2110,6 +2141,8 @@ fn unflatten_block(
                                 &pending_cells,
                                 &shape,
                                 reads,
+                                module,
+                                captured,
                                 st.span,
                                 effect_fns,
                             )
@@ -3269,7 +3302,7 @@ fn state_of_literal(lit: Literal) -> Option<State> {
 }
 
 fn cell_key(e: &Expr) -> Option<CellKey> {
-    match state_of_literal(e.as_literal()?)? {
+    match state_of_literal(literal_value(e)?)? {
         State::Int(n) => Some(CellKey::Int(n)),
         State::Str(s) => Some(CellKey::Str(s)),
         _ => None,
@@ -3338,7 +3371,7 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
         // one branch. Only the taken branch can execute, so it is safe to look
         // through the if.
         StmtKind::If { branches, else_block } if branches.len() == 1 => {
-            let literal = branches[0].0.as_literal()?;
+            let literal = literal_value(&branches[0].0)?;
             let chosen = if literal.truthy() {
                 &branches[0].1
             } else {
@@ -4959,15 +4992,11 @@ enum CycleSide {
 
 /// Whether a block, or any block nested in it, declares a local.
 ///
-/// The cycle emitters repeat one region in printed Lua while the MIR keeps a
-/// single cell per declaration. Printed Lua creates a fresh binding every time
-/// a `local` statement runs, so a hoisted condition or exit statement cannot
-/// observe a later lap's value, and a closure created before the next
-/// declaration keeps the old binding. Refusing every cycle whose emitted
-/// regions declare a local keeps the loop instead of printing different
-/// behaviour. A local that never crosses a lap is refused too, which is the
-/// safe side of the contract; hoisting the declaration would need its own
-/// proof.
+/// The cycle hoist needs this in two places. A repeated top-level declaration
+/// is hoisted into the enclosing block, but a declaration in a nested block
+/// cannot leave that block, so `hoist_visit` refuses the region rather than
+/// widen its scope. After the hoist, a surviving declaration in the visit
+/// means the region was refused, so the emitter keeps the loop.
 fn declares_a_local(block: &Block) -> bool {
     let mut found = false;
     baka_analysis::walk::each_block(block, &mut |b| {
@@ -4984,6 +5013,157 @@ fn declares_a_local_in(statements: &[Statement]) -> bool {
     declares_a_local(&Block::new(statements.to_vec()))
 }
 
+/// Whether a block, or any block nested in it, declares a local that a
+/// flattened loop body must not re-declare.
+///
+/// Two bindings are pinned. A captured local: printed Lua binds a fresh cell
+/// every time a `local` runs, while the MIR keeps one cell, so a closure that
+/// outlives the lap must not observe the difference. And a `_ENV` local:
+/// joining blocks into one loop body widens its scope, so free names of a
+/// later arm would resolve through an environment that never covered them.
+fn declares_a_pinned_local(
+    block: &Block,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
+) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_block(block, &mut |b| {
+        found |= b.stmts.iter().any(|st| match &st.kind {
+            StmtKind::Local { vars, .. } => vars
+                .iter()
+                .any(|v| captured.contains(v) || module.var(*v).name == "_ENV"),
+            _ => false,
+        });
+    });
+    found
+}
+
+/// Whether a statement directly contains a block that declares a local.
+///
+/// The declaration of a local in a nested block cannot leave that block, so a
+/// statement that repeats can only keep such a local when its scope is
+/// untouched. `hoist_visit` refuses these regions instead of widening a
+/// binding's scope.
+fn nested_statement_declares_a_local(st: &Statement) -> bool {
+    match &st.kind {
+        StmtKind::Do(b) => declares_a_local(b),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            branches.iter().any(|(_, b)| declares_a_local(b))
+                || else_block.as_ref().is_some_and(declares_a_local)
+        }
+        StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => declares_a_local(body),
+        StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
+            declares_a_local(body)
+        }
+        _ => false,
+    }
+}
+
+/// Rewrite a repeated region's top-level `local` declarations into stores to
+/// the bindings hoisted before the first copy, and collect those bindings.
+fn collect_hoisted_region(
+    statements: &[Statement],
+    vars: &mut Vec<VarId>,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
+) -> Option<Vec<Statement>> {
+    let mut out = Vec::with_capacity(statements.len());
+    for st in statements {
+        match &st.kind {
+            StmtKind::Local { vars: declared, .. } => {
+                for v in declared {
+                    if captured.contains(v) || module.var(*v).name == "_ENV" {
+                        return None;
+                    }
+                }
+                vars.extend(declared.iter().copied());
+                out.push(st.clone());
+            }
+            _ => {
+                if nested_statement_declares_a_local(st) {
+                    return None;
+                }
+                out.push(st.clone());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Turn every top-level declaration of a region into an assignment.
+fn rewrite_region_declarations(statements: &[Statement]) -> Vec<Statement> {
+    statements
+        .iter()
+        .map(|st| match &st.kind {
+            StmtKind::Local { vars, values } => Statement::new(
+                StmtKind::Assign {
+                    targets: vars.iter().map(|v| Place::Var(*v)).collect(),
+                    values: if values.is_empty() {
+                        // A bare declaration binds nil; an assignment needs an
+                        // explicit value to adjust to the same target list.
+                        vec![Expr::Const(Literal::Nil)]
+                    } else {
+                        values.clone()
+                    },
+                },
+                st.span,
+            ),
+            _ => st.clone(),
+        })
+        .collect()
+}
+
+/// Split the statements a cycle emitter repeats so its locals can be shared
+/// across both copies.
+///
+/// The emitter prints the visit's prefix and body twice: once before the loop
+/// and once at the end of every lap. A `local` there would be bound twice, and
+/// a read between the copies (the loop test, the fork's effects or the exit)
+/// would statically resolve to the first binding, which only the first lap
+/// writes. Hoisting the declaration to the enclosing block and turning both
+/// copies into assignments keeps one cell, exactly like the MIR.
+///
+/// Refused when the binding cannot be shared:
+/// * a captured local: a closure created on an earlier lap would keep the
+///   earlier binding in printed Lua while the MIR keeps one cell;
+/// * a local declared in a nested block: its declaration cannot leave that
+///   block, and the pass will not widen its scope;
+/// * `_ENV`: a local environment redirects every free name in its scope.
+fn hoist_visit(
+    prefix: &[Statement],
+    body: &[Statement],
+    module: &Module,
+    captured: &BTreeSet<VarId>,
+) -> Option<(Vec<Statement>, Vec<Statement>, Vec<Statement>)> {
+    let mut vars: Vec<VarId> = Vec::new();
+    let prefix = collect_hoisted_region(prefix, &mut vars, module, captured)?;
+    let body = collect_hoisted_region(body, &mut vars, module, captured)?;
+    let prologue = if vars.is_empty() {
+        Vec::new()
+    } else {
+        let span = prefix
+            .first()
+            .or_else(|| body.first())
+            .map(|st| st.span)
+            .unwrap_or_default();
+        vec![Statement::new(
+            StmtKind::Local {
+                vars,
+                values: Vec::new(),
+            },
+            span,
+        )]
+    };
+    Some((
+        prologue,
+        rewrite_region_declarations(&prefix),
+        rewrite_region_declarations(&body),
+    ))
+}
+
 /// Walk one side of a dispatcher fork without building a branch, stopping at
 /// the fork's own state or at a terminal arm.
 ///
@@ -4997,6 +5177,8 @@ fn trace_cycle_side(
     source: &State,
     shape: &Shape,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
 ) -> Option<CycleSide> {
     if start == source {
         return Some(CycleSide::Back(Vec::new()));
@@ -5020,7 +5202,10 @@ fn trace_cycle_side(
             return None;
         }
         let (block, action) = arm_of(&current)?;
-        if declares_a_local(&block) {
+        // A back-path arm is emitted once per lap, not copied before the loop,
+        // so a non-captured declaration keeps its own binding inside the block
+        // it was declared in. Only a closure could tell the cell apart.
+        if declares_a_pinned_local(&block, module, captured) {
             return None;
         }
         stmts.extend(block.stmts);
@@ -5071,6 +5256,8 @@ fn cyclic_fork(
     visit_body: &[Statement],
     shape: &Shape,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     span: Span,
 ) -> Option<(Vec<Statement>, State)> {
     // A repeat loop tests after the body, so moving its condition to a while
@@ -5078,19 +5265,29 @@ fn cyclic_fork(
     if shape.is_repeat() {
         return None;
     }
-    // The visit runs once before the loop and again on every lap, so a local
-    // declared there is hidden from the hoisted condition and the exit. The
-    // branch effects are duplicated or widened the same way.
+    // Callers hoist the visit's top-level declarations before the first copy
+    // and rewrite both copies into assignments. A declaration that survives
+    // here was refused by `hoist_visit` (a captured, nested or `_ENV`
+    // local), so keep the loop rather than print a second binding.
     if declares_a_local_in(visit_prefix) || declares_a_local_in(visit_body) {
         return None;
     }
-    if then_effects.as_ref().is_some_and(declares_a_local)
-        || else_effects.as_ref().is_some_and(declares_a_local)
+    // A fork effect block runs once per lap (the repeating side) or once after
+    // the loop (the leaving side), so a bare local keeps the scope it was
+    // declared in; only a pinned binding has to be refused.
+    if then_effects
+        .as_ref()
+        .is_some_and(|b| declares_a_pinned_local(b, module, captured))
+        || else_effects
+            .as_ref()
+            .is_some_and(|b| declares_a_pinned_local(b, module, captured))
     {
         return None;
     }
-    let then_side = trace_cycle_side(then_state, source, shape, &mut *arm_of)?;
-    let else_side = trace_cycle_side(else_state, source, shape, &mut *arm_of)?;
+    let then_side =
+        trace_cycle_side(then_state, source, shape, &mut *arm_of, module, captured)?;
+    let else_side =
+        trace_cycle_side(else_state, source, shape, &mut *arm_of, module, captured)?;
     let (loop_cond, loop_effects, loop_stmts, exit_effects, exit_stmts, final_state) =
         match (then_side, else_side) {
             (CycleSide::Back(then_stmts), CycleSide::Exit { stmts, final_state }) => (
@@ -5157,23 +5354,29 @@ fn cyclic_return_fork(
     visit_body: &[Statement],
     shape: &Shape,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     span: Span,
 ) -> Option<Vec<Statement>> {
     if shape.is_repeat() {
         return None;
     }
-    // The visit closes every lap and the storing side repeats with the
-    // branch, so a local in either would be re-declared while the MIR keeps
-    // one cell.
+    // Callers hoist the visit's top-level declarations, like `cyclic_fork`.
     if declares_a_local_in(visit_prefix) || declares_a_local_in(visit_body) {
         return None;
     }
-    if store_effects.as_ref().is_some_and(declares_a_local)
-        || declares_a_local(return_block)
+    // The branch and the back path run once per lap, so a bare declaration in
+    // them keeps its own scope; only a captured binding crosses a lap.
+    if store_effects
+        .as_ref()
+        .is_some_and(|b| declares_a_pinned_local(b, module, captured))
+        || declares_a_pinned_local(return_block, module, captured)
     {
         return None;
     }
-    let CycleSide::Back(back) = trace_cycle_side(next_state, source, shape, arm_of)? else {
+    let CycleSide::Back(back) =
+        trace_cycle_side(next_state, source, shape, arm_of, module, captured)?
+    else {
         return None;
     };
     let mut store_body: Vec<Statement> = store_effects
@@ -5442,7 +5645,7 @@ fn branch_store(block: &Block, source: StateSource) -> Option<BranchStore> {
 /// conditional stores the same state.
 fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, State)> {
     let store = branch_store(block, source)?;
-    let state = state_of_literal(store.value.as_const()?.clone())?;
+    let state = state_of_literal(literal_value(&store.value)?)?;
     Some((store.effects, state))
 }
 
@@ -5529,7 +5732,10 @@ fn conditional_fork(
     // Two identical literal targets are a same-state update, which
     // `conditional_update` handles or refuses; a fork must differ. A target
     // that only folds at trace time is compared there instead.
-    if let (Some(a), Some(b)) = (then_store.value.as_const(), else_store.value.as_const()) {
+    if let (Some(a), Some(b)) = (
+        literal_value(&then_store.value),
+        literal_value(&else_store.value),
+    ) {
         if a == b {
             return None;
         }
@@ -5964,6 +6170,123 @@ fn dispatch_arm(
     })
 }
 
+/// Build one cell-backed visit's path: the arm block with the cell read
+/// substituted, the state action it ends with, and the block appended to the
+/// trace. Shared by the ordinary path and the hoisted cycle attempt.
+fn cell_arm(
+    s: &State,
+    tree: &DispatchNode,
+    arms: &[DispatchArm],
+    cell: &Cell,
+    snapshot: Option<VarId>,
+    effect_fns: &EffectFns,
+) -> Option<(Block, PathAction)> {
+    let arm = match tree.pick(s)? {
+        Pick::Arm(index) => arms.get(index)?,
+        Pick::Missed => return None,
+    };
+    let mut block = arm.block.clone();
+    substitute_cell_reads(&mut block, cell, snapshot, s);
+    if block
+        .stmts
+        .iter()
+        .any(|st| stmt_reads_cell(st, cell, snapshot))
+    {
+        return None;
+    }
+    let action = match &arm.end {
+        ArmEnd::Update(expr) => match resolve_fork_cell_store(expr, cell, snapshot, s, effect_fns)? {
+            (next, Some(store)) => PathAction::Emit(store, next),
+            (next, None) => PathAction::Jump(next),
+        },
+        ArmEnd::Fork {
+            cond,
+            then_effects,
+            else_effects,
+            then_next,
+            else_next,
+        } => {
+            let (then_state, then_store) =
+                resolve_fork_cell_store(then_next, cell, snapshot, s, effect_fns)?;
+            let (else_state, else_store) =
+                resolve_fork_cell_store(else_next, cell, snapshot, s, effect_fns)?;
+            if then_state == else_state {
+                return None;
+            }
+            PathAction::Fork(ForkAction {
+                cond: cond.clone(),
+                then_effects: append_fork_store(then_effects.clone(), then_store),
+                else_effects: append_fork_store(else_effects.clone(), else_store),
+                then_state,
+                else_state,
+            })
+        }
+        ArmEnd::Stop => PathAction::Stop,
+        ArmEnd::Return => PathAction::Return,
+        ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
+    };
+    Some((block, action))
+}
+
+/// Build one scalar visit's path with the given loop-body prefix. The cycle
+/// attempt passes the prefix whose local declarations were rewritten into
+/// assignments, so every back-path arm stores into the hoisted bindings.
+fn scalar_arm(
+    s: &State,
+    tree: &DispatchNode,
+    arms: &[DispatchArm],
+    pc: VarId,
+    prefix: &[Statement],
+    transition_fns: &TransitionFns,
+    effect_fns: &EffectFns,
+) -> Option<(Block, PathAction)> {
+    let arm = match tree.pick(s)? {
+        Pick::Arm(index) => arms.get(index)?,
+        Pick::Missed => return None,
+    };
+    let mut block = arm.block.clone();
+    substitute_state_reads(&mut block, pc, s);
+    let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
+    count_reads_block(&block, &mut reads);
+    if reads.get(&pc).copied().unwrap_or(0) != 0 {
+        return None;
+    }
+    let mut path_block = Block::new(prefix.to_vec());
+    path_block.stmts.extend(block.stmts);
+    let action = match &arm.end {
+        ArmEnd::Update(expr) => match resolve_fork_store(expr, pc, s, transition_fns, effect_fns)? {
+            (next, Some(store)) => PathAction::Emit(store, next),
+            (next, None) => PathAction::Jump(next),
+        },
+        ArmEnd::Fork {
+            cond,
+            then_effects,
+            else_effects,
+            then_next,
+            else_next,
+        } => {
+            let (then_state, then_store) =
+                resolve_fork_store(then_next, pc, s, transition_fns, effect_fns)?;
+            let (else_state, else_store) =
+                resolve_fork_store(else_next, pc, s, transition_fns, effect_fns)?;
+            if then_state == else_state {
+                return None;
+            }
+            PathAction::Fork(ForkAction {
+                cond: cond.clone(),
+                then_effects: append_fork_store(then_effects.clone(), then_store),
+                else_effects: append_fork_store(else_effects.clone(), else_store),
+                then_state,
+                else_state,
+            })
+        }
+        ArmEnd::Stop => PathAction::Stop,
+        ArmEnd::Return => PathAction::Return,
+        ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
+    };
+    Some((path_block, action))
+}
+
 /// Trace a dispatcher whose state lives in a literal table cell. The branch
 /// bodies are copied in execution order with the consumed cell stores removed.
 /// The dispatch may be an equality chain or a binary-search tree over ranges;
@@ -5977,6 +6300,8 @@ fn trace_cell(
     _pending: &BTreeMap<Cell, State>,
     shape: &Shape,
     reads: &BTreeMap<VarId, u32>,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     span: Span,
     effect_fns: &EffectFns,
 ) -> Option<(Vec<Statement>, u64, Option<State>)> {
@@ -6063,6 +6388,7 @@ fn trace_cell(
         {
             return None;
         }
+        let emitted_at = out.len();
         out.extend(block.stmts.iter().cloned());
         count += 1;
         if count > 1024 {
@@ -6099,98 +6425,48 @@ fn trace_cell(
                 }
                 let then_effects = append_fork_store(then_effects.clone(), then_store);
                 let else_effects = append_fork_store(else_effects.clone(), else_store);
-                let mut arm_of = |s: &State| -> Option<(Block, PathAction)> {
-                    let arm = match tree.pick(s)? {
-                        Pick::Arm(index) => arms.get(index)?,
-                        Pick::Missed => return None,
-                    };
-                    let mut block = arm.block.clone();
-                    substitute_cell_reads(&mut block, cell, snapshot, s);
-                    if block
-                        .stmts
-                        .iter()
-                        .any(|st| stmt_reads_cell(st, cell, snapshot))
-                    {
-                        return None;
-                    }
-                    let action = match &arm.end {
-                        ArmEnd::Update(expr) => match resolve_fork_cell_store(
-                            expr, cell, snapshot, s, effect_fns,
-                        )? {
-                            (next, Some(store)) => PathAction::Emit(store, next),
-                            (next, None) => PathAction::Jump(next),
-                        },
-                        ArmEnd::Fork {
-                            cond,
-                            then_effects,
-                            else_effects,
-                            then_next,
-                            else_next,
-                        } => {
-                            let (then_state, then_store) = resolve_fork_cell_store(
-                                then_next,
-                                cell,
-                                snapshot,
-                                s,
-                                effect_fns,
-                            )?;
-                            let (else_state, else_store) = resolve_fork_cell_store(
-                                else_next,
-                                cell,
-                                snapshot,
-                                s,
-                                effect_fns,
-                            )?;
-                            if then_state == else_state {
-                                return None;
-                            }
-                            PathAction::Fork(ForkAction {
-                                cond: cond.clone(),
-                                then_effects: append_fork_store(
-                                    then_effects.clone(),
-                                    then_store,
-                                ),
-                                else_effects: append_fork_store(
-                                    else_effects.clone(),
-                                    else_store,
-                                ),
-                                then_state,
-                                else_state,
-                            })
-                        }
-                        ArmEnd::Stop => PathAction::Stop,
-                        ArmEnd::Return => PathAction::Return,
-                        ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
-                    };
-                    Some((block, action))
-                };
+                let mut arm_of =
+                    |s: &State| cell_arm(s, &tree, &arms, cell, snapshot, effect_fns);
                 // A fork whose one side returns to this same cell value is
                 // the dispatcher's own cycle. Rebuild it as a plain loop
-                // instead of keeping the flattened dispatcher.
-                if let Some((recovered, final_state)) = cyclic_fork(
-                    cond,
-                    &then_effects,
-                    &else_effects,
-                    &then_state,
-                    &else_state,
-                    &state,
-                    &[],
-                    &block.stmts,
-                    shape,
-                    &mut arm_of,
-                    Span::default(),
-                ) {
-                    let mut recovered = Block::new(recovered);
-                    if !prepare(&mut recovered, &state) {
-                        return None;
+                // instead of keeping the flattened dispatcher. The visit body
+                // is printed before the loop and again on every lap, so its
+                // top-level declarations are hoisted into one binding.
+                if let Some((prologue, _prefix, visit_body)) =
+                    hoist_visit(&[], &block.stmts, module, captured)
+                {
+                    if let Some((recovered, final_state)) = cyclic_fork(
+                        cond,
+                        &then_effects,
+                        &else_effects,
+                        &then_state,
+                        &else_state,
+                        &state,
+                        &[],
+                        &visit_body,
+                        shape,
+                        &mut arm_of,
+                        module,
+                        captured,
+                        Span::default(),
+                    ) {
+                        if !prologue.is_empty() {
+                            out.truncate(emitted_at);
+                            out.extend(prologue);
+                            out.extend(visit_body.iter().cloned());
+                        }
+                        let mut recovered = Block::new(recovered);
+                        if !prepare(&mut recovered, &state) {
+                            return None;
+                        }
+                        out.extend(recovered.stmts);
+                        count += 1;
+                        if count > 1024 {
+                            return None;
+                        }
+                        state = final_state;
+                        break;
                     }
-                    out.extend(recovered.stmts);
-                    count += 1;
-                    if count > 1024 {
-                        return None;
-                    }
-                    state = final_state;
-                    break;
                 }
                 let (branch, end, emitted) = fork_branch(
                     cond.clone(),
@@ -6292,6 +6568,8 @@ fn trace_tree(
     initial: &State,
     shape: &Shape,
     reads: &BTreeMap<VarId, u32>,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     span: Span,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
@@ -6380,76 +6658,15 @@ fn trace_tree(
         if reads.get(&pc).copied().unwrap_or(0) != 0 {
             return None;
         }
+        let emitted_at = out.len();
         out.extend(prefix.stmts.iter().cloned());
         out.extend(block.stmts.iter().cloned());
         count += 1;
         if count > 1024 {
             return None;
         }
-        let mut arm_of = |s: &State| -> Option<(Block, PathAction)> {
-            let arm = match tree.pick(s)? {
-                Pick::Arm(index) => arms.get(index)?,
-                Pick::Missed => return None,
-            };
-            let mut block = arm.block.clone();
-            substitute_state_reads(&mut block, pc, s);
-            let mut reads: BTreeMap<VarId, u32> = BTreeMap::new();
-            count_reads_block(&block, &mut reads);
-            if reads.get(&pc).copied().unwrap_or(0) != 0 {
-                return None;
-            }
-            let mut path_block = prefix.clone();
-            path_block.stmts.extend(block.stmts);
-            let action = match &arm.end {
-                ArmEnd::Update(expr) =>
-                    match resolve_fork_store(expr, pc, s, transition_fns, effect_fns)? {
-                        (next, Some(store)) => PathAction::Emit(store, next),
-                        (next, None) => PathAction::Jump(next),
-                    },
-                ArmEnd::Fork {
-                    cond,
-                    then_effects,
-                    else_effects,
-                    then_next,
-                    else_next,
-                } => {
-                    let (then_state, then_store) = resolve_fork_store(
-                        then_next,
-                        pc,
-                        s,
-                        transition_fns,
-                        effect_fns,
-                    )?;
-                    let (else_state, else_store) = resolve_fork_store(
-                        else_next,
-                        pc,
-                        s,
-                        transition_fns,
-                        effect_fns,
-                    )?;
-                    if then_state == else_state {
-                        return None;
-                    }
-                    PathAction::Fork(ForkAction {
-                        cond: cond.clone(),
-                        then_effects: append_fork_store(
-                            then_effects.clone(),
-                            then_store,
-                        ),
-                        else_effects: append_fork_store(
-                            else_effects.clone(),
-                            else_store,
-                        ),
-                        then_state,
-                        else_state,
-                    })
-                }
-                ArmEnd::Stop => PathAction::Stop,
-                ArmEnd::Return => PathAction::Return,
-                ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
-            };
-            Some((path_block, action))
-        };
+        let mut arm_of =
+            |s: &State| scalar_arm(s, &tree, &arms, pc, &prefix.stmts, transition_fns, effect_fns);
 
         match &arm.end {
             ArmEnd::Update(expr) => {
@@ -6473,31 +6690,57 @@ fn trace_tree(
                 let else_effects = append_fork_store(else_effects.clone(), else_store);
                 // A fork whose one side returns to this same state is the
                 // dispatcher's own cycle. Rebuild it as a plain loop instead
-                // of keeping the flattened dispatcher.
-                if let Some((recovered, final_state)) = cyclic_fork(
-                    cond,
-                    &then_effects,
-                    &else_effects,
-                    &then_state,
-                    &else_state,
-                    &state,
-                    &prefix.stmts,
-                    &block.stmts,
-                    shape,
-                    &mut arm_of,
-                    Span::default(),
-                ) {
-                    let mut recovered = Block::new(recovered);
-                    if !prepare(&mut recovered, &state) {
-                        return None;
+                // of keeping the flattened dispatcher. The visit is printed
+                // twice (before the loop and at the end of every lap), so its
+                // top-level declarations are hoisted first and both copies
+                // store into the one binding.
+                if let Some((prologue, visit_prefix, visit_body)) =
+                    hoist_visit(&prefix.stmts, &block.stmts, module, captured)
+                {
+                    let mut visit_arm_of = |s: &State| {
+                        scalar_arm(
+                            s,
+                            &tree,
+                            &arms,
+                            pc,
+                            &visit_prefix,
+                            transition_fns,
+                            effect_fns,
+                        )
+                    };
+                    if let Some((recovered, final_state)) = cyclic_fork(
+                        cond,
+                        &then_effects,
+                        &else_effects,
+                        &then_state,
+                        &else_state,
+                        &state,
+                        &visit_prefix,
+                        &visit_body,
+                        shape,
+                        &mut visit_arm_of,
+                        module,
+                        captured,
+                        Span::default(),
+                    ) {
+                        if !prologue.is_empty() {
+                            out.truncate(emitted_at);
+                            out.extend(prologue);
+                            out.extend(visit_prefix.iter().cloned());
+                            out.extend(visit_body.iter().cloned());
+                        }
+                        let mut recovered = Block::new(recovered);
+                        if !prepare(&mut recovered, &state) {
+                            return None;
+                        }
+                        out.extend(recovered.stmts);
+                        count += 1;
+                        if count > 1024 {
+                            return None;
+                        }
+                        state = final_state;
+                        break;
                     }
-                    out.extend(recovered.stmts);
-                    count += 1;
-                    if count > 1024 {
-                        return None;
-                    }
-                    state = final_state;
-                    break;
                 }
                 let (branch, end, emitted) = fork_branch(
                     cond.clone(),
@@ -6552,32 +6795,55 @@ fn trace_tree(
                 // A cycle that closes through the storing side is a loop whose
                 // only exit is the return: the store disappears with the
                 // flattened tree and the lap repeats the visit's own work.
-                if let Some(recovered) = cyclic_return_fork(
-                    cond,
-                    store_effects,
-                    store.clone(),
-                    return_block,
-                    *store_in_then,
-                    &next_state,
-                    &state,
-                    &prefix.stmts,
-                    &block.stmts,
-                    shape,
-                    &mut arm_of,
-                    Span::default(),
-                ) {
-                    let mut recovered = Block::new(recovered);
-                    if !prepare(&mut recovered, &state) {
-                        return None;
+                if let Some((prologue, visit_prefix, visit_body)) =
+                    hoist_visit(&prefix.stmts, &block.stmts, module, captured)
+                {
+                    let mut visit_arm_of = |s: &State| {
+                        scalar_arm(
+                            s,
+                            &tree,
+                            &arms,
+                            pc,
+                            &visit_prefix,
+                            transition_fns,
+                            effect_fns,
+                        )
+                    };
+                    if let Some(recovered) = cyclic_return_fork(
+                        cond,
+                        store_effects,
+                        store.clone(),
+                        return_block,
+                        *store_in_then,
+                        &next_state,
+                        &state,
+                        &visit_prefix,
+                        &visit_body,
+                        shape,
+                        &mut visit_arm_of,
+                        module,
+                        captured,
+                        Span::default(),
+                    ) {
+                        if !prologue.is_empty() {
+                            out.truncate(emitted_at);
+                            out.extend(prologue);
+                            out.extend(visit_prefix.iter().cloned());
+                            out.extend(visit_body.iter().cloned());
+                        }
+                        let mut recovered = Block::new(recovered);
+                        if !prepare(&mut recovered, &state) {
+                            return None;
+                        }
+                        out.extend(recovered.stmts);
+                        count += 1;
+                        if count > 1024 {
+                            return None;
+                        }
+                        // The recovered loop never falls through: its only exit
+                        // is the return on one side of the fork.
+                        return Some((out, count, None));
                     }
-                    out.extend(recovered.stmts);
-                    count += 1;
-                    if count > 1024 {
-                        return None;
-                    }
-                    // The recovered loop never falls through: its only exit
-                    // is the return on one side of the fork.
-                    return Some((out, count, None));
                 }
                 let mut store_body: Vec<Statement> =
                     store_effects.clone().map(|block| block.stmts).unwrap_or_default();
