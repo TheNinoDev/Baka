@@ -16440,3 +16440,93 @@ return a"#,
     );
     assert!(code.contains("while i <= 3 do"), "{code}");
 }
+
+#[test]
+fn canonicalizes_a_counted_while_at_the_counter_upper_bound() {
+    // Both ends of the signed 32-bit range are accepted; within that range a
+    // numeric for and the while advance identically, without an i64 overflow
+    // that a for terminates on and a while would continue past.
+    let (code, sig) = simplify_pass(
+        r#"local i = 2147483647
+local a = 0
+while i <= 2147483647 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("for i = 2147483647, 2147483647 do"), "{code}");
+    assert!(sig.contains("|[1]|"), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_past_the_counter_upper_bound() {
+    // An i64 counter that wraps to a value still below the limit would loop
+    // forever, while the for header terminates on the overflow; the range
+    // guard keeps the while until that difference is modelled.
+    let (code, sig) = simplify_pass(
+        r#"local i = 2147483648
+local a = 0
+while i <= 2147483648 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 2147483648 do"), "{code}");
+    assert!(sig.contains("|[1]|"), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_limit_is_past_the_counter_bound() {
+    let (code, sig) = simplify_pass(
+        r#"local i = 2147483647
+local a = 0
+while i <= 2147483648 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 2147483648 do"), "{code}");
+    assert!(sig.contains("|[2]|"), "{sig}");
+}
+
+#[test]
+fn preserves_a_side_effect_before_a_separated_start_store() {
+    // Only the counter target leaves the start store; the other target, its
+    // side effecting prefix and the surviving value stay in place and order.
+    let (code, sig) = simplify_pass(
+        r#"local t = {}
+local function f() t[1] = true return 2 end
+local i = 1
+local a = 0
+t[f()], i = 5, 2
+while i <= 3 do
+  a = a + i
+  i = i + 1
+end
+return a + (t[1] and 10 or 0)"#,
+    );
+    assert!(code.contains("for i = 2, 3 do"), "{code}");
+    assert!(code.contains("t[f()] = 5"), "{code}");
+    assert!(sig.contains("|[15]|"), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_index_target_reads_the_counter() {
+    // The prefix reads the outer binding before the start store; removing the
+    // binding would make that read resolve to a global.
+    let (code, _sig) = simplify_pass(
+        r#"local t = {}
+local i = 1
+t[i], i = 5, 2
+local a = 0
+while i <= 3 do
+  a = a + i
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
