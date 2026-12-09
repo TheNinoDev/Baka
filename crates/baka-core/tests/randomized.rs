@@ -2115,6 +2115,34 @@ fn build_function_table_family(rng: &mut Rng) -> Program {
     }
 }
 
+fn build_goto_exit_family(rng: &mut Rng) -> Program {
+    // The last arm leaves the loop with a `goto` to a label directly after it,
+    // so the exit is a break in disguise and the chain should be recovered as
+    // straight-line work followed by the label.
+    let states = 2 + rng.below(3) as i64;
+    let start = rng.range(1, 30);
+    let adds: Vec<i64> = (0..states).map(|_| rng.range(1, 9)).collect();
+    let mut arms = String::new();
+    for i in 1..=states {
+        let keyword = if i == 1 { "if" } else { "elseif" };
+        arms.push_str(&format!(
+            "  {keyword} st == {i} then\n    r = r + {}\n    st = {}\n",
+            adds[(i - 1) as usize],
+            i + 1
+        ));
+    }
+    arms.push_str(&format!(
+        "  elseif st == {} then\n    goto done\n  end\n",
+        states + 1
+    ));
+    let source = format!(
+        "local st = 1\nlocal r = {start}\nwhile true do\n{arms}end\n::done::\nreturn tostring(r)\n"
+    );
+    Program {
+        source,
+        expected: (start + adds.iter().sum::<i64>()).to_string(),
+    }
+}
 fn build_return_cycle_family(rng: &mut Rng) -> Program {
     // A payload loop whose exit is the returning side of a fork and whose
     // storing side runs one more arm before it re-enters the fork. The state
@@ -2621,6 +2649,64 @@ fn randomized_function_table_families_round_trip() {
         );
         assert!(
             !report.code.contains("step[") && !report.code.contains("st == 1"),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_goto_exit_families_round_trip() {
+    // Every working state adds a random amount and the last arm leaves the
+    // loop through a forward goto, so the dispatcher has no break arm at all.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(12) {
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul(case + 1)
+            .rotate_left(17)
+            ^ 0x51ED_270B;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_goto_exit_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("goto") && !report.code.contains("st == 1"),
             "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
             report.code
         );

@@ -6895,6 +6895,53 @@ end"#;
 }
 
 #[test]
+fn unflattens_a_dispatcher_that_leaves_through_a_forward_goto() {
+    // The exit arm jumps to a label directly after the loop. That is exactly a
+    // break, so the trace consumes the exit and the dispatcher collapses; the
+    // label stays where it was and is simply reached by falling through.
+    let src = r#"local st = 1
+local r = 5
+while true do
+  if st == 1 then
+    r = r + 1
+    st = 2
+  elseif st == 2 then
+    r = r * 3
+    st = 3
+  elseif st == 3 then
+    goto done
+  end
+end
+::done::
+return r"#;
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("18"), "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the dispatcher survived:\n{code}");
+    assert!(!code.contains("goto"), "the jump survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_dispatcher_whose_goto_skips_a_statement() {
+    // The label is not directly after the loop: the jump skips the following
+    // statement, while a break would run it, so the loop must stay.
+    let src = r#"local st = 1
+local r = 5
+while true do
+  if st == 1 then
+    r = r + 1
+    st = 2
+  elseif st == 2 then
+    goto done
+  end
+end
+r = r + 5
+::done::
+return r"#;
+    let (code, _sig) = check_passes(src);
+    assert!(code.contains("while"), "a skipping goto was normalised:\n{code}");
+    assert!(code.contains("goto"), "the jump was rewritten:\n{code}");
+}
+#[test]
 fn unflattens_a_multi_target_state_update() {
     // Lua evaluates every value before it assigns any target, so the tag keeps
     // its own value while the state target is consumed by the trace. The update
