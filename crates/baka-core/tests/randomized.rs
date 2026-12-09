@@ -2084,6 +2084,37 @@ end
     }
 }
 
+fn build_function_table_family(rng: &mut Rng) -> Program {
+    // The transition map is a fresh literal table of pure helpers, one per
+    // working state, and the state is both the index and the argument.
+    let states = 2 + rng.below(3) as i64;
+    let start = rng.range(1, 30);
+    let adds: Vec<i64> = (0..states).map(|_| rng.range(1, 9)).collect();
+    let mut table = String::new();
+    for i in 1..=states {
+        table.push_str(&format!("  [{i}] = function() return {} end,\n", i + 1));
+    }
+    let mut arms = String::new();
+    for i in 1..=states {
+        let keyword = if i == 1 { "if" } else { "elseif" };
+        arms.push_str(&format!(
+            "  {keyword} st == {i} then\n    r = r + {}\n",
+            adds[(i - 1) as usize]
+        ));
+    }
+    arms.push_str(&format!(
+        "  elseif st == {} then\n    return tostring(r)\n  end\n",
+        states + 1
+    ));
+    let source = format!(
+        "local step = {{\n{table}}}\nlocal st = 1\nlocal r = {start}\nwhile true do\n{arms}  st = step[st](st)\nend\n"
+    );
+    Program {
+        source,
+        expected: (start + adds.iter().sum::<i64>()).to_string(),
+    }
+}
+
 fn build_return_cycle_family(rng: &mut Rng) -> Program {
     // A payload loop whose exit is the returning side of a fork and whose
     // storing side runs one more arm before it re-enters the fork. The state
@@ -2544,6 +2575,64 @@ fn randomized_cycle_families_round_trip() {
     }
 }
 
+#[test]
+fn randomized_function_table_families_round_trip() {
+    // A shared update calls a helper from a fresh literal table, so the table
+    // is a transition map written as functions. Every state adds a random
+    // amount once and the last state returns the sum.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(12) {
+        let seed = 0x2545_F491_4F6C_DD1Du64
+            .wrapping_mul(case + 1)
+            .rotate_left(23)
+            ^ 0x1319_8A2E;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_function_table_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("step[") && !report.code.contains("st == 1"),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
 #[test]
 fn randomized_return_cycle_families_round_trip() {
     // The cycle closes through the storing side of a return fork, so the

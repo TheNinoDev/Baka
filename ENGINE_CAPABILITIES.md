@@ -628,7 +628,11 @@ follows the literal it returns. The helper itself may be a second literal dispat
 `while true` branch chain that returns a literal, a loop that rewrites its
 parameter through a literal branch chain until a literal exit test holds and then
 returns that parameter, or the same loop reading a fresh local literal
-transition map (`s = next_state[s]`). A single dispatch branch with a
+transition map (`s = next_state[s]`). A transition map written as a fresh
+literal table of single-return helpers indexed by the state and called with
+it (`s = step[s](s)`) resolves the same way when the table has one
+construction, one read and no index write, and every entry reads only its
+parameter and returns a literal. A single dispatch branch with a
 terminating default is also recovered, a default arm that falls through to the
 shared update continues the trace as one more handler, and a default arm that
 stores a literal next state is traced as the last handler. A dispatch table of
@@ -703,8 +707,9 @@ accounted per loop, and a dispatcher whose final state is observed afterwards
 writes that state back after the recovered block.
 
 Limit: requires a finite, statically traceable transition set. A transition
-table that is captured, mutated or observed outside the consumed update is
-refused, as are jumps, a guarded `break`, `goto` or label inside an arm,
+table that is captured, mutated, written after its constructor or observed
+outside the consumed update is refused, as are jumps, a guarded `break`,
+`goto` or label inside an arm,
 data-dependent dispatch, a control flag that is read by an arm, captured by a
 closure or stored anywhere but as the trailing falsy statement of its block,
 and a binary-search arm test whose state or bound is not an integer. An

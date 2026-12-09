@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A transition map written as a table of helpers is followed**: a shared
+  update such as `state = step[state](state)`, where `step` is a fresh
+  literal table of single-return closures, now resolves like a literal map
+  and the dispatcher collapses to straight-line code. The table must have
+  one construction, one read in the whole module and no index write; a
+  written table keeps the loop, and a missing entry refuses the visit.
 - **A cycle that closes through the storing side of a return fork is
   recovered**: when one side of a trailing conditional update returns from
   the function and the storing side runs one or more arms before it

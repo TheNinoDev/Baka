@@ -397,12 +397,19 @@ enum TransitionFn {
         rules: Vec<(State, State)>,
         fallback: Option<State>,
     },
+    /// A fresh literal table of pure helpers, indexed by the state and
+    /// called with it: `local step = { [1] = function(s) return 2 end };
+    /// state = step[state](state)`.
+    Table {
+        entries: BTreeMap<State, TransitionFn>,
+    },
 }
 
 impl TransitionFn {
     fn apply(&self, state: &State) -> Option<State> {
         match self {
             TransitionFn::Match { rules, fallback } => Self::first(rules, fallback, state),
+            TransitionFn::Table { entries } => entries.get(state)?.apply(state),
             TransitionFn::Loop { exit, rules, fallback } => {
                 let mut current = state.clone();
                 let mut seen = BTreeSet::new();
@@ -441,8 +448,8 @@ type TransitionFns = BTreeMap<VarId, TransitionFn>;
 fn collect_transition_fns(module: &Module, captured: &BTreeSet<VarId>) -> TransitionFns {
     let defs = crate::library::collect_definitions(module);
     let mut out = BTreeMap::new();
-    for (var, writes) in defs {
-        if writes.len() != 1 || captured.contains(&var) {
+    for (var, writes) in &defs {
+        if writes.len() != 1 || captured.contains(var) {
             continue;
         }
         let Some(Some(Expr::Closure(fid))) = writes.first() else {
@@ -458,9 +465,124 @@ fn collect_transition_fns(module: &Module, captured: &BTreeSet<VarId>) -> Transi
         let Some(helper) = transition_body(&function.body, param) else {
             continue;
         };
-        out.insert(var, helper);
+        out.insert(*var, helper);
     }
+    collect_table_transitions(module, &defs, captured, &mut out);
     out
+}
+
+/// Collect a fresh literal table of pure single-return helpers used as a
+/// transition map:
+///
+/// ~~~lua
+/// local step = { [1] = function(s) return 2 end, [2] = function(s) return 3 end }
+/// state = step[state](state)
+/// ~~~
+///
+/// The table must have one construction, one read in the whole module and no
+/// index write, so no entry can be replaced after the constructor ran. Every
+/// value has to be a closure that reads nothing but its single parameter and
+/// returns a literal (a handler that ignores its parameter is a constant), so
+/// calling one entry for a known state is a fact. A missing entry leaves the
+/// transition unresolved and the trace refuses, exactly as it does for a
+/// missing rule in a helper.
+fn collect_table_transitions(
+    module: &Module,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    captured: &BTreeSet<VarId>,
+    out: &mut TransitionFns,
+) {
+    let mut uses: BTreeMap<VarId, u32> = BTreeMap::new();
+    let mut written: BTreeSet<VarId> = BTreeSet::new();
+    for function in &module.functions {
+        count_reads_block(&function.body, &mut uses);
+        baka_analysis::walk::each_block(&function.body, &mut |block| {
+            for st in &block.stmts {
+                let StmtKind::Assign { targets, .. } = &st.kind else {
+                    continue;
+                };
+                for target in targets {
+                    if let Place::Index { obj, .. } = target {
+                        if let Expr::Var(v) = obj {
+                            written.insert(*v);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    for (&var, writes) in defs {
+        if writes.len() != 1 || captured.contains(&var) || written.contains(&var) {
+            continue;
+        }
+        if uses.get(&var).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(Some(Expr::Table(entries))) = writes.first() else {
+            continue;
+        };
+        let Some(entries) = table_transition_entries(module, entries) else {
+            continue;
+        };
+        out.insert(var, TransitionFn::Table { entries });
+    }
+}
+
+/// The handler of one table entry, as a pure transition of its parameter.
+fn table_handler_transition(function: &Function) -> Option<TransitionFn> {
+    if function.vararg || !function.upvalues.is_empty() {
+        return None;
+    }
+    // A handler that ignores its parameter is a constant transition. The
+    // chain parser only accepts a non-empty rule set, so it is built here.
+    if let [Statement {
+        kind: StmtKind::Return { values },
+        ..
+    }] = function.body.stmts.as_slice()
+    {
+        return Some(TransitionFn::Match {
+            rules: Vec::new(),
+            fallback: Some(literal_return_values(values)?),
+        });
+    }
+    if function.params.len() != 1 {
+        return None;
+    }
+    transition_body(&function.body, function.params[0])
+}
+
+/// The entries of a literal transition table, keyed by the state each one
+/// handles.
+fn table_transition_entries(
+    module: &Module,
+    entries: &[TableEntry],
+) -> Option<BTreeMap<State, TransitionFn>> {
+    let mut table = BTreeMap::new();
+    let mut index = 0i64;
+    for entry in entries {
+        let (key, value) = match entry {
+            TableEntry::Value(value) => {
+                index += 1;
+                (State::Int(index), value)
+            }
+            TableEntry::Named { name, value } => (State::Str(name.clone()), value),
+            TableEntry::Indexed { key, value } => (state_key(key)?, value),
+        };
+        let Expr::Closure(fid) = value else {
+            return None;
+        };
+        let function = module.functions.get(*fid as usize)?;
+        if table
+            .insert(key, table_handler_transition(function)?)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    if table.is_empty() {
+        return None;
+    }
+    Some(table)
 }
 
 /// A state-updating helper whose body performs work before returning a literal
@@ -3419,8 +3541,27 @@ fn next_state(
     if let Expr::Call { func, args } = e {
         if let Expr::Var(callee) = func.as_ref() {
             if let Some(helper) = transition_fns.get(callee) {
-                if args.len() == 1 && matches!(&args[0], Expr::Var(v) if *v == pc) {
+                if !matches!(helper, TransitionFn::Table { .. })
+                    && args.len() == 1
+                    && matches!(&args[0], Expr::Var(v) if *v == pc)
+                {
                     return helper.apply(current);
+                }
+            }
+        }
+        // A pure helper stored in a literal table and called with the state:
+        // `state = step[state](state)`. The table is fresh, single-use and
+        // never written, so the entry and its answer are facts as well.
+        if let Expr::Index(obj, key) = func.as_ref() {
+            if let Expr::Var(table) = obj.as_ref() {
+                if let Some(TransitionFn::Table { entries }) = transition_fns.get(table) {
+                    if args.len() == 1 && matches!(&args[0], Expr::Var(v) if *v == pc) {
+                        let index = match key.as_ref() {
+                            Expr::Var(v) if *v == pc => current.clone(),
+                            other => state_key(other)?,
+                        };
+                        return entries.get(&index)?.apply(current);
+                    }
                 }
             }
         }
