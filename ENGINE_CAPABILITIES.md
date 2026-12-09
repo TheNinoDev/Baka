@@ -690,8 +690,10 @@ A fork whose one side returns to the fork's own state is the dispatcher's
 cycle: the repeating side becomes the body of a `while` loop, the fork
 condition becomes its header, and the leaving side is emitted after the loop.
 The cycle is not unrolled, so a bound computed at run time keeps its run-time
-test and a counter read inside the lap keeps its per-lap value. A fork whose
-both sides repeat the same state keeps the dispatcher.
+test and a counter read inside the lap keeps its per-lap value. This works for
+a scalar state and for a table-cell state, whose back-edge store disappears
+with the flattened tree. A fork whose both sides repeat the same state keeps
+the dispatcher.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards

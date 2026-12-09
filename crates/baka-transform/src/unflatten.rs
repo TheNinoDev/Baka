@@ -5510,7 +5510,7 @@ fn trace_cell(
         {
             return None;
         }
-        out.extend(block.stmts);
+        out.extend(block.stmts.iter().cloned());
         count += 1;
         if count > 1024 {
             return None;
@@ -5611,6 +5611,34 @@ fn trace_cell(
                     };
                     Some((block, action))
                 };
+                // A fork whose one side returns to this same cell value is
+                // the dispatcher's own cycle. Rebuild it as a plain loop
+                // instead of keeping the flattened dispatcher.
+                if let Some((recovered, final_state)) = cyclic_fork(
+                    cond,
+                    &then_effects,
+                    &else_effects,
+                    &then_state,
+                    &else_state,
+                    &state,
+                    &[],
+                    &block.stmts,
+                    shape,
+                    &mut arm_of,
+                    Span::default(),
+                ) {
+                    let mut recovered = Block::new(recovered);
+                    if !prepare(&mut recovered, &state) {
+                        return None;
+                    }
+                    out.extend(recovered.stmts);
+                    count += 1;
+                    if count > 1024 {
+                        return None;
+                    }
+                    state = final_state;
+                    break;
+                }
                 let (branch, end, emitted) = fork_branch(
                     cond.clone(),
                     then_effects,
