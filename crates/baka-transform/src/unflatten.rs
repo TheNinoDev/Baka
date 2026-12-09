@@ -503,7 +503,7 @@ fn collect_table_transitions(
                 };
                 for target in targets {
                     if let Place::Index { obj, .. } = target {
-                        if let Expr::Var(v) = obj.as_ref() {
+                        if let Expr::Var(v) = obj {
                             written.insert(*v);
                         }
                     }
