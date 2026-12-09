@@ -5,7 +5,7 @@
 //! only applied when x is already a numeric literal, because in Lua they also
 //! perform a type conversion that removing them would drop.
 //!
-//! Two structural rewrites need an explicit proof:
+//! Three structural rewrites need an explicit proof:
 //!
 //! * a `repeat` whose `until` test is always true is only turned into a plain
 //!   block when its body cannot break, continue, jump or return, so a
@@ -13,7 +13,11 @@
 //! * an empty `if cond then end` without an else is only removed when `cond`
 //!   cannot run code: a literal or a plain variable read (through transparent
 //!   truncation/type-assert nodes). Indexing may invoke `__index`, and calls,
-//!   method calls, arithmetic on variables and table construction are kept.
+//!   method calls, arithmetic on variables and table construction are kept;
+//! * a counted `while` becomes a numeric `for` only when the counter has a
+//!   single binding, a literal start and limit, and one trailing increment,
+//!   and no closure, neighbouring statement or initializer can observe the
+//!   binding (see `canonicalize_counted_loops`).
 //!
 //! These checks are intentionally syntactic and conservative. A condition
 //! they reject stays in the output even when a deeper analysis could have
@@ -22,7 +26,7 @@
 use crate::const_eval;
 use crate::library::LibraryKnowledge;
 use baka_ir::*;
-use baka_parser::{BinOp, Span, UnOp};
+use baka_parser::{BinOp, Language, Span, UnOp};
 
 #[derive(Default)]
 pub struct SimplifyStats {
@@ -41,14 +45,459 @@ pub struct SimplifyStats {
 pub fn run(module: &mut Module) -> SimplifyStats {
     let mut stats = SimplifyStats::default();
     stats.libs = LibraryKnowledge::analyze(module);
+    let captured = captured_vars(module);
+    // Luau has a single number type, so an integral Num literal is the same
+    // value as the matching integer literal. A Lua chunk keeps integer and
+    // float counters distinct (visible through tostring), so only an actual
+    // integer literal may become a for control value there.
+    let luau = module.language == Language::Luau;
     for f in 0..module.functions.len() {
         let mut body = module.functions[f].body.clone();
         simplify_block(&mut body, &mut stats);
         recover_goto_loops(&mut body, &mut stats);
         strip_gotos(&mut body, &mut stats);
+        canonicalize_counted_loops(&mut body, &captured, luau, &mut stats);
         module.functions[f].body = body;
     }
     stats
+}
+
+/// Locals that a closure can read or write.
+///
+/// Converting a `while` counter into a `for` control variable replaces one
+/// shared cell with a fresh cell per iteration. That is unobservable only when
+/// no closure can name the cell.
+fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
+    let facts = baka_analysis::collect(module);
+    (0..module.vars.len())
+        .filter(|id| {
+            let var = &facts.vars[*id];
+            var.captured || var.captured_write
+        })
+        .map(|id| id as VarId)
+        .collect()
+}
+
+/// Rewrite a counted `while` loop into an equivalent numeric `for`.
+///
+/// The shape is
+///
+/// ~~~lua
+/// local i = 1
+/// while i <= 5 do
+///   ...
+///   i = i + 1
+/// end
+/// ~~~
+///
+/// and the same shape with `i` declared earlier in the block and assigned the
+/// literal start immediately before the loop. The `for` evaluates its literal
+/// start and limit once and advances after every iteration that reaches the end
+/// of the body, exactly like the trailing update. Anything a `for` would change
+/// refuses the rewrite:
+///
+/// * a closure captures the counter, because a `for` control variable is a
+///   fresh cell per iteration while the `while` counter is shared;
+/// * the body writes the counter anywhere besides its single trailing
+///   `i = i + 1`;
+/// * the body contains `continue`, `goto` or a label, because `continue` skips
+///   the trailing update in a `while` but advances a `for`, and a jump may
+///   enter or leave the loop around the update;
+/// * a statement before the loop reads or writes the counter, or a statement
+///   after it reads or writes it, because the loop header becomes the only
+///   binding and the outer local no longer exists;
+/// * the declaring slot holds a non-literal value, because removing the binding
+///   must not drop or reorder an evaluation;
+/// * the initializer cannot be removed without dropping an evaluated value.
+///
+/// Removing both the declaration and the initializer is what keeps later
+/// analyses correct: a `VarId` with two lexical bindings would let constant
+/// propagation treat the control variable as a fixed value.
+fn canonicalize_counted_loops(
+    block: &mut Block,
+    captured: &std::collections::BTreeSet<VarId>,
+    luau: bool,
+    stats: &mut SimplifyStats,
+) {
+    for st in &mut block.stmts {
+        recurse_into_blocks(st, &mut |b| {
+            canonicalize_counted_loops(b, captured, luau, stats)
+        });
+    }
+    let mut index = 1;
+    while index < block.stmts.len() {
+        if rewrite_counted_while(&mut block.stmts, index, captured, luau) {
+            stats.statements += 1;
+        }
+        index += 1;
+    }
+}
+
+fn rewrite_counted_while(
+    stmts: &mut Vec<Statement>,
+    index: usize,
+    captured: &std::collections::BTreeSet<VarId>,
+    luau: bool,
+) -> bool {
+    let Some((cell, limit)) = counted_condition(&stmts[index], captured, luau) else {
+        return false;
+    };
+    let Some(decl_index) = stmts[..index]
+        .iter()
+        .position(|st| matches!(&st.kind, StmtKind::Local { vars, .. } if vars.contains(&cell)))
+    else {
+        return false;
+    };
+    let init_index = index - 1;
+    let (start, init_is_decl) = if init_index == decl_index {
+        let StmtKind::Local { vars, values } = &stmts[init_index].kind else {
+            return false;
+        };
+        let Some(start) = literal_slot(vars, values, cell, luau) else {
+            return false;
+        };
+        (start, true)
+    } else {
+        let StmtKind::Assign { targets, values } = &stmts[init_index].kind else {
+            return false;
+        };
+        let Some(start) = literal_target(targets, values, cell, luau) else {
+            return false;
+        };
+        (start, false)
+    };
+    if !fits_counter(start) || !fits_counter(limit) {
+        return false;
+    }
+    // The declaration slot must be removable without dropping evaluation.
+    // Removing a slot from a multi-target initializer is only faithful when
+    // every target has exactly one value; an expanding tail would move which
+    // target receives which value.
+    let StmtKind::Local { vars, values } = &stmts[decl_index].kind else {
+        return false;
+    };
+    if !values.is_empty() {
+        if values.len() != vars.len() {
+            return false;
+        }
+        let Some(slot) = vars.iter().position(|v| *v == cell) else {
+            return false;
+        };
+        let Some(value) = values.get(slot) else {
+            return false;
+        };
+        // The discarded binding must be a pure numeric literal. A unary minus
+        // over one evaluates without side effects, so it may go as well.
+        if integral_value(value, luau).is_none() {
+            return false;
+        }
+    }
+    if !init_is_decl {
+        let StmtKind::Assign { targets, values } = &stmts[init_index].kind else {
+            return false;
+        };
+        if targets.len() != values.len() {
+            return false;
+        }
+    }
+    // The outer binding must not be observed before or after the loop.
+    if stmts_read_var(&stmts[..init_index], cell) || stmts_write_var(&stmts[..init_index], cell) {
+        return false;
+    }
+    if stmts_read_var(&stmts[init_index..init_index + 1], cell) {
+        return false;
+    }
+    if stmts_read_var(&stmts[index + 1..], cell) || stmts_write_var(&stmts[index + 1..], cell) {
+        return false;
+    }
+    // ---- mutate ----
+    let mut body = match &mut stmts[index].kind {
+        StmtKind::While { body, .. } => std::mem::take(body),
+        _ => unreachable!(),
+    };
+    body.stmts.pop();
+    let mut removed_before = 0usize;
+    if init_is_decl {
+        strip_local_var(&mut stmts[decl_index], cell);
+        if local_is_empty(&stmts[decl_index]) {
+            stmts.remove(decl_index);
+            removed_before += 1;
+        }
+    } else {
+        strip_assign_target(&mut stmts[init_index], cell);
+        if assign_is_empty(&stmts[init_index]) {
+            stmts.remove(init_index);
+            removed_before += 1;
+        }
+        strip_local_var(&mut stmts[decl_index], cell);
+        if local_is_empty(&stmts[decl_index]) {
+            stmts.remove(decl_index);
+            removed_before += 1;
+        }
+    }
+    stmts[index - removed_before].kind = StmtKind::NumericFor {
+        var: cell,
+        start: Expr::int(start),
+        limit: Expr::int(limit),
+        step: None,
+        body,
+    };
+    true
+}
+
+fn counted_condition(
+    st: &Statement,
+    captured: &std::collections::BTreeSet<VarId>,
+    luau: bool,
+) -> Option<(VarId, i64)> {
+    let StmtKind::While { cond, body } = &st.kind else {
+        return None;
+    };
+    let Expr::Binary {
+        op: BinOp::Le,
+        lhs,
+        rhs,
+    } = cond
+    else {
+        return None;
+    };
+    let Expr::Var(cell) = &**lhs else {
+        return None;
+    };
+    let Some(limit) = integral_value(rhs, luau) else {
+        return None;
+    };
+    if captured.contains(cell) {
+        return None;
+    }
+    let (last, rest) = body.stmts.split_last()?;
+    if !is_counter_increment(last, *cell, luau) {
+        return None;
+    }
+    if stmts_write_var(rest, *cell) || stmts_have_jump(rest) {
+        return None;
+    }
+    Some((*cell, limit))
+}
+
+/// The exact integer value of a counter literal.
+///
+/// In a Lua chunk only an integer literal (possibly under a unary minus) is
+/// accepted: a float would make the counter a float, which `tostring` can
+/// observe. Luau has one number type, so an integral float literal is the same
+/// value there.
+fn integral_value(e: &Expr, luau: bool) -> Option<i64> {
+    let (negative, inner) = match e {
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => (true, &**operand),
+        _ => (false, e),
+    };
+    let value = match inner.as_const()? {
+        Literal::Int(value) => *value,
+        Literal::Num(value) if luau => {
+            let value = if negative { -*value } else { *value };
+            if !value.is_finite() || value.fract() != 0.0 {
+                return None;
+            }
+            return Literal::Num(value).as_i64();
+        }
+        _ => return None,
+    };
+    if negative {
+        value.checked_neg()
+    } else {
+        Some(value)
+    }
+}
+
+fn fits_counter(value: i64) -> bool {
+    (i32::MIN as i64..=i32::MAX as i64).contains(&value)
+}
+
+fn literal_slot(vars: &[VarId], values: &[Expr], cell: VarId, luau: bool) -> Option<i64> {
+    let slot = vars.iter().position(|v| *v == cell)?;
+    integral_value(values.get(slot)?, luau)
+}
+
+fn literal_target(
+    targets: &[Place],
+    values: &[Expr],
+    cell: VarId,
+    luau: bool,
+) -> Option<i64> {
+    let slot = targets
+        .iter()
+        .position(|target| matches!(target, Place::Var(v) if *v == cell))?;
+    integral_value(values.get(slot)?, luau)
+}
+
+fn is_counter_increment(st: &Statement, cell: VarId, luau: bool) -> bool {
+    let StmtKind::Assign { targets, values } = &st.kind else {
+        return false;
+    };
+    if targets.len() != 1 || values.len() != 1 {
+        return false;
+    }
+    if !matches!(&targets[0], Place::Var(v) if *v == cell) {
+        return false;
+    }
+    let Expr::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+    } = &values[0]
+    else {
+        return false;
+    };
+    let is_cell = |e: &Expr| matches!(e, Expr::Var(v) if *v == cell);
+    let is_one = |e: &Expr| integral_value(e, luau) == Some(1);
+    (is_cell(lhs) && is_one(rhs)) || (is_cell(rhs) && is_one(lhs))
+}
+
+fn strip_local_var(st: &mut Statement, cell: VarId) {
+    if let StmtKind::Local { vars, values } = &mut st.kind {
+        if let Some(slot) = vars.iter().position(|v| *v == cell) {
+            vars.remove(slot);
+            if slot < values.len() {
+                values.remove(slot);
+            }
+        }
+    }
+}
+
+fn strip_assign_target(st: &mut Statement, cell: VarId) {
+    if let StmtKind::Assign { targets, values } = &mut st.kind {
+        if let Some(slot) = targets
+            .iter()
+            .position(|target| matches!(target, Place::Var(v) if *v == cell))
+        {
+            targets.remove(slot);
+            if slot < values.len() {
+                values.remove(slot);
+            }
+        }
+    }
+}
+
+fn local_is_empty(st: &Statement) -> bool {
+    matches!(&st.kind, StmtKind::Local { vars, .. } if vars.is_empty())
+}
+
+fn assign_is_empty(st: &Statement) -> bool {
+    matches!(&st.kind, StmtKind::Assign { targets, .. } if targets.is_empty())
+}
+
+fn stmts_write_var(stmts: &[Statement], cell: VarId) -> bool {
+    stmts.iter().any(|st| match &st.kind {
+        StmtKind::Assign { targets, .. } => targets
+            .iter()
+            .any(|target| matches!(target, Place::Var(v) if *v == cell)),
+        StmtKind::Do(block) => stmts_write_var(&block.stmts, cell),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            branches
+                .iter()
+                .any(|(_, block)| stmts_write_var(&block.stmts, cell))
+                || else_block
+                    .as_ref()
+                    .is_some_and(|block| stmts_write_var(&block.stmts, cell))
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::Repeat { body, .. }
+        | StmtKind::NumericFor { body, .. }
+        | StmtKind::GenericFor { body, .. } => stmts_write_var(&body.stmts, cell),
+        _ => false,
+    })
+}
+
+fn stmts_have_jump(stmts: &[Statement]) -> bool {
+    stmts.iter().any(|st| match &st.kind {
+        StmtKind::Continue | StmtKind::Goto(_) | StmtKind::Label(_) => true,
+        StmtKind::Do(block) => stmts_have_jump(&block.stmts),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            branches
+                .iter()
+                .any(|(_, block)| stmts_have_jump(&block.stmts))
+                || else_block
+                    .as_ref()
+                    .is_some_and(|block| stmts_have_jump(&block.stmts))
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::Repeat { body, .. }
+        | StmtKind::NumericFor { body, .. }
+        | StmtKind::GenericFor { body, .. } => stmts_have_jump(&body.stmts),
+        _ => false,
+    })
+}
+
+fn stmts_read_var(stmts: &[Statement], cell: VarId) -> bool {
+    stmts.iter().any(|st| match &st.kind {
+        StmtKind::Local { values, .. } => values.iter().any(|e| expr_reads_var(e, cell)),
+        StmtKind::Assign { targets, values } => {
+            values.iter().any(|e| expr_reads_var(e, cell))
+                || targets.iter().any(|target| match target {
+                    Place::Index { obj, key } => {
+                        expr_reads_var(obj, cell) || expr_reads_var(key, cell)
+                    }
+                    _ => false,
+                })
+        }
+        StmtKind::Expr(e) => expr_reads_var(e, cell),
+        StmtKind::Do(block) => stmts_read_var(&block.stmts, cell),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            branches.iter().any(|(cond, block)| {
+                expr_reads_var(cond, cell) || stmts_read_var(&block.stmts, cell)
+            }) || else_block
+                .as_ref()
+                .is_some_and(|block| stmts_read_var(&block.stmts, cell))
+        }
+        StmtKind::While { cond, body } => {
+            expr_reads_var(cond, cell) || stmts_read_var(&body.stmts, cell)
+        }
+        StmtKind::Repeat { body, cond } => {
+            stmts_read_var(&body.stmts, cell) || expr_reads_var(cond, cell)
+        }
+        StmtKind::NumericFor {
+            start,
+            limit,
+            step,
+            body,
+            ..
+        } => {
+            expr_reads_var(start, cell)
+                || expr_reads_var(limit, cell)
+                || step.as_ref().is_some_and(|step| expr_reads_var(step, cell))
+                || stmts_read_var(&body.stmts, cell)
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            exprs.iter().any(|e| expr_reads_var(e, cell)) || stmts_read_var(&body.stmts, cell)
+        }
+        StmtKind::Return { values } => values.iter().any(|e| expr_reads_var(e, cell)),
+        StmtKind::Break
+        | StmtKind::Goto(_)
+        | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => false,
+    })
+}
+
+fn expr_reads_var(e: &Expr, cell: VarId) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_expr(e, &mut |node| {
+        if matches!(node, Expr::Var(v) if *v == cell) {
+            found = true;
+        }
+    });
+    found
 }
 
 /// Recover a loop written as a label plus backward gotos:

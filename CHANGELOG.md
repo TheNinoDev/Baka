@@ -7,6 +7,18 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A counted `while` loop becomes a numeric `for`**: a loop of the form
+  `local i = 1` (or `i = 1` immediately before it) followed by
+  `while i <= N do ... i = i + 1 end` is rewritten to `for i = 1, N do ... end`.
+  The body may return, break or read the counter, so this also covers the
+  bounded decode loops that `unroll` refuses because of an early return. The
+  rewrite requires a single block-local binding, a pure integer start and
+  limit (an integral Luau number is accepted because Luau has one number type,
+  a Lua float is not), exactly one trailing `i = i + 1`, no other write,
+  `continue`, `goto` or label in the body, and no read or write of the counter
+  anywhere else in the block. A closure that captures the counter, a
+  multi-target initializer that cannot be split without moving a value, or a
+  declaration slot whose value cannot be dropped keeps the `while`.
 - **A dispatcher arm that chooses its next state through a nested
   condition tree is recovered**: when an arm ends in an `if`/`elseif`
   chain whose every path stores a state, each path is traced from the

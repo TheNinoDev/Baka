@@ -15937,3 +15937,250 @@ return acc"#,
     );
     assert!(code.contains("for"), "the loop was rewritten:\n{code}");
 }
+
+/// Run only the simplification pass, with every other transform disabled so
+/// no earlier fold can hide whether the loop rewrite fired.
+fn simplify_pass(src: &str) -> (String, String) {
+    let config = TransformConfig {
+        constant_propagation: false,
+        evaluate_calls: false,
+        simplification: true,
+        inlining: false,
+        dead_code: false,
+        unflatten: false,
+        table_constants: false,
+        handler_summary: false,
+        unroll: false,
+        vm_lift: false,
+        whole_program: false,
+        closed_region: false,
+        ..TransformConfig::default()
+    };
+    let original = run(src);
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    let transformed = run_module(&module, src);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "semantic mismatch after {report:?}\nsource:\n{src}\noutput:\n{code}"
+    );
+    (code, signature(&original))
+}
+
+#[test]
+fn canonicalizes_a_counted_while_into_a_numeric_for() {
+    let (code, sig) = simplify_pass(
+        r#"local sum = 0
+local i = 1
+while i <= 5 do
+  if i == 3 then sum = sum + 100 end
+  sum = sum + i
+  i = i + 1
+end
+return sum"#,
+    );
+    assert!(code.contains("for i = 1, 5 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("115"), "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_counted_while_with_a_shared_initializer() {
+    // The initializer writes a second, unrelated cell in the same statement;
+    // only the counter target and value may be removed.
+    let (code, sig) = simplify_pass(
+        r#"local e, Q
+e, Q = 1, 3
+local sum = 0
+while e <= 3 do
+  sum = sum + Q + e
+  e = e + 1
+end
+return sum"#,
+    );
+    assert!(code.contains("for e = 1, 3 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(code.contains("Q = 3"), "{code}");
+    assert!(sig.contains("15"), "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_counted_while_that_returns_from_an_arm() {
+    let (code, sig) = simplify_pass(
+        r#"local function find(a)
+  local i = 1
+  while i <= 5 do
+    if a == i then return i end
+    i = i + 1
+  end
+  return 0
+end
+return find(3), find(9)"#,
+    );
+    assert!(code.contains("for i = 1, 5 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("[3, 0]"), "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_zero_trip_counted_while() {
+    let (code, sig) = simplify_pass(
+        r#"local i = 5
+local a = 0
+while i <= 3 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("for i = 5, 3 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("[0]"), "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_luau_counted_while_with_number_literals() {
+    // Luau lowers integer numerals to integral Num literals; they are the
+    // same value as the integer literal the rewrite emits.
+    let (code, sig) = simplify_pass(
+        r#"local i: number = 1
+local sum = 0
+while i <= 4 do
+  sum = sum + i
+  i = i + 1
+end
+return sum"#,
+    );
+    assert!(code.contains("for i = 1, 4 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert!(sig.contains("10"), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_lua_float_counter() {
+    // A for header would turn the float counter into an integer counter, and
+    // Lua exposes that difference through tostring and integer arithmetic.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1.0
+local a = 0
+while i <= 3.0 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3.0 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_counter_is_read_after_the_loop() {
+    // A for control variable does not exist after its loop, while the
+    // while counter would still hold the exit value.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+while i <= 3 do
+  i = i + 1
+end
+return i"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_counter_a_closure_reads() {
+    // A for control variable is a fresh cell per iteration, so a closure
+    // that captures the while counter observes a different binding.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local f = function() return i end
+while i <= 3 do
+  i = i + 1
+end
+return f()"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_increment_is_not_trailing() {
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local last = 0
+while i <= 3 do
+  last = i
+  i = i + 1
+  last = last + 1
+end
+return last"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_that_writes_its_counter_in_the_body() {
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 3 do
+  a = a + i
+  if a == 2 then i = 4 end
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_bound_is_not_a_literal() {
+    let (code, _sig) = simplify_pass(
+        r#"local i
+local t = { 1, 2, 3 }
+local a = 0
+i = 1
+while i <= #t do
+  a = a + i
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= #t do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_that_continues() {
+    // Continue skips the trailing increment in a while but advances a for,
+    // so the rewrite must refuse whenever one can be reached.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 3 do
+  if _G.go then continue end
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_initializer_expands_a_call() {
+    // Removing the counter slot from a two-target local fed by one call would
+    // change which value the other target receives.
+    let (code, sig) = simplify_pass(
+        r#"local function pair() return 2, 9 end
+local i, x = pair()
+local a = 0
+i = 3
+while i <= 3 do
+  a = a + i
+  i = i + 1
+end
+return a, x"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+    assert!(sig.contains("9"), "{sig}");
+}
