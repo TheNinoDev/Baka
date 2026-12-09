@@ -1011,6 +1011,33 @@ local initialised from a literal-key field of a local constructor table is
 resolved to the stored closure when the table is never written, captured or
 used as a value.
 
+### Structural simplification - supported
+
+Constant branches and `repeat` blocks whose test is always true are folded,
+empty `if` statements without a reachable effect are dropped, redundant
+truncation is removed, and algebraic identities are applied only when the
+operand is already a numeric literal, because in Lua they also perform a type
+conversion. A `goto` that lands on the next label and a label no remaining
+jump reaches are removed, and a loop written as a label with a conditional
+back edge becomes a `while` when its control transfers exactly match.
+
+A counted `while` loop becomes a numeric `for`: when a block-local counter is
+bound to an integer literal before the loop (statements in between may not
+read, write or jump past the counter), the condition is
+`counter <= limit` with an integer literal limit, and the body ends in exactly
+one `counter = counter + 1`, the loop is emitted as
+`for counter = start, limit do ... end`. The body may return, break or read
+the counter, so the rewrite covers bounded decode loops that unrolling refuses
+because of an early return. It is refused when a closure captures the counter,
+the body writes it anywhere else, the body contains `continue`, `goto` or a
+label, another statement in the block reads or writes it, the condition of an
+enclosing `repeat` reads it, the start store assigns it in more than one
+target slot, or the declaration or initializer cannot be split without moving
+a value. A Lua float counter is
+never converted, because a `for` would change its integer/float identity; an
+integral Luau numeral is accepted because Luau has a single number type,
+except a negative zero, whose sign an integer `0` would erase.
+
 ### Bounded loop unrolling - partial
 
 A `for` loop whose start, limit and step are integer literals is emitted once
