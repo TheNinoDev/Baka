@@ -1885,7 +1885,7 @@ fn unflatten_block(
                 // A body that calls into a fresh literal table of handler
                 // closures is a jump-table dispatcher. The trace inlines the
                 // handler bodies in executed order.
-                if let Some((handler_ref, passes_state, assigns_state)) = dispatch_call(body, pc) {
+                if let Some((handler_ref, passes_state, assigns_state)) = dispatch_call(&body, pc) {
                     // A field-installed table is only usable after its install
                     // statement has been walked in a block that runs first.
                     let ready = matches!(&handler_ref, HandlerRef::Local(_))
@@ -1913,7 +1913,7 @@ fn unflatten_block(
                             stats.blocks_recovered += seq.len() as u64;
                             let mut block = Block::new(seq);
                             if !block_ends_in_return(&block)
-                                && state_is_observed_outside(body, pc, reads, &shape)
+                                && state_is_observed_outside(&body, pc, reads, &shape)
                             {
                                 block.push(final_var_store(pc, &final_state, st.span));
                             }
