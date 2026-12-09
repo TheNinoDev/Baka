@@ -1022,7 +1022,8 @@ jump reaches are removed, and a loop written as a label with a conditional
 back edge becomes a `while` when its control transfers exactly match.
 
 A counted `while` loop becomes a numeric `for`: when a block-local counter is
-bound to an integer literal immediately before the loop, the condition is
+bound to an integer literal before the loop (statements in between may not
+read, write or jump past the counter), the condition is
 `counter <= limit` with an integer literal limit, and the body ends in exactly
 one `counter = counter + 1`, the loop is emitted as
 `for counter = start, limit do ... end`. The body may return, break or read
