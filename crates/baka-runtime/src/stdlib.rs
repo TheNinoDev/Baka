@@ -5321,7 +5321,7 @@ fn d_info(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             )
         }
         Value::Native(n) => (
-            Value::from_str("=[C]"),
+            Value::from_str("[C]"),
             Value::Int(-1),
             Value::string(n.name.to_string()),
             args[0].clone(),
@@ -5329,7 +5329,7 @@ fn d_info(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             Value::Bool(false),
         ),
         Value::Builtin(b) => (
-            Value::from_str("=[C]"),
+            Value::from_str("[C]"),
             Value::Int(-1),
             Value::string(b.name.to_string()),
             args[0].clone(),
