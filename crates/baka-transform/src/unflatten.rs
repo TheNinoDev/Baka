@@ -141,8 +141,29 @@ impl State {
     }
 }
 
+/// The literal value of an expression, folding the unary negation the parser
+/// keeps as a node.
+///
+/// `-1` is a literal state exactly as `1` is. The dispatcher trace must not
+/// depend on constant propagation having folded the node first: the isolated
+/// pass sees the lowered form, so a negative exit test, a negative initial
+/// state or a negative branch key would otherwise refuse the whole dispatcher.
+fn literal_value(e: &Expr) -> Option<Literal> {
+    match e {
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => match literal_value(operand)? {
+            Literal::Int(n) => Some(Literal::Int(n.wrapping_neg())),
+            Literal::Num(n) => Some(Literal::Num(-n)),
+            _ => None,
+        },
+        other => other.as_literal(),
+    }
+}
+
 fn state_key(e: &Expr) -> Option<State> {
-    match e.as_literal()? {
+    match literal_value(e)? {
         Literal::Nil => Some(State::Nil),
         Literal::Int(n) => Some(State::Int(n)),
         Literal::Num(n) => baka_ir::num::float_to_int(n).map(State::Int),
@@ -1549,7 +1570,7 @@ fn affine_of(e: &Expr, base: VarId) -> Option<i64> {
 }
 
 fn affine_constant(e: &Expr) -> Option<i64> {
-    match e.as_literal()? {
+    match literal_value(e)? {
         Literal::Int(n) => Some(n),
         Literal::Num(n) => baka_ir::num::float_to_int(n),
         _ => None,
@@ -3281,7 +3302,7 @@ fn state_of_literal(lit: Literal) -> Option<State> {
 }
 
 fn cell_key(e: &Expr) -> Option<CellKey> {
-    match state_of_literal(e.as_literal()?)? {
+    match state_of_literal(literal_value(e)?)? {
         State::Int(n) => Some(CellKey::Int(n)),
         State::Str(s) => Some(CellKey::Str(s)),
         _ => None,
@@ -3350,7 +3371,7 @@ fn split_state_update(st: &Statement) -> Option<(Option<Statement>, Vec<Place>, 
         // one branch. Only the taken branch can execute, so it is safe to look
         // through the if.
         StmtKind::If { branches, else_block } if branches.len() == 1 => {
-            let literal = branches[0].0.as_literal()?;
+            let literal = literal_value(&branches[0].0)?;
             let chosen = if literal.truthy() {
                 &branches[0].1
             } else {
@@ -5624,7 +5645,7 @@ fn branch_store(block: &Block, source: StateSource) -> Option<BranchStore> {
 /// conditional stores the same state.
 fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, State)> {
     let store = branch_store(block, source)?;
-    let state = state_of_literal(store.value.as_const()?.clone())?;
+    let state = state_of_literal(literal_value(&store.value)?)?;
     Some((store.effects, state))
 }
 
@@ -5711,7 +5732,10 @@ fn conditional_fork(
     // Two identical literal targets are a same-state update, which
     // `conditional_update` handles or refuses; a fork must differ. A target
     // that only folds at trace time is compared there instead.
-    if let (Some(a), Some(b)) = (then_store.value.as_const(), else_store.value.as_const()) {
+    if let (Some(a), Some(b)) = (
+        literal_value(&then_store.value),
+        literal_value(&else_store.value),
+    ) {
         if a == b {
             return None;
         }

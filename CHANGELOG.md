@@ -71,6 +71,12 @@ semantic versioning once the engine leaves 0.x.
   copies are rewritten into assignments, so one cell is shared exactly as in
   the MIR. A captured local, a `_ENV` binding and a declaration in a nested
   block keep the dispatcher, because their binding cannot be widened safely.
+- **Negative literal dispatcher states are read without constant
+  propagation**: the parser keeps `-1` as a unary node, so the isolated
+  dispatcher pass could not read a negative exit test, a negative initial
+  state or a negative branch key and kept the loop. The literal reader now
+  folds the negation exactly as the constant evaluator does, so
+  `while state ~= -1 do` is a normal counted cycle.
 
 ## [0.17.0] - 2026-12-09
 

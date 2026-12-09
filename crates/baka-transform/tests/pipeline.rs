@@ -6781,6 +6781,42 @@ return acc"#;
 }
 
 #[test]
+fn unflattens_a_dispatcher_whose_states_are_negative_literals() {
+    // The parser keeps `-1` as a unary node, so the trace has to read it as
+    // the literal state it is without constant propagation folding it first.
+    // Otherwise the isolated pass refuses every negative exit test, initial
+    // state and branch key.
+    let src = r#"local state = -1
+local acc = 0
+while state ~= -5 do
+  if state == -1 then
+    acc = acc + 1
+    state = -2
+  elseif state == -2 then
+    acc = acc + 2
+    state = -5
+  end
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong result: {sig}\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 1,
+        "the dispatcher was not recovered:\n{unflattened}"
+    );
+    assert!(
+        !unflattened.contains("state =="),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    assert_eq!(
+        signature(&run(&unflattened)),
+        sig,
+        "the printed code changed behaviour:\n{unflattened}"
+    );
+}
+
+#[test]
 fn unflattens_a_cycle_with_a_runtime_bound() {
     // A bound computed at run time cannot be unrolled, but the cycle still
     // becomes a plain loop: its condition is evaluated exactly where the
