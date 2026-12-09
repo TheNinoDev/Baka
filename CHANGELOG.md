@@ -7,6 +7,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A fork that leaves the loop at two different states is recovered**: when
+  both paths of a trailing conditional update stop the dispatcher with their
+  own state, the recovered branch writes each side's value when a later read
+  observes it, and writes nothing when the state is dead after the loop. A fork
+  met while following another path still keeps the loop until that path can
+  carry two exit states.
+- **A `while true` body may test its exit before the dispatch**: a leading
+  `if pc == 0 then break end` runs in the position of a loop header, so the
+  loop is traced like `while pc ~= 0` and the guard is removed with the
+  dispatcher instead of keeping the loop.
 - **A counted dispatcher cycle becomes a loop instead of keeping the
   dispatcher**: when one side of a trailing conditional update returns to the
   state the fork was met at and the other side leaves the loop, the repeating

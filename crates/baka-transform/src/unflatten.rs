@@ -42,13 +42,25 @@
 //! not unrolled, so a bound that is only known at run time stays a run-time
 //! test, and a counter the body reads keeps its per-lap value.
 //!
+//! A trailing `if` whose paths leave the loop at different states is a split
+//! exit: the recovered branch writes each side's own final state when a later
+//! read observes it, and writes nothing when nothing reads the state after the
+//! loop. Only a fork that is itself the dispatch tree may split; a fork met
+//! while following a path still needs both sides to leave at one state.
+//!
+//! A `while true` body may test its exit before the dispatch (`if pc == 0 then
+//! break end` as the first statement). That test runs where a loop header
+//! would, so the loop is traced like `while pc ~= 0` and the guard is removed
+//! with it.
+//!
 //! The pass refuses a dispatcher when:
 //!   * the state variable or state table is captured by a closure,
 //!   * the state is read or written anywhere except the dispatch conditions
 //!     and the recognized next-state assignment,
 //!   * a branch contains goto, continue, or a break other than the final one,
 //!     though a `return` that leaves the same enclosing function is kept,
-//!   * the paths of a fork leave the loop at different states,
+//!   * a fork met while following a path leaves the loop at two different
+//!     states,
 //!   * the trace would revisit a state, unless a fork's one side is a back
 //!     edge to that fork's own state and the other side leaves the loop,
 //!   * the trace exceeds the recovery budget.
@@ -1736,8 +1748,10 @@ fn unflatten_block(
             installed_now.insert(reference);
         }
         let mut replacement: Option<(Source, Block)> = None;
-        let mut scalar_shape: Option<(Shape, &Block, Option<VarId>)> = None;
-        let mut cell_shape: Option<(Shape, &Block, Cell)> = None;
+        // The traced body is owned: a leading exit guard is cut from it, so
+        // the shape and the body it applies to travel together.
+        let mut scalar_shape: Option<(Shape, Block, Option<VarId>)> = None;
+        let mut cell_shape: Option<(Shape, Block, Cell)> = None;
         // A two-variable dispatcher tests a control flag in the loop
         // condition instead of the state. The flag ending an arm is the loop
         // exit, so it is recorded here and every arm parser treats a trailing
@@ -1746,13 +1760,18 @@ fn unflatten_block(
         match &st.kind {
             StmtKind::While { cond, body } => {
                 if matches!(cond, Expr::Const(Literal::Bool(true))) {
-                    // `while true do ... if state == 0 then break end end` is a
-                    // dispatcher with a trailing exit guard. The guard carries
-                    // the exit test; dispatch still runs before it.
-                    if let Some((pc, test)) = trailing_guard(body) {
-                        scalar_shape = Some((Shape::WhileGuard(test), body, Some(pc)));
+                    // `while true do if state == 0 then break end ... end` tests
+                    // the exit before the dispatch, exactly like a
+                    // `while state ~= 0` header, so it is traced as one.
+                    if let Some((pc, test, rest)) = leading_guard(body) {
+                        scalar_shape = Some((Shape::LeadGuard(test), rest, Some(pc)));
+                    } else if let Some((pc, test)) = trailing_guard(body) {
+                        // `while true do ... if state == 0 then break end end` is
+                        // a dispatcher with a trailing exit guard. The guard
+                        // carries the exit test; dispatch still runs before it.
+                        scalar_shape = Some((Shape::WhileGuard(test), body.clone(), Some(pc)));
                     } else {
-                        scalar_shape = Some((Shape::WhileTrue, body, None));
+                        scalar_shape = Some((Shape::WhileTrue, body.clone(), None));
                     }
                 } else if let Some((pc, test)) = parse_exit(cond, true) {
                     if matches!(test, ExitWhen::Falsy)
@@ -1769,19 +1788,19 @@ fn unflatten_block(
                         // dispatcher state is a separate local that the trace
                         // follows as if the loop were `while true`.
                         stop_flag = Some(pc);
-                        scalar_shape = Some((Shape::WhileTrue, body, None));
+                        scalar_shape = Some((Shape::WhileTrue, body.clone(), None));
                     } else {
-                        scalar_shape = Some((Shape::WhileTest(test), body, Some(pc)));
+                        scalar_shape = Some((Shape::WhileTest(test), body.clone(), Some(pc)));
                     }
                 } else if let Some((cell, test)) = parse_cell_exit(cond, true) {
-                    cell_shape = Some((Shape::WhileTest(test), body, cell));
+                    cell_shape = Some((Shape::WhileTest(test), body.clone(), cell));
                 }
             }
             StmtKind::Repeat { body, cond } => {
                 if let Some((pc, test)) = parse_exit(cond, false) {
-                    scalar_shape = Some((Shape::RepeatTest(test), body, Some(pc)));
+                    scalar_shape = Some((Shape::RepeatTest(test), body.clone(), Some(pc)));
                 } else if let Some((cell, test)) = parse_cell_exit(cond, false) {
-                    cell_shape = Some((Shape::RepeatTest(test), body, cell));
+                    cell_shape = Some((Shape::RepeatTest(test), body.clone(), cell));
                 }
             }
             _ => {}
@@ -1800,7 +1819,7 @@ fn unflatten_block(
                 // when the direct trace fails.
                 if !captured.contains(&pc) {
                     let mut traced = trace(
-                        body,
+                        &body,
                         pc,
                         &initial,
                         &shape,
@@ -1816,10 +1835,12 @@ fn unflatten_block(
                         // state. The leaf is selected per visit, so a
                         // transition map cannot be applied to a static key.
                         traced = trace_tree(
-                            body,
+                            &body,
                             pc,
                             &initial,
                             &shape,
+                            reads,
+                            st.span,
                             transition_fns,
                             effect_fns,
                             stop_flag,
@@ -1828,7 +1849,7 @@ fn unflatten_block(
                     if traced.is_none() {
                         for (table, cells) in transition_maps(&pending_cells, captured) {
                             if let Some(found) = trace(
-                                body,
+                                &body,
                                 pc,
                                 &initial,
                                 &shape,
@@ -1847,10 +1868,15 @@ fn unflatten_block(
                         stats.dispatchers += 1;
                         stats.blocks_recovered += recovered;
                         let mut block = Block::new(seq);
-                        if !block_ends_in_return(&block)
-                            && state_is_observed_outside(body, pc, reads, &shape)
-                        {
-                            block.push(final_var_store(pc, &final_state, st.span));
+                        // A split exit carries no single final state: the
+                        // branch already wrote each side's value, or the
+                        // state is dead after the loop.
+                        if let Some(final_state) = final_state {
+                            if !block_ends_in_return(&block)
+                                && state_is_observed_outside(&body, pc, reads, &shape)
+                            {
+                                block.push(final_var_store(pc, &final_state, st.span));
+                            }
                         }
                         replacement = Some((Source::Var(pc), block));
                         break;
@@ -1859,7 +1885,7 @@ fn unflatten_block(
                 // A body that calls into a fresh literal table of handler
                 // closures is a jump-table dispatcher. The trace inlines the
                 // handler bodies in executed order.
-                if let Some((handler_ref, passes_state, assigns_state)) = dispatch_call(body, pc) {
+                if let Some((handler_ref, passes_state, assigns_state)) = dispatch_call(&body, pc) {
                     // A field-installed table is only usable after its install
                     // statement has been walked in a block that runs first.
                     let ready = matches!(&handler_ref, HandlerRef::Local(_))
@@ -1887,7 +1913,7 @@ fn unflatten_block(
                             stats.blocks_recovered += seq.len() as u64;
                             let mut block = Block::new(seq);
                             if !block_ends_in_return(&block)
-                                && state_is_observed_outside(body, pc, reads, &shape)
+                                && state_is_observed_outside(&body, pc, reads, &shape)
                             {
                                 block.push(final_var_store(pc, &final_state, st.span));
                             }
@@ -1900,25 +1926,29 @@ fn unflatten_block(
             // A table-backed dispatcher keeps its state in a fresh local table.
             // It is recovered separately so the scalar path stays unchanged.
             if replacement.is_none() && matches!(shape, Shape::WhileTrue) {
-                if let Some((cell, snapshot, initial)) = cell_candidate(body, &pending_cells, captured) {
+                if let Some((cell, snapshot, initial)) = cell_candidate(&body, &pending_cells, captured) {
                     if let Some((seq, recovered, final_state)) =
                         trace_cell(
-                            body,
+                            &body,
                             &cell,
                             snapshot,
                             &initial,
                             &pending_cells,
                             &shape,
+                            reads,
+                            st.span,
                             effect_fns,
                         )
                     {
                         stats.dispatchers += 1;
                         stats.blocks_recovered += recovered;
                         let mut block = Block::new(seq);
-                        if !block_ends_in_return(&block)
-                            && cell_is_observed_outside(body, &cell, reads)
-                        {
-                            block.push(final_cell_store(&cell, &final_state, st.span));
+                        if let Some(final_state) = final_state {
+                            if !block_ends_in_return(&block)
+                                && cell_is_observed_outside(&body, &cell, reads)
+                            {
+                                block.push(final_cell_store(&cell, &final_state, st.span));
+                            }
                         }
                         replacement = Some((Source::Cell(cell), block));
                     }
@@ -1930,26 +1960,30 @@ fn unflatten_block(
         // and the test is evaluated before every iteration.
         if replacement.is_none() {
             if let Some((shape, body, exit_cell)) = cell_shape {
-                if let Some((cell, snapshot, initial)) = cell_candidate(body, &pending_cells, captured) {
+                if let Some((cell, snapshot, initial)) = cell_candidate(&body, &pending_cells, captured) {
                     if cell == exit_cell {
                         if let Some((seq, recovered, final_state)) =
                             trace_cell(
-                                body,
+                                &body,
                                 &cell,
                                 snapshot,
                                 &initial,
                                 &pending_cells,
                                 &shape,
+                                reads,
+                                st.span,
                                 effect_fns,
                             )
                         {
                             stats.dispatchers += 1;
                             stats.blocks_recovered += recovered;
                             let mut block = Block::new(seq);
-                            if !block_ends_in_return(&block)
-                                && cell_is_observed_outside(body, &cell, reads)
-                            {
-                                block.push(final_cell_store(&cell, &final_state, st.span));
+                            if let Some(final_state) = final_state {
+                                if !block_ends_in_return(&block)
+                                    && cell_is_observed_outside(&body, &cell, reads)
+                                {
+                                    block.push(final_cell_store(&cell, &final_state, st.span));
+                                }
                             }
                             replacement = Some((Source::Cell(cell), block));
                         }
@@ -2106,6 +2140,10 @@ enum Shape {
     /// `while true do ... end` with a trailing `if <exit test> then break end`
     /// guard. A goto-based dispatcher is lowered to exactly this shape.
     WhileGuard(ExitWhen),
+    /// `while true do if <exit test> then break end ... end` with the guard as
+    /// the first statement. The test runs before the dispatch, like a loop
+    /// header, but the guard was cut from the traced body.
+    LeadGuard(ExitWhen),
     WhileTest(ExitWhen),
     RepeatTest(ExitWhen),
 }
@@ -2118,27 +2156,32 @@ impl Shape {
     fn exited(&self, state: &State) -> bool {
         match self {
             Shape::WhileTrue => false,
-            Shape::WhileGuard(test) | Shape::WhileTest(test) | Shape::RepeatTest(test) => {
-                test.exit(state)
-            }
+            Shape::WhileGuard(test)
+            | Shape::LeadGuard(test)
+            | Shape::WhileTest(test)
+            | Shape::RepeatTest(test) => test.exit(state),
         }
     }
 
     fn supports(&self, state: &State) -> bool {
         match self {
             Shape::WhileTrue => true,
-            Shape::WhileGuard(test) | Shape::WhileTest(test) | Shape::RepeatTest(test) => {
-                test.supports(state)
-            }
+            Shape::WhileGuard(test)
+            | Shape::LeadGuard(test)
+            | Shape::WhileTest(test)
+            | Shape::RepeatTest(test) => test.supports(state),
         }
     }
 
     fn extra_reads(&self) -> u32 {
-        // Reads performed by the loop condition, which is outside the body.
-        // A trailing guard is part of the body and is counted there, so it
-        // contributes nothing here.
+        // Reads performed by the loop condition, which is outside the traced
+        // body. A trailing guard is part of the body and is counted there, so
+        // it contributes nothing here. A leading guard was cut from the traced
+        // body as well, so its read is outside that body and is counted
+        // nowhere: the observation check then sees it as an outside read and
+        // emits the faithful final state, which is sound.
         match self {
-            Shape::WhileTrue | Shape::WhileGuard(_) => 0,
+            Shape::WhileTrue | Shape::WhileGuard(_) | Shape::LeadGuard(_) => 0,
             Shape::WhileTest(_) | Shape::RepeatTest(_) => 1,
         }
     }
@@ -2257,7 +2300,7 @@ fn trace(
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
     stop_flag: Option<VarId>,
-) -> Option<(Vec<Statement>, u64, State)> {
+) -> Option<(Vec<Statement>, u64, Option<State>)> {
     let (branches, else_block): (&[(Expr, Block)], Option<&Block>) =
         match &body.stmts.first()?.kind {
             StmtKind::If { branches, else_block } => (branches.as_slice(), else_block.as_ref()),
@@ -2595,7 +2638,7 @@ fn trace(
         // the loop ends. A default arm is not covered here: it runs during the
         // dispatch, before the guard, even when the guard would exit.
         return if shape.exited(&state) {
-            Some((Vec::new(), 0, state))
+            Some((Vec::new(), 0, Some(state)))
         } else {
             None
         };
@@ -2726,7 +2769,7 @@ fn trace(
             Next::Stop | Next::Return => break,
         }
     }
-    Some((out, count, state))
+    Some((out, count, Some(state)))
 }
 
 
@@ -2940,6 +2983,27 @@ fn trailing_guard(body: &Block) -> Option<(VarId, ExitWhen)> {
     // A break guard exits when the condition is true, which is the same
     // reading as a repeat-until condition.
     parse_exit(cond, false)
+}
+
+/// A dispatcher loop whose exit test is the first statement of its body:
+/// `while true do if state == 0 then break end <dispatch> end`.
+///
+/// The test runs before the dispatch on every iteration, which is the same
+/// order as a `while state ~= 0` header, so the guard carries the loop exit and
+/// the rest of the body is the dispatch region. A guard anywhere but first, or
+/// one with an else branch, still needs the dispatch to run first and is left
+/// with the trailing-guard reader.
+fn leading_guard(body: &Block) -> Option<(VarId, ExitWhen, Block)> {
+    let first = body.stmts.first()?;
+    if !is_guard_statement(first) {
+        return None;
+    }
+    let StmtKind::If { branches, .. } = &first.kind else {
+        return None;
+    };
+    let (pc, test) = parse_exit(&branches[0].0, false)?;
+    let rest = Block::new(body.stmts[1..].to_vec());
+    Some((pc, test, rest))
 }
 
 fn is_guard_statement(st: &Statement) -> bool {
@@ -4299,6 +4363,9 @@ fn trace_path(
                             end: PathEnd::Stop(final_state),
                         });
                     }
+                    // A nested fork is always traced with SplitExit::Refuse,
+                    // so a split exit cannot reach a path.
+                    ForkEnd::Split => return None,
                 }
             }
             PathAction::Stop => {
@@ -4371,6 +4438,7 @@ fn trace_nested_fork(
         span,
         &mut *arm_of,
         prepare,
+        SplitExit::Refuse,
         depth + 1,
     )?;
     let mut branch_block = Block::new(vec![branch]);
@@ -4384,8 +4452,33 @@ fn trace_nested_fork(
 enum ForkEnd {
     /// Both paths reach this state.
     Merge(State),
-    /// Both paths leave the dispatcher; this is the final state.
+    /// Both paths leave the dispatcher and reach this one final state.
     Terminal(State),
+    /// Both paths leave the dispatcher at different states. The branch either
+    /// wrote each side's final state into the dispatcher variable or the state
+    /// is dead after the loop, so there is no single value to carry on with.
+    Split,
+}
+
+/// Whether a two-sided fork may leave the dispatcher at two different states.
+#[derive(Clone, Copy)]
+enum SplitExit<'a> {
+    /// Each side leaves at its own state and the state is observed after the
+    /// loop, so the side writes that state itself.
+    Store(&'a dyn Fn(&State) -> Statement),
+    /// Each side leaves at its own state and the state is never read after the
+    /// loop, so neither side needs a write.
+    Dead,
+    /// The sides must reach one shared exit state, or a path that returns.
+    /// A fork met while following a path is always refused, because the outer
+    /// branch has already committed to continuing from one state.
+    Refuse,
+}
+
+impl SplitExit<'_> {
+    fn allows_split(&self) -> bool {
+        !matches!(self, SplitExit::Refuse)
+    }
 }
 
 /// Trace both paths of a fork and build the branch that selects between them.
@@ -4401,6 +4494,7 @@ fn fork_branch(
     span: Span,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
+    split: SplitExit<'_>,
     depth: u32,
 ) -> Option<(Statement, ForkEnd, Vec<State>)> {
     let then_path = trace_path(
@@ -4429,6 +4523,9 @@ fn fork_branch(
         span,
     )?;
     let mut emitted: Vec<State> = Vec::new();
+    // A split exit writes each side's own final state. The statements are
+    // appended after the side's traced statements, before the branch is built.
+    let mut split_store: Option<(Statement, Statement)> = None;
     let (then_stmts, else_stmts, end) = match else_path.end {
         PathEnd::Merge(merge) => {
             // The first path is traced to its own end, so its continuation
@@ -4449,12 +4546,20 @@ fn fork_branch(
         PathEnd::Stop(_) | PathEnd::Return => {
             // Both paths leave the dispatcher. Two stop states must agree so
             // the final write-back is the same value on both paths; a path
-            // that returns has no final state.
-            let terminal = match (&then_path.end, &else_path.end) {
-                (PathEnd::Stop(a), PathEnd::Stop(b)) if a == b => a.clone(),
-                (PathEnd::Stop(a), PathEnd::Return) => a.clone(),
-                (PathEnd::Return, PathEnd::Stop(b)) => b.clone(),
-                (PathEnd::Return, PathEnd::Return) => then_start.clone(),
+            // that returns has no final state. When they differ, each side
+            // carries its own value instead, provided the caller allows a
+            // split exit.
+            let end = match (&then_path.end, &else_path.end) {
+                (PathEnd::Stop(a), PathEnd::Stop(b)) if a == b => ForkEnd::Terminal(a.clone()),
+                (PathEnd::Stop(a), PathEnd::Return) => ForkEnd::Terminal(a.clone()),
+                (PathEnd::Return, PathEnd::Stop(b)) => ForkEnd::Terminal(b.clone()),
+                (PathEnd::Return, PathEnd::Return) => ForkEnd::Terminal(then_start.clone()),
+                (PathEnd::Stop(a), PathEnd::Stop(b)) if split.allows_split() => {
+                    if let SplitExit::Store(store) = split {
+                        split_store = Some((store(a), store(b)));
+                    }
+                    ForkEnd::Split
+                }
                 _ => return None,
             };
             for (state, _) in &then_path.states {
@@ -4463,17 +4568,17 @@ fn fork_branch(
             for (state, _) in &else_path.states {
                 emitted.push(state.clone());
             }
-            (
-                then_path.stmts,
-                else_path.stmts,
-                ForkEnd::Terminal(terminal),
-            )
+            (then_path.stmts, else_path.stmts, end)
         }
     };
     let mut then_body: Vec<Statement> = then_effects.map(|block| block.stmts).unwrap_or_default();
     then_body.extend(then_stmts);
     let mut else_body: Vec<Statement> = else_effects.map(|block| block.stmts).unwrap_or_default();
     else_body.extend(else_stmts);
+    if let Some((then_store, else_store)) = split_store {
+        then_body.push(then_store);
+        else_body.push(else_store);
+    }
     Some((build_if(cond, then_body, else_body, span), end, emitted))
 }
 
@@ -5310,6 +5415,7 @@ fn dispatch_arm(
 /// bodies are copied in execution order with the consumed cell stores removed.
 /// The dispatch may be an equality chain or a binary-search tree over ranges;
 /// both are reduced to the leaf the traced state selects.
+#[allow(clippy::too_many_arguments)]
 fn trace_cell(
     body: &Block,
     cell: &Cell,
@@ -5317,8 +5423,10 @@ fn trace_cell(
     initial: &State,
     _pending: &BTreeMap<Cell, State>,
     shape: &Shape,
+    reads: &BTreeMap<VarId, u32>,
+    span: Span,
     effect_fns: &EffectFns,
-) -> Option<(Vec<Statement>, u64, State)> {
+) -> Option<(Vec<Statement>, u64, Option<State>)> {
     // A snapshot local is the first statement; direct dispatchers test the
     // cell expression itself, and the candidate names the table in that case.
     let snapshot = if snapshot == cell.table {
@@ -5357,8 +5465,19 @@ fn trace_cell(
     if !shape.is_repeat() && shape.exited(initial) {
         return None;
     }
+    // A fork whose sides both leave the loop may end at two different cell
+    // values. Each side then writes its own value, or nothing when nothing
+    // reads the table after the loop.
+    let store_final = |final_state: &State| final_cell_store(cell, final_state, span);
+    let split_exit = if cell_is_observed_outside(body, cell, reads) {
+        SplitExit::Store(&store_final)
+    } else {
+        SplitExit::Dead
+    };
     let mut state = initial.clone();
     let mut seen: BTreeSet<State> = BTreeSet::new();
+    // Set when both sides of a fork left the loop at their own state.
+    let mut split = false;
     let mut out: Vec<Statement> = Vec::new();
     let mut count = 0u64;
     let mut first = true;
@@ -5503,6 +5622,7 @@ fn trace_cell(
                     Span::default(),
                     &mut arm_of,
                     &prepare,
+                    split_exit,
                     0,
                 )?;
                 let mut branch = Block::new(vec![branch]);
@@ -5521,6 +5641,13 @@ fn trace_cell(
                     ForkEnd::Merge(merge) => state = merge,
                     ForkEnd::Terminal(final_state) => {
                         state = final_state;
+                        break;
+                    }
+                    // Both sides left the loop at their own state; the branch
+                    // either wrote it or the state is dead after the loop, so
+                    // there is no value left to carry on with.
+                    ForkEnd::Split => {
+                        split = true;
                         break;
                     }
                 }
@@ -5561,7 +5688,7 @@ fn trace_cell(
             ArmEnd::Stop | ArmEnd::Return => break,
         }
     }
-    Some((out, count, state))
+    Some((out, count, if split { None } else { Some(state) }))
 }
 
 /// Trace a scalar dispatcher whose branches form a tree of ordered comparisons
@@ -5574,15 +5701,18 @@ fn trace_cell(
 /// reset such as `p = nil`). They run once per iteration in the original, so
 /// they are emitted once per visit, before the selected leaf. A trailing guard
 /// is a different shape and stays with the equality reader.
+#[allow(clippy::too_many_arguments)]
 fn trace_tree(
     body: &Block,
     pc: VarId,
     initial: &State,
     shape: &Shape,
+    reads: &BTreeMap<VarId, u32>,
+    span: Span,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
     stop_flag: Option<VarId>,
-) -> Option<(Vec<Statement>, u64, State)> {
+) -> Option<(Vec<Statement>, u64, Option<State>)> {
     if matches!(shape, Shape::WhileGuard(_)) {
         return None;
     }
@@ -5592,6 +5722,15 @@ fn trace_tree(
         return None;
     }
     let var_source = StateSource::Var(pc);
+    // A fork whose sides both leave the loop may end at two different states.
+    // Each side then writes its own final state, or nothing when nothing reads
+    // the variable after the loop.
+    let store_final = |final_state: &State| final_var_store(pc, final_state, span);
+    let split_exit = if state_is_observed_outside(body, pc, reads, shape) {
+        SplitExit::Store(&store_final)
+    } else {
+        SplitExit::Dead
+    };
     // Substituting a branch with the state the visit carries must leave no
     // state read behind: the recovered code no longer writes that variable.
     let prepare = |block: &mut Block, state: &State| -> bool {
@@ -5623,6 +5762,8 @@ fn trace_tree(
     let prefix = Block::new(prefix.to_vec());
     let mut state = initial.clone();
     let mut seen: BTreeSet<State> = BTreeSet::new();
+    // Set when both sides of a fork left the loop at their own state.
+    let mut split = false;
     let mut out: Vec<Statement> = Vec::new();
     let mut count = 0u64;
     let mut first = true;
@@ -5784,6 +5925,7 @@ fn trace_tree(
                     Span::default(),
                     &mut arm_of,
                     &prepare,
+                    split_exit,
                     0,
                 )?;
                 let mut branch = Block::new(vec![branch]);
@@ -5802,6 +5944,13 @@ fn trace_tree(
                     ForkEnd::Merge(merge) => state = merge,
                     ForkEnd::Terminal(final_state) => {
                         state = final_state;
+                        break;
+                    }
+                    // Both sides left the loop at their own state; the branch
+                    // either wrote it or the state is dead after the loop, so
+                    // there is no value left to carry on with.
+                    ForkEnd::Split => {
+                        split = true;
                         break;
                     }
                 }
@@ -5844,5 +5993,5 @@ fn trace_tree(
             ArmEnd::Stop | ArmEnd::Return => break,
         }
     }
-    Some((out, count, state))
+    Some((out, count, if split { None } else { Some(state) }))
 }

@@ -2084,6 +2084,41 @@ end
     }
 }
 
+fn build_split_fork_family(rng: &mut Rng) -> Program {
+    let then_word = word(rng);
+    let else_word = word(rng);
+    let then_add = rng.range(1, 9);
+    let else_add = rng.range(1, 9);
+    let then_state = 10 + rng.range(0, 5);
+    let mut else_state = 10 + rng.range(0, 5);
+    if else_state == then_state {
+        else_state += 6;
+    }
+    // Both variants are generated: a returned state must be written on each
+    // side, a dead state must not be written at all.
+    let live = rng.below(2) == 0;
+    let live_return = if live { " .. \"|\" .. tostring(pc)" } else { "" };
+    let branch = |word: &str, add: i64, state: i64| {
+        let mut text = format!("{word}|{add}");
+        if live {
+            text.push('|');
+            text.push_str(&state.to_string());
+        }
+        text
+    };
+    let source = format!(
+        "local function go(flag)\n  local pc = 1\n  local n = 0\n  local out = \"\"\n  while pc < 10 do\n    if pc == 1 then\n      if flag then out = out .. \"{then_word}\" pc = 2 else out = out .. \"{else_word}\" pc = 3 end\n    elseif pc == 2 then\n      n = n + {then_add}\n      pc = {then_state}\n    elseif pc == 3 then\n      n = n + {else_add}\n      pc = {else_state}\n    end\n  end\n  return out .. \"|\" .. tostring(n){live_return}\nend\nreturn go(true) .. \"/\" .. go(false)\n"
+    );
+    Program {
+        source,
+        expected: format!(
+            "{}/{}",
+            branch(&then_word, then_add, then_state),
+            branch(&else_word, else_add, else_state)
+        ),
+    }
+}
+
 /// Case count for one randomized family.
 ///
 /// The committed defaults keep the suite fast. `BAKA_FUZZ_CASES=N` reuses the
@@ -2446,6 +2481,66 @@ fn randomized_cycle_families_round_trip() {
         );
         assert!(
             !report.code.contains("state <=") && !report.code.contains("state ~="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_split_fork_families_round_trip() {
+    // A fork whose two sides leave the loop at different states: the state
+    // must be written on each side when the program returns it, and left
+    // alone when nothing reads it after the loop. The flattened tree has to
+    // disappear in both variants.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(24) {
+        let seed = 0x9A3C_51D7_2B0E_84F1u64
+            .wrapping_mul(case + 1)
+            .rotate_left(23)
+            ^ 0x517C_C1B7_3A2D_9E4Bu64;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_split_fork_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("pc <") && !report.code.contains("pc =="),
             "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
             report.code
         );

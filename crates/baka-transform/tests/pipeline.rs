@@ -905,10 +905,10 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_conditional_fork_that_exits_at_different_states() {
-    // The two paths stop the loop with different final states. The recovered
-    // straight-line code cannot represent both write-backs with one value, so
-    // the dispatcher is kept.
+fn unflattens_a_conditional_fork_that_exits_at_different_states() {
+    // The two paths stop the loop with different final states. Nothing reads
+    // the state after the loop, so neither write-back is needed and the fork
+    // becomes a plain branch.
     let src = r#"local function go(flag)
   local pc = 1
   local out = ""
@@ -922,9 +922,81 @@ fn keeps_a_conditional_fork_that_exits_at_different_states() {
   return out
 end
 return go(true), go(false)"#;
-    let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a fork with two exit states was linearised: {code}");
-    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(
+        !code.contains("pc = 10") && !code.contains("pc = 11"),
+        "a dead state write survived:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ac") && sig.contains("bd"), "{sig}");
+}
+
+#[test]
+fn writes_the_exit_state_of_a_split_fork_that_is_read_afterwards() {
+    // The same fork, but the state is returned: each side writes the value
+    // the original loop left in it.
+    let src = r#"local function go(flag)
+  local pc = 1
+  local out = ""
+  while pc < 10 do
+    if pc == 1 then
+      if flag then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then out = out .. "c" pc = 10
+    elseif pc == 3 then out = out .. "d" pc = 11
+    end
+  end
+  return out, pc
+end
+return go(true), go(false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(
+        code.contains("pc = 10") && code.contains("pc = 11"),
+        "each side must write its own exit state:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ac") && sig.contains("bd"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_while_true_dispatcher_with_a_leading_guard() {
+    // The exit test runs before the dispatch, so it is the loop header even
+    // though it is written as the first statement of the body.
+    let src = r#"local function go(a)
+  local pc = 1
+  local r = a
+  while true do
+    if pc == 4 then break end
+    if pc == 1 then r = r + 1 pc = 2
+    elseif pc == 2 then r = r * 2 pc = 4
+    end
+  end
+  return r
+end
+return go(7)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert!(!code.contains("pc == 4"), "the exit guard survived:\n{code}");
+    assert!(signature(&transformed).contains("16"), "{code}");
 }
 
 #[test]
