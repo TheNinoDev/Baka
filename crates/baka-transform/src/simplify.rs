@@ -90,11 +90,14 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 /// end
 /// ~~~
 ///
-/// and the same shape with `i` declared earlier in the block and assigned the
-/// literal start immediately before the loop. The `for` evaluates its literal
-/// start and limit once and advances after every iteration that reaches the end
-/// of the body, exactly like the trailing update. Anything a `for` would change
-/// refuses the rewrite:
+/// and the same shape with `i` declared earlier in the block and assigned a
+/// literal start before the loop. The start store need not be adjacent to the
+/// loop: statements in between are allowed when they neither read nor write the
+/// counter and contain no jump, and a label in that gap refuses because a
+/// `goto` could then reach the loop with the counter already advanced. The
+/// `for` evaluates its literal start and limit once and advances after every
+/// iteration that reaches the end of the body, exactly like the trailing
+/// update. Anything a `for` would change refuses the rewrite:
 ///
 /// * a closure captures the counter, because a `for` control variable is a
 ///   fresh cell per iteration while the `while` counter is shared;
@@ -103,9 +106,10 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 /// * the body contains `continue`, `goto` or a label, because `continue` skips
 ///   the trailing update in a `while` but advances a `for`, and a jump may
 ///   enter or leave the loop around the update;
-/// * a statement before the loop reads or writes the counter, or a statement
-///   after it reads or writes it, because the loop header becomes the only
-///   binding and the outer local no longer exists;
+/// * a statement between the start store and the loop reads or writes the
+///   counter or contains a jump, or a statement before the store or after the
+///   loop reads or writes it, because the loop header becomes the only binding
+///   and the outer local no longer exists;
 /// * the declaring slot holds a non-literal value, because removing the binding
 ///   must not drop or reorder an evaluation;
 /// * the initializer cannot be removed without dropping an evaluated value.
@@ -148,23 +152,43 @@ fn rewrite_counted_while(
     else {
         return false;
     };
-    let init_index = index - 1;
-    let (start, init_is_decl) = if init_index == decl_index {
+    // The start value is established by the nearest preceding statement that
+    // stores the counter: the declaration itself, or a later assignment. The
+    // assignment need not be adjacent to the loop: the statements in between
+    // are checked below for a read, a write or a jump, and the discarded start
+    // value is a pure literal, so moving its evaluation to the for header is
+    // unobservable.
+    let mut init_index = decl_index;
+    for (offset, st) in stmts[decl_index + 1..index].iter().enumerate().rev() {
+        if matches!(
+            &st.kind,
+            StmtKind::Assign { targets, .. }
+                if targets.iter().any(|t| matches!(t, Place::Var(v) if *v == cell))
+        ) {
+            init_index = decl_index + 1 + offset;
+            break;
+        }
+    }
+    let init_is_decl = init_index == decl_index;
+    let start = if init_is_decl {
         let StmtKind::Local { vars, values } = &stmts[init_index].kind else {
             return false;
         };
         let Some(start) = literal_slot(vars, values, cell, luau) else {
             return false;
         };
-        (start, true)
+        start
     } else {
         let StmtKind::Assign { targets, values } = &stmts[init_index].kind else {
             return false;
         };
+        if targets.len() != values.len() {
+            return false;
+        }
         let Some(start) = literal_target(targets, values, cell, luau) else {
             return false;
         };
-        (start, false)
+        start
     };
     if !fits_counter(start) || !fits_counter(limit) {
         return false;
@@ -192,19 +216,20 @@ fn rewrite_counted_while(
             return false;
         }
     }
-    if !init_is_decl {
-        let StmtKind::Assign { targets, values } = &stmts[init_index].kind else {
-            return false;
-        };
-        if targets.len() != values.len() {
-            return false;
-        }
-    }
-    // The outer binding must not be observed before or after the loop.
+    // The outer binding must not be observed before or after the loop, and
+    // nothing between the start store and the loop may observe or overwrite
+    // it. A jump in that gap could enter the loop without executing the start
+    // store, which the for header would silently turn into an initialization.
     if stmts_read_var(&stmts[..init_index], cell) || stmts_write_var(&stmts[..init_index], cell) {
         return false;
     }
     if stmts_read_var(&stmts[init_index..init_index + 1], cell) {
+        return false;
+    }
+    if stmts_read_var(&stmts[init_index + 1..index], cell)
+        || stmts_write_var(&stmts[init_index + 1..index], cell)
+        || stmts_have_jump(&stmts[init_index + 1..index])
+    {
         return false;
     }
     if stmts_read_var(&stmts[index + 1..], cell) || stmts_write_var(&stmts[index + 1..], cell) {

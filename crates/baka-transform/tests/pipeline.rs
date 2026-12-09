@@ -16200,3 +16200,80 @@ return a, x"#,
     assert!(code.contains("while i <= 3 do"), "{code}");
     assert!(sig.contains("9"), "{sig}");
 }
+
+#[test]
+fn canonicalizes_a_counted_while_with_a_separated_start_store() {
+    // The start store is separated from the loop by an unrelated setup
+    // statement. Nothing in the gap reads, writes or jumps over the counter,
+    // so the literal start can move into the for header.
+    let (code, sig) = simplify_pass(
+        r#"local i
+local a = 0
+i = 1
+local b = 10
+while i <= 3 do
+  a = a + b
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("for i = 1, 3 do"), "{code}");
+    assert!(!code.contains("local i"), "{code}");
+    assert!(code.contains("local b = 10"), "{code}");
+    assert!(sig.contains("30"), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_separated_start_is_read() {
+    // The setup statement observes the counter between its store and the
+    // loop, so moving the store would change what it reads.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local seen = i
+while i <= 3 do
+  i = i + 1
+end
+return seen"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_write_in_the_gap() {
+    // A conditional store in the gap is not the single start store the for
+    // header can represent.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+if _G.boost then i = 2 end
+while i <= 3 do
+  a = a + i
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_when_a_jump_enters_before_the_loop() {
+    // A goto can re-enter the label before the loop with the counter already
+    // past the limit. The while then skips, while a for header would reset
+    // the counter to its start and run again.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+local once = false
+::top::
+while i <= 3 do
+  a = a + 1
+  i = i + 1
+end
+if not once then
+  once = true
+  goto top
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}

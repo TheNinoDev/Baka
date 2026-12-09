@@ -8,7 +8,8 @@ semantic versioning once the engine leaves 0.x.
 ### Changed
 
 - **A counted `while` loop becomes a numeric `for`**: a loop of the form
-  `local i = 1` (or `i = 1` immediately before it) followed by
+  `local i = 1` (or a later `i = 1` store with statements in between that
+  do not touch the counter and contain no jump) followed by
   `while i <= N do ... i = i + 1 end` is rewritten to `for i = 1, N do ... end`.
   The body may return, break or read the counter, so this also covers the
   bounded decode loops that `unroll` refuses because of an early return. The
@@ -17,7 +18,8 @@ semantic versioning once the engine leaves 0.x.
   a Lua float and a Luau negative zero are not), exactly one trailing
   `i = i + 1`, no other write,
   `continue`, `goto` or label in the body, and no read or write of the counter
-  anywhere else in the block. A closure that captures the counter, a
+  anywhere else in the block; a jump between the start store and the loop also
+  refuses. A closure that captures the counter, a
   multi-target initializer that cannot be split without moving a value, or a
   declaration slot whose value cannot be dropped keeps the `while`.
 - **A dispatcher arm that chooses its next state through a nested
