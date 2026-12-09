@@ -6773,6 +6773,48 @@ fn keeps_a_cycle_whose_both_fork_sides_repeat() {
     assert!(code.contains("while"), "the dispatcher was removed: {code}");
 }
 #[test]
+fn unflattens_a_cell_cycle_into_a_loop() {
+    // The same counted cycle, but the dispatcher state lives in a table cell:
+    // one side of the fork writes the current cell value back, so the whole
+    // arm repeats, and the other side advances to the returning arm.
+    let src = r#"local tb = {1}
+local r = 0
+local out = ""
+while true do
+  local s = tb[1]
+  if s == 1 then
+    r = r + 2
+    out = out .. "a"
+    if r < 20 then
+      tb[1] = 1
+    else
+      tb[1] = 2
+    end
+  elseif s == 2 then
+    return out .. "|" .. tostring(r)
+  end
+end"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("while"), "the cycle did not become a loop:\n{code}");
+    assert!(
+        !code.contains("s == 1") && !code.contains("s == 2"),
+        "the dispatcher survived:\n{code}"
+    );
+    assert!(
+        !code.contains("tb[1] = 1"),
+        "the back-edge store survived:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("aaaaaaaaaa|20"), "{sig}\n{code}");
+}
+
+#[test]
 fn unflattens_a_multi_target_state_update() {
     // Lua evaluates every value before it assigns any target, so the tag keeps
     // its own value while the state target is consumed by the trace. The update

@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A counted cycle whose dispatcher state lives in a table cell is
+  recovered**: the same back-edge fork that already became a loop for a scalar
+  state now rebuilds the cell dispatcher as a loop too. The repeating side's
+  store into the cell disappears with the flattened tree, a later read of the
+  cell still receives the state the loop leaves behind, and the randomized
+  cell-cycle generator covers random steps, bounds and payload words.
 - **A fork that leaves the loop at two different states is recovered**: when
   both paths of a trailing conditional update stop the dispatcher with their
   own state, the recovered branch writes each side's value when a later read
