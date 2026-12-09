@@ -6692,12 +6692,11 @@ fn unflattens_a_cycle_whose_lap_reads_the_counter() {
 }
 
 #[test]
-fn keeps_a_cycle_whose_arm_declares_a_local() {
+fn recovers_a_cycle_whose_arm_declares_a_local() {
     // Printed Lua creates a fresh binding every time a `local` runs, while
-    // the MIR keeps one cell per declaration. Emitting the repeated
-    // declaration inside the loop made the loop test and the work arm read
-    // the first lap's value, so the form is refused until a declaration
-    // hoist can be proven.
+    // the MIR keeps one cell per declaration. The declaration is hoisted
+    // before the loop and both copies store into it, so the loop test, the
+    // repeating effects and the exit all observe one cell.
     let src = r#"local LIMIT = 4
 local state = 1
 local n = 1
@@ -6717,13 +6716,68 @@ while state ~= -1 do
   end
 end
 return acc"#;
-    let mut module = lower(src);
-    let stats = baka_transform::unflatten::run(&mut module);
-    assert_eq!(stats.dispatchers, 0, "a cycle with an arm-local was recovered: {stats:?}");
+    // The full pipeline must still compute the same value; a later pass may
+    // unroll the recovered loop, so the shape is checked on the pass output.
     let (code, sig) = check_passes(src);
     assert_eq!(sig, "Completed|[9]|[]", "wrong result: {sig}\n{code}");
+    assert!(
+        !code.contains("state <=") && !code.contains("state ~="),
+        "the dispatcher survived:\n{code}"
+    );
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the cycle was not recovered:\n{unflattened}");
+    assert!(unflattened.contains("while"), "the loop disappeared:\n{unflattened}");
+    assert!(
+        unflattened.contains("local p"),
+        "the hoisted arm-local disappeared:\n{unflattened}"
+    );
+    // Run the printed code as well: the hoist is about the bindings a reprint
+    // creates, which a run of the MIR alone cannot observe.
+    assert_eq!(
+        signature(&run(&unflattened)),
+        sig,
+        "the printed loop changed behaviour:\n{unflattened}"
+    );
+}
+
+#[test]
+fn recovers_a_cycle_whose_loop_prefix_declares_a_local() {
+    // The declaration sits in the loop-body prefix, before the dispatch, so
+    // both the pre-loop copy and the lap tail execute it; the hoist keeps one
+    // binding for the arm that reads it.
+    let src = r#"local LIMIT = 4
+local state = 1
+local n = 1
+local acc = 0
+while state ~= -1 do
+  local p = n + 1
+  if state <= 2 then
+    n = p
+    if n <= LIMIT then
+      acc = acc + p
+      state = 1
+    else
+      state = -1
+    end
+  else
+    return acc
+  end
+end
+return acc"#;
+    let original = run(src);
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the cycle was not recovered:\n{code}");
     assert!(code.contains("while"), "the loop disappeared:\n{code}");
-    assert!(code.contains("local p"), "the arm-local disappeared:\n{code}");
+    assert!(code.contains("local p"), "the hoisted prefix local disappeared:\n{code}");
+    assert!(
+        !code.contains("state <=") && !code.contains("state ~="),
+        "the dispatcher survived:\n{code}"
+    );
+    assert_eq!(
+        signature(&run(&code)),
+        signature(&original),
+        "the printed loop changed behaviour:\n{code}"
+    );
 }
 
 #[test]
@@ -6903,6 +6957,106 @@ end"#;
 }
 
 #[test]
+fn recovers_a_cell_cycle_whose_arm_declares_a_local() {
+    // The cell form of the same hoist: the repeated arm declares a step
+    // local before the fork, so the pre-loop copy and the lap tail must share
+    // one binding.
+    let src = r#"local tb = {1}
+local r = 0
+local out = ""
+while true do
+  local s = tb[1]
+  if s == 1 then
+    local step = 2
+    r = r + step
+    out = out .. "a"
+    if r < 20 then
+      tb[1] = 1
+    else
+      tb[1] = 2
+    end
+  elseif s == 2 then
+    return out .. "|" .. tostring(r)
+  end
+end"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("while"), "the cycle did not become a loop:\n{code}");
+    assert!(code.contains("local step"), "the hoisted local disappeared:\n{code}");
+    assert!(
+        !code.contains("s == 1") && !code.contains("s == 2"),
+        "the dispatcher survived:\n{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("aaaaaaaaaa|20"), "{sig}\n{code}");
+    assert_eq!(
+        signature(&run(&code)),
+        signature(&original),
+        "the printed loop changed behaviour:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_cycle_whose_arm_captures_its_local() {
+    // A closure created on an earlier lap would keep the earlier binding in
+    // printed Lua while the MIR keeps one cell, so the hoist is refused.
+    let (code, dispatchers) = unflatten_only(
+        r#"local tb = {1}
+local r = 0
+while true do
+  local s = tb[1]
+  if s == 1 then
+    local step = 2
+    local get = function() return step end
+    r = r + get()
+    if r < 20 then
+      tb[1] = 1
+    else
+      tb[1] = 2
+    end
+  elseif s == 2 then
+    return r
+  end
+end"#,
+    );
+    assert_eq!(dispatchers, 0, "a cycle with a captured local was recovered: {code}");
+    assert!(code.contains("while"), "the dispatcher was removed: {code}");
+}
+
+#[test]
+fn keeps_a_cycle_whose_arm_declares_a_nested_local() {
+    // A declaration inside a nested block cannot leave that block, so the
+    // hoist refuses the cycle instead of widening the binding's scope.
+    let (code, dispatchers) = unflatten_only(
+        r#"local tb = {1}
+local r = 0
+while true do
+  local s = tb[1]
+  if s == 1 then
+    do
+      local step = 2
+      r = r + step
+    end
+    if r < 20 then
+      tb[1] = 1
+    else
+      tb[1] = 2
+    end
+  elseif s == 2 then
+    return r
+  end
+end"#,
+    );
+    assert_eq!(dispatchers, 0, "a cycle with a nested local was recovered: {code}");
+    assert!(code.contains("while"), "the dispatcher was removed: {code}");
+}
+
+#[test]
 fn unflattens_a_cycle_that_closes_through_a_return_fork() {
     // The returning side is the only exit, and the storing side runs a second
     // arm that re-enters the fork, so one lap is a `while true` whose test is
@@ -6932,6 +7086,39 @@ end"#;
         "the cycle did not become a loop with a return exit:\n{code}"
     );
     assert_eq!(code.matches("while").count(), 1, "unexpected loop:\n{code}");
+}
+
+#[test]
+fn recovers_a_return_cycle_whose_arm_declares_a_local() {
+    // The return-fork emitter repeats the visit too, so its arm-local needs
+    // the same hoist before the loop.
+    let src = r#"local st = 1
+local r = 7
+while true do
+  if st == 1 then
+    local step = 2
+    r = r + step
+    if r > 15 then
+      return r
+    else
+      st = 2
+    end
+  elseif st == 2 then
+    r = r * 3
+    st = 1
+  end
+end"#;
+    let original = run(src);
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the return cycle was not recovered:\n{code}");
+    assert!(code.contains("while true"), "the loop disappeared:\n{code}");
+    assert!(code.contains("local step"), "the hoisted local disappeared:\n{code}");
+    assert!(!code.contains("st == 1"), "the dispatcher survived:\n{code}");
+    assert_eq!(
+        signature(&run(&code)),
+        signature(&original),
+        "the printed loop changed behaviour:\n{code}"
+    );
 }
 
 #[test]

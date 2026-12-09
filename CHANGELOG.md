@@ -66,10 +66,11 @@ semantic versioning once the engine leaves 0.x.
 - **A per-lap `local` in a recovered cycle no longer changes behaviour**: the
   MIR keeps one cell per declaration, but printed Lua creates a fresh binding
   every time a `local` statement runs. Emitting the repeated arm inside the
-  loop made the header, the repeating effects and the exit read the first
-  lap's value, so a cycle whose repeated region declares a local is refused
-  and the faithful reprint is the only output. A declaration hoist needs its
-  own proof.
+  loop made the header, the repeating effects and the exit observe only the
+  first binding. The declaration is now hoisted before the loop and both
+  copies are rewritten into assignments, so one cell is shared exactly as in
+  the MIR. A captured local, a `_ENV` binding and a declaration in a nested
+  block keep the dispatcher, because their binding cannot be widened safely.
 
 ## [0.17.0] - 2026-12-09
 

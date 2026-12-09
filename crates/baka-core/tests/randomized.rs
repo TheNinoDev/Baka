@@ -2086,11 +2086,11 @@ end
 
 fn build_arm_local_cycle_family(rng: &mut Rng) -> Program {
     // The repeated arm declares a local before the cycle test. The MIR
-    // keeps one cell, but printed Lua binds a fresh one on every lap, so a
-    // recovered loop would read the first lap's value in its test and its
-    // body. The dispatcher has to stay and the faithful reprint has to run.
-    // The loop stays at the module top level: a call would be evaluated by
-    // the call pass before the structural boundary could be observed.
+    // keeps one cell, while printed Lua binds a fresh one on every lap; the
+    // hoist moves the declaration out of the repeated region and both copies
+    // store into it. The loop stays at the module top level: a call would be
+    // evaluated by the call pass before the structural boundary could be
+    // observed.
     let limit = rng.range(2, 15);
     let source = format!(
         "local LIMIT = {limit}\n\
@@ -2714,12 +2714,11 @@ fn randomized_cycle_families_round_trip() {
 }
 
 #[test]
-fn randomized_arm_local_cycles_stay_verified() {
-    // A repeated arm that declares a local cannot be printed as a loop: the
-    // MIR reuses one cell, while printed Lua binds a fresh one on every lap.
-    // The reconstruction must refuse the cycle, keep the dispatcher and still
-    // verify and run its output. This is the printed-code guard for that
-    // boundary.
+fn randomized_arm_local_cycles_are_recovered() {
+    // A repeated arm that declares a local is printed as a loop only when the
+    // declaration is hoisted: the pre-loop copy and the lap tail then store
+    // into one binding, so the loop test and the work arm observe the same
+    // cell the MIR has. The report must verify and the output must run.
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
     options.transform.closed_region = false;
@@ -2754,14 +2753,14 @@ fn randomized_arm_local_cycles_stay_verified() {
             program.source,
             report.code
         );
-        assert_eq!(
-            report.transform.unflattened_dispatchers, 0,
-            "seed {seed}: a cycle with an arm-local was recovered\n--- output ---\n{}",
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
             report.code
         );
         assert!(
-            report.code.contains("while"),
-            "seed {seed}: the dispatcher disappeared without recovery\n--- output ---\n{}",
+            !report.code.contains("state <=") && !report.code.contains("state ~="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
             report.code
         );
 

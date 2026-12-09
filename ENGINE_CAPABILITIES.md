@@ -705,11 +705,12 @@ a scalar state and for a table-cell state, whose back-edge store disappears
 with the flattened tree. A fork whose one side returns from the function is a
 `while true` whose only exit is that return; when its storing side re-enters
 the fork the whole dispatcher becomes the loop, with the per-lap payload work
-kept and every state store dropped. A cycle whose repeated region declares a
-local is kept: the MIR keeps one cell per declaration, while printed Lua
-binds a fresh one every lap, so the emitted loop would read the first lap's
-value; hoisting the declaration needs its own proof. A fork whose both sides
-repeat the same state keeps the dispatcher.
+kept and every state store dropped. A `local` declared in the repeated visit
+is hoisted before the loop and both copies become assignments, so the loop
+header, the repeating effects and the exit all observe the one cell the MIR
+keeps. A captured local, a `_ENV` binding and a declaration in a nested block
+keep the dispatcher, because printed Lua cannot share those bindings safely.
+A fork whose both sides repeat the same state keeps the dispatcher.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards
