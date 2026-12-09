@@ -16282,3 +16282,161 @@ return a"#,
     );
     assert!(code.contains("while i <= 3 do"), "{code}");
 }
+
+#[test]
+fn keeps_a_counted_while_read_by_the_enclosing_repeat_condition() {
+    // The until condition runs after the body and still names the local. A
+    // for variable is scoped to its loop, so the condition would read a
+    // global instead and the repeat would never see the exit value.
+    let (code, sig) = simplify_pass(
+        r#"local out = {}
+repeat
+  local i = 1
+  while i <= 3 do
+    out[#out + 1] = i
+    i = i + 1
+  end
+until i == 4
+return table.concat(out, ",")"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+    assert!(sig.contains(r#""1,2,3""#), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_duplicate_start_target() {
+    // Both stores hit the same local, so the last value is the effective
+    // start. Stripping the first slot would leave the second store behind and
+    // start the for at the wrong value.
+    let (code, sig) = simplify_pass(
+        r#"local i = 1
+local sum = 0
+i, i = 2, 3
+while i <= 3 do
+  sum = sum + i
+  i = i + 1
+end
+return sum"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+    assert!(sig.contains("|[3]|"), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_non_literal_start_slot() {
+    // Moving the start into the for header would move the call past the gap.
+    let (code, _sig) = simplify_pass(
+        r#"local function f() return 1 end
+local i = f()
+local a = 0
+while i <= 3 do
+  a = a + i
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_start_store_reads_the_counter() {
+    // The start store reads the old counter value, which the for header
+    // cannot reproduce.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local x = 0
+i, x = 2, i + x
+while i <= 3 do
+  x = x + i
+  i = i + 1
+end
+return x"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_lua_counted_while_with_a_float_limit() {
+    // A Lua float limit is not the integer limit of the loop; only a literal
+    // of the counter's number model may enter the for header.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 3.0 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 3.0 do"), "{code}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_non_unit_step() {
+    // Only the canonical `i = i + 1` advance names a step the for header can
+    // represent.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 5 do
+  a = a + i
+  i = i + 2
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 5 do"), "{code}");
+}
+
+#[test]
+fn canonicalizes_a_counted_while_that_breaks() {
+    // A break ends both loops at the same point; only continue, goto and a
+    // label change the advance.
+    let (code, sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 5 do
+  if i == 3 then break end
+  a = a + i
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("for i = 1, 5 do"), "{code}");
+    assert!(sig.contains("|[3]|"), "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_counted_while_from_a_multi_target_declaration() {
+    // Only the counter slot leaves the declaration; the unrelated binding and
+    // its value must survive.
+    let (code, sig) = simplify_pass(
+        r#"local i, x = 1, 7
+local a = 0
+while i <= 3 do
+  a = a + i + x
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("for i = 1, 3 do"), "{code}");
+    assert!(code.contains("x = 7"), "{code}");
+    assert!(sig.contains("|[27]|"), "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_when_a_goto_leaves_the_gap() {
+    // The jump can skip the loop from the gap; moving the start into the
+    // header would run a loop the original skipped.
+    let (code, _sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+if _G.on then goto done end
+while i <= 3 do
+  a = a + i
+  i = i + 1
+end
+::done::
+return a"#,
+    );
+    assert!(code.contains("while i <= 3 do"), "{code}");
+}

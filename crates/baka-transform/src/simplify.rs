@@ -110,6 +110,11 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 ///   counter or contains a jump, or a statement before the store or after the
 ///   loop reads or writes it, because the loop header becomes the only binding
 ///   and the outer local no longer exists;
+/// * the enclosing `repeat ... until` condition reads the counter, because the
+///   condition runs after the body and would no longer see the binding;
+/// * the start store assigns the counter in more than one target slot, because
+///   only the last store is the effective start and the rewrite can represent
+///   just one of them;
 /// * the declaring slot holds a non-literal value, because removing the binding
 ///   must not drop or reorder an evaluation;
 /// * the initializer cannot be removed without dropping an evaluated value.
@@ -123,14 +128,33 @@ fn canonicalize_counted_loops(
     luau: bool,
     stats: &mut SimplifyStats,
 ) {
+    canonicalize_counted_loops_guarded(block, captured, luau, stats, None);
+}
+
+/// `tail` is the condition of the enclosing `repeat` when `block` is that
+/// repeat's body. The condition is evaluated after the body and, like a later
+/// statement, can still name a local declared at the top of the body; a
+/// rewrite that turned that local into a `for` variable would make the read
+/// resolve to a global instead.
+fn canonicalize_counted_loops_guarded(
+    block: &mut Block,
+    captured: &std::collections::BTreeSet<VarId>,
+    luau: bool,
+    stats: &mut SimplifyStats,
+    tail: Option<&Expr>,
+) {
     for st in &mut block.stmts {
-        recurse_into_blocks(st, &mut |b| {
-            canonicalize_counted_loops(b, captured, luau, stats)
-        });
+        if let StmtKind::Repeat { body, cond } = &mut st.kind {
+            canonicalize_counted_loops_guarded(body, captured, luau, stats, Some(cond));
+        } else {
+            recurse_into_blocks(st, &mut |b| {
+                canonicalize_counted_loops(b, captured, luau, stats)
+            });
+        }
     }
     let mut index = 1;
     while index < block.stmts.len() {
-        if rewrite_counted_while(&mut block.stmts, index, captured, luau) {
+        if rewrite_counted_while(&mut block.stmts, index, captured, luau, tail) {
             stats.statements += 1;
         }
         index += 1;
@@ -142,10 +166,14 @@ fn rewrite_counted_while(
     index: usize,
     captured: &std::collections::BTreeSet<VarId>,
     luau: bool,
+    tail: Option<&Expr>,
 ) -> bool {
     let Some((cell, limit)) = counted_condition(&stmts[index], captured, luau) else {
         return false;
     };
+    if tail.is_some_and(|cond| expr_reads_var(cond, cell)) {
+        return false;
+    }
     let Some(decl_index) = stmts[..index]
         .iter()
         .position(|st| matches!(&st.kind, StmtKind::Local { vars, .. } if vars.contains(&cell)))
@@ -183,6 +211,18 @@ fn rewrite_counted_while(
             return false;
         };
         if targets.len() != values.len() {
+            return false;
+        }
+        // Every target is evaluated left to right and the last store wins.
+        // With the counter assigned twice only the last value is the start,
+        // and stripping the first slot would leave a second store writing a
+        // global that no longer exists.
+        if targets
+            .iter()
+            .filter(|target| matches!(target, Place::Var(v) if *v == cell))
+            .count()
+            != 1
+        {
             return false;
         }
         let Some(start) = literal_target(targets, values, cell, luau) else {
