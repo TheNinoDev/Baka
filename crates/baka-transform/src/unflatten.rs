@@ -1846,7 +1846,16 @@ fn unflatten_block(
     // their cells is an ordinary raw write. The proof is dropped as soon as the
     // local is reassigned, captured, or handed to anything the pass cannot see.
     let mut fresh: BTreeSet<VarId> = inherited_fresh.clone();
-    for mut st in b.stmts.drain(..) {
+    // The label that directly follows a loop, by the loop's position in this
+    // block. A `goto` out of that loop to that label leaves it exactly where
+    // a `break` would, so the traced body can normalise the jump.
+    let trailing_labels: Vec<Option<String>> = (0..b.stmts.len())
+        .map(|index| match b.stmts.get(index + 1).map(|st| &st.kind) {
+            Some(StmtKind::Label(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    for (index, mut st) in b.stmts.drain(..).enumerate() {
         // Recurse into nested blocks first.
         match &mut st.kind {
             StmtKind::Do(inner) => {
@@ -1929,7 +1938,10 @@ fn unflatten_block(
             }
             _ => {}
         }
-        if let Some((shape, body, cond_var)) = scalar_shape {
+        if let Some((shape, mut body, cond_var)) = scalar_shape {
+            if let Some(label) = trailing_labels.get(index).and_then(|label| label.as_ref()) {
+                rewrite_loop_exit_gotos(&mut body, label);
+            }
             let candidates: Vec<(VarId, State)> = pending
                 .iter()
                 .filter(|(pc, _)| cond_var.map(|cv| cv == **pc).unwrap_or(true))
@@ -2083,7 +2095,10 @@ fn unflatten_block(
         // `while t[1] ~= 0 do ... end`. The cell is then the dispatcher state
         // and the test is evaluated before every iteration.
         if replacement.is_none() {
-            if let Some((shape, body, exit_cell)) = cell_shape {
+            if let Some((shape, mut body, exit_cell)) = cell_shape {
+                if let Some(label) = trailing_labels.get(index).and_then(|label| label.as_ref()) {
+                    rewrite_loop_exit_gotos(&mut body, label);
+                }
                 if let Some((cell, snapshot, initial)) = cell_candidate(&body, &pending_cells, captured) {
                     if cell == exit_cell {
                         if let Some((seq, recovered, final_state)) =
@@ -3076,6 +3091,70 @@ fn stmt_writes_var(st: &Statement, pc: VarId) -> bool {
 
 fn block_writes_var(block: &Block, pc: VarId) -> bool {
     block.stmts.iter().any(|st| stmt_writes_var(st, pc))
+}
+
+/// Rewrite a `goto` that leaves a loop for a label directly after it into a
+/// `break`.
+///
+/// Both forms abandon the loop and continue at the label, so the exit is the
+/// loop's own stop and the dispatcher trace can consume it like a `break`
+/// arm. The rewrite only touches the body clone the trace sees: a refused
+/// trace leaves the module unchanged.
+///
+/// A jump inside a nested loop is left alone, because its `break` would
+/// target the inner loop. A nested block that defines the same label shadows
+/// the outer one for every jump inside it, so such a block is skipped too.
+fn rewrite_loop_exit_gotos(block: &mut Block, label: &str) {
+    if defines_label(block, label) {
+        return;
+    }
+    for st in &mut block.stmts {
+        if let StmtKind::Goto(name) = &st.kind {
+            if name.as_str() == label {
+                st.kind = StmtKind::Break;
+                continue;
+            }
+        }
+        match &mut st.kind {
+            StmtKind::Do(inner) => rewrite_loop_exit_gotos(inner, label),
+            StmtKind::If {
+                branches,
+                else_block,
+            } => {
+                for (_, branch) in branches {
+                    rewrite_loop_exit_gotos(branch, label);
+                }
+                if let Some(otherwise) = else_block {
+                    rewrite_loop_exit_gotos(otherwise, label);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether this block or any block it contains defines the given label.
+fn defines_label(block: &Block, label: &str) -> bool {
+    block.stmts.iter().any(|st| match &st.kind {
+        StmtKind::Label(name) => name.as_str() == label,
+        StmtKind::Do(inner) => defines_label(inner, label),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            branches
+                .iter()
+                .any(|(_, branch)| defines_label(branch, label))
+                || else_block
+                    .as_ref()
+                    .is_some_and(|otherwise| defines_label(otherwise, label))
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::Repeat { body, .. }
+        | StmtKind::NumericFor { body, .. }
+        | StmtKind::GenericFor { body, .. } => defines_label(body, label),
+        _ => false,
+    })
 }
 
 fn contains_label_or_goto(block: &Block) -> bool {

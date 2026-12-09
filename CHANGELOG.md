@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A dispatcher that leaves its loop through a forward `goto` is
+  recovered**: when an exit arm jumps to a label directly after the loop,
+  the jump leaves the loop exactly where a `break` would, so the trace
+  consumes the exit and the flattened chain collapses to straight-line
+  code. A jump whose label is anywhere else skips a statement a `break`
+  would run and keeps the loop.
 - **A transition map written as a table of helpers is followed**: a shared
   update such as `state = step[state](state)`, where `step` is a fresh
   literal table of single-return closures, now resolves like a literal map
