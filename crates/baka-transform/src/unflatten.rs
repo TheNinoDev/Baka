@@ -4991,20 +4991,23 @@ fn emit_choice_side(
             // The recovered branch replaces the loop, so it must not fall
             // back into it. A return, a split that already wrote its value on
             // each nested side and a stop all end the dispatcher; a stop at a
-            // state a later read observes is written here, on the leaf that
-            // ends there.
-            match &path.end {
-                PathEnd::Return | PathEnd::Split => {}
+            // state a later read observes is written after the leaf's work, on
+            // the leaf that ends there.
+            let final_store = match &path.end {
+                PathEnd::Return | PathEnd::Split => None,
                 PathEnd::Stop(final_state) => match split {
-                    SplitExit::Store(write) => body.push(write(final_state)),
-                    SplitExit::Dead => {}
+                    SplitExit::Store(write) => Some(write(final_state)),
+                    SplitExit::Dead => None,
                 },
                 PathEnd::Merge(_) => return None,
-            }
+            };
             for (state, _) in &path.states {
                 emitted.push(state.clone());
             }
             body.extend(path.stmts);
+            if let Some(store) = final_store {
+                body.push(store);
+            }
         }
         NextTarget::Choice(nested) => {
             body.push(emit_choice(
