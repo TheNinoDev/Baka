@@ -1284,6 +1284,35 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             );
             expected = format!("{}:{markers}", adds.iter().sum::<i64>());
         }
+        22 => {
+            // A guarded dispatcher whose entry arm forks on a runtime value.
+            // The two sides rejoin at the shared tail and the trailing guard
+            // ends the loop, so the guard has to be cut before the tree is
+            // read and its exit test applied to the state a side stores.
+            let add = rng.range(1, 50);
+            let left = rng.range(1, 50);
+            let right = rng.range(1, 50);
+            let tail = rng.range(1, 50);
+            // Every arm writes the accumulator, so its parity is not a literal
+            // fact before the dispatcher has been reconstructed.
+            source.push_str("local state = 1\nlocal acc = 0\nwhile true do\n");
+            source.push_str("  if state == 1 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, add)));
+            source.push_str("    if acc % 2 == 0 then state = 2 else state = 3 end\n");
+            source.push_str("  elseif state == 2 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, left)));
+            source.push_str("    state = 4\n");
+            source.push_str("  elseif state == 3 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, right)));
+            source.push_str("    state = 4\n");
+            source.push_str("  elseif state == 4 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, tail)));
+            source.push_str("    state = 0\n");
+            source.push_str("  end\n  if state == 0 then break end\nend\n");
+            source.push_str("return tostring(acc)\n");
+            let side = if add % 2 == 0 { left } else { right };
+            expected = (add + side + tail).to_string();
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -3324,7 +3353,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 22;
+        let variant = case as usize % 23;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -3363,7 +3392,7 @@ fn randomized_structural_families_round_trip() {
             12 => {
                 assert!(!report.code.contains("ipairs"), "seed {seed}: ipairs survived\n{}", report.code);
             }
-            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 | 20 | 21 => {
+            1 | 2 | 3 | 7 | 9 | 13 | 14 | 15 | 16 | 20 | 21 | 22 => {
                 assert!(
                     !report.code.contains("while") && !report.code.contains("repeat"),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",

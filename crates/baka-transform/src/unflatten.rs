@@ -4566,9 +4566,11 @@ fn trace_path(
     depth: u32,
     span: Span,
 ) -> Option<PathTrace> {
-    // A trailing guard runs after the update, so a fork inside a guard
-    // dispatcher would need the guard evaluated per path. Refused for now.
-    if matches!(shape, Shape::WhileGuard(_)) || depth > 8 {
+    // A trailing guard runs after the update, so a state a path reaches is
+    // tested by the guard immediately: an exiting side ends as `Stop`, and a
+    // side that continues is dispatched like any other. Only the nesting bound
+    // refuses here.
+    if depth > 8 {
         return None;
     }
     let mut stmts: Vec<Statement> = Vec::new();
@@ -6601,8 +6603,9 @@ fn trace_cell(
 ///
 /// The body may begin with statements that do not mention the state (a register
 /// reset such as `p = nil`). They run once per iteration in the original, so
-/// they are emitted once per visit, before the selected leaf. A trailing guard
-/// is a different shape and stays with the equality reader.
+/// they are emitted once per visit, before the selected leaf. A trailing exit
+/// guard is the loop control: it is cut from the dispatch region and its exit
+/// test is applied to the state each leaf and each fork side stores.
 #[allow(clippy::too_many_arguments)]
 fn trace_tree(
     body: &Block,
@@ -6617,10 +6620,15 @@ fn trace_tree(
     effect_fns: &EffectFns,
     stop_flag: Option<VarId>,
 ) -> Option<(Vec<Statement>, u64, Option<State>)> {
-    if matches!(shape, Shape::WhileGuard(_)) {
+    // A trailing guard is the loop control, not part of the dispatch region:
+    // it is cut exactly like `trace` cuts it, and its exit test is applied to
+    // the state a leaf stores. The dispatch is the statement before it.
+    let guard = matches!(shape, Shape::WhileGuard(_));
+    let tail = if guard { 2 } else { 1 };
+    if guard && !body.stmts.last().is_some_and(is_guard_statement) {
         return None;
     }
-    let (prefix, dispatch) = body.stmts.split_at(body.stmts.len().checked_sub(1)?);
+    let (prefix, dispatch) = body.stmts.split_at(body.stmts.len().checked_sub(tail)?);
     let dispatch = dispatch.first()?;
     if !matches!(&dispatch.kind, StmtKind::If { .. }) {
         return None;
@@ -6660,7 +6668,10 @@ fn trace_tree(
     if !shape.supports(initial) {
         return None;
     }
-    if !shape.is_repeat() && shape.exited(initial) {
+    // A repeat condition and a trailing guard are both tested after the
+    // visit, so an entry state that already satisfies the exit test still runs
+    // its arm once.
+    if !(shape.is_repeat() || guard) && shape.exited(initial) {
         return None;
     }
     let prefix = Block::new(prefix.to_vec());
@@ -6672,7 +6683,7 @@ fn trace_tree(
     let mut count = 0u64;
     let mut first = true;
     loop {
-        if !(shape.is_repeat() && first) && shape.exited(&state) {
+        if !((shape.is_repeat() || guard) && first) && shape.exited(&state) {
             break;
         }
         if !seen.insert(state.clone()) {
@@ -6682,9 +6693,10 @@ fn trace_tree(
         let arm = match tree.pick(&state)? {
             Pick::Arm(index) => &arms[index],
             // With no matching test and no default arm the original ran an
-            // empty iteration and looped forever, so the loop stays.
+            // empty iteration and looped forever, so the loop stays. A guard
+            // or repeat condition tested after the visit ends it instead.
             Pick::Missed => {
-                if shape.is_repeat() && shape.exited(&state) {
+                if (shape.is_repeat() || guard) && shape.exited(&state) {
                     break;
                 }
                 return None;
