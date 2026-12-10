@@ -81,8 +81,12 @@
 //!   * the trace would revisit a state, unless a fork's one side is a back
 //!     edge to that fork's own state and the other side leaves the loop,
 //!     including a fork met while following a path whose side stores the state
-//!     the path is already at; a cycle that returns through a different state
-//!     keeps the dispatcher,
+//!     the path is already at, or the fork's one side stores a state this
+//!     trace already visited and the visits in between form the lap of a
+//!     plain loop. A cycle that closes after a branch or another cycle was
+//!     emitted, whose stored state the loop already exits at, or whose region
+//!     is entered through a state that is tested before the visit keeps the
+//!     dispatcher,
 //!   * the trace exceeds the recovery budget.
 
 use baka_ir::*;
@@ -5564,6 +5568,95 @@ fn cyclic_fork(
     Some((recovered, final_state))
 }
 
+/// Recover a fork that returns to a state this trace already visited as a loop
+/// over the visits in between.
+///
+/// Unlike a self-cycle, the region is not reprinted: it is moved into the loop
+/// body, so a declaration it makes is still made once per lap and no binding
+/// has to be hoisted. The leaving side's effects run before the loop exits and
+/// the repeating side's effects close the lap; the trace continues from the
+/// leaving side's state after the loop.
+#[allow(clippy::too_many_arguments)]
+fn ancestor_cycle(
+    at: usize,
+    cond: &Expr,
+    then_effects: &Option<Block>,
+    else_effects: &Option<Block>,
+    then_state: &State,
+    else_state: &State,
+    target: &State,
+    shape: &Shape,
+    stmts: &mut Vec<Statement>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    source: &State,
+    span: Span,
+) -> Option<State> {
+    // Storing the target state re-enters the dispatcher, which tests it before
+    // the next visit. A target the loop already exits at would end the loop
+    // instead of repeating it, so the fork is not a cycle.
+    if shape.exited(target) {
+        return None;
+    }
+    let repeats_on_then = then_state == target;
+    let (exit_state, exit_effects, repeat_effects) = if repeats_on_then {
+        (else_state.clone(), else_effects, then_effects)
+    } else {
+        (then_state.clone(), then_effects, else_effects)
+    };
+    let exit_cond = if repeats_on_then {
+        Expr::Unary {
+            op: UnOp::Not,
+            operand: Box::new(cond.clone()),
+        }
+    } else {
+        cond.clone()
+    };
+    let region = stmts.split_off(at);
+    let lap = Block::new(region);
+    let has_effects = then_effects
+        .as_ref()
+        .is_some_and(|b| !b.stmts.is_empty())
+        || else_effects
+            .as_ref()
+            .is_some_and(|b| !b.stmts.is_empty());
+    let mut body = lap.stmts;
+    let loop_stmt = if !has_effects {
+        Statement::new(
+            StmtKind::Repeat {
+                body: Block::new(body),
+                cond: exit_cond,
+            },
+            span,
+        )
+    } else {
+        let mut exit_body: Vec<Statement> = exit_effects
+            .as_ref()
+            .map(|block| block.stmts.clone())
+            .unwrap_or_default();
+        exit_body.push(Statement::new(StmtKind::Break, span));
+        body.push(Statement::new(
+            StmtKind::If {
+                branches: vec![(exit_cond, Block::new(exit_body))],
+                else_block: repeat_effects.as_ref().map(|block| block.clone()),
+            },
+            span,
+        ));
+        Statement::new(
+            StmtKind::While {
+                cond: Expr::Const(Literal::Bool(true)),
+                body: Block::new(body),
+            },
+            span,
+        )
+    };
+    let mut probe = Block::new(vec![loop_stmt]);
+    if !prepare(&mut probe, source) {
+        return None;
+    }
+    stmts.push(probe.stmts.pop()?);
+    Some(exit_state)
+}
+
 /// Recover a cycle that closes through the storing side of a return fork.
 ///
 /// The original re-enters the same state after that side's path, so one lap is
@@ -6868,6 +6961,12 @@ fn trace_tree(
     // Set when both sides of a fork left the loop at their own state.
     let mut split = false;
     let mut out: Vec<Statement> = Vec::new();
+    // The statement count before each visit. A fork that stores a state in
+    // this list closes a loop over the visits in between.
+    let mut visited: Vec<(State, usize)> = Vec::new();
+    // An emitted branch makes the region's control flow conditional, which the
+    // straight-line cycle rewrite does not model.
+    let mut branched = false;
     let mut count = 0u64;
     let mut first = true;
     loop {
@@ -6901,6 +7000,7 @@ fn trace_tree(
             return None;
         }
         let emitted_at = out.len();
+        visited.push((state.clone(), emitted_at));
         out.extend(prefix.stmts.iter().cloned());
         out.extend(block.stmts.iter().cloned());
         count += 1;
@@ -6928,6 +7028,10 @@ fn trace_tree(
                 if then_state == else_state {
                     return None;
                 }
+                // Only a literal target leaves no store to replay: a helper
+                // call is emitted as an assignment into the state variable,
+                // which the cycle rewrite cannot place.
+                let pure_targets = then_store.is_none() && else_store.is_none();
                 let then_effects = append_fork_store(then_effects.clone(), then_store);
                 let else_effects = append_fork_store(else_effects.clone(), else_store);
                 // A fork whose one side returns to this same state is the
@@ -6984,6 +7088,63 @@ fn trace_tree(
                         break;
                     }
                 }
+                // A fork that stores a state this trace already visited
+                // closes a loop over the visits in between. The region is
+                // moved into the loop body instead of being reprinted, so
+                // every declaration is still made once per lap and no
+                // binding has to be hoisted.
+                if !branched && pure_targets {
+                    let then_at = visited
+                        .iter()
+                        .find(|(s, at)| s == &then_state && *at < emitted_at)
+                        .map(|(_, at)| *at);
+                    let else_at = visited
+                        .iter()
+                        .find(|(s, at)| s == &else_state && *at < emitted_at)
+                        .map(|(_, at)| *at);
+                    let cycle = match (then_at, else_at) {
+                        (Some(at), None) => Some((then_state.clone(), at)),
+                        (None, Some(at)) => Some((else_state.clone(), at)),
+                        _ => None,
+                    };
+                    if let Some((target, at)) = cycle {
+                        let effects_write_state = then_effects
+                            .as_ref()
+                            .is_some_and(|b| block_writes_var(b, pc))
+                            || else_effects
+                                .as_ref()
+                                .is_some_and(|b| block_writes_var(b, pc));
+                        if !effects_write_state {
+                            if let Some(exit_state) = ancestor_cycle(
+                                at,
+                                cond,
+                                &then_effects,
+                                &else_effects,
+                                &then_state,
+                                &else_state,
+                                &target,
+                                shape,
+                                &mut out,
+                                &prepare,
+                                &state,
+                                Span::default(),
+                            ) {
+                                // The visits from the loop entry were moved
+                                // into the loop body; their top-level offsets
+                                // no longer point at a statement, so a later
+                                // fork must not treat one as a cycle target.
+                                visited.retain(|(_, offset)| *offset < at);
+                                state = exit_state;
+                                branched = true;
+                                count += 1;
+                                if count > 1024 {
+                                    return None;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let (branch, end, emitted) = fork_branch(
                     cond.clone(),
                     then_effects,
@@ -7005,6 +7166,9 @@ fn trace_tree(
                     return None;
                 }
                 out.push(branch.stmts.pop()?);
+                // The region now holds conditional control flow, which the
+                // straight-line cycle rewrite does not model.
+                branched = true;
                 count += emitted.len() as u64;
                 if count > 1024 {
                     return None;
@@ -7112,6 +7276,7 @@ fn trace_tree(
                     return None;
                 }
                 out.push(branch.stmts.pop()?);
+                branched = true;
                 state = next_state;
             }
             // A nested choice emits one branch per stored state. Every path

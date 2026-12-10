@@ -1389,6 +1389,28 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             }
             expected = acc.to_string();
         }
+        25 => {
+            // A two-state repeat dispatcher: the exit test runs after the lap,
+            // so the reprinting cycle reader refuses it and the moved region
+            // has to preserve that order.
+            let step = rng.range(1, 50);
+            let cycle = rng.range(1, 200);
+            source.push_str("local state = 1\nlocal acc = 0\nrepeat\n");
+            source.push_str("  if state == 1 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, step)));
+            source.push_str("    state = 2\n");
+            source.push_str("  elseif state == 2 then\n");
+            source.push_str(&format!(
+                "    if acc > {} then state = 0 else state = 1 end\n",
+                obf_int(rng, cycle)
+            ));
+            source.push_str("  end\nuntil state == 0\nreturn tostring(acc)\n");
+            let mut acc = 0;
+            while acc <= cycle {
+                acc += step;
+            }
+            expected = acc.to_string();
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -3429,7 +3451,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 25;
+        let variant = case as usize % 26;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -3475,7 +3497,7 @@ fn randomized_structural_families_round_trip() {
                     report.code
                 );
             }
-            23 | 24 => {
+            23 | 24 | 25 => {
                 assert!(
                     !report.code.contains("state == "),
                     "seed {seed} variant {variant}: dispatcher survived\n{}",
@@ -3524,6 +3546,7 @@ fn randomized_structural_families_round_trip() {
                 || variant == 20
                 || variant == 23
                 || variant == 24
+                || variant == 25
                 || report.code.contains(&format!("\"{}\"", program.expected))
                 || report.code.contains(&program.expected),
             "seed {seed} variant {variant}: result was not folded\n--- output ---\n{}",

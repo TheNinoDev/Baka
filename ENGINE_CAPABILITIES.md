@@ -729,8 +729,18 @@ state the fork was met in re-enters that same arm, so the arm and its test are
 rebuilt as a loop in the position the path reached it. With no effects on
 either side the loop is a `repeat ... until`; otherwise each effect stays on
 its own path inside a `while true`, and the other side's target arm continues
-after the loop. A cycle that returns through a different state, or to a state
-an enclosing path already emitted, still keeps the dispatcher. A top-level
+after the loop. A fork side may also store a state the trace visited earlier:
+the visits between that state and the fork then form the lap of a recovered
+loop. The region is moved, not reprinted, so a declaration in it is still made
+once per lap; a lap that declares a captured or nested local keeps the binding
+it had in the original visit instead of refusing the cycle for a hoist. This
+also rebuilds a `repeat ... until` dispatcher, which the reprinting cycle
+reader refuses, in the same order. With no effects on either side the lap is a
+`repeat ... until`; otherwise the leaving side's effects run before the break
+and the repeating side's effects close the lap inside a `while true`. The
+loop exits at the leaving side's state and the trace continues from there. A cycle that closes after a branch or another cycle was
+emitted, or whose stored state the loop already exits at, still keeps the
+dispatcher. A top-level
 declaration in the arm that would become the loop body is hoisted before the
 loop and assigned on every lap, so a binding the statement before the tree
 declared keeps its scope for a later arm; a captured, nested or `_ENV`
