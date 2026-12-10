@@ -1586,9 +1586,11 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_conditional_update_that_leaves_the_dispatcher() {
+fn unflattens_a_conditional_update_that_leaves_the_dispatcher() {
     // One path returns from the enclosing function while the other continues
-    // the loop; the linear trace has nowhere to put the return.
+    // the loop; the return stays on its side of the branch. The next arm's
+    // same-state update sends both leaves to the break, which a choice leaf
+    // may now stop at, so the dispatcher disappears.
     let src = r#"local function go(flag)
   local pc = 1
   while true do
@@ -1603,9 +1605,22 @@ fn keeps_a_conditional_update_that_leaves_the_dispatcher() {
   return "late"
 end
 return go(true), go(false)"#;
-    let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "an escaping branch was accepted: {code}");
-    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&transformed),
+        signature(&original),
+        "semantic mismatch"
+    );
+    assert_eq!(stats.dispatchers, 1, "the dispatcher was kept");
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher was unflattened:\n{code}");
+    assert!(
+        code.contains("return \"early\"") && code.contains("return \"late\""),
+        "a return was dropped:\n{code}"
+    );
 }
 
 #[test]
