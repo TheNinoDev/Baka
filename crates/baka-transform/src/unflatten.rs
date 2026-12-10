@@ -48,6 +48,16 @@
 //! MIR keeps; a captured local, a `_ENV` binding or a declaration in a nested
 //! block keeps the dispatcher.
 //!
+//! A fork met while following a path may be a cycle too: a side that stores
+//! the state the fork was met in re-enters that same arm, so the arm and the
+//! test are rebuilt as a loop at the point the path reached it. The arm's
+//! statements move into the loop body and run on the first lap exactly once;
+//! the other side's effects and target arm continue after the loop. With no
+//! effects on either side, the loop is a `repeat ... until`; an effect stays
+//! on its own path inside a `while true`. An arm that declares a local keeps
+//! the dispatcher: the statement before the tree is shared with every visit,
+//! so its binding cannot move into the loop without being hoisted.
+//!
 //! A trailing `if` whose paths leave the loop at different states is a split
 //! exit: the recovered branch writes each side's own final state when a later
 //! read observes it, and writes nothing when nothing reads the state after the
@@ -65,10 +75,11 @@
 //!     and the recognized next-state assignment,
 //!   * a branch contains goto, continue, or a break other than the final one,
 //!     though a `return` that leaves the same enclosing function is kept,
-//!   * a fork met while following a path leaves the loop at two different
-//!     states,
 //!   * the trace would revisit a state, unless a fork's one side is a back
 //!     edge to that fork's own state and the other side leaves the loop,
+//!     including a fork met while following a path whose side stores the state
+//!     the path is already at; a cycle that returns through a different state
+//!     keeps the dispatcher,
 //!   * the trace exceeds the recovery budget.
 
 use baka_ir::*;
@@ -4601,7 +4612,8 @@ fn trace_path(
         if states.iter().any(|(state, _)| *state == current) {
             return None;
         }
-        states.push((current.clone(), stmts.len()));
+        let arm_at = stmts.len();
+        states.push((current.clone(), arm_at));
         let (block, action) = arm_of(&current)?;
         stmts.extend(block.stmts);
         let next = match action {
@@ -4611,50 +4623,59 @@ fn trace_path(
                 next
             }
             PathAction::Fork(fork) => {
-                let (branch, end) = trace_nested_fork(
-                    fork,
-                    &current,
-                    seen,
-                    &states,
-                    shape,
-                    &mut *arm_of,
-                    prepare,
-                    split,
-                    depth,
-                    span,
-                )?;
-                stmts.push(branch);
-                match end {
-                    ForkEnd::Merge(merge) => {
-                        if stop.contains(&merge) {
-                            // The merge arm belongs to the other path and is
-                            // emitted by the main trace, not this one. Record
-                            // only the states this path actually ran: a marker
-                            // for an arm that was never emitted would make the
-                            // main trace treat the merge as a back edge.
+                // A side that stores the state the fork was met in re-enters
+                // this same arm, so the arm and the test are the dispatcher's
+                // own loop. The normal nested trace would refuse it as a back
+                // edge; rebuild it instead.
+                if fork.then_state == current || fork.else_state == current {
+                    nested_self_cycle(&fork, &current, arm_at, &mut stmts, prepare, span)?
+                } else {
+                    let (branch, end) = trace_nested_fork(
+                        fork,
+                        &current,
+                        seen,
+                        &states,
+                        shape,
+                        &mut *arm_of,
+                        prepare,
+                        split,
+                        depth,
+                        span,
+                    )?;
+                    stmts.push(branch);
+                    match end {
+                        ForkEnd::Merge(merge) => {
+                            if stop.contains(&merge) {
+                                // The merge arm belongs to the other path and
+                                // is emitted by the main trace, not this one.
+                                // Record only the states this path actually
+                                // ran: a marker for an arm that was never
+                                // emitted would make the main trace treat the
+                                // merge as a back edge.
+                                return Some(PathTrace {
+                                    stmts,
+                                    states,
+                                    end: PathEnd::Merge(merge),
+                                });
+                            }
+                            merge
+                        }
+                        ForkEnd::Terminal(final_state) => {
                             return Some(PathTrace {
                                 stmts,
                                 states,
-                                end: PathEnd::Merge(merge),
+                                end: PathEnd::Stop(final_state),
                             });
                         }
-                        merge
-                    }
-                    ForkEnd::Terminal(final_state) => {
-                        return Some(PathTrace {
-                            stmts,
-                            states,
-                            end: PathEnd::Stop(final_state),
-                        });
-                    }
-                    // The nested fork's sides leave the loop at their own
-                    // states, so this path ends where the branch ends.
-                    ForkEnd::Split => {
-                        return Some(PathTrace {
-                            stmts,
-                            states,
-                            end: PathEnd::Split,
-                        });
+                        // The nested fork's sides leave the loop at their own
+                        // states, so this path ends where the branch ends.
+                        ForkEnd::Split => {
+                            return Some(PathTrace {
+                                stmts,
+                                states,
+                                end: PathEnd::Split,
+                            });
+                        }
                     }
                 }
             }
@@ -4696,6 +4717,110 @@ fn trace_path(
         current = next;
     }
     None
+}
+
+/// Recover a fork met while following a path whose one side stores the state
+/// the path is already at.
+///
+/// The original re-enters this same arm when the test selects the repeating
+/// side, so the arm and the test are one loop: the arm's statements run, the
+/// condition is tested, and the repeating side's effects run before the next
+/// lap. The caller emitted the arm before the fork, so it is moved into the
+/// loop body; the first lap then runs it exactly once. With no effects on
+/// either side the loop is a `repeat ... until`; an effect stays on its own
+/// path inside a `while true`.
+///
+/// The other side leaves at its target state and the trace continues with that
+/// arm after the loop. An arm that declares a local refuses the rewrite: a
+/// dispatcher statement before the tree is in scope for every visit, so the
+/// declaration cannot simply move into the loop.
+fn nested_self_cycle(
+    fork: &ForkAction,
+    current: &State,
+    arm_at: usize,
+    stmts: &mut Vec<Statement>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    span: Span,
+) -> Option<State> {
+    let repeats_on_then = match (fork.then_state == *current, fork.else_state == *current) {
+        (true, false) => true,
+        (false, true) => false,
+        // Both sides re-enter, which cannot happen for a resolved fork; keep
+        // the refusal in case a caller ever builds one.
+        _ => return None,
+    };
+    // The repeating side is the one that stored `current`; its effects run
+    // after the failed test. The other side's effects run after the successful
+    // test and before the target arm.
+    let (exit_state, exit_effects, repeat_effects) = if repeats_on_then {
+        (
+            fork.else_state.clone(),
+            fork.else_effects.as_ref(),
+            fork.then_effects.as_ref(),
+        )
+    } else {
+        (
+            fork.then_state.clone(),
+            fork.then_effects.as_ref(),
+            fork.else_effects.as_ref(),
+        )
+    };
+    let exit_cond = if repeats_on_then {
+        Expr::Unary {
+            op: UnOp::Not,
+            operand: Box::new(fork.cond.clone()),
+        }
+    } else {
+        fork.cond.clone()
+    };
+    let arm = Block::new(stmts[arm_at..].to_vec());
+    // The arm moves into the loop body, but a dispatcher statement before the
+    // tree is shared by every visit: a later arm may still read a binding the
+    // prefix declared. Keeping that declaration inside the loop would end its
+    // scope too early, and hoisting needs the captured set this trace does not
+    // carry. Refuse instead; a non-captured declaration in a branch body could
+    // stay, but the two cannot be told apart here.
+    if declares_a_local(&arm) {
+        return None;
+    }
+    let loop_stmt = if repeat_effects.is_none() && exit_effects.is_none() {
+        Statement::new(
+            StmtKind::Repeat {
+                body: arm,
+                cond: exit_cond,
+            },
+            span,
+        )
+    } else {
+        let mut body = arm.stmts;
+        let mut exit_body = exit_effects
+            .map(|block| block.stmts.clone())
+            .unwrap_or_default();
+        exit_body.push(Statement::new(StmtKind::Break, span));
+        body.push(build_if(exit_cond, exit_body, Vec::new(), span));
+        body.extend(
+            repeat_effects
+                .map(|block| block.stmts.clone())
+                .unwrap_or_default(),
+        );
+        Statement::new(
+            StmtKind::While {
+                cond: Expr::Const(Literal::Bool(true)),
+                body: Block::new(body),
+            },
+            span,
+        )
+    };
+    // Substitute the state read by the loop test and by both effect blocks
+    // with the state this visit carries. Every read was evaluated at this same
+    // state, so one substitution covers the first lap and every later one.
+    let mut loop_block = Block::new(vec![loop_stmt]);
+    if !prepare(&mut loop_block, current) {
+        return None;
+    }
+    stmts.truncate(arm_at);
+    stmts.push(loop_block.stmts.pop()?);
+    Some(exit_state)
 }
 
 /// Trace both sides of a fork met while following a path and build the nested
@@ -5047,7 +5172,9 @@ enum CycleSide {
 /// is hoisted into the enclosing block, but a declaration in a nested block
 /// cannot leave that block, so `hoist_visit` refuses the region rather than
 /// widen its scope. After the hoist, a surviving declaration in the visit
-/// means the region was refused, so the emitter keeps the loop.
+/// means the region was refused, so the emitter keeps the loop. The nested
+/// self-cycle lookup has no hoist available and refuses any declaration the
+/// arm would move into its loop.
 fn declares_a_local(block: &Block) -> bool {
     let mut found = false;
     baka_analysis::walk::each_block(block, &mut |b| {

@@ -1128,6 +1128,137 @@ return go(true, true), go(true, false), go(false, true), go(false, false)"#;
 }
 
 #[test]
+fn unflattens_a_nested_self_cycle() {
+    // The fork is met while following the outer fork's false path. One side
+    // stores the state the fork was met in, so the arm and the test are the
+    // dispatcher's own loop; the recovered branch repeats the arm until the
+    // condition holds.
+    let src = r#"local st = 1
+local x = 0
+local r = 3 + #_G
+while st ~= 0 do
+  if st == 1 then
+    x = x + 1
+    if x > 5 then st = 2 else st = 3 end
+  elseif st == 2 then
+    x = x + 10
+    st = 0
+  elseif st == 3 then
+    x = x + 100
+    if x > 500 then st = 0 else st = 3 end
+  end
+end
+return x, r"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[501, 3]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("st ~= 0"), "the dispatcher survived:\n{code}");
+    // The recovered loop is pure, so the fold turns it into its result. Look
+    // at what the dispatcher pass emitted before the fold runs.
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the dispatcher was not recovered:\n{unflattened}");
+    assert!(
+        unflattened.contains("repeat") || unflattened.contains("while true"),
+        "the cycle was not rebuilt as a loop:\n{unflattened}"
+    );
+}
+
+#[test]
+fn unflattens_a_nested_self_cycle_with_effects() {
+    // The repeating side runs its own effect after the failed test and the
+    // exiting side stores its state. The recovered loop keeps each effect on
+    // its own path, so the arm's scope is not widened.
+    let src = r#"local st = 1
+local x = 0
+local r = 3 + #_G
+while st ~= 0 do
+  if st == 1 then
+    x = x + 1
+    if x > 5 then st = 2 else st = 3 end
+  elseif st == 2 then
+    x = x + 10
+    st = 0
+  elseif st == 3 then
+    x = x + 100
+    if x <= 500 then
+      x = x + 1
+      st = 3
+    else
+      st = 0
+    end
+  end
+end
+return x, r"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[505, 3]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("st ~= 0"), "the dispatcher survived:\n{code}");
+    assert!(code.contains("while true"), "the cycle was not rebuilt:\n{code}");
+}
+
+#[test]
+fn unflattens_a_cell_nested_self_cycle() {
+    // The same cycle with the state held in a fresh table cell: every read of
+    // the cell inside the rebuilt loop is the literal the visit carried, and
+    // nothing reads the cell after the loop.
+    let src = r#"local function go()
+  local state = { 1 }
+  local x = 0
+  while state[1] ~= 0 do
+    if state[1] == 1 then
+      x = x + 1
+      if x > 5 then state[1] = 2 else state[1] = 3 end
+    elseif state[1] == 2 then
+      x = x + 10
+      state[1] = 0
+    elseif state[1] == 3 then
+      x = x + 100
+      if x > 500 then state[1] = 0 else state[1] = 3 end
+    end
+  end
+  return x
+end
+return go()"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[501]|[]", "wrong result: {sig}\n{code}");
+    assert!(
+        !code.contains("state[1] == ") && !code.contains("state[1] ~= "),
+        "the dispatcher survived:\n{code}"
+    );
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the dispatcher was not recovered:\n{unflattened}");
+    assert!(
+        unflattened.contains("repeat") || unflattened.contains("while true"),
+        "the cycle was not rebuilt as a loop:\n{unflattened}"
+    );
+}
+
+#[test]
+fn keeps_a_nested_self_cycle_whose_arm_declares_a_local() {
+    // The arm's local would move into the loop body while the dispatcher
+    // statement before the tree stays in scope for every visit, so the
+    // declaration cannot be placed without hoisting it first.
+    let src = r#"local st = 1
+local x = 0
+while st ~= 0 do
+  if st == 1 then
+    x = x + 1
+    if x > 5 then st = 2 else st = 3 end
+  elseif st == 2 then
+    x = x + 10
+    st = 0
+  elseif st == 3 then
+    local step = 100
+    x = x + step
+    if x > 500 then st = 0 else st = 3 end
+  end
+end
+return x"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "a declaring arm was linearised:\n{code}");
+    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+    assert!(code.contains("local step"), "the declaration was dropped:\n{code}");
+}
+
+#[test]
 fn unflattens_a_fork_whose_path_reaches_a_second_fork() {
     // The outer fork's true path runs a second two-way choice. Both inner
     // paths rejoin at state 7, so the inner choice is emitted as a nested

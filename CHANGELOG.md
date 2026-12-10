@@ -7,6 +7,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A self-cycle met on a fork path becomes a loop**: when a fork reached while
+  following another fork's path stores the state the fork was met in on one
+  side, that side re-enters the same arm. The arm and its test are now rebuilt
+  as a loop in the position the path reached it: the arm's statements move
+  into the loop body and the other side's effects and target arm continue
+  after it. With no effects on either side the loop is a `repeat ... until`;
+  an effect stays on its own path inside a `while true`. A cycle that returns
+  through a different state, or to a state an enclosing path already emitted,
+  still keeps the dispatcher, and an arm that declares a local is refused
+  rather than moved into the loop without hoisting it.
 - **A nested state choice ends at the loop exit**: a leaf of a recovered
   choice may now stop at the loop exit or by a break instead of returning from
   the enclosing function. The branch replaces the loop, so falling out of it
@@ -25,7 +35,7 @@ semantic versioning once the engine leaves 0.x.
   side that continues is dispatched like any other, and a fork whose sides
   leave at different states writes each side's own value. Only the guard
   statement itself has to trail the dispatch; a guard with an `else` branch and
-  a cycle met while following a path still keep the dispatcher.
+  a cycle that returns through another state still keep the dispatcher.
 - **A nested split exit inside a recovered fork is unflattened**: when a path
   of a recovered fork meets a second fork whose two sides leave the loop at
   different states, each nested side now writes its own final state (or

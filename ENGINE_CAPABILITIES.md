@@ -724,6 +724,16 @@ header, the repeating effects and the exit all observe the one cell the MIR
 keeps. A captured local, a `_ENV` binding and a declaration in a nested block
 keep the dispatcher, because printed Lua cannot share those bindings safely.
 A fork whose both sides repeat the same state keeps the dispatcher.
+A fork met while following a path may also be a cycle: a side that stores the
+state the fork was met in re-enters that same arm, so the arm and its test are
+rebuilt as a loop in the position the path reached it. With no effects on
+either side the loop is a `repeat ... until`; otherwise each effect stays on
+its own path inside a `while true`, and the other side's target arm continues
+after the loop. A cycle that returns through a different state, or to a state
+an enclosing path already emitted, still keeps the dispatcher, as does an arm
+that would become the loop body while declaring a local: the statement before
+the tree is shared with every visit, so the binding cannot move into the loop
+without being hoisted first.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards

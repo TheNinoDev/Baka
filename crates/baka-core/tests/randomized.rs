@@ -1313,6 +1313,44 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             let side = if add % 2 == 0 { left } else { right };
             expected = (add + side + tail).to_string();
         }
+        23 => {
+            // The outer fork's false path reaches an arm whose trailing fork
+            // stores that arm's own state. The arm and the test are the
+            // dispatcher's own loop, so the recovered branch repeats the arm
+            // instead of keeping the flattened chain.
+            let entry = rng.range(1, 50);
+            let branch = rng.range(1, 100);
+            let left = rng.range(1, 50);
+            let step = rng.range(1, 50);
+            let cycle = rng.range(1, 200);
+            source.push_str("local state = 1\nlocal acc = 0\nwhile state ~= 0 do\n");
+            source.push_str("  if state == 1 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, entry)));
+            source.push_str(&format!(
+                "    if acc > {branch} then state = 2 else state = 3 end\n"
+            ));
+            source.push_str("  elseif state == 2 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, left)));
+            source.push_str("    state = 0\n");
+            source.push_str("  elseif state == 3 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, step)));
+            source.push_str(&format!(
+                "    if acc > {cycle} then state = 0 else state = 3 end\n"
+            ));
+            source.push_str("  end\nend\nreturn tostring(acc)\n");
+            let mut acc = entry;
+            if acc > branch {
+                acc += left;
+            } else {
+                loop {
+                    acc += step;
+                    if acc > cycle {
+                        break;
+                    }
+                }
+            }
+            expected = acc.to_string();
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -3353,7 +3391,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 23;
+        let variant = case as usize % 24;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -3399,6 +3437,13 @@ fn randomized_structural_families_round_trip() {
                     report.code
                 );
             }
+            23 => {
+                assert!(
+                    !report.code.contains("state == "),
+                    "seed {seed}: dispatcher survived\n{}",
+                    report.code
+                );
+            }
             17 => {
                 assert!(
                     !report.code.contains("split("),
@@ -3439,6 +3484,7 @@ fn randomized_structural_families_round_trip() {
         assert!(
             variant == 0
                 || variant == 20
+                || variant == 23
                 || report.code.contains(&format!("\"{}\"", program.expected))
                 || report.code.contains(&program.expected),
             "seed {seed} variant {variant}: result was not folded\n--- output ---\n{}",
