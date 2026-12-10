@@ -33,6 +33,24 @@ fn folds_constant_arithmetic_and_verifies() {
 }
 
 #[test]
+fn a_semicolon_after_a_type_alias_keeps_the_statements_after_it() {
+    // A minified Luau chunk can put an alias and live statements on one line.
+    // The alias body must end at the semicolon, or the rest of the line is
+    // swallowed and the clean output (which drops type aliases) is empty.
+    let src = "type A = number; local x = 1; return x\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(report.code.contains("return"), "{}", report.code);
+    assert!(report.code.contains("1"), "{}", report.code);
+}
+
+#[test]
 fn evaluates_string_decoder() {
     let src = "local function d(s, k)\n  return string.char(bit32.bxor(string.byte(s), k))\nend\nreturn d(\"\\104\\105\", 1)\n";
     let report = deobfuscate(src, &opts());

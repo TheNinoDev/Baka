@@ -192,6 +192,17 @@ fn luau_generic_type_packs_parse() {
 }
 
 #[test]
+fn a_semicolon_ends_a_type_alias() {
+    use baka_parser::ast::StmtKind;
+
+    let chunk =
+        parse("type A = number; local x = 1; return x").expect("parse a one-line alias");
+    assert_eq!(chunk.block.stmts.len(), 3, "{:#?}", chunk.block.stmts);
+    assert!(matches!(chunk.block.stmts[1].kind, StmtKind::Local { .. }));
+    assert!(matches!(chunk.block.stmts[2].kind, StmtKind::Return { .. }));
+}
+
+#[test]
 fn luau_if_expression_chains_elseif() {
     let src = r#"
 local a, b, c = true, false, false

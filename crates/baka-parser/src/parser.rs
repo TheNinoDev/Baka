@@ -322,6 +322,11 @@ impl<'a> Parser<'a> {
         false
     }
 
+    /// Consume a type alias body up to the statement it ends at.
+    ///
+    /// A top-level semicolon always ends the alias: no legal type expression
+    /// contains one, and leaving it for `parse_block` keeps the statements
+    /// after it instead of swallowing them into the alias text.
     fn skip_type_alias_body(&mut self) -> Result<(), ParseError> {
         let mut depth = 0i32;
         let start_line = line_col(self.src, self.peek().span.start).0;
@@ -329,6 +334,9 @@ impl<'a> Parser<'a> {
         loop {
             let tok = self.peek().clone();
             if matches!(tok.kind, TokenKind::Eof) {
+                break;
+            }
+            if depth == 0 && matches!(tok.kind, TokenKind::Sym(Sym::Semicolon)) {
                 break;
             }
             let line = line_col(self.src, tok.span.start).0;
