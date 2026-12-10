@@ -688,7 +688,11 @@ nested side writes its own value, and the enclosing path ends where the branch
 ends; a split inside a nested state choice is still kept. A `while true` body
 whose first statement is the exit guard
 (`if pc == 0 then break end`) is traced as a header test, because the guard runs
-before the dispatch. Either fork target may
+before the dispatch. The same guard after the dispatch is the loop control
+instead: it is cut before the dispatch region is read, and its exit test is
+applied to the state every visit and every fork side stores, so a guarded
+dispatcher with a forked update or a range switch collapses like an ordinary
+one. Either fork target may
 be an effect helper call: the call stays inside the selected branch, after that
 branch's effects and before the target arm, with its state argument replaced by
 the visit's literal, and the trace continues from the literal it returns. A path
@@ -742,8 +746,7 @@ called outside the dispatcher. A fork is preserved when both paths return to the
 when a returning path meets a nested fork or a returning fork, when the
 dispatcher is a `repeat ... until` loop, when a split exit appears inside a
 nested state choice, when a returning side writes the state or jumps out of the
-recovered region, when the repeated region declares a local, or when the
-dispatcher has a trailing guard.
+recovered region, or when the repeated region declares a local.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or

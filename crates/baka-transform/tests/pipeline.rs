@@ -9330,6 +9330,120 @@ fn unflattens_a_guard_dispatcher_that_reads_the_state_in_a_branch() {
 }
 
 #[test]
+fn unflattens_a_guarded_dispatcher_with_a_forked_update() {
+    // The equality reader cannot place a fork, and the range-tree reader used
+    // to refuse a trailing guard. The guard has to be cut there too, and its
+    // exit test applied to the state each fork side stores.
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local x = 0
+           while true do
+             if state == 1 then
+               x = x + 1
+               if x > 2 then state = 2 else state = 3 end
+             elseif state == 2 then
+               x = x + 10
+               state = 0
+             elseif state == 3 then
+               x = x + 100
+               state = 0
+             end
+             if state == 0 then break end
+           end
+           return x"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert_eq!(sig, "Completed|[101]|[]", "wrong result: {sig}");
+}
+
+#[test]
+fn unflattens_a_range_switch_under_a_trailing_guard() {
+    // A compiled switch splits the state into ranges; the guard trails the
+    // whole tree, so only the statement before it is the dispatch.
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local x = 0
+           while true do
+             if state <= 2 then
+               if state == 1 then
+                 x = x + 1
+                 state = 2
+               else
+                 x = x + 10
+                 state = 3
+               end
+             else
+               if state == 3 then
+                 x = x + 100
+                 state = 4
+               else
+                 x = x + 1000
+                 state = 0
+               end
+             end
+             if state == 0 then break end
+           end
+           return x"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert_eq!(sig, "Completed|[1111]|[]", "wrong result: {sig}");
+}
+
+#[test]
+fn writes_each_split_state_from_a_guarded_fork() {
+    // One side leaves through the guard, the other through its own break. Both
+    // end at a different state, and the state is read after the loop, so each
+    // side has to write its own value.
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local x = 0
+           while true do
+             if state == 1 then
+               x = x + 1
+               if x > 2 then state = 2 else state = 3 end
+             elseif state == 2 then
+               x = x + 10
+               state = 0
+             elseif state == 3 then
+               x = x + 100
+               break
+             end
+             if state == 0 then break end
+           end
+           return x, state"#,
+    );
+    assert!(!code.contains("while"), "{code}");
+    assert_eq!(sig, "Completed|[101, 3]|[]", "wrong result: {sig}");
+}
+
+#[test]
+fn keeps_a_guarded_fork_whose_side_cycles() {
+    // A side that returns to a state the visit already emitted is a back edge.
+    // The straight-line trace cannot place the loop, so the dispatcher stays.
+    let (code, sig) = check_passes(
+        r#"local state = 1
+           local x = 0
+           while true do
+             if state == 1 then
+               x = x + 1
+               if x > 2 then state = 2 else state = 3 end
+             elseif state == 2 then
+               x = x + 10
+               state = 1
+             elseif state == 3 then
+               x = x + 100
+               state = 0
+             end
+             if state == 0 then break end
+           end
+           return x"#,
+    );
+    assert!(code.contains("while"), "dispatcher was recovered:
+{code}");
+    assert_eq!(sig, "Completed|[101]|[]", "wrong result: {sig}");
+}
+
+#[test]
 fn unrolls_a_goto_loop_with_a_mid_body_back_edge() {
     let (code, sig) = check_passes(
         r#"local i = 0
