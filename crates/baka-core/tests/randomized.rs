@@ -1351,6 +1351,44 @@ fn build_structural_family(rng: &mut Rng, variant: usize) -> Program {
             }
             expected = acc.to_string();
         }
+        24 => {
+            // The same nested self-cycle with a declaration in the cycling
+            // arm: the local is hoisted before the loop and assigned on every
+            // lap, so the recovered branch still repeats the arm.
+            let entry = rng.range(1, 50);
+            let branch = rng.range(1, 100);
+            let left = rng.range(1, 50);
+            let step = rng.range(1, 50);
+            let cycle = rng.range(1, 200);
+            source.push_str("local state = 1\nlocal acc = 0\nwhile state ~= 0 do\n");
+            source.push_str("  if state == 1 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, entry)));
+            source.push_str(&format!(
+                "    if acc > {branch} then state = 2 else state = 3 end\n"
+            ));
+            source.push_str("  elseif state == 2 then\n");
+            source.push_str(&format!("    acc = acc + {}\n", obf_int(rng, left)));
+            source.push_str("    state = 0\n");
+            source.push_str("  elseif state == 3 then\n");
+            source.push_str(&format!("    local step = {}\n", obf_int(rng, step)));
+            source.push_str("    acc = acc + step\n");
+            source.push_str(&format!(
+                "    if acc > {cycle} then state = 0 else state = 3 end\n"
+            ));
+            source.push_str("  end\nend\nreturn tostring(acc)\n");
+            let mut acc = entry;
+            if acc > branch {
+                acc += left;
+            } else {
+                loop {
+                    acc += step;
+                    if acc > cycle {
+                        break;
+                    }
+                }
+            }
+            expected = acc.to_string();
+        }
         _ => {
             // A literal bytecode interpreter longer than the 16-iteration
             // budget: its body is pure local computation, so the extended
@@ -3391,7 +3429,7 @@ fn randomized_structural_families_round_trip() {
             ^ 0x7A11_0C0D;
         trace(case, seed);
         let mut rng = Rng::new(seed);
-        let variant = case as usize % 24;
+        let variant = case as usize % 25;
         let program = build_structural_family(&mut rng, variant);
 
         let before = run(&program.source);
@@ -3437,10 +3475,10 @@ fn randomized_structural_families_round_trip() {
                     report.code
                 );
             }
-            23 => {
+            23 | 24 => {
                 assert!(
                     !report.code.contains("state == "),
-                    "seed {seed}: dispatcher survived\n{}",
+                    "seed {seed} variant {variant}: dispatcher survived\n{}",
                     report.code
                 );
             }
@@ -3485,6 +3523,7 @@ fn randomized_structural_families_round_trip() {
             variant == 0
                 || variant == 20
                 || variant == 23
+                || variant == 24
                 || report.code.contains(&format!("\"{}\"", program.expected))
                 || report.code.contains(&program.expected),
             "seed {seed} variant {variant}: result was not folded\n--- output ---\n{}",
