@@ -15988,7 +15988,7 @@ return sum"#,
     );
     assert!(code.contains("for i = 1, 5 do"), "{code}");
     assert!(!code.contains("while"), "{code}");
-    assert!(sig.contains("115"), "{sig}");
+    assert_eq!(sig, "Completed|[115]|[]", "{sig}");
 }
 
 #[test]
@@ -16008,7 +16008,7 @@ return sum"#,
     assert!(code.contains("for e = 1, 3 do"), "{code}");
     assert!(!code.contains("while"), "{code}");
     assert!(code.contains("Q = 3"), "{code}");
-    assert!(sig.contains("15"), "{sig}");
+    assert_eq!(sig, "Completed|[15]|[]", "{sig}");
 }
 
 #[test]
@@ -16026,7 +16026,7 @@ return find(3), find(9)"#,
     );
     assert!(code.contains("for i = 1, 5 do"), "{code}");
     assert!(!code.contains("while"), "{code}");
-    assert!(sig.contains("[3, 0]"), "{sig}");
+    assert_eq!(sig, "Completed|[3, 0]|[]", "{sig}");
 }
 
 #[test]
@@ -16042,7 +16042,7 @@ return a"#,
     );
     assert!(code.contains("for i = 5, 3 do"), "{code}");
     assert!(!code.contains("while"), "{code}");
-    assert!(sig.contains("[0]"), "{sig}");
+    assert_eq!(sig, "Completed|[0]|[]", "{sig}");
 }
 
 #[test]
@@ -16060,7 +16060,7 @@ return sum"#,
     );
     assert!(code.contains("for i = 1, 4 do"), "{code}");
     assert!(!code.contains("while"), "{code}");
-    assert!(sig.contains("10"), "{sig}");
+    assert_eq!(sig, "Completed|[10]|[]", "{sig}");
 }
 
 #[test]
@@ -16225,7 +16225,7 @@ return a"#,
     assert!(code.contains("for i = 1, 3 do"), "{code}");
     assert!(!code.contains("local i"), "{code}");
     assert!(code.contains("local b = 10"), "{code}");
-    assert!(sig.contains("30"), "{sig}");
+    assert_eq!(sig, "Completed|[30]|[]", "{sig}");
 }
 
 #[test]
@@ -16300,7 +16300,7 @@ until i == 4
 return table.concat(out, ",")"#,
     );
     assert!(code.contains("while i <= 3 do"), "{code}");
-    assert!(sig.contains(r#""1,2,3""#), "{sig}");
+    assert_eq!(sig, "Completed|[\"1,2,3\"]|[]", "{sig}");
 }
 
 #[test]
@@ -16319,7 +16319,7 @@ end
 return sum"#,
     );
     assert!(code.contains("while i <= 3 do"), "{code}");
-    assert!(sig.contains("|[3]|"), "{sig}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
 }
 
 #[test]
@@ -16402,7 +16402,7 @@ end
 return a"#,
     );
     assert!(code.contains("for i = 1, 5 do"), "{code}");
-    assert!(sig.contains("|[3]|"), "{sig}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
 }
 
 #[test]
@@ -16420,17 +16420,38 @@ return a"#,
     );
     assert!(code.contains("for i = 1, 3 do"), "{code}");
     assert!(code.contains("x = 7"), "{code}");
-    assert!(sig.contains("|[27]|"), "{sig}");
+    assert_eq!(sig, "Completed|[27]|[]", "{sig}");
 }
 
 #[test]
-fn keeps_a_counted_while_when_a_goto_leaves_the_gap() {
-    // The jump can skip the loop from the gap; moving the start into the
-    // header would run a loop the original skipped.
+fn canonicalizes_a_counted_while_when_a_nested_goto_leaves_the_gap() {
+    // The goto sits in a nested block and targets the label after the loop, so
+    // it skips the loop without skipping the start store. The for header
+    // initialises exactly as the source did.
+    let (code, sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+_G.on = true
+if _G.on then goto done end
+while i <= 3 do
+  a = a + i
+  i = i + 1
+end
+::done::
+return a"#,
+    );
+    assert!(code.contains("for i = 1, 3 do"), "{code}");
+    assert_eq!(sig, "Completed|[0]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_when_a_top_level_goto_stands_in_the_gap() {
+    // The pass only proves a jump nested in its own block harmless; a jump at
+    // the gap's own level keeps the while even when it only leaves the region.
     let (code, _sig) = simplify_pass(
         r#"local i = 1
 local a = 0
-if _G.on then goto done end
+goto done
 while i <= 3 do
   a = a + i
   i = i + 1
@@ -16442,54 +16463,196 @@ return a"#,
 }
 
 #[test]
-fn canonicalizes_a_counted_while_at_the_counter_upper_bound() {
-    // Both ends of the signed 32-bit range are accepted; within that range a
-    // numeric for and the while advance identically, without an i64 overflow
-    // that a for terminates on and a while would continue past.
+fn canonicalizes_a_counted_while_with_a_nested_jump_in_the_gap() {
+    // The goto and its label are confined to the nested block, so no jump
+    // from before the start store can enter the gap around the counter.
     let (code, sig) = simplify_pass(
-        r#"local i = 2147483647
+        r#"local i = 1
 local a = 0
-while i <= 2147483647 do
-  a = a + 1
+do
+  local j = 0
+  while j < 2 do
+    j = j + 1
+    if j == 1 then goto out end
+  end
+  ::out::
+end
+while i <= 3 do
+  a = a + i
   i = i + 1
 end
 return a"#,
     );
-    assert!(code.contains("for i = 2147483647, 2147483647 do"), "{code}");
-    assert!(sig.contains("|[1]|"), "{sig}");
+    assert!(code.contains("for i = 1, 3 do"), "{code}");
+    assert_eq!(sig, "Completed|[6]|[]", "{sig}");
 }
 
 #[test]
-fn keeps_a_counted_while_past_the_counter_upper_bound() {
-    // An i64 counter that wraps to a value still below the limit would loop
-    // forever, while the for header terminates on the overflow; the range
-    // guard keeps the while until that difference is modelled.
-    let (code, sig) = simplify_pass(
-        r#"local i = 2147483648
-local a = 0
-while i <= 2147483648 do
-  a = a + 1
+fn canonical_loop_output_round_trips_through_the_parser() {
+    // Comparing two MIR executions cannot catch a printer that emits a
+    // different loop. Reparse and re-lower the printed source and execute it.
+    let src = r#"local sum = 0
+local i = 1
+local step = 3
+while i <= 5 do
+  if i == 3 then sum = sum + 100 end
+  sum = sum + i
   i = i + 1
 end
-return a"#,
-    );
-    assert!(code.contains("while i <= 2147483648 do"), "{code}");
-    assert!(sig.contains("|[1]|"), "{sig}");
+return sum, step"#;
+    let config = TransformConfig {
+        constant_propagation: false,
+        evaluate_calls: false,
+        simplification: true,
+        inlining: false,
+        dead_code: false,
+        unflatten: false,
+        table_constants: false,
+        handler_summary: false,
+        unroll: false,
+        vm_lift: false,
+        whole_program: false,
+        closed_region: false,
+        ..TransformConfig::default()
+    };
+    let mut module = lower(src);
+    transform(&mut module, &config);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("for i = 1, 5 do"), "{code}");
+    assert_eq!(signature(&run(&code)), signature(&run(src)), "{code}");
+    let lowered = lower(&code);
+    let reprinted = baka_codegen::generate(&lowered, &baka_codegen::CodegenConfig::default()).code;
+    assert_eq!(reprinted, code, "printed source is not a fixed point");
 }
 
 #[test]
-fn keeps_a_counted_while_whose_limit_is_past_the_counter_bound() {
+fn canonicalizes_a_counted_while_at_the_integer_upper_bound() {
+    // The last representable value below i64::MAX advances to i64::MAX and
+    // then fails the condition, exactly like the for header's final step.
     let (code, sig) = simplify_pass(
-        r#"local i = 2147483647
+        r#"local i = 9223372036854775806
 local a = 0
-while i <= 2147483648 do
+while i <= 9223372036854775806 do
   a = a + 1
   i = i + 1
 end
 return a"#,
     );
-    assert!(code.contains("while i <= 2147483648 do"), "{code}");
-    assert!(sig.contains("|[2]|"), "{sig}");
+    assert!(
+        code.contains("for i = 9223372036854775806, 9223372036854775806 do"),
+        "{code}"
+    );
+    assert_eq!(sig, "Completed|[1]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_limit_can_overflow() {
+    // At i64::MAX the while advance wraps to i64::MIN and the condition is
+    // still true, so the loop runs again; a numeric for stops on the overflow.
+    let (code, sig) = simplify_pass(
+        r#"local i = 9223372036854775807
+local a = 0
+while i <= 9223372036854775807 do
+  a = a + 1
+  if i < 0 then break end
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 9223372036854775807 do"), "{code}");
+    assert_eq!(sig, "Completed|[2]|[]", "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_counted_while_just_below_the_integer_upper_bound() {
+    let (code, sig) = simplify_pass(
+        r#"local i = 9223372036854775805
+local a = 0
+while i <= 9223372036854775806 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(
+        code.contains("for i = 9223372036854775805, 9223372036854775806 do"),
+        "{code}"
+    );
+    assert_eq!(sig, "Completed|[2]|[]", "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_luau_counted_while_at_the_exact_integer_boundary() {
+    // 2^53 - 1 is the largest double integer whose +1 advance is exact.
+    let (code, sig) = simplify_pass(
+        r#"local i: number = 9007199254740991
+local a = 0
+while i <= 9007199254740991 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(
+        code.contains("for i = 9007199254740991, 9007199254740991 do"),
+        "{code}"
+    );
+    assert_eq!(sig, "Completed|[1]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_luau_counted_while_whose_advance_is_not_exact() {
+    // 2^53 + 1 rounds back to 2^53, so the while never advances; an integer
+    // for would advance and terminate instead.
+    let (code, sig) = simplify_pass(
+        r#"local i: number = 9007199254740992
+local a = 0
+while i <= 9007199254740992 do
+  a = a + 1
+  if a > 2 then break end
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 9007199254740992 do"), "{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_luau_counted_while_below_the_exact_integer_range() {
+    // Below -2^53 the advance is already rounded, so the two forms no longer
+    // describe the same sequence of control values.
+    let (code, sig) = simplify_pass(
+        r#"local i: number = -18014398509481984
+local a = 0
+while i <= -18014398509481984 do
+  a = a + 1
+  if a > 2 then break end
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while"), "{code}");
+    assert!(!code.contains("for"), "{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_luau_counted_while_with_an_out_of_window_limit_that_never_runs() {
+    // The loop never executes, but the rewrite still only accepts bounds
+    // inside the exact window, so every emitted bound is an exact double.
+    let (code, sig) = simplify_pass(
+        r#"local i: number = 0
+local a = 0
+while i <= -18014398509481984 do
+  a = a + 1
+  i = i + 1
+end
+return a"#,
+    );
+    assert!(code.contains("while"), "{code}");
+    assert!(!code.contains("for"), "{code}");
+    assert_eq!(sig, "Completed|[0]|[]", "{sig}");
 }
 
 #[test]
@@ -16510,7 +16673,7 @@ return a + (t[1] and 10 or 0)"#,
     );
     assert!(code.contains("for i = 2, 3 do"), "{code}");
     assert!(code.contains("t[f()] = 5"), "{code}");
-    assert!(sig.contains("|[15]|"), "{sig}");
+    assert_eq!(sig, "Completed|[15]|[]", "{sig}");
 }
 
 #[test]

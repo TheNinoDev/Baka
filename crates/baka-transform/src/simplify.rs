@@ -16,8 +16,9 @@
 //!   method calls, arithmetic on variables and table construction are kept;
 //! * a counted `while` becomes a numeric `for` only when the counter has a
 //!   single binding, a literal start and limit, and one trailing increment,
-//!   and no closure, neighbouring statement or initializer can observe the
-//!   binding (see `canonicalize_counted_loops`).
+//!   when no closure, neighbouring statement or initializer can observe the
+//!   binding, and when the range is exact in both forms (see
+//!   `canonicalize_counted_loops`).
 //!
 //! These checks are intentionally syntactic and conservative. A condition
 //! they reject stays in the output even when a deeper analysis could have
@@ -93,11 +94,11 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 /// and the same shape with `i` declared earlier in the block and assigned a
 /// literal start before the loop. The start store need not be adjacent to the
 /// loop: statements in between are allowed when they neither read nor write the
-/// counter and contain no jump, and a label in that gap refuses because a
-/// `goto` could then reach the loop with the counter already advanced. The
-/// `for` evaluates its literal start and limit once and advances after every
-/// iteration that reaches the end of the body, exactly like the trailing
-/// update. Anything a `for` would change refuses the rewrite:
+/// counter and are not themselves a top-level `goto` or label, because a jump
+/// from before the store could otherwise reach the loop with the start value
+/// unsaved. The `for` evaluates its literal start and limit once and advances
+/// after every iteration that reaches the end of the body, exactly like the
+/// trailing update. Anything a `for` would change refuses the rewrite:
 ///
 /// * a closure captures the counter, because a `for` control variable is a
 ///   fresh cell per iteration while the `while` counter is shared;
@@ -107,9 +108,16 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 ///   the trailing update in a `while` but advances a `for`, and a jump may
 ///   enter or leave the loop around the update;
 /// * a statement between the start store and the loop reads or writes the
-///   counter or contains a jump, or a statement before the store or after the
-///   loop reads or writes it, because the loop header becomes the only binding
-///   and the outer local no longer exists;
+///   counter or is itself a `goto` or label, or a statement before the store
+///   or after the loop reads or writes it, because the loop header becomes the
+///   only binding and the outer local no longer exists. A label inside a
+///   nested block can only be targeted from that block, so the gap's own level
+///   is the only one checked;
+/// * the range would step past an exact integer limit: a Lua integer limit of
+///   `i64::MAX` wraps in the `while` but terminates in a numeric `for`, and a
+///   Luau start or limit outside `[-2^53, 2^53 - 1]` leaves the window where
+///   every bound and every advance is an exact double, so the `while` is kept
+///   even when the loop cannot run;
 /// * the enclosing `repeat ... until` condition reads the counter, because the
 ///   condition runs after the body and would no longer see the binding;
 /// * the start store assigns the counter in more than one target slot, because
@@ -230,7 +238,7 @@ fn rewrite_counted_while(
         };
         start
     };
-    if !fits_counter(start) || !fits_counter(limit) {
+    if !counter_range_supported(start, limit, luau) {
         return false;
     }
     // The declaration slot must be removable without dropping evaluation.
@@ -268,7 +276,7 @@ fn rewrite_counted_while(
     }
     if stmts_read_var(&stmts[init_index + 1..index], cell)
         || stmts_write_var(&stmts[init_index + 1..index], cell)
-        || stmts_have_jump(&stmts[init_index + 1..index])
+        || stmts_have_top_level_jump(&stmts[init_index + 1..index])
     {
         return false;
     }
@@ -380,8 +388,24 @@ fn integral_value(e: &Expr, luau: bool) -> Option<i64> {
     }
 }
 
-fn fits_counter(value: i64) -> bool {
-    (i32::MIN as i64..=i32::MAX as i64).contains(&value)
+/// Whether a `while` and a numeric `for` advance identically over the range.
+///
+/// The step is always one. A Lua integer `while` wraps at `i64::MAX`; a limit
+/// of `i64::MAX` is therefore still satisfied after the wrap and the loop
+/// continues, while a numeric `for` stops on that overflow. Every other
+/// integer range advances without wrapping before the condition fails.
+///
+/// Luau numbers are doubles: `i + 1` is exact only while the whole visited
+/// range lies in `[-2^53, 2^53 - 1]`, and the rewrite drives the loop with
+/// integer literals, so both endpoints must lie in that window. The window
+/// is required even when the loop cannot run, so every bound the rewrite
+/// emits is then guaranteed to be an exact double.
+fn counter_range_supported(start: i64, limit: i64, luau: bool) -> bool {
+    if !luau {
+        return limit != i64::MAX;
+    }
+    const EXACT: i64 = 1 << 53;
+    (-EXACT..=EXACT - 1).contains(&start) && (-EXACT..=EXACT - 1).contains(&limit)
 }
 
 fn literal_slot(vars: &[VarId], values: &[Expr], cell: VarId, luau: bool) -> Option<i64> {
@@ -480,6 +504,18 @@ fn stmts_write_var(stmts: &[Statement], cell: VarId) -> bool {
         | StmtKind::GenericFor { body, .. } => stmts_write_var(&body.stmts, cell),
         _ => false,
     })
+}
+
+/// Whether the statements at this level are themselves a goto or a label.
+///
+/// A label declared inside a nested block is only visible to jumps in that
+/// block; a jump from before the counter's start store cannot enter it. A
+/// top-level label can be reached from before the store, so only the
+/// statements at the gap's own level are checked.
+fn stmts_have_top_level_jump(stmts: &[Statement]) -> bool {
+    stmts
+        .iter()
+        .any(|st| matches!(&st.kind, StmtKind::Goto(_) | StmtKind::Label(_)))
 }
 
 fn stmts_have_jump(stmts: &[Statement]) -> bool {
