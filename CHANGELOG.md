@@ -154,6 +154,15 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A repeated assignment target kept the wrong value in Lua**: the sandbox
+  stored every assignment target left to right, so `x, y, x = 3, 4, 5` left
+  `x = 5` where the reference Lua compiler stores targets right to left and
+  leaves `x = 3`. The same order was observable through `__newindex`, and a
+  pure chunk folded to the wrong constant while verification matched the
+  sandbox against itself. The store order now follows the reference compiler
+  per dialect: Lua writes targets right to left, Luau keeps its left-to-right
+  order. Constant propagation drops a binding written twice in one statement,
+  because the surviving value depends on that order.
 - **A bare declaration stored once still resolves as an API alias**: the risk
   inventory only followed `local run = os.execute`, so a script that split the
   declaration from the store — `local run` then `run = os.execute` — hid the

@@ -96,6 +96,32 @@ fn multiple_assignment_targets_evaluate_left_to_right() {
 }
 
 #[test]
+fn assignment_stores_follow_the_dialect_order() {
+    // PUC Lua emits the store for the last variable first and unwinds, so a
+    // duplicated target keeps the leftmost value. Luau's compileStatAssign
+    // assigns left to right, so it keeps the rightmost one. Oracle: Lua 5.4.5
+    // and luau-lang/luau Compiler/src/Compiler.cpp.
+    let duplicates = r#"local z = 0
+z, z = 1, 2
+local t = { 0 }
+t[1], t[1] = 10, 20
+return z, t[1]"#;
+    let lua = lua_returns(duplicates);
+    assert_eq!(lua[0].as_i64(), Some(1), "lua local: {lua:?}");
+    assert_eq!(lua[1].as_i64(), Some(10), "lua index: {lua:?}");
+    let luau = luau_returns(duplicates);
+    assert_eq!(luau[0].as_f64(), Some(2.0), "luau local: {luau:?}");
+    assert_eq!(luau[1].as_f64(), Some(20.0), "luau index: {luau:?}");
+
+    // The store order is observable through `__newindex` as well.
+    let order = r#"local seen = {}
+        local sink = setmetatable({}, { __newindex = function(_, k) seen[#seen + 1] = tostring(k) end })
+        sink[1], sink[2] = "a", "b"
+        return table.concat(seen, ",")"#;
+    assert_eq!(lua_returns(order)[0].as_str(), Some("2,1"));
+    assert_eq!(luau_returns(order)[0].as_str(), Some("1,2"));
+}
+#[test]
 fn a_target_prefix_triggers_index_metamethods_before_the_value() {
     let r = returns(
         r#"local log = {}

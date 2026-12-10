@@ -85,6 +85,15 @@ Structured MIR keeps evaluation order, multiple returns, varargs, closures,
 upvalues, metamethods and aliasing explicit. Rewrites only run when their
 preconditions are proven on the MIR.
 
+Assignment target prefixes are evaluated left to right in both dialects, while
+the stores follow the reference compiler: PUC Lua writes the targets right to
+left, so a target repeated in one list keeps its leftmost value, and Luau writes
+them left to right, so the rightmost value wins. The store order is observable
+through `__newindex` and is covered by the Lua 5.4 conformance corpus. A
+repeated target is the one construct that can change meaning under an explicit
+dialect conversion; differential verification catches an unfolded chunk instead
+of accepting a result with a different value.
+
 The sandbox that decides every fold is itself checked against the reference Lua
 5.4 interpreter. A curated corpus and a grammar-directed randomized corpus over
 16 families (numeric and integer edges, floats, strings, tables, control flow,
