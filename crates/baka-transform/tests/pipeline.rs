@@ -16172,7 +16172,7 @@ return a"#,
 
 #[test]
 fn keeps_a_counted_while_that_continues() {
-    // Continue skips the trailing increment in a while but advances a for,
+    // Continue skips the trailing advance in a while but advances a for,
     // so the rewrite must refuse whenever one can be reached.
     let (code, _sig) = simplify_pass(
         r#"local i = 1
@@ -16372,10 +16372,8 @@ return a"#,
 }
 
 #[test]
-fn keeps_a_counted_while_with_a_non_unit_step() {
-    // Only the canonical `i = i + 1` advance names a step the for header can
-    // represent.
-    let (code, _sig) = simplify_pass(
+fn canonicalizes_a_counted_while_with_a_step() {
+    let (code, sig) = simplify_pass(
         r#"local i = 1
 local a = 0
 while i <= 5 do
@@ -16384,7 +16382,164 @@ while i <= 5 do
 end
 return a"#,
     );
+    assert!(code.contains("for i = 1, 5, 2 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert_eq!(sig, "Completed|[9]|[]", "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_counted_while_with_a_negative_step() {
+    let (code, sig) = simplify_pass(
+        r#"local i = 5
+local a = 0
+while i >= 1 do
+  a = a + i
+  i = i - 2
+end
+return a"#,
+    );
+    assert!(code.contains("for i = 5, 1, -2 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert_eq!(sig, "Completed|[9]|[]", "{sig}");
+}
+
+#[test]
+fn canonicalizes_a_luau_counted_while_with_a_number_step() {
+    let (code, sig) = simplify_pass(
+        r#"local i: number = 1
+local a = 0
+while i <= 5 do
+  a = a + i
+  i = 2 + i
+end
+return a"#,
+    );
+    assert!(code.contains("for i = 1, 5, 2 do"), "{code}");
+    assert!(!code.contains("while"), "{code}");
+    assert_eq!(sig, "Completed|[9]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_step_against_the_condition() {
+    let (code, sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 5 do
+  a = a + 1
+  if a > 2 then break end
+  i = i - 1
+end
+return a"#,
+    );
     assert!(code.contains("while i <= 5 do"), "{code}");
+    assert!(!code.contains("for"), "{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_zero_step() {
+    let (code, sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 5 do
+  a = a + 1
+  if a > 3 then break end
+  i = i + 0
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 5 do"), "{code}");
+    assert!(!code.contains("for"), "{code}");
+    assert_eq!(sig, "Completed|[4]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_step_can_overflow() {
+    // The limit plus one advance leaves the integer range, so the while wraps
+    // and continues where a for would stop.
+    let (code, sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+while i <= 9223372036854775806 do
+  a = a + 1
+  if a > 2 then break end
+  i = i + 2
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 9223372036854775806 do"), "{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_whose_negative_step_can_underflow() {
+    let (code, sig) = simplify_pass(
+        r#"local i = -9223372036854775807
+local a = 0
+while i >= -9223372036854775807 do
+  a = a + 1
+  if a > 2 then break end
+  i = i - 2
+end
+return a"#,
+    );
+    assert!(code.contains("while i >= -9223372036854775807 do"), "{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_luau_counted_while_with_a_fractional_step() {
+    let (code, sig) = simplify_pass(
+        r#"local i: number = 1
+local a = 0
+while i <= 2 do
+  a = a + 1
+  i = i + 0.5
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 2 do"), "{code}");
+    assert!(!code.contains("for"), "{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_counted_while_with_a_dynamic_step() {
+    // The advance must be a literal: a value computed at runtime cannot enter
+    // the for header.
+    let (code, sig) = simplify_pass(
+        r#"local i = 1
+local a = 0
+local s = #_G + 2
+while i <= 5 do
+  a = a + 1
+  if a > 2 then break end
+  i = i + s
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 5 do"), "{code}");
+    assert!(!code.contains("for"), "{code}");
+    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+}
+
+#[test]
+fn keeps_a_luau_counted_while_with_a_step_outside_the_exact_range() {
+    // 2^53 is the first magnitude the integer literal and its double no
+    // longer share as a spelling the rewrite can emit.
+    let (code, sig) = simplify_pass(
+        r#"local i: number = 1
+local a = 0
+while i <= 5 do
+  a = a + 1
+  if a > 2 then break end
+  i = i + 9007199254740992
+end
+return a"#,
+    );
+    assert!(code.contains("while i <= 5 do"), "{code}");
+    assert!(!code.contains("for"), "{code}");
+    assert_eq!(sig, "Completed|[1]|[]", "{sig}");
 }
 
 #[test]

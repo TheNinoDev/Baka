@@ -15,9 +15,9 @@
 //!   truncation/type-assert nodes). Indexing may invoke `__index`, and calls,
 //!   method calls, arithmetic on variables and table construction are kept;
 //! * a counted `while` becomes a numeric `for` only when the counter has a
-//!   single binding, a literal start and limit, and one trailing increment,
-//!   when no closure, neighbouring statement or initializer can observe the
-//!   binding, and when the range is exact in both forms (see
+//!   single binding, a literal start, limit and nonzero step, and one trailing
+//!   advance, when no closure, neighbouring statement or initializer can
+//!   observe the binding, and when the range is exact in both forms (see
 //!   `canonicalize_counted_loops`).
 //!
 //! These checks are intentionally syntactic and conservative. A condition
@@ -81,7 +81,7 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 
 /// Rewrite a counted `while` loop into an equivalent numeric `for`.
 ///
-/// The shape is
+/// The shapes are
 ///
 /// ~~~lua
 /// local i = 1
@@ -91,7 +91,12 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 /// end
 /// ~~~
 ///
-/// and the same shape with `i` declared earlier in the block and assigned a
+/// and its descending form `while i >= 1 ... i = i - 1`, with a literal step
+/// other than one: `while i <= 9 ... i = i + 2` becomes
+/// `for i = 1, 9, 2`. The advance must move the counter toward its bound, so
+/// `<=` pairs with a positive step and `>=` with a negative one; a zero step
+/// or a step with no exact integer value is refused. The same shape
+/// applies when `i` is declared earlier in the block and assigned a
 /// literal start before the loop. The start store need not be adjacent to the
 /// loop: statements in between are allowed when they neither read nor write the
 /// counter and are not themselves a top-level `goto` or label, because a jump
@@ -103,7 +108,7 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 /// * a closure captures the counter, because a `for` control variable is a
 ///   fresh cell per iteration while the `while` counter is shared;
 /// * the body writes the counter anywhere besides its single trailing
-///   `i = i + 1`;
+///   `i = i + <step>` or `i = i - <step>`;
 /// * the body contains `continue`, `goto` or a label, because `continue` skips
 ///   the trailing update in a `while` but advances a `for`, and a jump may
 ///   enter or leave the loop around the update;
@@ -113,11 +118,12 @@ fn captured_vars(module: &Module) -> std::collections::BTreeSet<VarId> {
 ///   only binding and the outer local no longer exists. A label inside a
 ///   nested block can only be targeted from that block, so the gap's own level
 ///   is the only one checked;
-/// * the range would step past an exact integer limit: a Lua integer limit of
-///   `i64::MAX` wraps in the `while` but terminates in a numeric `for`, and a
-///   Luau start or limit outside `[-2^53, 2^53 - 1]` leaves the window where
-///   every bound and every advance is an exact double, so the `while` is kept
-///   even when the loop cannot run;
+/// * the range would step past the integer bounds: a Lua `while` wraps where
+///   a numeric `for` stops on its iteration count, so the limit plus one
+///   advance must stay representable (a limit of `i64::MAX` with step one is
+///   the `i64::MAX` special case), and a Luau start, limit or step outside
+///   `[-2^53, 2^53 - 1]` leaves the window where every value the rewrite emits
+///   is an exact double, so the `while` is kept even when the loop cannot run;
 /// * the enclosing `repeat ... until` condition reads the counter, because the
 ///   condition runs after the body and would no longer see the binding;
 /// * the start store assigns the counter in more than one target slot, because
@@ -176,7 +182,7 @@ fn rewrite_counted_while(
     luau: bool,
     tail: Option<&Expr>,
 ) -> bool {
-    let Some((cell, limit)) = counted_condition(&stmts[index], captured, luau) else {
+    let Some((cell, limit, step)) = counted_condition(&stmts[index], captured, luau) else {
         return false;
     };
     if tail.is_some_and(|cond| expr_reads_var(cond, cell)) {
@@ -238,7 +244,7 @@ fn rewrite_counted_while(
         };
         start
     };
-    if !counter_range_supported(start, limit, luau) {
+    if !counter_range_supported(start, limit, step, luau) {
         return false;
     }
     // The declaration slot must be removable without dropping evaluation.
@@ -312,7 +318,11 @@ fn rewrite_counted_while(
         var: cell,
         start: Expr::int(start),
         limit: Expr::int(limit),
-        step: None,
+        step: if step == 1 {
+            None
+        } else {
+            Some(Expr::int(step))
+        },
         body,
     };
     true
@@ -322,16 +332,11 @@ fn counted_condition(
     st: &Statement,
     captured: &std::collections::BTreeSet<VarId>,
     luau: bool,
-) -> Option<(VarId, i64)> {
+) -> Option<(VarId, i64, i64)> {
     let StmtKind::While { cond, body } = &st.kind else {
         return None;
     };
-    let Expr::Binary {
-        op: BinOp::Le,
-        lhs,
-        rhs,
-    } = cond
-    else {
+    let Expr::Binary { op, lhs, rhs } = cond else {
         return None;
     };
     let Expr::Var(cell) = &**lhs else {
@@ -344,13 +349,21 @@ fn counted_condition(
         return None;
     }
     let (last, rest) = body.stmts.split_last()?;
-    if !is_counter_increment(last, *cell, luau) {
+    let step = counter_step(last, *cell, luau)?;
+    // The advance must move toward the bound the condition compares against:
+    // a step of the opposite sign never reaches it.
+    let ascending = match op {
+        BinOp::Le => true,
+        BinOp::Ge => false,
+        _ => return None,
+    };
+    if ascending != (step > 0) {
         return None;
     }
     if stmts_write_var(rest, *cell) || stmts_have_jump(rest) {
         return None;
     }
-    Some((*cell, limit))
+    Some((*cell, limit, step))
 }
 
 /// The exact integer value of a counter literal.
@@ -390,22 +403,29 @@ fn integral_value(e: &Expr, luau: bool) -> Option<i64> {
 
 /// Whether a `while` and a numeric `for` advance identically over the range.
 ///
-/// The step is always one. A Lua integer `while` wraps at `i64::MAX`; a limit
-/// of `i64::MAX` is therefore still satisfied after the wrap and the loop
-/// continues, while a numeric `for` stops on that overflow. Every other
-/// integer range advances without wrapping before the condition fails.
+/// A Lua integer `while` wraps at the integer bounds, where a numeric `for`
+/// stops on its precomputed iteration count. The first advance past the bound
+/// must therefore stay representable: every visited value lies on the bounded
+/// side of `limit`, so `limit + step` being representable covers the whole
+/// range. With step one that is exactly `limit != i64::MAX`.
 ///
-/// Luau numbers are doubles: `i + 1` is exact only while the whole visited
-/// range lies in `[-2^53, 2^53 - 1]`, and the rewrite drives the loop with
-/// integer literals, so both endpoints must lie in that window. The window
-/// is required even when the loop cannot run, so every bound the rewrite
-/// emits is then guaranteed to be an exact double.
-fn counter_range_supported(start: i64, limit: i64, luau: bool) -> bool {
+/// Luau numbers are doubles and its numeric `for` adds the step and compares
+/// on every iteration, so the sequence of control values is identical to the
+/// `while`'s. The rewrite still drives the loop with integer literals: every
+/// value in the header must lie in `[-2^53, 2^53 - 1]`, where an integer
+/// literal and the double it denotes are the same value, so each emits as an
+/// exact double. The window is required even when the loop cannot run.
+fn counter_range_supported(start: i64, limit: i64, step: i64, luau: bool) -> bool {
+    if step == 0 {
+        return false;
+    }
     if !luau {
-        return limit != i64::MAX;
+        return limit.checked_add(step).is_some();
     }
     const EXACT: i64 = 1 << 53;
-    (-EXACT..=EXACT - 1).contains(&start) && (-EXACT..=EXACT - 1).contains(&limit)
+    [start, limit, step]
+        .iter()
+        .all(|value| (-EXACT..=EXACT - 1).contains(value))
 }
 
 fn literal_slot(vars: &[VarId], values: &[Expr], cell: VarId, luau: bool) -> Option<i64> {
@@ -425,27 +445,39 @@ fn literal_target(
     integral_value(values.get(slot)?, luau)
 }
 
-fn is_counter_increment(st: &Statement, cell: VarId, luau: bool) -> bool {
+/// The literal advance of `i = i + <step>` or `i = i - <step>`.
+///
+/// A zero step is not an advance and is refused. A Lua chunk accepts only
+/// integer literals, for the same reason as the start and limit; Luau accepts
+/// an integral number literal. The counter may sit on either side of an
+/// addition, but a subtraction only advances when the counter is the left
+/// operand.
+fn counter_step(st: &Statement, cell: VarId, luau: bool) -> Option<i64> {
     let StmtKind::Assign { targets, values } = &st.kind else {
-        return false;
+        return None;
     };
     if targets.len() != 1 || values.len() != 1 {
-        return false;
+        return None;
     }
     if !matches!(&targets[0], Place::Var(v) if *v == cell) {
-        return false;
+        return None;
     }
-    let Expr::Binary {
-        op: BinOp::Add,
-        lhs,
-        rhs,
-    } = &values[0]
-    else {
-        return false;
+    let Expr::Binary { op, lhs, rhs } = &values[0] else {
+        return None;
     };
     let is_cell = |e: &Expr| matches!(e, Expr::Var(v) if *v == cell);
-    let is_one = |e: &Expr| integral_value(e, luau) == Some(1);
-    (is_cell(lhs) && is_one(rhs)) || (is_cell(rhs) && is_one(lhs))
+    let step = if is_cell(lhs) {
+        match op {
+            BinOp::Add => integral_value(rhs, luau)?,
+            BinOp::Sub => integral_value(rhs, luau)?.checked_neg()?,
+            _ => return None,
+        }
+    } else if is_cell(rhs) && *op == BinOp::Add {
+        integral_value(lhs, luau)?
+    } else {
+        return None;
+    };
+    (step != 0).then_some(step)
 }
 
 fn strip_local_var(st: &mut Statement, cell: VarId) {

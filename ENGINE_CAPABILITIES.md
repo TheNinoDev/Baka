@@ -1025,20 +1025,23 @@ A counted `while` loop becomes a numeric `for`: when a block-local counter is
 bound to an integer literal before the loop (statements in between may not
 read or write the counter, and a `goto` or label at their own level refuses
 because a jump from before the start store could otherwise enter the loop),
-the condition is `counter <= limit` with an integer literal limit, and the
-body ends in exactly one `counter = counter + 1`, the loop is emitted as
-`for counter = start, limit do ... end`. The body may return, break or read
-the counter, so the rewrite covers bounded decode loops that unrolling refuses
-because of an early return. It is refused when a closure captures the counter,
-the body writes it anywhere else, the body contains `continue`, `goto` or a
-label, another statement in the block reads or writes it, the condition of an
-enclosing `repeat` reads it, the start store assigns it in more than one
-target slot, or the declaration or initializer cannot be split without moving
-a value. The range must also advance by exactly one in both forms: a Lua
-integer limit of `i64::MAX` is refused because the `while` wraps and continues
-where the `for` stops, and a Luau start or limit outside `[-2^53, 2^53 - 1]`
-is refused because every bound and every advance is exact only inside that
-window. A Lua float counter
+the condition is `counter <= limit` or `counter >= limit` with an integer
+literal limit, and the body ends in exactly one `counter = counter + step`
+or `counter = counter - step` with a nonzero integer literal step facing the
+condition, the loop is emitted as `for counter = start, limit[, step] do ...
+end`. The body may return, break or read the counter, so the rewrite covers
+bounded decode loops that unrolling refuses because of an early return. It is
+refused when a closure captures the counter, the body writes it anywhere else,
+the body contains `continue`, `goto` or a label, another statement in the
+block reads or writes it, the condition of an enclosing `repeat` reads it,
+the start store assigns it in more than one target slot, the step is not a
+nonzero pure integer literal or moves away from the bound, or the declaration
+or initializer cannot be split without moving a value. The range must also
+advance without wrapping in both forms: the limit plus one advance must stay
+representable, so a Lua limit of `i64::MAX` with step one is refused because
+the `while` wraps and continues where the `for` stops, and a Luau start,
+limit or step outside `[-2^53, 2^53 - 1]` is refused because every value the
+rewrite emits is an exact double. A Lua float counter
 is never converted, because a `for` would change its integer/float identity;
 an integral Luau numeral in that window is accepted because Luau has a single
 number type, except a negative zero, whose sign an integer `0` would erase.
