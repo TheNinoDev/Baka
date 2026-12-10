@@ -38,7 +38,8 @@ proven:
 
 1. Unambiguous syntax from the parsed tree: type annotations, compound
    assignment, `continue`, if-expressions, interpolated strings and type
-   assertions select Luau; labels and `goto` select Lua.
+   assertions select Luau; labels, `goto` and Lua 5.4 local attributes
+   (`<const>`, `<close>`) select Lua.
 2. Free global and library references from the parsed tree, with lexical
    scoping. Luau-only members (`math.round`, `math.clamp`, `math.sign`,
    `math.map`, `math.lerp`, `math.isnan`, `math.isinf`, `math.isfinite`,

@@ -126,8 +126,15 @@ fn scan_block_syntax(block: &Block, luau: &mut i32, lua: &mut i32) {
             }
             StmtKind::Local { names, values } => {
                 for name in names {
-                    if name.ty.is_some() || name.attrib.is_some() {
+                    if name.ty.is_some() {
                         *luau += 1;
+                    }
+                    // `<const>` and `<close>` are Lua 5.4 attribute syntax.
+                    // Luau has no attributed locals, so an attribute is proof
+                    // of the Lua dialect; counting it as Luau evidence made a
+                    // 5.4 chunk run and print under Luau number semantics.
+                    if name.attrib.is_some() {
+                        *lua += 1;
                     }
                 }
                 for expr in values {
@@ -1042,6 +1049,24 @@ mod dialect_tests {
         assert_eq!(detect_language("local bits = 1 bits |= 2 bits &= 3"), Language::Luau);
         assert_eq!(detect_language("local x = 1 x <<= 2 x >>= 1"), Language::Luau);
         assert_eq!(detect_language("local s = \u{0060}x = {1}\u{0060}"), Language::Luau);
+    }
+
+    #[test]
+    fn a_lua_local_attribute_is_lua_syntax() {
+        // `<const>` and `<close>` are Lua 5.4 attributes. Luau has no
+        // attributed locals, so the attribute proves the Lua dialect; when it
+        // counted as Luau evidence the chunk ran with Luau's single-number
+        // model and printed `1` for the literal `1.0`.
+        assert_eq!(
+            detect_language("local a <const> = 1.0\nprint(a)"),
+            Language::Lua
+        );
+        assert_eq!(
+            detect_language("local a <close> = nil\nprint(a)"),
+            Language::Lua
+        );
+        // A plain local is still undecided.
+        assert_eq!(detect_language("local a = 1\nprint(a)"), Language::Unknown);
     }
 
     #[test]
