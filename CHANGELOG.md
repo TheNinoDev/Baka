@@ -7,6 +7,15 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A nested state choice ends at the loop exit**: a leaf of a recovered
+  choice may now stop at the loop exit or by a break instead of returning from
+  the enclosing function. The branch replaces the loop, so falling out of it
+  continues where the stop did; when a later read observes the state, the leaf
+  writes the value the path stopped at. A fork met inside a choice leaf may
+  also leave the loop at two different states: each nested side writes its own
+  value, the leaf ends at the split, and the choice collapses like a top-level
+  fork. A leaf that runs back into an already emitted state still keeps the
+  dispatcher.
 - **A guarded dispatcher's forked update is unflattened**: the trailing exit
   guard of a `while true` dispatcher is now cut before the dispatch region is
   read, exactly like the equality reader already cut it, so a forked state
@@ -15,9 +24,8 @@ semantic versioning once the engine leaves 0.x.
   and every fork side stores: a side that leaves the loop ends the trace, a
   side that continues is dispatched like any other, and a fork whose sides
   leave at different states writes each side's own value. Only the guard
-  statement itself has to trail the dispatch; a guard with an `else` branch, a
-  cycle met while following a path and a split exit inside a nested state
-  choice still keep the dispatcher.
+  statement itself has to trail the dispatch; a guard with an `else` branch and
+  a cycle met while following a path still keep the dispatcher.
 - **A nested split exit inside a recovered fork is unflattened**: when a path
   of a recovered fork meets a second fork whose two sides leave the loop at
   different states, each nested side now writes its own final state (or

@@ -51,8 +51,8 @@
 //! A trailing `if` whose paths leave the loop at different states is a split
 //! exit: the recovered branch writes each side's own final state when a later
 //! read observes it, and writes nothing when nothing reads the state after the
-//! loop. Only a fork that is itself the dispatch tree may split; a fork met
-//! while following a path still needs both sides to leave at one state.
+//! loop. A fork met while following a path, or inside a nested state choice,
+//! splits the same way.
 //!
 //! A `while true` body may test its exit before the dispatch (`if pc == 0 then
 //! break end` as the first statement). That test runs where a loop header
@@ -4476,7 +4476,8 @@ enum ArmEnd {
     },
     /// A nested `if` chain whose every path stores a next state. Deeper than
     /// a [`ArmEnd::Fork`], so each path is traced and emitted in its own
-    /// branch; every path must leave the enclosing function.
+    /// branch; every path must end the dispatcher instead of re-entering it: a
+    /// return, a break, a final state, or a fork that left at its own state.
     Choice(Box<NextChoice>),
     /// One side of a trailing `if` stores the next state while the other
     /// returns from the enclosing function. The return stays on its side of
@@ -4752,7 +4753,8 @@ enum ForkEnd {
     Split,
 }
 
-/// Whether a two-sided fork may leave the dispatcher at two different states.
+/// How a two-sided fork writes the state when its sides leave the dispatcher
+/// at two different states.
 #[derive(Clone, Copy)]
 enum SplitExit<'a> {
     /// Each side leaves at its own state and the state is observed after the
@@ -4761,16 +4763,6 @@ enum SplitExit<'a> {
     /// Each side leaves at its own state and the state is never read after the
     /// loop, so neither side needs a write.
     Dead,
-    /// The sides must reach one shared exit state, or a path that returns.
-    /// A choice leaf is traced this way because it must leave the enclosing
-    /// function instead of ending the trace at a fork.
-    Refuse,
-}
-
-impl SplitExit<'_> {
-    fn allows_split(&self) -> bool {
-        !matches!(self, SplitExit::Refuse)
-    }
 }
 
 /// Trace both paths of a fork and build the branch that selects between them.
@@ -4855,7 +4847,7 @@ fn fork_branch(
                 (PathEnd::Stop(a), PathEnd::Return) => ForkEnd::Terminal(a.clone()),
                 (PathEnd::Return, PathEnd::Stop(b)) => ForkEnd::Terminal(b.clone()),
                 (PathEnd::Return, PathEnd::Return) => ForkEnd::Terminal(then_start.clone()),
-                _ if split.allows_split() => {
+                _ => {
                     // A nested split wrote its own value; only a side that
                     // stops at a literal state still needs a write here.
                     let (then_state, else_state) = match (&then_end, &else_end) {
@@ -4869,11 +4861,10 @@ fn fork_branch(
                             then_state.map(|state| write(state)),
                             else_state.map(|state| write(state)),
                         ),
-                        SplitExit::Dead | SplitExit::Refuse => (None, None),
+                        SplitExit::Dead => (None, None),
                     });
                     ForkEnd::Split
                 }
-                _ => return None,
             };
             for (state, _) in &then_path.states {
                 emitted.push(state.clone());
@@ -4900,8 +4891,10 @@ fn fork_branch(
 }
 
 /// Emit one nested state choice as a runtime condition with one branch per
-/// leaf. Each leaf must begin a path that leaves the enclosing function,
-/// because the recovered branch replaces the loop and cannot fall through.
+/// leaf. A leaf must leave the enclosing function, leave the loop at its own
+/// state, or already have written that state inside a nested split: the
+/// recovered branch replaces the loop, so nothing may re-enter it. A leaf that
+/// stops is written back through `split` exactly like a fork side.
 #[allow(clippy::too_many_arguments)]
 fn emit_choice(
     choice: &NextChoice,
@@ -4911,6 +4904,7 @@ fn emit_choice(
     seen: &BTreeSet<State>,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
+    split: SplitExit<'_>,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
     span: Span,
@@ -4929,6 +4923,7 @@ fn emit_choice(
         seen,
         &mut *arm_of,
         prepare,
+        split,
         transition_fns,
         effect_fns,
         span,
@@ -4944,6 +4939,7 @@ fn emit_choice(
         seen,
         &mut *arm_of,
         prepare,
+        split,
         transition_fns,
         effect_fns,
         span,
@@ -4965,6 +4961,7 @@ fn emit_choice_side(
     seen: &BTreeSet<State>,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
+    split: SplitExit<'_>,
     transition_fns: &TransitionFns,
     effect_fns: &EffectFns,
     span: Span,
@@ -4980,8 +4977,6 @@ fn emit_choice_side(
             if let Some(store) = store {
                 body.push(store);
             }
-            // A choice leaf must leave the enclosing function, so a nested
-            // split exit is not representable here.
             let path = trace_path(
                 &next,
                 &BTreeSet::new(),
@@ -4989,19 +4984,30 @@ fn emit_choice_side(
                 shape,
                 &mut *arm_of,
                 prepare,
-                SplitExit::Refuse,
+                split,
                 depth + 1,
                 span,
             )?;
             // The recovered branch replaces the loop, so it must not fall
-            // through: every leaf has to leave the enclosing function.
-            if !matches!(path.end, PathEnd::Return) {
-                return None;
-            }
+            // back into it. A return, a split that already wrote its value on
+            // each nested side and a stop all end the dispatcher; a stop at a
+            // state a later read observes is written after the leaf's work, on
+            // the leaf that ends there.
+            let final_store = match &path.end {
+                PathEnd::Return | PathEnd::Split => None,
+                PathEnd::Stop(final_state) => match split {
+                    SplitExit::Store(write) => Some(write(final_state)),
+                    SplitExit::Dead => None,
+                },
+                PathEnd::Merge(_) => return None,
+            };
             for (state, _) in &path.states {
                 emitted.push(state.clone());
             }
             body.extend(path.stmts);
+            if let Some(store) = final_store {
+                body.push(store);
+            }
         }
         NextTarget::Choice(nested) => {
             body.push(emit_choice(
@@ -5012,6 +5018,7 @@ fn emit_choice_side(
                 seen,
                 arm_of,
                 prepare,
+                split,
                 transition_fns,
                 effect_fns,
                 span,
@@ -5831,7 +5838,8 @@ fn branch_target(block: &Block, source: StateSource) -> Option<(Option<Block>, N
 ///
 /// A two-way choice is handled by [`conditional_fork`], which can rejoin its
 /// paths. This deeper form emits one branch per path, so the trace only
-/// accepts it when every path leaves the enclosing function.
+/// accepts it when every path ends the dispatcher: a return, a break, a final
+/// state, or a fork that left at its own state.
 fn conditional_choice(stmt: &Statement, source: StateSource) -> Option<Box<NextChoice>> {
     let StmtKind::If {
         branches,
@@ -6925,8 +6933,9 @@ fn trace_tree(
                 state = next_state;
             }
             // A nested choice emits one branch per stored state. Every path
-            // must return, so the recovered code cannot fall through and no
-            // state value follows it.
+            // ends the dispatcher, and a path that stops at a state a later
+            // read observes writes it on its own branch, so no single state
+            // value follows the reconstructed code.
             ArmEnd::Choice(choice) => {
                 let mut emitted: Vec<State> = Vec::new();
                 let mut branch = Block::new(vec![emit_choice(
@@ -6937,6 +6946,7 @@ fn trace_tree(
                     &seen,
                     &mut arm_of,
                     &prepare,
+                    split_exit,
                     transition_fns,
                     effect_fns,
                     Span::default(),

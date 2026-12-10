@@ -685,7 +685,10 @@ back after the block if a later read observes it; when they leave at different
 states each side writes its own value, or nothing when nothing reads the state
 after the loop. A fork met while following a path may split the same way: each
 nested side writes its own value, and the enclosing path ends where the branch
-ends; a split inside a nested state choice is still kept. A `while true` body
+ends. A nested state choice traces each leaf through its arm: a leaf may
+return, or stop at the loop exit or by a break, in which case its branch writes
+the state it stopped at when a later read observes it; a fork met inside a leaf
+splits the same way and ends the leaf. A `while true` body
 whose first statement is the exit guard
 (`if pc == 0 then break end`) is traced as a header test, because the guard runs
 before the dispatch. The same guard after the dispatch is the loop control
@@ -744,9 +747,9 @@ update that does not fold for the state the trace reaches, a resolved guard
 whose update reads a local it declares, and a handler closure that is also
 called outside the dispatcher. A fork is preserved when both paths return to the fork state,
 when a returning path meets a nested fork or a returning fork, when the
-dispatcher is a `repeat ... until` loop, when a split exit appears inside a
-nested state choice, when a returning side writes the state or jumps out of the
-recovered region, or when the repeated region declares a local.
+dispatcher is a `repeat ... until` loop, when a returning side writes the
+state or jumps out of the recovered region, or when the repeated region
+declares a local.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or
