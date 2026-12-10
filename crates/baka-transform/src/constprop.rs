@@ -128,9 +128,25 @@ impl<'a> Propagator<'a> {
                 let bind: Vec<Option<Literal>> = (0..targets.len())
                     .map(|i| values.get(i).and_then(|e| e.as_literal()))
                     .collect();
+                // A variable written twice in one statement keeps the leftmost
+                // value in Lua and the rightmost in Luau, so no single value
+                // is safe to propagate. Drop the binding instead of picking
+                // one dialect's store order.
+                let mut seen: BTreeSet<VarId> = BTreeSet::new();
+                let mut repeated: BTreeSet<VarId> = BTreeSet::new();
+                for t in targets.iter() {
+                    if let Place::Var(v) = t {
+                        if !seen.insert(*v) {
+                            repeated.insert(*v);
+                        }
+                    }
+                }
                 for (i, t) in targets.iter().enumerate() {
                     if let Place::Var(v) = t {
                         env.remove(v);
+                        if repeated.contains(v) {
+                            continue;
+                        }
                         if let Some(lit) = &bind[i] {
                             if !self.pinned.get(*v as usize).copied().unwrap_or(true) {
                                 env.insert(*v, lit.clone());

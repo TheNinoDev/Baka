@@ -33,6 +33,49 @@ fn folds_constant_arithmetic_and_verifies() {
 }
 
 #[test]
+fn a_duplicate_assignment_target_folds_in_lua_order() {
+    // PUC Lua stores assignment targets right to left, so `x, y, x = 3, 4, 5`
+    // leaves x = 3. The whole-program pass executes the chunk in the sandbox
+    // and replays its output, so the sandbox store order is observable in the
+    // rewritten source.
+    let src = "local x, y = 1, 2\nx, y, x = 3, 4, 5\nprint(x, y)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    let run = baka_runtime::execute(&report.code, &baka_runtime::RuntimeConfig::default())
+        .expect("parse generated output");
+    assert_eq!(run.output, vec!["3\t4"], "{}", report.code);
+}
+
+#[test]
+fn a_duplicate_assignment_target_keeps_luau_order() {
+    // Luau compiles the same statement left to right, so its rightmost value
+    // wins. A Luau chunk keeps its dialect and must not inherit the Lua store
+    // order while folding.
+    let src = "--!strict\nlocal z = 0\nz, z = 1, 2\nprint(z)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    let run = baka_runtime::execute_as(
+        &report.code,
+        baka_runtime::Language::Luau,
+        &baka_runtime::RuntimeConfig::default(),
+    )
+    .expect("parse generated output");
+    assert_eq!(run.output, vec!["2"], "{}", report.code);
+}
+
+#[test]
 fn a_semicolon_after_a_type_alias_keeps_the_statements_after_it() {
     // A minified Luau chunk can put an alias and live statements on one line.
     // The alias body must end at the semicolon, or the rest of the line is

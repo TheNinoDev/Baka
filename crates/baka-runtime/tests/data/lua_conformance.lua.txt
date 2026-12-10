@@ -561,3 +561,12 @@ _ENV = { x = 2, print = print }
 local function f() return x end
 _ENV = { x = 3, print = print }
 print(f())
+@@@
+local z = 0
+z, z = 1, 2
+local t = { 0 }
+t[1], t[1] = 10, 20
+local seen = {}
+local sink = setmetatable({}, { __newindex = function(_, k) seen[#seen + 1] = tostring(k) end })
+sink[1], sink[2] = "a", "b"
+print(z, t[1], table.concat(seen, ","))

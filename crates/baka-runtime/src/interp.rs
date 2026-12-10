@@ -1395,7 +1395,17 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let vals = self.eval_list(values)?;
-                for (i, target) in prepared.into_iter().enumerate() {
+                // PUC Lua stores the targets right to left: the parser emits
+                // the store for the last variable first and unwinds, so a
+                // target repeated twice keeps the leftmost value. Luau
+                // compiles the same statement left to right, so a duplicate
+                // keeps the rightmost one. The prefix expressions above run in
+                // source order in both dialects.
+                let mut stores: Vec<(usize, Target)> = prepared.into_iter().enumerate().collect();
+                if !self.luau {
+                    stores.reverse();
+                }
+                for (i, target) in stores {
                     let val = vals.get(i).cloned().unwrap_or(Value::Nil);
                     match target {
                         Target::Cell(v, c) => {

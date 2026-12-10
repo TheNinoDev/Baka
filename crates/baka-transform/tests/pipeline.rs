@@ -7933,8 +7933,9 @@ fn keeps_a_discarded_expression_that_can_raise() {
 
 #[test]
 fn keeps_a_state_update_with_two_state_targets() {
-    // Two targets write the same state, so the final value is the second one;
-    // the trace cannot pick a single next state and preserves the loop.
+    // Two targets write the same state. Under Lua's right-to-left stores the
+    // effective value is the first one, and the trace cannot pick a single
+    // next state, so it preserves the loop.
     let (code, _) = check_passes(
         r#"local pc = 0
            while true do
@@ -16948,9 +16949,9 @@ return table.concat(out, ",")"#,
 
 #[test]
 fn keeps_a_counted_while_with_a_duplicate_start_target() {
-    // Both stores hit the same local, so the last value is the effective
-    // start. Stripping the first slot would leave the second store behind and
-    // start the for at the wrong value.
+    // Both stores hit the same local. Lua stores targets right to left, so
+    // the first value is the effective start; stripping that slot would leave
+    // the second store behind and start the for at the wrong value.
     let (code, sig) = simplify_pass(
         r#"local i = 1
 local sum = 0
@@ -16962,7 +16963,7 @@ end
 return sum"#,
     );
     assert!(code.contains("while i <= 3 do"), "{code}");
-    assert_eq!(sig, "Completed|[3]|[]", "{sig}");
+    assert_eq!(sig, "Completed|[5]|[]", "{sig}");
 }
 
 #[test]

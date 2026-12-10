@@ -497,6 +497,17 @@ const CASES: &[(&str, &str)] = &[
          show(\"random-zero\", math.random, 0)\n\
          show(\"utf8char-high\", utf8.char, 0x110000)",
     ),
+    (
+        "assignment store order",
+        "local z = 0\n\
+         z, z = 1, 2\n\
+         local t = { 0 }\n\
+         t[1], t[1] = 10, 20\n\
+         local seen = {}\n\
+         local sink = setmetatable({}, { __newindex = function(_, k) seen[#seen + 1] = tostring(k) end })\n\
+         sink[1], sink[2] = \"a\", \"b\"\n\
+         print(z, t[1], table.concat(seen, \",\"))",
+    ),
 ];
 
 #[test]

@@ -15,7 +15,7 @@ fixed.
 | --- | --- | --- |
 | Lua 5.1-5.4 + Luau parsing | DONE | `baka-parser` tests, union grammar |
 | Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
-| Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
+| Structured MIR with explicit evaluation order | DONE | `baka-ir` tests; assignment prefixes left to right, stores per dialect (Lua right to left, Luau left to right), with a Lua 5.4 oracle case |
 | Constant propagation and folding | DONE | pipeline tests, nested literal table paths and dense-array lengths, nested construction-prefix merges, `arith` benchmark |
 | Structural simplification | DONE | counted `while` to numeric `for` with any nonzero literal step, including early returns, constant branches, empty statements, redundant truncation, goto and label cleanup; pipeline tests |
 | Flow-sensitive table folding | PARTIAL | recursive nested tables from constructors, literal-key writes and mutating statements at any modelled depth, `__index` prototype reads, computed-key and type-asserted hand-out taint, pipeline flow tests |
@@ -772,6 +772,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-079 | A recovered cycle reprinted an arm-local declaration inside the loop, so the header, the repeating effects and the exit observed the first lap's value | fixed: the repeated visit's top-level declarations are hoisted into the enclosing block, both copies are rewritten into assignments, and one binding serves the loop header, the per-lap effects and the exit; a captured local, a `_ENV` local or a declaration in a nested block keeps the dispatcher |
 | F-080 | A bounded counter loop written as `while i <= n do ... i = i + 1 end` stayed a `while` when its body could return, because `unroll` refuses any loop whose counter escape it cannot place, so a decode loop with an early return was never canonicalised | fixed: `simplify` rewrites the loop to `for i = start, n do ... end` when the counter has one block-local binding, a pure integer start and limit, exactly one trailing increment and no other write, `continue`, `goto` or label in the body, and no read or write outside the loop; a captured counter, an unsplittable multi-target initializer, a non-integer Lua counter, a Lua integer limit at `i64::MAX`, or a Luau start or limit outside `[-2^53, 2^53 - 1]` keeps the `while` |
 | F-081 | A binding declared bare and stored once (`local run` then `run = os.execute`) was not resolved, so a hidden shell call scored zero | fixed: a store that follows the declaration in the same block resolves the alias when no intervening statement reads or writes the binding and the function has no goto or label; a store after a read, a conditional or repeated store, a second store and a captured binding stay unknown |
+| F-083 | The sandbox stored multiple assignment targets left to right in both dialects, so a Lua chunk with a repeated target folded to the wrong value and verified against its own order | fixed: the sandbox stores targets right to left in Lua and left to right in Luau, matching the reference compilers; runtime, pipeline and reference-oracle tests cover it |
 
 ## How to use this file
 
