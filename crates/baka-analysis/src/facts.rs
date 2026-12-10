@@ -269,7 +269,7 @@ fn collect_table_closure_aliases(module: &Module, f: &mut ModuleFacts) {
     }
 }
 
-fn has_goto(block: &Block) -> bool {
+pub(crate) fn has_goto(block: &Block) -> bool {
     let mut found = false;
     crate::walk::each_block(block, &mut |inner| {
         if inner
@@ -283,7 +283,7 @@ fn has_goto(block: &Block) -> bool {
     found
 }
 
-fn mentions_var(expr: &Expr, var: VarId) -> bool {
+pub(crate) fn mentions_var(expr: &Expr, var: VarId) -> bool {
     let mut found = false;
     crate::walk::each_expr(expr, &mut |e| {
         if matches!(e, Expr::Var(v) if *v == var) {

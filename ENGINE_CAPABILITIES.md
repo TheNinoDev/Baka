@@ -114,7 +114,10 @@ debug probes. Literal URLs and webhook endpoints are reported with their line.
 A resolved path counts when it is called, passed to another function or stored
 as a table value, so `pcall(os.execute, ...)` and a VM's dispatch table of
 `setfenv`/`io.open` entries are capabilities; a path that is only tested
-(`if os.execute then`) is not counted. Endpoints are read from
+(`if os.execute then`) is not counted. A binding declared bare and stored once
+before every read (`local run` then `run = os.execute`) resolves like the
+one-line form, while a store after a read, a conditional or repeated store and
+a captured binding stay unknown. Endpoints are read from
 individual string literals, so a URL assembled by concatenation is reported as
 its literal fragments. A chunk passed literally to `load` or `loadstring` is
 parsed, lowered and assessed separately, including nested chunks, bounded to 8

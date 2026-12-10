@@ -154,6 +154,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A bare declaration stored once still resolves as an API alias**: the risk
+  inventory only followed `local run = os.execute`, so a script that split the
+  declaration from the store — `local run` then `run = os.execute` — hid the
+  shell call and scored zero. A store that follows the declaration in the same
+  block, with no intervening statement that reads or writes the binding and no
+  goto or label in the function, now resolves the same way; a store after a
+  read, a conditional or repeated store, a second store and a captured binding
+  keep the alias unknown.
 - **Luau `debug.info` reports a C function's source as `[C]`**: the
   runtime returned Lua 5.4's `=[C]` spelling, so a script that probes the
   environment through `debug.info(fn, "s")` observed the wrong byte and the

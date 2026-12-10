@@ -18,6 +18,39 @@ fn capability<'a>(report: &'a RiskReport, api: &str) -> Option<&'a CapabilityUse
 }
 
 #[test]
+fn a_deferred_store_resolves_the_alias() {
+    // The binding is declared bare and given its target on the next statement,
+    // the shape an obfuscator uses so the dangerous name never appears next to
+    // `local`. It is still one unconditional store before every read.
+    let r = report("local run\nrun = os.execute\nrun(\"x\")\n");
+    let use_ = capability(&r, "os.execute").expect("deferred alias");
+    assert_eq!(use_.category, Category::Process);
+    assert_eq!(use_.line, 3);
+    assert_eq!(use_.count, 1);
+    assert_eq!(r.level, RiskLevel::Medium);
+}
+
+#[test]
+fn a_deferred_store_after_a_read_is_not_an_alias() {
+    // The read before the store sees nil, so the binding is not an alias for
+    // every use. Reporting nothing is the conservative half of the choice.
+    let r = report("local run\nprint(run)\nrun = os.execute\nrun(\"x\")\n");
+    assert!(capability(&r, "os.execute").is_none(), "{:#?}", r.capabilities);
+}
+
+#[test]
+fn a_conditional_deferred_store_is_not_an_alias() {
+    let r = report("local run\nif x then run = os.execute end\nrun(\"x\")\n");
+    assert!(capability(&r, "os.execute").is_none(), "{:#?}", r.capabilities);
+}
+
+#[test]
+fn a_deferred_store_is_not_an_alias_when_it_is_written_again() {
+    let r = report("local run\nrun = os.execute\nrun = print\nrun(\"x\")\n");
+    assert!(capability(&r, "os.execute").is_none(), "{:#?}", r.capabilities);
+}
+
+#[test]
 fn no_op_script_has_no_capabilities() {
     let r = report("local x = 1\nreturn x\n");
     assert_eq!(r.score, 0);
