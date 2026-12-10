@@ -608,8 +608,11 @@ owns its `_ENV` as a genuine upvalue: rebinding it persists across calls and
 every closure the chunk returns shares the same cell.
 
 Limit: Luau has no implicit `_ENV`, so there the name remains an ordinary
-variable. Changing the environment of a C function is refused with the same
-contract as Luau.
+variable. A Lua target therefore renames a Luau `_ENV` binding and prints a
+Luau global of that name as `_ENV._ENV`, so neither a declaration nor a store
+becomes an environment rebinding; a Lua source keeps its load-bearing spelling.
+Changing the environment of a C function is refused with the same contract as
+Luau.
 
 ### Flattened dispatch reconstruction - partial
 
