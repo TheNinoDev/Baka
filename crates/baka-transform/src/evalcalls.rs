@@ -2345,6 +2345,12 @@ fn candidate_captures_inner(
         } else if let Some(pairs) = tables.get(v) {
             captures.push(Capture::Table(*v, pairs.clone()));
         } else if let Some(path) = libraries.get(v) {
+            // The environment table is not a library: a closure that reads a
+            // field of it may observe any global, and the sandbox environment
+            // is not the host's. Refuse exactly as for a literal `_G` read.
+            if path.len() == 1 && path[0] == "_G" {
+                return None;
+            }
             captures.push(Capture::Library(*v, path.clone()));
         } else if let Some(helper) = helpers.get(v) {
             // A captured closure is only usable when the helper itself is
