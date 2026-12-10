@@ -24,7 +24,6 @@ version = "0.17.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Universal semantic recovery engine for obfuscated Lua and Luau"
 homepage = "https://github.com/TheNinoDev/Baka"
 repository = "https://github.com/TheNinoDev/Baka"
 
@@ -36,8 +35,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "charset", "cookies", "blocking", "json"] }
 sha2 = "0.10"
-base64 = "0.22"
-bytes = "1"
 futures-core = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 zip = { version = "2.6", default-features = false, features = ["deflate"] }

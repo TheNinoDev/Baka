@@ -87,9 +87,6 @@ enum Next {
     /// helper's work) but its argument is the literal state, and the trace
     /// continues with the literal the helper returns.
     Effect { call: Expr, next: State },
-    /// Evaluate the update against the state the trace reached this block
-    /// with. Only a default arm needs this: a branch's state is its key.
-    Deferred(Expr),
     Stop,
     Return,
 }
@@ -2937,7 +2934,6 @@ fn trace(
                     break;
                 }
             }
-            Next::Deferred(_) => return None,
             Next::Stop | Next::Return => break,
         }
     }
