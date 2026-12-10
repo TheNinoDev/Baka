@@ -900,10 +900,12 @@ pub fn parse_number_bytes(s: &[u8]) -> Option<Number> {
     if text.is_empty() {
         return None;
     }
+    // Surrounding whitespace is allowed, whitespace *after* the sign is not:
+    // the reference reads `"+ 5"` as nil and `"  +5"` as 5.
     let (neg, body) = if let Some(rest) = text.strip_prefix('-') {
-        (true, rest.trim_start())
+        (true, rest)
     } else if let Some(rest) = text.strip_prefix('+') {
-        (false, rest.trim_start())
+        (false, rest)
     } else {
         (false, text)
     };

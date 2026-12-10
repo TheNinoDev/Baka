@@ -99,9 +99,13 @@ The sandbox that decides every fold is itself checked against the reference Lua
 16 families (numeric and integer edges, floats, strings, tables, control flow,
 metatables, patterns and pattern edges, parsing, conversions, binary packing,
 `utf8`, formatting and format edges, plus `__index` chains) must produce
-byte-identical `print` output, including integer and float spelling. When no
-reference interpreter is available those checks report a skip; they never fake a
-pass.
+byte-identical `print` output, including integer and float spelling. A second,
+independent oracle reconstructs a curated corpus and then runs the *input* and
+the *printed output* under the same real Lua 5.4, requiring identical stdout,
+stderr and exit status. The first oracle cannot catch a fold that agrees with a
+wrong sandbox; the second can, and it is where the assignment store order and
+the numeric folds below were caught. When no reference interpreter is available
+those checks report a skip; they never fake a pass.
 
 The table library and the iterators follow the dialect they run in. Lua mode
 uses the operator semantics of Lua 5.4: `ipairs` and `pairs` accept any value,
@@ -799,6 +803,16 @@ callback, and chains of `string.find`, `byte`, `char` and `sub`. A callback
 passes the same capture and purity proof as a decoder; its literal captures and
 pristine library aliases are bound in a fresh root frame, and it may call the
 sandbox's own standard library.
+
+`tonumber` reads its text with the sandbox's Lua numeral grammar: a hexadecimal
+float stays a float, text that is not a numeral folds to `nil`, and Rust-only
+spellings (`"nan"`, `"inf"`) are not numerals. `math.fmod` keeps the reference's
+two overloads: two integer operands produce an integer (with an error on an
+integer zero divisor and the `-1` overflow special case), while a float operand
+takes the double form. A fold whose result is NaN keeps the original call:
+`math.sqrt(-1)`, `x ^ 0.5` of a negative base and `math.fmod` with a float zero
+divisor are evaluated by the sandbox at run time, because the printer has no
+NaN spelling that survives a parse/print round trip.
 
 Limit: only members proven independent of time, randomness, table iteration
 order, object identity, output and mutation. Buffer functions are excluded

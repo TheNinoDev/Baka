@@ -822,3 +822,94 @@ fn refuses_a_global_environment_alias_after_a_write_through_it() {
         None
     );
 }
+
+
+#[test]
+fn tonumber_uses_the_reference_numeral_grammar() {
+    // A hexadecimal float stays a float even when its value is integral.
+    assert_eq!(
+        eval_pristine(r#"return tonumber("0x1p4")"#),
+        Some(Literal::Num(16.0))
+    );
+    assert_eq!(
+        eval_pristine(r#"return tonumber("0x10")"#),
+        Some(Literal::Int(16))
+    );
+    // Rust's "nan"/"inf" spellings are not Lua numerals, and an overflowing
+    // decimal exponent is infinity, which Lua does accept.
+    assert_eq!(
+        eval_pristine(r#"return tonumber("nan")"#),
+        Some(Literal::Nil)
+    );
+    assert_eq!(
+        eval_pristine(r#"return tonumber("inf")"#),
+        Some(Literal::Nil)
+    );
+    assert_eq!(
+        eval_pristine(r#"return tonumber("1e9999")"#),
+        Some(Literal::Num(f64::INFINITY))
+    );
+    assert_eq!(
+        eval_pristine(r#"return tonumber("  42  ")"#),
+        Some(Literal::Int(42))
+    );
+    // Whitespace after a sign is not a numeral; whitespace before it is.
+    assert_eq!(
+        eval_pristine(r#"return tonumber("+ 5")"#),
+        Some(Literal::Nil)
+    );
+    assert_eq!(
+        eval_pristine(r#"return tonumber("- 5")"#),
+        Some(Literal::Nil)
+    );
+    assert_eq!(
+        eval_pristine(r#"return tonumber("  +5")"#),
+        Some(Literal::Int(5))
+    );
+}
+
+#[test]
+fn fmod_keeps_the_reference_integer_form() {
+    assert_eq!(eval_pristine("return math.fmod(6, 4)"), Some(Literal::Int(2)));
+    assert_eq!(
+        eval_pristine("return math.fmod(-6, 4)"),
+        Some(Literal::Int(-2))
+    );
+    // The float overload is the one that fmods doubles.
+    assert_eq!(
+        eval_pristine("return math.fmod(6.0, 4)"),
+        Some(Literal::Num(2.0))
+    );
+    // An integer zero divisor raises in the reference, so the call stays. A
+    // negative-one divisor is special-cased so MIN cannot overflow.
+    assert_eq!(eval_pristine("return math.fmod(1, 0)"), None);
+    assert_eq!(
+        eval_pristine("return math.fmod(-9223372036854775807 - 1, -1)"),
+        Some(Literal::Int(0))
+    );
+    // A float zero divisor is NaN, which has no literal spelling.
+    assert_eq!(eval_pristine("return math.fmod(1.0, 0.0)"), None);
+}
+
+#[test]
+fn luau_fmod_always_uses_the_float_form() {
+    // Luau has one number type, so even integral arguments take the float
+    // path and a zero divisor is NaN instead of an error.
+    let luau = LibraryKnowledge {
+        luau: true,
+        ..LibraryKnowledge::pristine_only()
+    };
+    assert_eq!(
+        eval_source("return math.fmod(6, 4)", &luau),
+        Some(Literal::Num(2.0))
+    );
+    assert_eq!(eval_source("return math.fmod(1, 0)", &luau), None);
+}
+
+#[test]
+fn nan_producing_folds_are_refused() {
+    // The printer has no NaN literal that survives a parse/print round trip,
+    // so a fold that would produce one must keep the original expression.
+    assert_eq!(eval_pristine("return math.sqrt(-1)"), None);
+    assert_eq!(eval_pristine("return (-1) ^ 0.5"), None);
+}

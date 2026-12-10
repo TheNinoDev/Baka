@@ -106,7 +106,7 @@ fn fast_pow(kind: FastPowKind, value: &Literal) -> Option<Literal> {
         FastPowKind::Cube => base * base * base,
         FastPowKind::Sqrt => base.sqrt(),
     };
-    Some(Literal::Num(result))
+    num(result)
 }
 
 fn eval_unary(op: UnOp, v: Literal) -> Option<Literal> {
@@ -403,7 +403,13 @@ fn eval_call(func: &Expr, args: &[Expr], libs: &LibraryKnowledge) -> Option<Lite
                 }
                 match v {
                     Literal::Int(_) | Literal::Num(_) => Some(v),
-                    Literal::Str(s) => parse_number(std::str::from_utf8(&s).ok()?),
+                    // Text that is not a numeral is `nil`, not a refusal to
+                    // fold: the reference returns nil and the sandbox does the
+                    // same, so the constant belongs in the source.
+                    Literal::Str(s) => {
+                        let text = std::str::from_utf8(&s).ok()?;
+                        Some(parse_number(text).unwrap_or(Literal::Nil))
+                    }
                     _ => None,
                 }
             }
@@ -467,10 +473,33 @@ fn eval_named_call(lib: &str, name: &str, args: &[Literal], luau: bool) -> Optio
             Literal::Num(n) => Some(Literal::Num(n.abs())),
             _ => None,
         },
-        ("math", "sqrt") => Some(Literal::Num(num_of(args.first()?)?.sqrt())),
+        // A square root of a negative value is NaN, which has no source
+        // spelling that survives the printer fixed point; keep the call.
+        ("math", "sqrt") => num(num_of(args.first()?)?.sqrt()),
         ("math", "max") => math_minmax(args, true),
         ("math", "min") => math_minmax(args, false),
-        ("math", "fmod") => Some(Literal::Num(num_of(args.first()?)? % num_of(args.get(1)?)?)),
+        ("math", "fmod") => {
+            let first = args.first()?;
+            let second = args.get(1)?;
+            // PUC Lua keeps an integer result when both arguments are
+            // integers and raises on an integer zero divisor. Luau has one
+            // number type, so it always takes the float form.
+            if !luau {
+                if let (Literal::Int(a), Literal::Int(b)) = (first, second) {
+                    if *b == 0 {
+                        return None;
+                    }
+                    // The reference special-cases |d| == 1 so INT_MIN % -1
+                    // cannot overflow.
+                    if *b == -1 {
+                        return Some(Literal::Int(0));
+                    }
+                    return Some(Literal::Int(a % b));
+                }
+            }
+            // A float zero divisor produces NaN, which is left unfolded.
+            num(num_of(first)? % num_of(second)?)
+        }
         ("math", "tointeger") => match args.first()? {
             Literal::Int(i) => Some(Literal::Int(*i)),
             Literal::Num(n) => baka_ir::num::float_to_int(*n).map(Literal::Int),
@@ -814,59 +843,16 @@ fn literal_value(l: &Literal) -> baka_runtime::Value {
     }
 }
 
-/// Parse a Lua hexadecimal numeral such as 1f, 1.8 or 1.8p3.
-fn parse_hex_float(text: &str) -> Option<f64> {
-    if text.is_empty() {
-        return None;
-    }
-    let (mantissa, exponent) = match text.find(['p', 'P']) {
-        Some(i) => (&text[..i], text[i + 1..].parse::<i32>().ok()?),
-        None => (text, 0),
-    };
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
-        None => (mantissa, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return None;
-    }
-    let mut value = 0.0f64;
-    for c in int_part.bytes() {
-        value = value * 16.0 + char::from(c).to_digit(16)? as f64;
-    }
-    let mut scale = 1.0 / 16.0;
-    for c in frac_part.bytes() {
-        value += char::from(c).to_digit(16)? as f64 * scale;
-        scale /= 16.0;
-    }
-    Some(value * 2f64.powi(exponent))
-}
-
+/// Parse `tonumber`'s text exactly as the sandbox does, so a folded result can
+/// never disagree with the execution that verifies it. The runtime grammar is
+/// also the reference grammar: Rust's float parser accepts `"inf"` and
+/// `"nan"`, which are not Lua numerals, and a hexadecimal float such as
+/// `"0x1p4"` stays a float even when its value is integral.
 fn parse_number(text: &str) -> Option<Literal> {
-    let t = text.trim();
-    if t.is_empty() {
-        return None;
+    match baka_runtime::value::parse_number_bytes(text.as_bytes())? {
+        baka_runtime::value::Number::Int(i) => Some(Literal::Int(i)),
+        baka_runtime::value::Number::Num(n) => num(n),
     }
-    let (sign, rest) = if let Some(r) = t.strip_prefix('-') {
-        (-1i64, r)
-    } else if let Some(r) = t.strip_prefix('+') {
-        (1, r)
-    } else {
-        (1, t)
-    };
-    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-        if let Some(f) = parse_hex_float(hex) {
-            if let Some(i) = baka_ir::num::float_to_int(f) {
-                return Some(Literal::Int(sign.wrapping_mul(i)));
-            }
-            return Some(Literal::Num(sign as f64 * f));
-        }
-        return None;
-    }
-    if let Ok(i) = rest.parse::<i64>() {
-        return Some(Literal::Int(sign.wrapping_mul(i)));
-    }
-    rest.parse::<f64>().ok().map(|f| Literal::Num(sign as f64 * f))
 }
 
 pub fn tostring(l: &Literal) -> String {
