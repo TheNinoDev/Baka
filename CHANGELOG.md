@@ -84,6 +84,12 @@ semantic versioning once the engine leaves 0.x.
 - The randomized state-family suite grows a counted-cycle generator, so every
   future change is checked against random lap counts, bounds and payload words
   instead of the committed shapes only.
+- **Calls through a `_G` alias fold like the direct form**: a single-assignment
+  `local D = _G` now resolves a literal library member (`D.string.char`) to
+  the same pristine path as `_G.string.char`, including a chain such as
+  `local S = D.string`. A second write, a replaced `_G` or a write through
+  the alias to a library member keeps the call, and the alias itself is never
+  bound as a library capture because the sandbox's `_G` is not the host's.
 
 ### Fixed
 

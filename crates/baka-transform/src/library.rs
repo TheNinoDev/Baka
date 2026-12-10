@@ -12,9 +12,11 @@
 //! once per pass:
 //!
 //! * aliases maps a single-assignment local to the immutable library path it
-//!   names (s -> ["string"]);
-//! * pristine is false when the program writes a library root, writes a
-//!   module-global that is folded by name, or calls a library mutator on one.
+//!   names (s -> ["string"]) or to the global environment it holds
+//!   (D -> ["_G"]);
+//! * pristine is false when the program writes a library root or the global
+//!   environment, writes a module-global that is folded by name, or calls a
+//!   library mutator on one.
 //!
 //! Verification remains the final authority, but refusing these folds up front
 //! avoids presenting a rejected rewrite when the input simply redefines the
@@ -71,7 +73,8 @@ pub struct LibraryKnowledge {
     /// The global environment has no metatable that could turn a global read
     /// into a call, and the program never replaces its environment.
     pub environment_plain: bool,
-    /// Single-assignment local -> immutable path into a standard library.
+    /// Single-assignment local -> immutable path into a standard library or
+    /// the global environment (`["_G"]`).
     pub aliases: BTreeMap<VarId, Vec<String>>,
     /// The module uses Luau number formatting (no artificial `.0` suffix).
     pub luau: bool,
@@ -263,7 +266,13 @@ fn resolve_aliases(defs: &BTreeMap<VarId, Vec<Option<Expr>>>) -> BTreeMap<VarId,
                 // pristine proof still covers it.
                 let is_folded_global =
                     path.len() == 1 && FOLDED_GLOBALS.contains(&path[0].as_str());
-                if (is_library && path.len() <= 3) || is_folded_global {
+                // `local D = _G` binds the environment table itself, so
+                // `D.string` names the same table as `_G.string`. Resolving
+                // the alias makes every lookup it feeds identical to the
+                // literal `_G` form; a write through it is still caught by
+                // the pristine and environment proofs.
+                let is_environment = path.len() == 1 && path[0] == "_G";
+                if (is_library && path.len() <= 3) || is_folded_global || is_environment {
                     aliases.insert(*v, path);
                     changed = true;
                 }

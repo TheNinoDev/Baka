@@ -317,10 +317,13 @@ like replacing `setmetatable` or `load`.
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
 library, and Luau `buffer` is supported the same way, so buffer-backed decoders
-fold. A captured closure is followed when it is the single definition of that
-name and passes the same purity proof, recursively, so a decoder split over
-several helpers evaluates as one call; a recursive or impure helper chain is
-refused. Library mutation is detected through alias-aware reachability, so a
+fold. A single-definition alias of the environment (`local D = _G`) resolves
+its literal library members (`D.string.char`) like the direct form, but the
+alias itself is never bound as a library capture: the sandbox environment is
+not the host's. A captured closure is followed when it is the single definition
+of that name and passes the same purity proof, recursively, so a decoder split
+over several helpers evaluates as one call; a recursive or impure helper chain
+is refused. Library mutation is detected through alias-aware reachability, so a
 write that cannot reach a standard library or the global environment no longer
 disables evaluation.
 

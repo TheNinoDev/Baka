@@ -764,3 +764,61 @@ fn table_folding_does_not_assume_the_env_constructor_runs_first() {
     assert!(!output.contains("(nil)(1)"), "{output}");
     assert!(output.contains("_ENV"), "{output}");
 }
+
+/// Evaluate the single returned expression with the aliases the module itself
+/// provides. The library knowledge is analysed once, exactly as the passes do.
+fn eval_analyzed(src: &str) -> Option<Literal> {
+    let module = lower(src);
+    let libs = LibraryKnowledge::analyze(&module);
+    let function = &module.functions[module.main as usize];
+    let values = match &function.body.stmts.last().expect("main chunk statement").kind {
+        StmtKind::Return { values } => values,
+        other => panic!("expected a return statement, found {other:?}"),
+    };
+    assert_eq!(values.len(), 1, "expected one returned value in {src}");
+    eval_with(&values[0], &libs)
+}
+
+#[test]
+fn folds_calls_through_a_global_environment_alias() {
+    assert_eq!(
+        eval_analyzed(r#"local D = _G return D.string.sub("xyz", 2, 3)"#),
+        Some(Literal::Str(b"yz".to_vec()))
+    );
+}
+
+#[test]
+fn folds_members_reached_through_a_global_environment_alias_chain() {
+    assert_eq!(
+        eval_analyzed(r#"local D = _G local S = D.string local char = S.char return char(65)"#),
+        Some(Literal::Str(b"A".to_vec()))
+    );
+}
+
+#[test]
+fn refuses_a_global_environment_alias_with_two_writes() {
+    assert_eq!(
+        eval_analyzed(r#"local D = _G D = {} return D.string.sub("xyz", 2, 3)"#),
+        None
+    );
+}
+
+#[test]
+fn refuses_a_global_environment_alias_after_the_environment_is_replaced() {
+    // Resolving the alias is a pure substitution; replacing `_G` makes the
+    // pristine proof fail, so no library call is folded afterwards.
+    assert_eq!(
+        eval_analyzed(r#"_G = {} local D = _G return D.string.sub("xyz", 2, 3)"#),
+        None
+    );
+}
+
+#[test]
+fn refuses_a_global_environment_alias_after_a_write_through_it() {
+    // Resolving the alias must not hide a write to the library table it
+    // reaches: `D.string = {}` replaces the real `string` table.
+    assert_eq!(
+        eval_analyzed(r#"local D = _G D.string = {} return D.string.sub("xyz", 2, 3)"#),
+        None
+    );
+}

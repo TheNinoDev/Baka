@@ -3920,6 +3920,44 @@ fn folds_calls_through_library_aliases() {
 }
 
 #[test]
+fn folds_calls_through_a_global_environment_alias() {
+    let src = "local D = _G return D.string.char(65) .. D.string.char(66)";
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("AB"), "{sig}");
+    assert!(
+        code.contains("\"AB\""),
+        "aliased calls were not folded:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_to_evaluate_a_decoder_that_captures_the_environment_alias() {
+    // A `_G` alias holds the environment, not a library. Binding it to the
+    // sandbox's globals would let a folded closure read the wrong table, so
+    // the capture is refused even though every read it performs is a library
+    // member.
+    let src = "local D = _G\n\
+local function dec(s) return D.string.sub(s, 1, 1) end\n\
+return dec(\"ab\")";
+    let config = TransformConfig {
+        inlining: false,
+        simplification: false,
+        whole_program: false,
+        closed_region: false,
+        ..TransformConfig::default()
+    };
+    let original = run(src);
+    let mut module = lower(src);
+    let report = transform(&mut module, &config);
+    assert_eq!(
+        report.evaluated_calls, 0,
+        "a closure captured the environment alias: {report:?}"
+    );
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+}
+
+#[test]
 fn refuses_to_fold_redefined_library_member() {
     let src = "string.rep = function(s) return \"X\" end return string.rep(\"abc\", 2)";
     let (code, sig) = check(src);
