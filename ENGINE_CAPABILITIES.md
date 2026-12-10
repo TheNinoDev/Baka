@@ -608,8 +608,11 @@ owns its `_ENV` as a genuine upvalue: rebinding it persists across calls and
 every closure the chunk returns shares the same cell.
 
 Limit: Luau has no implicit `_ENV`, so there the name remains an ordinary
-variable. Changing the environment of a C function is refused with the same
-contract as Luau.
+variable. A Lua target therefore renames a Luau `_ENV` binding and prints a
+Luau global of that name as `_ENV._ENV`, so neither a declaration nor a store
+becomes an environment rebinding; a Lua source keeps its load-bearing spelling.
+Changing the environment of a C function is refused with the same contract as
+Luau.
 
 ### Flattened dispatch reconstruction - partial
 
@@ -1217,6 +1220,15 @@ Limit: path-based evidence, not a formal proof. Non-terminating or
 environment-dependent programs are reported as unverified. Each differential
 run also stops after four seconds by default (request option `verify_case_ms`,
 up to sixty seconds), so a heavy payload cannot stall verification.
+
+Limit: the two dialects render numbers differently. Luau has one number type, so
+it prints the double `41` as `41`; a Lua target has to spell that exact value
+`41.0` to keep it a float and then prints `41.0`. A Luau chunk converted to Lua
+therefore verifies only while the exercised paths do not print an integral
+number: the spelling difference is real output under the target dialect, so the
+rewrite is rejected and the input kept rather than accepted. A program that is
+fully folded replays the input's own print text and is unaffected, and explicit
+`string.format("%.14g", x)` renders identically in both dialects.
 
 ### Runtime environment log - supported
 

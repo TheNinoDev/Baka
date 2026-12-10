@@ -542,7 +542,7 @@ impl Lowerer {
                     // Writing `_ENV` with no visible binding is a write to the
                     // implicit upvalue; the pre-pass always allocates a cell for
                     // it, so reaching here means the chunk shape was not proven.
-                    Expr::Global(g) if g == "_ENV" => {
+                    Expr::Global(g) if self.lua_env && g == "_ENV" => {
                         return Err(self.err(
                             target.span,
                             "cannot assign to the implicit Lua environment '_ENV'",
@@ -577,7 +577,7 @@ impl Lowerer {
         }
         match e {
             Expr::Var(v) => Ok(Place::Var(v)),
-            Expr::Global(g) if g == "_ENV" => Err(self.err(
+            Expr::Global(g) if self.lua_env && g == "_ENV" => Err(self.err(
                 target.span,
                 "cannot assign to the implicit Lua environment '_ENV'",
             )),

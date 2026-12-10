@@ -190,6 +190,25 @@ fn luau_treats_env_as_an_ordinary_local() {
 }
 
 #[test]
+fn luau_assigns_a_global_named_env() {
+    // Luau has no implicit `_ENV`, so the store is an ordinary global and the
+    // Lua-only rejection must not fire.
+    let chunk = parse("_ENV = { x = 1 } return _ENV").expect("parse");
+    let m = baka_ir::lower_chunk_as(&chunk, baka_parser::Language::Luau).expect("lower");
+    assert!(m.env.is_none(), "an ordinary global must not allocate a cell");
+    match &m.functions[0].body.stmts[0].kind {
+        StmtKind::Assign { targets, .. } => {
+            assert!(
+                matches!(&targets[0], baka_ir::Place::Global(g) if g == "_ENV"),
+                "expected a global place, got {:?}",
+                targets[0]
+            );
+        }
+        other => panic!("expected an assignment, got {other:?}"),
+    }
+}
+
+#[test]
 fn only_an_implicit_env_write_allocates_a_cell() {
     // A read is served by the runtime; a field is an ordinary table key; a
     // `local _ENV` is a normal variable. None of them need a synthetic cell.

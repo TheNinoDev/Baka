@@ -81,6 +81,46 @@ fn continue_in_luau_target_is_native() {
 }
 
 #[test]
+fn a_luau_env_local_is_renamed_in_lua_output() {
+    // Luau has no implicit `_ENV`, so the spelling is an ordinary name. A Lua
+    // target would turn the declaration into the environment binding, so the
+    // local must be renamed.
+    // A string value keeps the assertion about the name: Luau numbers are
+    // floats and a Lua target renders them with a decimal point.
+    let src = "--!strict\nlocal _ENV = \"x\"\nreturn _ENV";
+    let out = roundtrip(src, CodegenConfig { dialect: Dialect::Lua, ..Default::default() });
+    assert_eq!(out, "local _ENV2 = \"x\"\nreturn _ENV2\n");
+}
+
+#[test]
+fn a_luau_global_env_is_a_field_in_lua_output() {
+    // In Luau `_ENV = {}` assigns a global. Printed as Lua, a bare `_ENV`
+    // would rebind the environment instead.
+    let src = "--!strict\n_ENV = { x = 1 }\nreturn _ENV.x";
+    let out = roundtrip(src, CodegenConfig { dialect: Dialect::Lua, ..Default::default() });
+    assert!(out.contains("_ENV._ENV ="), "{out}");
+    assert!(out.contains("return _ENV._ENV.x"), "{out}");
+    assert!(!out.contains("local _ENV "), "{out}");
+}
+
+#[test]
+fn a_lua_env_binding_keeps_its_spelling() {
+    let src = "local _ENV = { x = 1 }\nreturn x";
+    let out = roundtrip(src, CodegenConfig { dialect: Dialect::Lua, ..Default::default() });
+    assert!(out.contains("local _ENV ="), "{out}");
+    assert!(out.contains("return _ENV.x"), "{out}");
+    assert!(!out.contains("_ENV2"), "{out}");
+}
+
+#[test]
+fn a_luau_env_name_keeps_its_spelling_in_luau_output() {
+    let src = "--!strict\nlocal _ENV = 1\nreturn _ENV";
+    let out = roundtrip(src, CodegenConfig { dialect: Dialect::Luau, ..Default::default() });
+    assert!(out.contains("local _ENV = 1"), "{out}");
+    assert!(!out.contains("_ENV2"), "{out}");
+}
+
+#[test]
 fn strings_roundtrip_bytes() {
     let src = "local s = \"a\\n\\0\\255\\\"b\" return s";
     let out = roundtrip(src, CodegenConfig::default());

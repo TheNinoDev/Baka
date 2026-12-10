@@ -164,6 +164,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A Luau `_ENV` name became the Lua environment**: a chunk detected as Luau
+  that declared `_ENV` or wrote a global of that spelling was converted to Lua
+  with the load-bearing name, so an ordinary local turned into the environment
+  binding — a later `print` resolved through the table and raised — and a bare
+  store silently rebound the chunk environment. Worse, a Luau `_ENV = t` store
+  was refused at lowering. A Lua target now renames the Luau binding and
+  addresses a Luau global of that name through the environment upvalue
+  (`_ENV._ENV`), while a Lua source keeps its spelling.
 - **`tonumber` folded with Rust's numeral grammar**: the folder accepted
   `"nan"` and `"inf"`, which are Rust spellings and not Lua numerals, and a
   hexadecimal float such as `"0x1p4"` was round-tripped through an integer

@@ -72,7 +72,7 @@ pub fn generate(module: &Module, config: &CodegenConfig) -> GeneratedSource {
         Dialect::Luau => Language::Luau,
     };
     let emit_types = config.emit_types && dialect == Language::Luau && matches!(config.mode, OutputMode::Faithful | OutputMode::Analysis);
-    let names = build_names(module);
+    let names = build_names(module, dialect);
     let mut e = Emitter {
         module,
         cfg: config,
@@ -111,7 +111,7 @@ pub fn generate_expression(module: &Module, expr: &Expr, config: &CodegenConfig)
     let mut e = Emitter {
         module,
         cfg: config,
-        names: build_names(module),
+        names: build_names(module, dialect),
         out: String::with_capacity(64),
         dialect,
         emit_types: config.emit_types && dialect == Language::Luau,
@@ -195,7 +195,7 @@ impl<'a> Emitter<'a> {
                     && values.len() == 1
                     && matches!(values[0], Expr::Closure(_))
                     && !matches!(targets[0], Place::Var(_))
-                    && place_path(&targets[0], &self.names).is_some();
+                    && place_path(&targets[0], &self.names, self.prints_env_as_global_field()).is_some();
                 !function_decl && targets.first().is_some_and(|t| place_starts_with_paren(t, self.emit_types))
             }
             _ => false,
@@ -611,7 +611,7 @@ impl<'a> Emitter<'a> {
             _ => return None,
         };
         let f = self.module.function(fid);
-        let path = place_path(target, &self.names)?;
+        let path = place_path(target, &self.names, self.prints_env_as_global_field())?;
         if matches!(target, Place::Var(_)) {
             return None;
         }
@@ -699,10 +699,27 @@ impl<'a> Emitter<'a> {
         self.push("end");
     }
 
+    /// A Luau global named `_ENV` is an ordinary global. In Lua output a bare
+    /// `_ENV` is the environment upvalue itself, so the field of the
+    /// environment is indexed instead; a Lua source keeps the load-bearing
+    /// spelling. Using the upvalue rather than `_G` survives a chunk that
+    /// reassigns the `_G` field.
+    fn prints_env_as_global_field(&self) -> bool {
+        self.module.language == Language::Luau && self.dialect == Language::Lua
+    }
+
+    fn push_global_name(&mut self, name: &str) {
+        if name == "_ENV" && self.prints_env_as_global_field() {
+            self.push("_ENV._ENV");
+        } else {
+            self.push(name);
+        }
+    }
+
     fn emit_place(&mut self, place: &Place, indent: usize) {
         match place {
             Place::Var(v) => self.push_name(*v),
-            Place::Global(g) => self.push(g),
+            Place::Global(g) => self.push_global_name(g),
             Place::Index { obj, key } => self.emit_index(obj, key, indent),
         }
     }
@@ -737,7 +754,7 @@ impl<'a> Emitter<'a> {
         match e {
             Expr::Const(lit) => self.emit_literal(lit),
             Expr::Var(v) => self.push_name(*v),
-            Expr::Global(g) => self.push(g),
+            Expr::Global(g) => self.push_global_name(g),
             Expr::Index(obj, key) => self.emit_index(obj, key, indent),
             Expr::Call { func, args } => {
                 self.emit_prefix(func, indent);
@@ -1340,12 +1357,13 @@ fn collect_expr_refs(
     }
 }
 
-fn place_path(p: &Place, names: &[String]) -> Option<String> {
+fn place_path(p: &Place, names: &[String], env_is_global: bool) -> Option<String> {
     match p {
         Place::Var(v) => Some(names[*v as usize].clone()),
+        Place::Global(g) if env_is_global && g == "_ENV" => Some("_ENV._ENV".to_string()),
         Place::Global(g) if valid_ident(g.as_bytes()) => Some(g.clone()),
         Place::Index { obj, key } => {
-            let base = expr_path(obj, names)?;
+            let base = expr_path(obj, names, env_is_global)?;
             let name = field_name(key)?;
             Some(format!("{base}.{name}"))
         }
@@ -1353,12 +1371,13 @@ fn place_path(p: &Place, names: &[String]) -> Option<String> {
     }
 }
 
-fn expr_path(e: &Expr, names: &[String]) -> Option<String> {
+fn expr_path(e: &Expr, names: &[String], env_is_global: bool) -> Option<String> {
     match e {
         Expr::Var(v) => Some(names[*v as usize].clone()),
+        Expr::Global(g) if env_is_global && g == "_ENV" => Some("_ENV._ENV".to_string()),
         Expr::Global(g) if valid_ident(g.as_bytes()) => Some(g.clone()),
         Expr::Index(obj, key) => {
-            let base = expr_path(obj, names)?;
+            let base = expr_path(obj, names, env_is_global)?;
             let name = field_name(key)?;
             Some(format!("{base}.{name}"))
         }
@@ -1656,7 +1675,7 @@ fn long_bracket_string(s: &[u8]) -> Option<String> {
 
 // -- deterministic naming -------------------------------------------------
 
-fn build_names(module: &Module) -> Vec<String> {
+fn build_names(module: &Module, output: Language) -> Vec<String> {
     let mut reserved: HashSet<String> = HashSet::new();
     for kw in [
         "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local",
@@ -1677,6 +1696,7 @@ fn build_names(module: &Module) -> Vec<String> {
     let mut namer = Namer {
         module,
         reserved,
+        output,
         names: vec![String::new(); module.vars.len()],
         scopes: vec![HashSet::new()],
     };
@@ -1697,6 +1717,8 @@ fn build_names(module: &Module) -> Vec<String> {
 struct Namer<'a> {
     module: &'a Module,
     reserved: HashSet<String>,
+    /// The dialect the module is being printed as.
+    output: Language,
     names: Vec<String>,
     scopes: Vec<HashSet<String>>,
 }
@@ -1714,6 +1736,14 @@ impl<'a> Namer<'a> {
         self.scopes.iter().any(|scope| scope.contains(name))
     }
 
+    /// True when `_ENV` in the emitted text is the environment binding rather
+    /// than an ordinary name. Luau has no implicit `_ENV`, so a Luau module
+    /// printed as Lua must rename a variable that merely carries the spelling;
+    /// otherwise an ordinary local would silently become the environment.
+    fn env_name_is_load_bearing(&self) -> bool {
+        !(self.module.language == Language::Luau && self.output == Language::Lua)
+    }
+
     /// Choose a spelling for `var` in the current scope. A variable that
     /// already has a name (an unrolled body re-declared in a sibling scope)
     /// keeps it, which is exactly what makes unrolled output reparse-stable.
@@ -1727,7 +1757,7 @@ impl<'a> Namer<'a> {
         // a local `_ENV` resolve through it. Preserve the spelling even when
         // another `_ENV` binding is visible, because a second `local _ENV`
         // shadows the first exactly as the input did.
-        if self.module.var(var).name == "_ENV" {
+        if self.env_name_is_load_bearing() && self.module.var(var).name == "_ENV" {
             self.names[var as usize] = "_ENV".to_string();
             self.scopes.last_mut().expect("scope").insert("_ENV".to_string());
             return;
@@ -1933,7 +1963,7 @@ impl<'a> Namer<'a> {
             // spelling: in Lua 5.2+ source `_ENV` is the implicit upvalue every
             // free name resolves through, and a renamed cell would turn into an
             // ordinary global.
-            if var.name == "_ENV" {
+            if self.env_name_is_load_bearing() && var.name == "_ENV" {
                 self.names[var.id as usize] = "_ENV".to_string();
                 used.insert("_ENV".to_string());
                 continue;

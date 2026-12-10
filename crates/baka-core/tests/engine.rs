@@ -1,3 +1,4 @@
+use baka_codegen::Dialect;
 use baka_core::*;
 
 fn opts() -> EngineOptions {
@@ -459,4 +460,70 @@ fn env_semantics_survive_the_full_pipeline() {
         );
         assert!(report.ok, "{src}\n{}", report.code);
     }
+}
+
+#[test]
+fn a_luau_env_name_does_not_become_the_lua_environment() {
+    // Luau has no implicit `_ENV`: the name is an ordinary local and a global
+    // write is a plain global write. Converting the chunk to Lua must rename
+    // the local and address the global through `_ENV`, or both flip.
+    //
+    // The fixtures print fractional numbers on purpose: Luau's single number
+    // type prints the double 41 as `41`, while a Lua target has to spell that
+    // value `41.0` to keep it a float and then prints `41.0`. That dialect
+    // rendering difference is inherent to any Luau-to-Lua port (and is
+    // documented in ENGINE_CAPABILITIES.md), so an integral fixture would
+    // reject for a reason unrelated to the `_ENV` binding under test.
+    let src = concat!(
+        "--!strict\n",
+        "local function f(t: any)\n",
+        "  do\n",
+        "    local _ENV = t\n",
+        "    print(\"explicit\", _ENV.x)\n",
+        "    print(\"global\", x)\n",
+        "  end\n",
+        "  _ENV = { x = 7.25 }\n",
+        "  print(\"after\", _ENV.x)\n",
+        "end\n",
+        "f({ x = 41.5 })\n",
+    );
+    let opts = EngineOptions { dialect: Dialect::Lua, ..opts() };
+    let report = deobfuscate(src, &opts);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}\n{:#?}",
+        report.diagnostics,
+        report.code,
+        report.verification
+    );
+    assert!(!report.code.contains("local _ENV "), "{}", report.code);
+    assert!(report.code.contains("_ENV._ENV"), "{}", report.code);
+}
+
+#[test]
+fn a_luau_global_env_write_verifies_as_lua() {
+    // `_ENV = v` in a Luau chunk is a global store. Lua forbids assigning the
+    // implicit environment through a place, so the Lua target must address the
+    // field of the environment; the chunk used to be refused at lowering.
+    // Fractional fixtures keep the port's print text identical across the two
+    // number models (see the note in the test above).
+    let src = concat!(
+        "--!strict\n",
+        "local function set(v: any)\n",
+        "  _ENV = v\n",
+        "end\n",
+        "set({ x = 5.5 })\n",
+        "print(\"x\", _ENV.x)\n",
+    );
+    let opts = EngineOptions { dialect: Dialect::Lua, ..opts() };
+    let report = deobfuscate(src, &opts);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}\n{:#?}",
+        report.diagnostics,
+        report.code,
+        report.verification
+    );
 }
