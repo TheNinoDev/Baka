@@ -395,20 +395,48 @@ fn eval_call(func: &Expr, args: &[Expr], libs: &LibraryKnowledge) -> Option<Lite
                     if !(2..=36).contains(&base) {
                         return None;
                     }
+                    // Luau stringifies a numeric first argument; Lua refuses
+                    // it. With base ten Luau parses the C numeral grammar,
+                    // while any other base accumulates digits.
                     let text = match &v {
-                        Literal::Str(s) => std::str::from_utf8(s).ok()?.trim().to_string(),
+                        Literal::Str(s) => s.clone(),
+                        Literal::Int(_) | Literal::Num(_) if libs.luau => {
+                            tostring_with(&v, true).into_bytes()
+                        }
                         _ => return None,
                     };
-                    return i64::from_str_radix(&text, base as u32).ok().map(Literal::Int);
+                    let parsed = if libs.luau && base == 10 {
+                        baka_runtime::value::parse_number_bytes_luau(&text)
+                    } else {
+                        baka_runtime::value::parse_digits_bytes(&text, base as u32, libs.luau)
+                    };
+                    return match parsed? {
+                        baka_runtime::value::Number::Int(i) => Some(Literal::Int(i)),
+                        baka_runtime::value::Number::Num(n) => num(n),
+                    };
                 }
                 match v {
                     Literal::Int(_) | Literal::Num(_) => Some(v),
                     // Text that is not a numeral is `nil`, not a refusal to
                     // fold: the reference returns nil and the sandbox does the
-                    // same, so the constant belongs in the source.
+                    // same, so the constant belongs in the source. Lua reads
+                    // Lua's grammar; Luau reads the C grammar, which accepts
+                    // `inf`, `nan` and hexadecimal floats.
                     Literal::Str(s) => {
-                        let text = std::str::from_utf8(&s).ok()?;
-                        Some(parse_number(text).unwrap_or(Literal::Nil))
+                        let parsed = if libs.luau {
+                            baka_runtime::value::parse_number_bytes_luau(&s)
+                        } else {
+                            baka_runtime::value::parse_number_bytes(&s)
+                        };
+                        Some(match parsed {
+                            Some(baka_runtime::value::Number::Int(i)) => Literal::Int(i),
+                            Some(baka_runtime::value::Number::Num(n)) => match num(n) {
+                                Some(l) => l,
+                                // A NaN result has no source spelling.
+                                None => return None,
+                            },
+                            None => Literal::Nil,
+                        })
                     }
                     _ => None,
                 }
@@ -840,18 +868,6 @@ fn literal_value(l: &Literal) -> baka_runtime::Value {
         Literal::Int(i) => baka_runtime::Value::Int(*i),
         Literal::Num(n) => baka_runtime::Value::Num(*n),
         Literal::Str(s) => baka_runtime::Value::Str(std::rc::Rc::from(s.as_slice())),
-    }
-}
-
-/// Parse `tonumber`'s text exactly as the sandbox does, so a folded result can
-/// never disagree with the execution that verifies it. The runtime grammar is
-/// also the reference grammar: Rust's float parser accepts `"inf"` and
-/// `"nan"`, which are not Lua numerals, and a hexadecimal float such as
-/// `"0x1p4"` stays a float even when its value is integral.
-fn parse_number(text: &str) -> Option<Literal> {
-    match baka_runtime::value::parse_number_bytes(text.as_bytes())? {
-        baka_runtime::value::Number::Int(i) => Some(Literal::Int(i)),
-        baka_runtime::value::Number::Num(n) => num(n),
     }
 }
 

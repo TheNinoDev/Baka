@@ -508,6 +508,59 @@ const CASES: &[(&str, &str)] = &[
          sink[1], sink[2] = \"a\", \"b\"\n\
          print(z, t[1], table.concat(seen, \",\"))",
     ),
+    (
+        "luau sandbox state",
+        "local frozen = table.freeze({1, 2})\n\
+         local clone = table.clone(frozen)\n\
+         clone[3] = 3\n\
+         print(\"clone\", table.isfrozen(frozen), table.isfrozen(clone), #clone, clone[3])\n\
+         print(\"freeze-again\", pcall(table.freeze, frozen))\n\
+         print(\"setmeta-frozen\", pcall(setmetatable, frozen, {}))\n\
+         print(\"rawset-frozen\", pcall(rawset, frozen, 1, 2))\n\
+         print(\"frozen-libs\", table.isfrozen(string), table.isfrozen(math), table.isfrozen(getmetatable(\"\")))\n\
+         print(\"setmeta-string\", pcall(setmetatable, string, {}))\n\
+         print(\"rawset-math\", pcall(rawset, math, \"x\", 1))\n\
+         local locked = setmetatable({}, {__metatable = \"locked\"})\n\
+         print(\"setmeta-locked\", pcall(setmetatable, locked, nil))\n\
+         print(\"freeze-locked\", pcall(table.freeze, locked))\n\
+         print(\"clone-locked\", pcall(table.clone, locked))",
+    ),
+    (
+        "luau number text",
+        "print(\"nan\", tonumber(\"nan\") ~= tonumber(\"nan\"), tonumber(\"inf\") == math.huge, tonumber(\"infinity\") == math.huge)\n\
+         print(\"hexfloat\", tonumber(\"0x1p4\"), tonumber(\"0x10\", 10), tonumber(\"10.5\", 10), tonumber(\"1e3\"))\n\
+         print(\"base\", tonumber(\"-10\", 2), tonumber(10, 2), tonumber(\"0x10\", 16))\n\
+         print(\"reject\", tonumber(\"0x\", 10), tonumber(\"1_0\"), tonumber(\" 10 \", 10), tonumber(\"10\", 2.5))\n\
+         print(\"type\", pcall(tonumber, {}, 2))\n\
+         print(\"range\", pcall(tonumber, \"10\", 99))",
+    ),
+    (
+        "luau argument wording",
+        "print(\"select-none\", pcall(select))\n\
+         print(\"select-zero\", pcall(select, 0, \"x\"))\n\
+         print(\"rawlen-none\", pcall(rawlen))\n\
+         print(\"rawlen-nil\", pcall(rawlen, nil))\n\
+         print(\"setmeta-none\", pcall(setmetatable))\n\
+         print(\"setmeta-key\", pcall(setmetatable, {}))\n\
+         print(\"rawset-none\", pcall(rawset))\n\
+         print(\"rawset-key\", pcall(rawset, {}))\n\
+         print(\"rawset-value\", pcall(rawset, {}, \"x\"))\n\
+         print(\"type-none\", pcall(type))\n\
+         print(\"typeof-none\", pcall(typeof))\n\
+         print(\"getmeta-none\", pcall(getmetatable))\n\
+         print(\"assert-none\", pcall(assert))\n\
+         print(\"setfenv-type\", pcall(setfenv, print, 1))\n\
+         print(\"setfenv-cfunc\", pcall(setfenv, print, {}))",
+    ),
+    (
+        "luau buffer wording",
+        "local b = buffer.create(4)\n\
+         print(\"write-missing\", pcall(buffer.writei32, b, 0))\n\
+         print(\"read-nil\", pcall(buffer.readu8, b, nil))\n\
+         print(\"fill-missing\", pcall(buffer.fill, b, 0))\n\
+         print(\"string-missing\", pcall(buffer.writestring, b, 0))\n\
+         print(\"create-negative\", pcall(buffer.create, -1))",
+    ),
 ];
 
 #[test]

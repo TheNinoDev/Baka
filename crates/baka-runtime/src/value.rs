@@ -961,6 +961,101 @@ pub fn parse_number_bytes(s: &[u8]) -> Option<Number> {
     }
 }
 
+/// Luau's numeral parsing, which delegates to the C runtime's `strtod`.
+///
+/// The grammar is the C one, not Lua's: `inf`, `infinity` and `nan` are
+/// numbers in any case (nan may carry a parenthesised payload), C99
+/// hexadecimal floats are accepted, and whitespace may surround the text.
+/// Luau has a single number type, so the result is always a double; this is
+/// also why `tonumber("0xFFFFFFFFFFFFFFFF")` is the rounded double
+/// 18446744073709551616 rather than Lua's wrapping integer -1.
+pub fn parse_number_bytes_luau(s: &[u8]) -> Option<Number> {
+    let text = std::str::from_utf8(s).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (neg, body) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
+    };
+    // C accepts at most one sign.
+    if body.is_empty() || body.starts_with(['+', '-']) {
+        return None;
+    }
+    let lower = body.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("inf") {
+        let rest = rest.strip_prefix("inity").unwrap_or(rest);
+        if !rest.is_empty() {
+            return None;
+        }
+        return Some(Number::Num(if neg { f64::NEG_INFINITY } else { f64::INFINITY }));
+    }
+    if let Some(rest) = lower.strip_prefix("nan") {
+        let payload = rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')'));
+        if !payload {
+            return None;
+        }
+        let value = f64::NAN;
+        return Some(Number::Num(if neg { -value } else { value }));
+    }
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let value = parse_hex_float(hex)?;
+        return Some(Number::Num(if neg { -value } else { value }));
+    }
+    if !valid_decimal_float(body) {
+        return None;
+    }
+    let value: f64 = body.parse().ok()?;
+    Some(Number::Num(if neg { -value } else { value }))
+}
+
+/// `tonumber(text, base)` for a base other than ten.
+///
+/// The reference accumulates an unsigned value and wraps, then converts it.
+/// Luau's helper accepts the `0x` prefix when the base is sixteen (C
+/// `strtoul` behaviour) and produces a double because it has one number type.
+pub fn parse_digits_bytes(s: &[u8], base: u32, luau: bool) -> Option<Number> {
+    let text = std::str::from_utf8(s).ok()?.trim();
+    let (neg, body) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
+    };
+    if body.is_empty() || body.starts_with(['+', '-']) {
+        return None;
+    }
+    let body = if luau && base == 16 {
+        body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")).unwrap_or(body)
+    } else {
+        body
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for b in body.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'z' => (b - b'a') as u32 + 10,
+            b'A'..=b'Z' => (b - b'A') as u32 + 10,
+            _ => return None,
+        };
+        if digit >= base {
+            return None;
+        }
+        value = value.wrapping_mul(base as u64).wrapping_add(digit as u64);
+    }
+    if neg {
+        value = 0u64.wrapping_sub(value);
+    }
+    Some(if luau { Number::Num(value as f64) } else { Number::Int(value as i64) })
+}
+
 /// C-style decimal float grammar: digits with an optional fraction and an
 /// optional exponent, at least one mantissa digit. This excludes Rust's
 /// "inf"/"NaN" extensions.

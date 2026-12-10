@@ -2009,6 +2009,10 @@ fn rb_time(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn rb_typeof(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        // Roblox reports the same bare missing argument as the Luau builtin.
+        return Err(lua_err("missing argument #1"));
+    }
     let name = i.typeof_value(&arg(&args, 0));
     Ok(vec![Value::string(name)])
 }

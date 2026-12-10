@@ -14,6 +14,7 @@
 use crate::error::*;
 use crate::interp::Interp;
 use crate::value::*;
+use std::rc::Rc;
 
 const MAX_BIT_COUNT: i64 = 32;
 
@@ -21,12 +22,41 @@ fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
 }
 
+/// A missing buffer argument is reported as an absent value rather than as an
+/// explicit nil; the Luau rewrite at the native boundary then words it as
+/// `missing argument #n to '<name>' (buffer expected)`, which is what the
+/// reference prints.
 fn buffer_arg(args: &[Value], i: usize, fname: &str) -> LuaResult<BufferRef> {
-    expect_buffer(&arg(args, i), fname, i + 1)
+    match args.get(i) {
+        Some(v) => expect_buffer(v, fname, i + 1),
+        None => Err(lua_err(format!(
+            "bad argument #{} to '{}' (buffer expected, got no value)",
+            i + 1,
+            fname
+        ))),
+    }
 }
 
 fn int_arg(args: &[Value], i: usize, fname: &str) -> LuaResult<i64> {
-    expect_int_luau(&arg(args, i), fname, i + 1)
+    match args.get(i) {
+        Some(v) => expect_int_luau(v, fname, i + 1),
+        None => Err(lua_err(format!(
+            "bad argument #{} to '{}' (number expected, got no value)",
+            i + 1,
+            fname
+        ))),
+    }
+}
+
+fn str_arg(args: &[Value], i: usize, fname: &str) -> LuaResult<Rc<[u8]>> {
+    match args.get(i) {
+        Some(v) => expect_string(v, fname, i + 1),
+        None => Err(lua_err(format!(
+            "bad argument #{} to '{}' (string expected, got no value)",
+            i + 1,
+            fname
+        ))),
+    }
 }
 
 fn opt_int(args: &[Value], i: usize, fname: &str, default: i64) -> LuaResult<i64> {
@@ -56,7 +86,9 @@ fn span(len: usize, offset: i64, count: i64) -> LuaResult<(usize, usize)> {
 pub fn b_create(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let size = int_arg(&args, 0, "buffer.create")?;
     if size < 0 {
-        return Err(lua_err("buffer size must be non-negative"));
+        // The reference reports this as a range check on the argument, not as
+        // a generic message.
+        return Err(lua_err("invalid argument #1 to 'create' (size)"));
     }
     let size = size as usize;
     if size > i.config.max_string_len {
@@ -131,7 +163,7 @@ pub fn b_readstring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> 
 pub fn b_writestring(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let buf = buffer_arg(&args, 0, "buffer.writestring")?;
     let offset = int_arg(&args, 1, "buffer.writestring")?;
-    let text = expect_string(&arg(&args, 2), "buffer.writestring", 3)?;
+    let text = str_arg(&args, 2, "buffer.writestring")?;
     let count = opt_int(&args, 3, "buffer.writestring", text.len() as i64)?;
     if count < 0 || count as usize > text.len() {
         return Err(lua_err("buffer.writestring: string length does not fit"));
@@ -196,10 +228,22 @@ pub fn b_writebits(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(vec![])
 }
 
+/// The registered name of a buffer function. Rust identifiers carry the `b_`
+/// prefix that keeps them unique in this module; the reference names the
+/// function by its library entry (`readu8`).
+macro_rules! buffer_name {
+    ($name:ident) => {
+        match stringify!($name).strip_prefix("b_") {
+            Some(short) => short,
+            None => stringify!($name),
+        }
+    };
+}
+
 macro_rules! read_int {
     ($name:ident, $ty:ty) => {
         pub fn $name(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-            let fname = stringify!($name);
+            let fname = buffer_name!($name);
             let buf = buffer_arg(&args, 0, fname)?;
             let offset = int_arg(&args, 1, fname)?;
             let size = std::mem::size_of::<$ty>() as i64;
@@ -215,7 +259,7 @@ macro_rules! read_int {
 macro_rules! write_int {
     ($name:ident, $ty:ty) => {
         pub fn $name(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-            let fname = stringify!($name);
+            let fname = buffer_name!($name);
             let buf = buffer_arg(&args, 0, fname)?;
             let offset = int_arg(&args, 1, fname)?;
             let value = int_arg(&args, 2, fname)? as $ty;
@@ -231,7 +275,7 @@ macro_rules! write_int {
 macro_rules! read_float {
     ($name:ident, $ty:ty) => {
         pub fn $name(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-            let fname = stringify!($name);
+            let fname = buffer_name!($name);
             let buf = buffer_arg(&args, 0, fname)?;
             let offset = int_arg(&args, 1, fname)?;
             let size = std::mem::size_of::<$ty>() as i64;
@@ -246,7 +290,7 @@ macro_rules! read_float {
 macro_rules! write_float {
     ($name:ident, $ty:ty) => {
         pub fn $name(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-            let fname = stringify!($name);
+            let fname = buffer_name!($name);
             let buf = buffer_arg(&args, 0, fname)?;
             let offset = int_arg(&args, 1, fname)?;
             let value = expect_number(&arg(&args, 2), fname, 3)? as $ty;
