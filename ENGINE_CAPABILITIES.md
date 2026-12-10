@@ -1221,6 +1221,15 @@ environment-dependent programs are reported as unverified. Each differential
 run also stops after four seconds by default (request option `verify_case_ms`,
 up to sixty seconds), so a heavy payload cannot stall verification.
 
+Limit: the two dialects render numbers differently. Luau has one number type, so
+it prints the double `41` as `41`; a Lua target has to spell that exact value
+`41.0` to keep it a float and then prints `41.0`. A Luau chunk converted to Lua
+therefore verifies only while the exercised paths do not print an integral
+number: the spelling difference is real output under the target dialect, so the
+rewrite is rejected and the input kept rather than accepted. A program that is
+fully folded replays the input's own print text and is unaffected, and explicit
+`string.format("%.14g", x)` renders identically in both dialects.
+
 ### Runtime environment log - supported
 
 When tracing is enabled, the sandbox records function calls, global reads and
