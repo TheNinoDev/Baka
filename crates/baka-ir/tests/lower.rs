@@ -208,7 +208,6 @@ fn luau_assigns_a_global_named_env() {
     }
 }
 
-
 #[test]
 fn only_an_implicit_env_write_allocates_a_cell() {
     // A read is served by the runtime; a field is an ordinary table key; a
