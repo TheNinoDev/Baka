@@ -61,9 +61,23 @@ pub struct ModuleFacts {
     pub funcs: Vec<FuncFacts>,
     /// Local variable initialised with a closure literal.
     pub closure_of_var: BTreeMap<VarId, FuncId>,
+    /// Local table whose literal-key fields hold closure literals and can
+    /// never be rewritten after construction. The field list keeps one entry
+    /// per key, the last constructor or store wins.
+    pub table_fields: BTreeMap<VarId, Vec<(Literal, FuncId)>>,
     /// Functions only referenced through a closure literal, never by name.
     pub anonymous_functions: BTreeSet<FuncId>,
     pub has_dynamic_code: bool,
+}
+
+impl ModuleFacts {
+    /// The closure literal stored in a proven stable table field.
+    pub fn field_closure(&self, table: VarId, key: &Literal) -> Option<FuncId> {
+        self.table_fields
+            .get(&table)?
+            .iter()
+            .find_map(|(stored, fid)| same_key(stored, key).then_some(*fid))
+    }
 }
 
 /// Functions reachable through closure literals from the main chunk.
@@ -157,37 +171,201 @@ pub fn collect(module: &Module) -> ModuleFacts {
     f
 }
 
-/// Resolve `local f = t.field` to the closure literal stored in `t` when `t`
-/// is a local whose only definition is a table constructor and whose fields
-/// can never change afterwards. Such an alias is not a closure literal in the
-/// source, so `scan_closures` cannot see it; making it a closure_of_var fact
-/// lets inlining and the call graph work on the real function.
+/// Resolve closure calls and `local f = t.field` aliases through a stable
+/// local table.
+///
+/// A table is frozen when the whole module only ever reads it with literal
+/// keys and its fields are installed by the constructor or by the consecutive
+/// single-target stores directly after the declaration. No other statement can
+/// run before that prefix ends, so every later read names the stored closure.
+/// The fact feeds `closure_of_var` for aliases and `table_fields` for direct
+/// `t.field(args)` calls.
 ///
 /// Preconditions, all checked on the whole module:
 ///   * `t` is never captured, so no closure can mutate its fields;
-///   * `t` has exactly one definition, the constructor;
-///   * every use of `t` is an index read with a literal key, so it never
-///     escapes as a value and is never written through;
-///   * the requested field is a closure literal in the constructor.
+///   * `t` has exactly one definition, a table constructor;
+///   * every constructor key is a literal and a positional field does not
+///     collide with a keyed field, whose store order differs by dialect;
+///   * a field store is a single-target `t[literal] = value` statement in the
+///     prefix directly after the declaration, and its value cannot reach `t`;
+///   * every other use of `t` is a literal-key index read;
+///   * no goto or label can jump over the store prefix;
+///   * a recorded field is a closure literal in the constructor or prefix.
 fn collect_table_closure_aliases(module: &Module, f: &mut ModuleFacts) {
     let defs = collect_defs(module);
-    let mut stable: BTreeMap<VarId, Vec<TableEntry>> = BTreeMap::new();
-    for (var, writes) in &defs {
-        if f.vars[*var as usize].captured {
+    let mut stable: BTreeMap<VarId, Vec<(Literal, FuncId)>> = BTreeMap::new();
+    for function in &module.functions {
+        if has_goto(&function.body) {
             continue;
         }
-        let [Some(Expr::Table(entries))] = writes.as_slice() else {
-            continue;
-        };
-        if module.functions.iter().all(|func| stable_block(&func.body, *var)) {
-            stable.insert(*var, entries.clone());
-        }
+        crate::walk::each_block(&function.body, &mut |block| {
+            for (index, st) in block.stmts.iter().enumerate() {
+                let StmtKind::Local { vars, values } = &st.kind else {
+                    continue;
+                };
+                for (slot, var) in vars.iter().enumerate() {
+                    if stable.contains_key(var) || f.vars[*var as usize].captured {
+                        continue;
+                    }
+                    if defs.get(var).is_none_or(|writes| writes.len() != 1) {
+                        continue;
+                    }
+                    let Some(Expr::Table(entries)) = values.get(slot) else {
+                        continue;
+                    };
+                    let Some(mut fields) = constructor_fields(entries) else {
+                        continue;
+                    };
+                    let mut allowed: BTreeSet<u32> = BTreeSet::new();
+                    for later in &block.stmts[index + 1..] {
+                        let StmtKind::Assign { targets, values } = &later.kind else {
+                            break;
+                        };
+                        let ([Place::Index { obj, key }], [value]) =
+                            (targets.as_slice(), values.as_slice())
+                        else {
+                            break;
+                        };
+                        if !matches!(obj, Expr::Var(target) if target == var) {
+                            break;
+                        }
+                        let Some(key) = key.as_literal() else {
+                            break;
+                        };
+                        if key_of(&key).is_none() || mentions_var(value, *var) {
+                            break;
+                        }
+                        let fid = match value {
+                            Expr::Closure(fid) => Some(*fid),
+                            _ => None,
+                        };
+                        set_field(&mut fields, key, fid);
+                        allowed.insert(later.span.start);
+                    }
+                    let closures: Vec<(Literal, FuncId)> = fields
+                        .into_iter()
+                        .filter_map(|(key, fid)| fid.map(|fid| (key, fid)))
+                        .collect();
+                    if closures.is_empty() {
+                        continue;
+                    }
+                    if module
+                        .functions
+                        .iter()
+                        .all(|func| stable_block(&func.body, *var, &allowed))
+                    {
+                        stable.insert(*var, closures);
+                    }
+                }
+            }
+        });
     }
     if stable.is_empty() {
         return;
     }
+    f.table_fields = stable.clone();
     for function in &module.functions {
         scan_alias_block(&function.body, &stable, f);
+    }
+}
+
+fn has_goto(block: &Block) -> bool {
+    let mut found = false;
+    crate::walk::each_block(block, &mut |inner| {
+        if inner
+            .stmts
+            .iter()
+            .any(|st| matches!(st.kind, StmtKind::Goto(_) | StmtKind::Label(_)))
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+fn mentions_var(expr: &Expr, var: VarId) -> bool {
+    let mut found = false;
+    crate::walk::each_expr(expr, &mut |e| {
+        if matches!(e, Expr::Var(v) if *v == var) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Literal-key fields of a table constructor in source order. A positional
+/// field gets its list key. A computed key or an expanding positional tail
+/// refuses the constructor: the fields would depend on runtime values.
+fn constructor_fields(entries: &[TableEntry]) -> Option<Vec<(Literal, Option<FuncId>)>> {
+    // A trailing call or vararg expands to an unknown number of fields.
+    if matches!(
+        entries.last(),
+        Some(TableEntry::Value(
+            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg
+        ))
+    ) {
+        return None;
+    }
+    // `{ 10, [1] = 20 }` stores 20 in Luau and 10 in PUC Lua, because Lua
+    // flushes the buffered list after the keyed field. Refuse the collision.
+    let list = entries
+        .iter()
+        .filter(|entry| matches!(entry, TableEntry::Value(_)))
+        .count() as i64;
+    for entry in entries {
+        if let TableEntry::Indexed { key, .. } = entry {
+            if let Some(index) = key.as_literal().as_ref().and_then(integer_key) {
+                if (1..=list).contains(&index) {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut fields: Vec<(Literal, Option<FuncId>)> = Vec::new();
+    let mut next = 1i64;
+    for entry in entries {
+        let (key, value) = match entry {
+            TableEntry::Named { name, value } => (Literal::Str(name.clone()), value),
+            TableEntry::Indexed { key, value } => (key.as_literal()?, value),
+            TableEntry::Value(value) => {
+                let index = next;
+                next = next.checked_add(1)?;
+                (Literal::Int(index), value)
+            }
+        };
+        key_of(&key)?;
+        let fid = match value {
+            Expr::Closure(fid) => Some(*fid),
+            _ => None,
+        };
+        set_field(&mut fields, key, fid);
+    }
+    Some(fields)
+}
+
+fn integer_key(literal: &Literal) -> Option<i64> {
+    match literal {
+        Literal::Int(i) => Some(*i),
+        Literal::Num(n) => baka_ir::num::float_to_int(*n),
+        _ => None,
+    }
+}
+
+fn set_field(fields: &mut Vec<(Literal, Option<FuncId>)>, key: Literal, fid: Option<FuncId>) {
+    if let Some(slot) = fields
+        .iter_mut()
+        .find(|(stored, _)| same_key(stored, &key))
+    {
+        slot.1 = fid;
+    } else {
+        fields.push((key, fid));
+    }
+}
+
+fn same_key(a: &Literal, b: &Literal) -> bool {
+    match (key_of(a), key_of(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -244,14 +422,23 @@ fn collect_defs_block(block: &Block, defs: &mut BTreeMap<VarId, Vec<Option<Expr>
     }
 }
 
-fn stable_block(block: &Block, table: VarId) -> bool {
+/// Every use of the table is a literal-key read and the only writes are the
+/// proven construction stores. `allowed` holds the start offset of those
+/// single-target store statements.
+fn stable_block(block: &Block, table: VarId, allowed: &BTreeSet<u32>) -> bool {
     block.stmts.iter().all(|st| match &st.kind {
         StmtKind::Local { values, .. } => values.iter().all(|e| stable_expr(e, table)),
         StmtKind::Assign { targets, values } => {
-            // A direct write to the table's own field invalidates the
-            // constructor's contents. A write through a nested value is fine:
-            // the field this analysis reads holds a closure, not that subtable.
+            // A construction store installs a field of the frozen table; any
+            // other direct write is a later mutation. A write through a
+            // nested value is fine: the field this analysis reads holds a
+            // closure, not that subtable.
             targets.iter().all(|target| match target {
+                Place::Index { obj: Expr::Var(v), .. }
+                    if *v == table && allowed.contains(&st.span.start) =>
+                {
+                    true
+                }
                 Place::Index { obj, key } => {
                     !matches!(obj, Expr::Var(v) if *v == table)
                         && stable_expr(obj, table)
@@ -261,26 +448,30 @@ fn stable_block(block: &Block, table: VarId) -> bool {
             }) && values.iter().all(|e| stable_expr(e, table))
         }
         StmtKind::Expr(e) => stable_expr(e, table),
-        StmtKind::Do(inner) => stable_block(inner, table),
+        StmtKind::Do(inner) => stable_block(inner, table, allowed),
         StmtKind::If { branches, else_block } => {
             branches
                 .iter()
-                .all(|(cond, inner)| stable_expr(cond, table) && stable_block(inner, table))
+                .all(|(cond, inner)| stable_expr(cond, table) && stable_block(inner, table, allowed))
                 && else_block
                     .as_ref()
-                    .map(|inner| stable_block(inner, table))
+                    .map(|inner| stable_block(inner, table, allowed))
                     .unwrap_or(true)
         }
-        StmtKind::While { cond, body } => stable_expr(cond, table) && stable_block(body, table),
-        StmtKind::Repeat { body, cond } => stable_block(body, table) && stable_expr(cond, table),
+        StmtKind::While { cond, body } => {
+            stable_expr(cond, table) && stable_block(body, table, allowed)
+        }
+        StmtKind::Repeat { body, cond } => {
+            stable_block(body, table, allowed) && stable_expr(cond, table)
+        }
         StmtKind::NumericFor { start, limit, step, body, .. } => {
             stable_expr(start, table)
                 && stable_expr(limit, table)
                 && step.as_ref().map(|e| stable_expr(e, table)).unwrap_or(true)
-                && stable_block(body, table)
+                && stable_block(body, table, allowed)
         }
         StmtKind::GenericFor { exprs, body, .. } => {
-            exprs.iter().all(|e| stable_expr(e, table)) && stable_block(body, table)
+            exprs.iter().all(|e| stable_expr(e, table)) && stable_block(body, table, allowed)
         }
         StmtKind::Return { values } => values.iter().all(|e| stable_expr(e, table)),
         StmtKind::Break
@@ -332,7 +523,7 @@ fn stable_expr(e: &Expr, table: VarId) -> bool {
 
 fn scan_alias_block(
     block: &Block,
-    tables: &BTreeMap<VarId, Vec<TableEntry>>,
+    tables: &BTreeMap<VarId, Vec<(Literal, FuncId)>>,
     facts: &mut ModuleFacts,
 ) {
     for st in &block.stmts {
@@ -375,33 +566,22 @@ fn scan_alias_block(
     }
 }
 
-/// `t.field` where `t` is a stable constructor table and the field holds a
-/// closure literal. The last constructor entry for a key wins, so scan back.
-fn alias_target(value: &Expr, tables: &BTreeMap<VarId, Vec<TableEntry>>) -> Option<FuncId> {
+/// `t.field` where `t` is a stable table and the field holds a closure
+/// literal.
+fn alias_target(value: &Expr, tables: &BTreeMap<VarId, Vec<(Literal, FuncId)>>) -> Option<FuncId> {
     let Expr::Index(obj, key) = value else {
         return None;
     };
     let Expr::Var(root) = obj.as_ref() else {
         return None;
     };
-    let entries = tables.get(root)?;
     let Expr::Const(read_key) = key.as_ref() else {
         return None;
     };
-    let read_key = key_of(read_key)?;
-    entries.iter().rev().find_map(|entry| {
-        let (entry_key, entry_value) = match entry {
-            TableEntry::Named { name, value } => (Key::Str(name.clone()), value),
-            TableEntry::Indexed { key, value } => (key_of(&key.as_literal()?)?, value),
-            TableEntry::Value(_) => return None,
-        };
-        if entry_key == read_key {
-            if let Expr::Closure(fid) = entry_value {
-                return Some(*fid);
-            }
-        }
-        None
-    })
+    tables
+        .get(root)?
+        .iter()
+        .find_map(|(stored, fid)| same_key(stored, read_key).then_some(*fid))
 }
 
 #[derive(PartialEq, Eq)]

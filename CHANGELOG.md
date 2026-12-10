@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A call through a frozen module table field is folded**: a field of a local
+  table that is installed by its constructor or by the consecutive
+  single-target literal-key stores directly after its declaration now names
+  the stored closure. A direct `t.field(args)` call and a
+  `local f = t.field` alias both resolve through it, so
+  `local M = {}; M.f = function(x) return x + 1 end; sink(M.f(41))` reduces
+  to `sink(42)`. The table must have one definition, be captured by no
+  closure, never be used as a value and only be read through literal keys; a
+  later field write, a computed key, a read that interrupts the store prefix,
+  a goto or label, a positional/keyed collision or an expanding constructor
+  tail keeps the call.
 - **A counted `while` loop becomes a numeric `for`**: a loop of the form
   `local i = 1` (or a later `i = 1` store with statements in between that
   do not touch the counter and contain no goto or label at their own level)
