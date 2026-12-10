@@ -7,6 +7,13 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A nested split exit inside a recovered fork is unflattened**: when a path
+  of a recovered fork meets a second fork whose two sides leave the loop at
+  different states, each nested side now writes its own final state (or
+  nothing when nothing reads the state after the loop) exactly like a
+  top-level fork, and the enclosing path ends where the branch ends. A
+  flattened dispatcher whose outer choice contains a second choice that leaves
+  at two states now collapses to nested branches instead of keeping the loop.
 - **A call through a frozen module table field is folded**: a field of a local
   table that is installed by its constructor or by the consecutive
   single-target literal-key stores directly after its declaration now names

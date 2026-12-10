@@ -1058,11 +1058,10 @@ return go(7)"#;
 }
 
 #[test]
-fn keeps_a_nested_fork_that_exits_at_different_states() {
+fn unflattens_a_nested_fork_that_exits_at_different_states() {
     // A path of the outer fork contains a second fork whose two sides stop
-    // at different states. The recovered straight line cannot represent both
-    // write-backs, so the whole dispatcher is kept instead of flattening
-    // half of it.
+    // at different states. Nothing reads the state after the loop, so each
+    // nested side simply leaves and the recovered branch ends there.
     let src = r#"local function go(flag)
   local pc = 1
   local out = ""
@@ -1077,9 +1076,55 @@ fn keeps_a_nested_fork_that_exits_at_different_states() {
   return out
 end
 return go(true), go(false)"#;
-    let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a nested fork was linearised: {code}");
-    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    // Both nested sides survive inside the outer branch.
+    assert!(
+        code.contains("out = out .. \"c\"") && code.contains("out = out .. \"d\""),
+        "{code}"
+    );
+    let sig = signature(&transformed);
+    assert!(sig.contains("ac"), "{sig}");
+    assert!(sig.contains("be"), "{sig}");
+}
+
+#[test]
+fn unflattens_a_nested_fork_that_writes_different_final_states() {
+    // The state is read after the loop, so a nested fork that leaves at two
+    // different states writes each side's value inside its own branch, and
+    // the other outer side writes its own final state.
+    let src = r#"local function go(outer, inner)
+  local pc = 1
+  local out = ""
+  while true do
+    if pc == 1 then
+      if outer then out = out .. "a" pc = 2 else out = out .. "b" pc = 3 end
+    elseif pc == 2 then
+      if inner then out = out .. "c" pc = 4 else out = out .. "d" pc = 5 end
+    elseif pc == 3 then out = out .. "e" pc = 4
+    else break end
+  end
+  return out .. ":" .. pc
+end
+return go(true, true), go(true, false), go(false, true), go(false, false)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    let sig = signature(&transformed);
+    assert!(sig.contains("ac:4"), "{sig}");
+    assert!(sig.contains("ad:5"), "{sig}");
+    assert!(sig.contains("be:4"), "{sig}");
 }
 
 #[test]

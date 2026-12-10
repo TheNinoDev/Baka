@@ -4521,6 +4521,7 @@ struct ForkAction {
 }
 
 /// How a traced fork path ends.
+#[derive(Clone)]
 enum PathEnd {
     /// The path reached a state the other path also reaches. That state's arm
     /// is emitted once after the fork instead of inside either branch.
@@ -4529,6 +4530,10 @@ enum PathEnd {
     Stop(State),
     /// The enclosing function returns.
     Return,
+    /// The path met a nested fork whose sides left the loop at different
+    /// states. Each side already wrote its own final state, or the state is
+    /// dead after the loop, so the path carries no continuation.
+    Split,
 }
 
 struct PathTrace {
@@ -4546,7 +4551,9 @@ struct PathTrace {
 /// already emitted by the main trace is a back edge and refuses the fork.
 /// A second fork met on the path is traced by [`fork_branch`] and emitted as a
 /// nested branch, so a chain of two-way choices is recovered instead of being
-/// left behind as a dispatcher.
+/// left behind as a dispatcher. When the enclosing fork may split, a nested
+/// fork may split too: its sides then leave the loop at their own states and
+/// write the value the enclosing traversal would have carried.
 #[allow(clippy::too_many_arguments)]
 fn trace_path(
     start: &State,
@@ -4555,6 +4562,7 @@ fn trace_path(
     shape: &Shape,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
+    split: SplitExit<'_>,
     depth: u32,
     span: Span,
 ) -> Option<PathTrace> {
@@ -4608,6 +4616,7 @@ fn trace_path(
                     shape,
                     &mut *arm_of,
                     prepare,
+                    split,
                     depth,
                     span,
                 )?;
@@ -4635,9 +4644,15 @@ fn trace_path(
                             end: PathEnd::Stop(final_state),
                         });
                     }
-                    // A nested fork is always traced with SplitExit::Refuse,
-                    // so a split exit cannot reach a path.
-                    ForkEnd::Split => return None,
+                    // The nested fork's sides leave the loop at their own
+                    // states, so this path ends where the branch ends.
+                    ForkEnd::Split => {
+                        return Some(PathTrace {
+                            stmts,
+                            states,
+                            end: PathEnd::Split,
+                        });
+                    }
                 }
             }
             PathAction::Stop => {
@@ -4682,7 +4697,9 @@ fn trace_path(
 
 /// Trace both sides of a fork met while following a path and build the nested
 /// branch. The branch's conditions and effects are substituted with the state
-/// the visit carries, exactly like a top-level fork.
+/// the visit carries, exactly like a top-level fork. A split exit is passed
+/// through: each nested side writes the value the enclosing branch would have
+/// carried, so the outer path ends where the branch ends.
 #[allow(clippy::too_many_arguments)]
 fn trace_nested_fork(
     fork: ForkAction,
@@ -4692,6 +4709,7 @@ fn trace_nested_fork(
     shape: &Shape,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
+    split: SplitExit<'_>,
     depth: u32,
     span: Span,
 ) -> Option<(Statement, ForkEnd)> {
@@ -4710,7 +4728,7 @@ fn trace_nested_fork(
         span,
         &mut *arm_of,
         prepare,
-        SplitExit::Refuse,
+        split,
         depth + 1,
     )?;
     let mut branch_block = Block::new(vec![branch]);
@@ -4742,8 +4760,8 @@ enum SplitExit<'a> {
     /// loop, so neither side needs a write.
     Dead,
     /// The sides must reach one shared exit state, or a path that returns.
-    /// A fork met while following a path is always refused, because the outer
-    /// branch has already committed to continuing from one state.
+    /// A choice leaf is traced this way because it must leave the enclosing
+    /// function instead of ending the trace at a fork.
     Refuse,
 }
 
@@ -4776,6 +4794,7 @@ fn fork_branch(
         shape,
         &mut *arm_of,
         prepare,
+        split,
         depth + 1,
         span,
     )?;
@@ -4791,13 +4810,20 @@ fn fork_branch(
         shape,
         &mut *arm_of,
         prepare,
+        split,
         depth + 1,
         span,
     )?;
     let mut emitted: Vec<State> = Vec::new();
     // A split exit writes each side's own final state. The statements are
     // appended after the side's traced statements, before the branch is built.
-    let mut split_store: Option<(Statement, Statement)> = None;
+    // A side that ended in a nested split already wrote its value there, so it
+    // contributes nothing here.
+    let mut split_store: Option<(Option<Statement>, Option<Statement>)> = None;
+    // The else path's end is moved into the match below, so both ends are
+    // kept aside for the split check that reads the then path's end too.
+    let then_end = then_path.end.clone();
+    let else_end = else_path.end.clone();
     let (then_stmts, else_stmts, end) = match else_path.end {
         PathEnd::Merge(merge) => {
             // The first path is traced to its own end, so its continuation
@@ -4815,21 +4841,34 @@ fn fork_branch(
             }
             (then_stmts, else_path.stmts, ForkEnd::Merge(merge))
         }
-        PathEnd::Stop(_) | PathEnd::Return => {
+        PathEnd::Stop(_) | PathEnd::Return | PathEnd::Split => {
             // Both paths leave the dispatcher. Two stop states must agree so
             // the final write-back is the same value on both paths; a path
             // that returns has no final state. When they differ, each side
             // carries its own value instead, provided the caller allows a
-            // split exit.
-            let end = match (&then_path.end, &else_path.end) {
+            // split exit. A nested split already wrote its own value, so the
+            // enclosing fork splits without a statement for that side.
+            let end = match (&then_end, &else_end) {
                 (PathEnd::Stop(a), PathEnd::Stop(b)) if a == b => ForkEnd::Terminal(a.clone()),
                 (PathEnd::Stop(a), PathEnd::Return) => ForkEnd::Terminal(a.clone()),
                 (PathEnd::Return, PathEnd::Stop(b)) => ForkEnd::Terminal(b.clone()),
                 (PathEnd::Return, PathEnd::Return) => ForkEnd::Terminal(then_start.clone()),
-                (PathEnd::Stop(a), PathEnd::Stop(b)) if split.allows_split() => {
-                    if let SplitExit::Store(store) = split {
-                        split_store = Some((store(a), store(b)));
-                    }
+                _ if split.allows_split() => {
+                    // A nested split wrote its own value; only a side that
+                    // stops at a literal state still needs a write here.
+                    let (then_state, else_state) = match (&then_end, &else_end) {
+                        (PathEnd::Stop(a), PathEnd::Stop(b)) => (Some(a), Some(b)),
+                        (PathEnd::Stop(a), _) => (Some(a), None),
+                        (_, PathEnd::Stop(b)) => (None, Some(b)),
+                        _ => (None, None),
+                    };
+                    split_store = Some(match split {
+                        SplitExit::Store(write) => (
+                            then_state.map(|state| write(state)),
+                            else_state.map(|state| write(state)),
+                        ),
+                        SplitExit::Dead | SplitExit::Refuse => (None, None),
+                    });
                     ForkEnd::Split
                 }
                 _ => return None,
@@ -4848,8 +4887,12 @@ fn fork_branch(
     let mut else_body: Vec<Statement> = else_effects.map(|block| block.stmts).unwrap_or_default();
     else_body.extend(else_stmts);
     if let Some((then_store, else_store)) = split_store {
-        then_body.push(then_store);
-        else_body.push(else_store);
+        if let Some(store) = then_store {
+            then_body.push(store);
+        }
+        if let Some(store) = else_store {
+            else_body.push(store);
+        }
     }
     Some((build_if(cond, then_body, else_body, span), end, emitted))
 }
@@ -4935,6 +4978,8 @@ fn emit_choice_side(
             if let Some(store) = store {
                 body.push(store);
             }
+            // A choice leaf must leave the enclosing function, so a nested
+            // split exit is not representable here.
             let path = trace_path(
                 &next,
                 &BTreeSet::new(),
@@ -4942,6 +4987,7 @@ fn emit_choice_side(
                 shape,
                 &mut *arm_of,
                 prepare,
+                SplitExit::Refuse,
                 depth + 1,
                 span,
             )?;

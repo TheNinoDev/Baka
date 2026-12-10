@@ -2338,6 +2338,51 @@ fn build_split_fork_family(rng: &mut Rng) -> Program {
     }
 }
 
+fn build_nested_split_family(rng: &mut Rng) -> Program {
+    let outer_word = word(rng);
+    let else_word = word(rng);
+    let inner_word = word(rng);
+    let inner_else_word = word(rng);
+    let tail_word = word(rng);
+    let inner_add = rng.range(1, 9);
+    let else_add = rng.range(1, 9);
+    let then_state = 10 + rng.range(0, 5);
+    let mut inner_else_state = 10 + rng.range(0, 5);
+    if inner_else_state == then_state {
+        // Slide three slots around the six-state exit window: a different
+        // literal while both stay outside the dispatch.
+        inner_else_state = 10 + (inner_else_state - 10 + 3) % 6;
+    }
+    // Both variants are generated: a returned state must be written inside
+    // each branch, a dead state must not be written at all.
+    let live = rng.below(2) == 0;
+    let live_return = if live { " .. \"|\" .. tostring(pc)" } else { "" };
+    let branch = |out: &str, n: i64, state: i64| {
+        let mut text = format!("{out}|{n}");
+        if live {
+            text.push('|');
+            text.push_str(&state.to_string());
+        }
+        text
+    };
+    let source = format!(
+        "local function go(outer, inner)\n  local pc = 1\n  local n = 0\n  local out = \"\"\n  while pc < 10 do\n    if pc == 1 then\n      if outer then out = out .. \"{outer_word}\" pc = 2 else out = out .. \"{else_word}\" pc = 3 end\n    elseif pc == 2 then\n      n = n + {inner_add}\n      if inner then out = out .. \"{inner_word}\" pc = {then_state} else out = out .. \"{inner_else_word}\" pc = {inner_else_state} end\n    elseif pc == 3 then\n      out = out .. \"{tail_word}\"\n      n = n + {else_add}\n      pc = {then_state}\n    end\n  end\n  return out .. \"|\" .. tostring(n){live_return}\nend\nreturn go(true, true) .. \"/\" .. go(true, false) .. \"/\" .. go(false, true)\n"
+    );
+    Program {
+        source,
+        expected: format!(
+            "{}/{}/{}",
+            branch(&format!("{outer_word}{inner_word}"), inner_add, then_state),
+            branch(
+                &format!("{outer_word}{inner_else_word}"),
+                inner_add,
+                inner_else_state
+            ),
+            branch(&format!("{else_word}{tail_word}"), else_add, then_state),
+        ),
+    }
+}
+
 /// Case count for one randomized family.
 ///
 /// The committed defaults keep the suite fast. `BAKA_FUZZ_CASES=N` reuses the
@@ -3084,6 +3129,66 @@ fn randomized_split_fork_families_round_trip() {
         trace(case, seed);
         let mut rng = Rng::new(seed);
         let program = build_split_fork_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("pc <") && !report.code.contains("pc =="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_nested_split_families_round_trip() {
+    // A fork met while following a path whose own sides leave at different
+    // states. Each nested side must write its value when the state is read
+    // after the loop, and write nothing when it is dead. The dispatcher must
+    // vanish in both variants.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(18) {
+        let seed = 0x6F2A_9C41_D8B7_3E05u64
+            .wrapping_mul(case + 1)
+            .rotate_left(11)
+            ^ 0x2D8E_4B17_6A3C_95F1u64;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_nested_split_family(&mut rng);
 
         let before = run(&program.source);
         assert_eq!(
