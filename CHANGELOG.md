@@ -10,23 +10,25 @@ semantic versioning once the engine leaves 0.x.
 - **A counted `while` loop becomes a numeric `for`**: a loop of the form
   `local i = 1` (or a later `i = 1` store with statements in between that
   do not touch the counter and contain no goto or label at their own level)
-  followed by `while i <= N do ... i = i + 1 end` is rewritten to
-  `for i = 1, N do ... end`.
+  followed by `while i <= N do ... i = i + S end` is rewritten to
+  `for i = 1, N, S do ... end`, and the descending form
+  `while i >= N ... i = i - S` becomes `for i = start, N, -S do ... end`.
   The body may return, break or read the counter, so this also covers the
   bounded decode loops that `unroll` refuses because of an early return. The
-  rewrite requires a single block-local binding, a pure integer start and
-  limit (an integral Luau number is accepted because Luau has one number type,
-  a Lua float and a Luau negative zero are not), exactly one trailing
-  `i = i + 1`, no other write,
+  rewrite requires a single block-local binding, a pure integer start, limit
+  and nonzero step (an integral Luau number is accepted because Luau has one
+  number type, a Lua float and a Luau negative zero are not), exactly one
+  trailing advance whose direction faces the condition, no other write,
   `continue`, `goto` or label in the body, and no read or write of the counter
   anywhere else in the block; a `goto` or label between the start store and
   the loop at their own level, a condition of an enclosing `repeat` that reads
   the counter, or a start store that assigns the counter in more than one
-  target slot also refuses. The range must advance identically in both forms:
-  a Lua integer limit of `i64::MAX` keeps the `while`, which wraps and
-  continues where a `for` stops, and a Luau start or limit outside
-  `[-2^53, 2^53 - 1]` keeps it because every bound and advance is exact only
-  inside that window. A closure that captures the counter, a multi-target
+  target slot also refuses. The range must advance without wrapping in both
+  forms: the limit plus one advance must stay representable, so a Lua limit of
+  `i64::MAX` with step one keeps the `while`, which wraps and continues where a
+  `for` stops, and a Luau start, limit or step outside `[-2^53, 2^53 - 1]`
+  keeps it because every value the rewrite emits is an exact double. A
+  closure that captures the counter, a multi-target
   initializer that cannot be split without moving a value, or a declaration
   slot whose value cannot be dropped keeps the `while`.
 - **A dispatcher arm that chooses its next state through a nested

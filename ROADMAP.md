@@ -17,7 +17,7 @@ fixed.
 | Dialect inference | DONE | unambiguous syntax, scope-aware global/member scans, pragmas, dialect-shaped library surface; ambiguous names documented |
 | Structured MIR with explicit evaluation order | DONE | `baka-ir` tests |
 | Constant propagation and folding | DONE | pipeline tests, nested literal table paths and dense-array lengths, nested construction-prefix merges, `arith` benchmark |
-| Structural simplification | DONE | counted `while` to numeric `for` including early returns, constant branches, empty statements, redundant truncation, goto and label cleanup; pipeline tests |
+| Structural simplification | DONE | counted `while` to numeric `for` with any nonzero literal step, including early returns, constant branches, empty statements, redundant truncation, goto and label cleanup; pipeline tests |
 | Flow-sensitive table folding | PARTIAL | recursive nested tables from constructors, literal-key writes and mutating statements at any modelled depth, `__index` prototype reads, computed-key and type-asserted hand-out taint, pipeline flow tests |
 | Pure decoder evaluation | PARTIAL | sandboxed closure proof, synchronous callbacks, whitelist, fresh literal table results, stored factory table identity probe, protected `pcall` folds, fresh library table constructors with literal and constructor arguments, nested literal table arguments, deterministic `tostring`/`string.format` folds |
 | Whole-program evaluation | PARTIAL | closed pure programs, return values and output replay, including a literal metatable on a returned table; order-independent folds and table construction from a literal seed, named or inline |
