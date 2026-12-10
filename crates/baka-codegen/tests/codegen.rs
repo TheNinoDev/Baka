@@ -85,9 +85,11 @@ fn a_luau_env_local_is_renamed_in_lua_output() {
     // Luau has no implicit `_ENV`, so the spelling is an ordinary name. A Lua
     // target would turn the declaration into the environment binding, so the
     // local must be renamed.
-    let src = "--!strict\nlocal _ENV = 1\nreturn _ENV";
+    // A string value keeps the assertion about the name: Luau numbers are
+    // floats and a Lua target renders them with a decimal point.
+    let src = "--!strict\nlocal _ENV = \"x\"\nreturn _ENV";
     let out = roundtrip(src, CodegenConfig { dialect: Dialect::Lua, ..Default::default() });
-    assert_eq!(out, "local _ENV2 = 1\nreturn _ENV2\n");
+    assert_eq!(out, "local _ENV2 = \"x\"\nreturn _ENV2\n");
 }
 
 #[test]
