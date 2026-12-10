@@ -485,9 +485,10 @@ fn a_luau_env_name_does_not_become_the_lua_environment() {
     assert_eq!(
         report.status,
         Status::Verified,
-        "{:#?}\n{}",
+        "{:#?}\n{}\n{:#?}",
         report.diagnostics,
-        report.code
+        report.code,
+        report.verification
     );
     assert!(!report.code.contains("local _ENV "), "{}", report.code);
     assert!(report.code.contains("_ENV._ENV"), "{}", report.code);
@@ -511,8 +512,9 @@ fn a_luau_global_env_write_verifies_as_lua() {
     assert_eq!(
         report.status,
         Status::Verified,
-        "{:#?}\n{}",
+        "{:#?}\n{}\n{:#?}",
         report.diagnostics,
-        report.code
+        report.code,
+        report.verification
     );
 }
