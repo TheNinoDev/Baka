@@ -18,7 +18,7 @@
 //! unspecified across Lua implementations, so a value derived from it cannot be
 //! trusted as a compile-time constant.
 
-use baka_analysis::collect;
+use baka_analysis::{collect, ModuleFacts};
 use baka_ir::*;
 use baka_parser::BinOp;
 use crate::library::{value_is_discardable, LibraryKnowledge};
@@ -179,6 +179,7 @@ pub struct EvalStats {
 /// hold a provably constant literal table.
 struct Fold<'a> {
     candidates: &'a BTreeMap<CallKey, Candidate>,
+    facts: &'a ModuleFacts,
     libs: &'a LibraryKnowledge,
     tables: &'a BTreeMap<VarId, Vec<(Literal, Literal)>>,
     /// Locals whose single definition is a call of a certified factory with
@@ -228,44 +229,41 @@ pub fn run(module: &mut Module) -> EvalStats {
     let libraries = &libs.aliases;
     let defs = crate::library::collect_definitions(module);
     let captured = crate::reduction::captured(module);
-    let mut candidates: BTreeMap<CallKey, Candidate> = facts
-        .closure_of_var
-        .iter()
-        .filter_map(|(v, fid)| {
-            let helper = crate::reduction::helper_reduction(module, *fid, &defs, &captured);
-            candidate_captures(
-                module,
-                *fid,
-                &bindings,
-                &tables,
-                &libraries,
-                &facts.closure_of_var,
-                &libs,
-                metatables_reachable,
-                helper.as_ref().map(|helper| &helper.sanitized),
-            )
-                .and_then(|captures| {
-                    let string_params = callback_safety(
-                        module,
-                        &module.functions[*fid as usize],
-                        &bindings,
-                        &libs,
-                        metatables_reachable,
-                        0,
-                        helper.as_ref().map(|helper| &helper.sanitized),
-                        true,
-                    )?;
-                    Some((
-                        CallKey::Var(*v),
-                        Candidate {
-                            kind: CandidateKind::Closure { fid: *fid, captures },
-                            string_params,
-                            int_certificate: helper.as_ref().map(|helper| (helper.accumulator, helper.op)),
-                        },
-                    ))
-                })
+    let build = |fid: FuncId| -> Option<Candidate> {
+        let helper = crate::reduction::helper_reduction(module, fid, &defs, &captured);
+        let captures = candidate_captures(
+            module,
+            fid,
+            &bindings,
+            &tables,
+            &libraries,
+            &facts.closure_of_var,
+            &libs,
+            metatables_reachable,
+            helper.as_ref().map(|helper| &helper.sanitized),
+        )?;
+        let string_params = callback_safety(
+            module,
+            &module.functions[fid as usize],
+            &bindings,
+            &libs,
+            metatables_reachable,
+            0,
+            helper.as_ref().map(|helper| &helper.sanitized),
+            true,
+        )?;
+        Some(Candidate {
+            kind: CandidateKind::Closure { fid, captures },
+            string_params,
+            int_certificate: helper.as_ref().map(|helper| (helper.accumulator, helper.op)),
         })
-        .collect();
+    };
+    let mut candidates: BTreeMap<CallKey, Candidate> = BTreeMap::new();
+    for (v, fid) in &facts.closure_of_var {
+        if let Some(candidate) = build(*fid) {
+            candidates.insert(CallKey::Var(*v), candidate);
+        }
+    }
     for (v, (source, env)) in load_candidates(module) {
         candidates.insert(
             CallKey::Var(v),
@@ -301,37 +299,21 @@ pub fn run(module: &mut Module) -> EvalStats {
         });
     }
     for fid in iife {
-        let helper = crate::reduction::helper_reduction(module, fid, &defs, &captured);
-        if let Some(captures) = candidate_captures(
-            module,
-            fid,
-            &bindings,
-            &tables,
-            &libraries,
-            &facts.closure_of_var,
-            &libs,
-            metatables_reachable,
-            helper.as_ref().map(|helper| &helper.sanitized),
-        ) {
-            if let Some(string_params) = callback_safety(
-                module,
-                &module.functions[fid as usize],
-                &bindings,
-                &libs,
-                metatables_reachable,
-                0,
-                helper.as_ref().map(|helper| &helper.sanitized),
-                true,
-            ) {
-                candidates.insert(
-                    CallKey::Closure(fid),
-                    Candidate {
-                        kind: CandidateKind::Closure { fid, captures },
-                        string_params,
-                        int_certificate: helper.as_ref().map(|helper| (helper.accumulator, helper.op)),
-                    },
-                );
-            }
+        if let Some(candidate) = build(fid) {
+            candidates.entry(CallKey::Closure(fid)).or_insert(candidate);
+        }
+    }
+    // A closure stored in a stable table field is called by a direct
+    // `t.field(args)` expression rather than through a local alias, so it
+    // needs a candidate under its own function id.
+    let field_fns: BTreeSet<FuncId> = facts
+        .table_fields
+        .values()
+        .flat_map(|fields| fields.iter().map(|(_, fid)| *fid))
+        .collect();
+    for fid in field_fns {
+        if let Some(candidate) = build(fid) {
+            candidates.entry(CallKey::Closure(fid)).or_insert(candidate);
         }
     }
     stats.candidates = candidates.len() as u64;
@@ -340,6 +322,7 @@ pub fn run(module: &mut Module) -> EvalStats {
     let mut cache: FoldCache = BTreeMap::new();
     let fold = Fold {
         candidates: &candidates,
+        facts: &facts,
         libs: &libs,
         tables: &tables,
         produced: &produced,
@@ -547,6 +530,27 @@ fn eval_expr(
     }
 }
 
+/// The certified candidate an expression calls. Besides a local alias and a
+/// closure literal, a read of a proven stable table field names the closure
+/// stored there: `local M = {}; M.f = function(x) ... end; M.f(41)`.
+fn callee_candidate<'a>(func: &Expr, fold: &'a Fold<'_>) -> Option<&'a Candidate> {
+    match func {
+        Expr::Var(v) => fold.candidates.get(&CallKey::Var(*v)),
+        Expr::Closure(fid) => fold.candidates.get(&CallKey::Closure(*fid)),
+        Expr::Index(obj, key) => {
+            let Expr::Var(table) = obj.as_ref() else {
+                return None;
+            };
+            let Expr::Const(key) = key.as_ref() else {
+                return None;
+            };
+            let fid = fold.facts.field_closure(*table, key)?;
+            fold.candidates.get(&CallKey::Closure(fid))
+        }
+        _ => None,
+    }
+}
+
 fn fold_call_values(
     module: &Module,
     func: &mut Expr,
@@ -589,17 +593,7 @@ fn fold_call_values(
             }
         }
     }
-    let candidate = match func {
-        Expr::Var(v) => match fold.candidates.get(&CallKey::Var(*v)) {
-            Some(c) => c,
-            None => return None,
-        },
-        Expr::Closure(fid) => match fold.candidates.get(&CallKey::Closure(*fid)) {
-            Some(c) => c,
-            None => return None,
-        },
-        _ => return None,
-    };
+    let candidate = callee_candidate(func, fold)?;
     let mut literals = Vec::with_capacity(args.len());
     let mut bytes = 0usize;
     for a in args.iter() {
@@ -1002,12 +996,7 @@ fn literal_folded(returns: &[Value]) -> Option<Folded> {
 /// passed the same purity proof as a decoder: literal or pristine-library
 /// captures, no global writes and only deterministic library calls.
 fn callback_argument<'a>(e: &'a Expr, fold: &'a Fold<'_>) -> Option<(FuncId, &'a [Capture])> {
-    let candidate = match e {
-        Expr::Closure(fid) => fold.candidates.get(&CallKey::Closure(*fid)),
-        Expr::Var(v) => fold.candidates.get(&CallKey::Var(*v)),
-        _ => None,
-    }?;
-    match &candidate.kind {
+    match &callee_candidate(e, fold)?.kind {
         CandidateKind::Closure { fid, captures } => Some((*fid, captures.as_slice())),
         CandidateKind::Chunk { .. } => None,
     }
@@ -1698,20 +1687,9 @@ fn fold_returned_call(
     cache: &mut FoldCache,
     stats: &mut EvalStats,
 ) -> Option<Folded> {
-    let (fid, captures) = match inner_func {
-        Expr::Var(v) => match fold.candidates.get(&CallKey::Var(*v)) {
-            Some(Candidate { kind: CandidateKind::Closure { fid, captures }, .. }) => {
-                (*fid, captures)
-            }
-            _ => return None,
-        },
-        Expr::Closure(fid) => match fold.candidates.get(&CallKey::Closure(*fid)) {
-            Some(Candidate { kind: CandidateKind::Closure { fid, captures }, .. }) => {
-                (*fid, captures)
-            }
-            _ => return None,
-        },
-        _ => return None,
+    let (fid, captures) = match &callee_candidate(inner_func, fold)?.kind {
+        CandidateKind::Closure { fid, captures } => (*fid, captures),
+        CandidateKind::Chunk { .. } => return None,
     };
     // Every return must be exactly this closure shape. A factory that also
     // returns a literal or a library member is not called here.

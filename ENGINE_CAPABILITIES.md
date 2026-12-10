@@ -1010,9 +1010,12 @@ silently truncated. An argument is only moved into the body when it is a
 literal, a closure, a table of those or a local that no closure writes, so no
 expression in the body can change the value between the call and its
 substituted use. A
-local initialised from a literal-key field of a local constructor table is
-resolved to the stored closure when the table is never written, captured or
-used as a value.
+local initialised from a literal-key field of a local table is resolved to the
+stored closure, and a direct `t.field(args)` call folds through it, when the
+field is a closure installed by the constructor or by the consecutive
+single-target stores directly after the declaration, the table has one
+definition and is never captured or used as a value, every other use is a
+literal-key read, and no goto or label can enter the store prefix.
 
 ### Structural simplification - supported
 

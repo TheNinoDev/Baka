@@ -503,6 +503,59 @@ fn folds_calls_through_a_stable_table_field_alias() {
 }
 
 #[test]
+fn folds_a_direct_call_through_a_stable_table_field() {
+    // The module table is built by consecutive stores after an empty
+    // constructor. The prefix is frozen before any other statement and every
+    // read is a literal-key read, so the callee is the stored closure.
+    let code = deobfuscate_to_code(
+        r#"local M = {}
+           M.f = function(x) return x + 1 end
+           sink(M.f(41))"#,
+    );
+    assert_eq!(code.trim(), "sink(42)", "direct table-field call was not folded:\n{code}");
+}
+
+#[test]
+fn folds_a_certified_field_beside_a_non_closure_field() {
+    // Certification is per field: a sibling that holds a string or a number
+    // cannot change what a literal-key read of the closure field returns.
+    let code = deobfuscate_to_code(
+        r#"local M = { tag = "text" }
+           M.count = 0
+           M.f = function(x) return x + 1 end
+           sink(M.f(41))"#,
+    );
+    assert_eq!(code.trim(), "sink(42)", "a non-closure sibling blocked the fold:\n{code}");
+}
+
+#[test]
+fn folds_a_stored_alias_through_a_construction_prefix() {
+    let code = deobfuscate_to_code(
+        r#"local M = {}
+           M.f = function(x) return x + 1 end
+           local f = M.f
+           sink(f(41))"#,
+    );
+    assert_eq!(code.trim(), "sink(42)", "prefix-built alias was not folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_late_field_write_that_could_change_the_callee() {
+    // The live read between the two stores ends the construction prefix. Both
+    // closures run, so the last one may not be used to fold the call that
+    // follows it even though it would return the same value here.
+    let (code, sig) = check_evalcalls(
+        r#"local M = {}
+           M.f = function(x) return x + 1 end
+           local n = M.f(40)
+           M.f = function(x) return x * 2 end
+           return n, M.f(41)"#,
+    );
+    assert_eq!(sig, "Completed|[41, 82]|[]", "wrong value: {sig}\n{code}");
+    assert!(!code.contains("82"), "a late field write was folded away:\n{code}");
+}
+
+#[test]
 fn refuses_a_call_through_a_reassigned_closure() {
     // Two definitions mean the binding may hold a different function at each
     // call. Folding every call through the last definition would rewrite the
@@ -12243,9 +12296,12 @@ return regs[1], regs[2], z"#,
 
 #[test]
 fn refuses_a_dispatch_table_after_a_non_closure_write() {
+    // The store replaces the entry the call reads with a string. Neither the
+    // dispatch proof nor the field-call fact may name a callee here, so the
+    // write and the call site must both survive.
     let mut module = lower(
         r#"local ops = { function(p) return p + 1 end }
-ops[2] = "not a function"
+ops[1] = "not a function"
 local pc = ops[1](1)
 local z = game
 return pc, z"#,
@@ -12255,6 +12311,7 @@ return pc, z"#,
     assert_eq!(report.evaluated_regions, 0, "a tainted dispatch table was used: {report:?}");
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(code.contains("not a function"), "{code}");
+    assert!(code.contains("ops[1]"), "the dispatch site was removed:\n{code}");
 }
 
 #[test]
