@@ -1232,10 +1232,11 @@ return go()"#;
 }
 
 #[test]
-fn keeps_a_nested_self_cycle_whose_arm_declares_a_local() {
-    // The arm's local would move into the loop body while the dispatcher
-    // statement before the tree stays in scope for every visit, so the
-    // declaration cannot be placed without hoisting it first.
+fn unflattens_a_nested_self_cycle_whose_arm_declares_a_local() {
+    // The arm's local is hoisted before the loop and assigned on every lap,
+    // so a binding the visit's prefix declared keeps its scope for a later
+    // arm. The recovered loop is pure and the fold removes it, so inspect the
+    // pass output.
     let src = r#"local st = 1
 local x = 0
 while st ~= 0 do
@@ -1252,9 +1253,77 @@ while st ~= 0 do
   end
 end
 return x"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[501]|[]", "wrong result: {sig}\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "a declaring arm was refused:\n{unflattened}");
+    assert!(
+        !unflattened.contains("st == "),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("local step"),
+        "the declaration was dropped:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("repeat") || unflattened.contains("while true"),
+        "the cycle was not rebuilt as a loop:\n{unflattened}"
+    );
+}
+
+#[test]
+fn keeps_a_nested_self_cycle_whose_nested_block_declares_a_local() {
+    // A declaration in a nested block cannot leave that block, so the arm
+    // cannot be moved into the loop without widening its scope.
+    let src = r#"local st = 1
+local x = 0
+while st ~= 0 do
+  if st == 1 then
+    x = x + 1
+    if x > 5 then st = 2 else st = 3 end
+  elseif st == 2 then
+    x = x + 10
+    st = 0
+  elseif st == 3 then
+    do local step = 100; x = x + step end
+    if x > 500 then st = 0 else st = 3 end
+  end
+end
+return x"#;
     let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a declaring arm was linearised:\n{code}");
-    assert!(code.contains("while"), "dispatcher was unflattened:\n{code}");
+    assert_eq!(dispatchers, 0, "a nested declaration was accepted:\n{code}");
+    assert!(code.contains("while"), "the loop was unflattened:\n{code}");
+    assert!(code.contains("local step"), "the declaration was dropped:\n{code}");
+}
+
+#[test]
+fn keeps_a_nested_self_cycle_whose_hoisted_binding_crosses_a_merge() {
+    // The hoisted binding lives inside the branch this path becomes, but the
+    // merge arm is emitted by the enclosing trace after that branch, so the
+    // binding would no longer be in scope there.
+    let src = r#"local st = 1
+local x = 0
+while st ~= 0 do
+  if st == 1 then
+    if x > 5 then st = 2 else st = 3 end
+  elseif st == 2 then
+    x = x + 10
+    st = 4
+  elseif st == 3 then
+    local step = 100
+    x = x + step
+    if x > 500 then st = 4 else st = 3 end
+  elseif st == 4 then
+    st = 0
+  end
+end
+return x"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 0,
+        "a hoisted binding crossed the merge:\n{code}"
+    );
+    assert!(code.contains("while"), "the loop was unflattened:\n{code}");
     assert!(code.contains("local step"), "the declaration was dropped:\n{code}");
 }
 

@@ -730,10 +730,12 @@ rebuilt as a loop in the position the path reached it. With no effects on
 either side the loop is a `repeat ... until`; otherwise each effect stays on
 its own path inside a `while true`, and the other side's target arm continues
 after the loop. A cycle that returns through a different state, or to a state
-an enclosing path already emitted, still keeps the dispatcher, as does an arm
-that would become the loop body while declaring a local: the statement before
-the tree is shared with every visit, so the binding cannot move into the loop
-without being hoisted first.
+an enclosing path already emitted, still keeps the dispatcher. A top-level
+declaration in the arm that would become the loop body is hoisted before the
+loop and assigned on every lap, so a binding the statement before the tree
+declared keeps its scope for a later arm; a captured, nested or `_ENV`
+declaration keeps the dispatcher, as does a path that merges into the
+enclosing trace after a hoist, where the binding would be out of scope.
 
 Two recovered loops may share one scalar state or state table: reads are
 accounted per loop, and a dispatcher whose final state is observed afterwards

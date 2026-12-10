@@ -54,9 +54,12 @@
 //! statements move into the loop body and run on the first lap exactly once;
 //! the other side's effects and target arm continue after the loop. With no
 //! effects on either side, the loop is a `repeat ... until`; an effect stays
-//! on its own path inside a `while true`. An arm that declares a local keeps
-//! the dispatcher: the statement before the tree is shared with every visit,
-//! so its binding cannot move into the loop without being hoisted.
+//! on its own path inside a `while true`. A top-level declaration in the arm is
+//! hoisted before the loop and assigned each lap, so a binding the prefix
+//! declared stays in scope for a later arm; a captured, nested or `_ENV`
+//! declaration keeps the dispatcher. A path that merges into the enclosing
+//! trace after the loop keeps it too when a binding was hoisted, because the
+//! continuation is emitted outside the branch the binding lives in.
 //!
 //! A trailing `if` whose paths leave the loop at different states is a split
 //! exit: the recovered branch writes each side's own final state when a later
@@ -4572,6 +4575,8 @@ fn trace_path(
     stop: &BTreeSet<State>,
     seen: &BTreeSet<State>,
     shape: &Shape,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
     split: SplitExit<'_>,
@@ -4587,6 +4592,10 @@ fn trace_path(
     }
     let mut stmts: Vec<Statement> = Vec::new();
     let mut states: Vec<(State, usize)> = Vec::new();
+    // A nested self-cycle may hoist a declaration into this path's statements.
+    // The path is emitted inside a branch, so a continuation that merges into
+    // the enclosing trace would place the binding out of scope.
+    let mut hoisted = false;
     let mut current = start.clone();
     if !shape.supports(&current) {
         return None;
@@ -4628,7 +4637,11 @@ fn trace_path(
                 // own loop. The normal nested trace would refuse it as a back
                 // edge; rebuild it instead.
                 if fork.then_state == current || fork.else_state == current {
-                    nested_self_cycle(&fork, &current, arm_at, &mut stmts, prepare, span)?
+                    let (next, did_hoist) = nested_self_cycle(
+                        &fork, &current, arm_at, &mut stmts, module, captured, prepare, span,
+                    )?;
+                    hoisted |= did_hoist;
+                    next
                 } else {
                     let (branch, end) = trace_nested_fork(
                         fork,
@@ -4636,6 +4649,8 @@ fn trace_path(
                         seen,
                         &states,
                         shape,
+                        module,
+                        captured,
                         &mut *arm_of,
                         prepare,
                         split,
@@ -4651,7 +4666,11 @@ fn trace_path(
                                 // Record only the states this path actually
                                 // ran: a marker for an arm that was never
                                 // emitted would make the main trace treat the
-                                // merge as a back edge.
+                                // merge as a back edge. A hoisted binding
+                                // would be out of scope there, so refuse.
+                                if hoisted {
+                                    return None;
+                                }
                                 return Some(PathTrace {
                                     stmts,
                                     states,
@@ -4708,6 +4727,12 @@ fn trace_path(
             return None;
         }
         if stop.contains(&next) {
+            // The continuation is emitted by the enclosing trace, outside the
+            // branch this path becomes; a binding hoisted before the loop
+            // would not be in scope there.
+            if hoisted {
+                return None;
+            }
             return Some(PathTrace {
                 stmts,
                 states,
@@ -4731,17 +4756,23 @@ fn trace_path(
 /// path inside a `while true`.
 ///
 /// The other side leaves at its target state and the trace continues with that
-/// arm after the loop. An arm that declares a local refuses the rewrite: a
-/// dispatcher statement before the tree is in scope for every visit, so the
-/// declaration cannot simply move into the loop.
+/// arm after the loop. A top-level declaration in the arm is hoisted before the
+/// loop and assigned on every lap, so a binding the visit's prefix declared
+/// stays in scope for a later arm. A captured, nested or `_ENV` declaration
+/// cannot be shared across the hoist and refuses the rewrite, and a path that
+/// merges into the enclosing trace refuses a hoisted arm because the binding
+/// would not be in scope there.
+#[allow(clippy::too_many_arguments)]
 fn nested_self_cycle(
     fork: &ForkAction,
     current: &State,
     arm_at: usize,
     stmts: &mut Vec<Statement>,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
     span: Span,
-) -> Option<State> {
+) -> Option<(State, bool)> {
     let repeats_on_then = match (fork.then_state == *current, fork.else_state == *current) {
         (true, false) => true,
         (false, true) => false,
@@ -4773,16 +4804,15 @@ fn nested_self_cycle(
     } else {
         fork.cond.clone()
     };
-    let arm = Block::new(stmts[arm_at..].to_vec());
     // The arm moves into the loop body, but a dispatcher statement before the
     // tree is shared by every visit: a later arm may still read a binding the
-    // prefix declared. Keeping that declaration inside the loop would end its
-    // scope too early, and hoisting needs the captured set this trace does not
-    // carry. Refuse instead; a non-captured declaration in a branch body could
-    // stay, but the two cannot be told apart here.
-    if declares_a_local(&arm) {
-        return None;
-    }
+    // prefix declared. Hoist the arm's top-level declarations into the
+    // enclosing block and assign them on every lap, so the binding keeps its
+    // scope. A captured, nested or `_ENV` declaration cannot be shared that
+    // way and refuses.
+    let (prologue, _, arm) = hoist_visit(&[], &stmts[arm_at..], module, captured)?;
+    let hoisted = !prologue.is_empty();
+    let arm = Block::new(arm);
     let loop_stmt = if repeat_effects.is_none() && exit_effects.is_none() {
         Statement::new(
             StmtKind::Repeat {
@@ -4819,8 +4849,9 @@ fn nested_self_cycle(
         return None;
     }
     stmts.truncate(arm_at);
+    stmts.extend(prologue);
     stmts.push(loop_block.stmts.pop()?);
-    Some(exit_state)
+    Some((exit_state, hoisted))
 }
 
 /// Trace both sides of a fork met while following a path and build the nested
@@ -4835,6 +4866,8 @@ fn trace_nested_fork(
     seen: &BTreeSet<State>,
     states: &[(State, usize)],
     shape: &Shape,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
     split: SplitExit<'_>,
@@ -4852,6 +4885,8 @@ fn trace_nested_fork(
         &fork.then_state,
         &fork.else_state,
         shape,
+        module,
+        captured,
         &nested_seen,
         span,
         &mut *arm_of,
@@ -4899,6 +4934,8 @@ fn fork_branch(
     then_start: &State,
     else_start: &State,
     shape: &Shape,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     seen: &BTreeSet<State>,
     span: Span,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
@@ -4911,6 +4948,8 @@ fn fork_branch(
         &BTreeSet::new(),
         seen,
         shape,
+        module,
+        captured,
         &mut *arm_of,
         prepare,
         split,
@@ -4927,6 +4966,8 @@ fn fork_branch(
         &then_states,
         seen,
         shape,
+        module,
+        captured,
         &mut *arm_of,
         prepare,
         split,
@@ -5026,6 +5067,8 @@ fn emit_choice(
     pc: VarId,
     state: &State,
     shape: &Shape,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     seen: &BTreeSet<State>,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
@@ -5045,6 +5088,8 @@ fn emit_choice(
         pc,
         state,
         shape,
+        module,
+        captured,
         seen,
         &mut *arm_of,
         prepare,
@@ -5061,6 +5106,8 @@ fn emit_choice(
         pc,
         state,
         shape,
+        module,
+        captured,
         seen,
         &mut *arm_of,
         prepare,
@@ -5083,6 +5130,8 @@ fn emit_choice_side(
     pc: VarId,
     state: &State,
     shape: &Shape,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
     seen: &BTreeSet<State>,
     arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
     prepare: &dyn Fn(&mut Block, &State) -> bool,
@@ -5107,6 +5156,8 @@ fn emit_choice_side(
                 &BTreeSet::new(),
                 seen,
                 shape,
+                module,
+                captured,
                 &mut *arm_of,
                 prepare,
                 split,
@@ -5140,6 +5191,8 @@ fn emit_choice_side(
                 pc,
                 state,
                 shape,
+                module,
+                captured,
                 seen,
                 arm_of,
                 prepare,
@@ -5172,9 +5225,7 @@ enum CycleSide {
 /// is hoisted into the enclosing block, but a declaration in a nested block
 /// cannot leave that block, so `hoist_visit` refuses the region rather than
 /// widen its scope. After the hoist, a surviving declaration in the visit
-/// means the region was refused, so the emitter keeps the loop. The nested
-/// self-cycle lookup has no hoist available and refuses any declaration the
-/// arm would move into its loop.
+/// means the region was refused, so the emitter keeps the loop.
 fn declares_a_local(block: &Block) -> bool {
     let mut found = false;
     baka_analysis::walk::each_block(block, &mut |b| {
@@ -6654,6 +6705,8 @@ fn trace_cell(
                     &then_state,
                     &else_state,
                     shape,
+                    module,
+                    captured,
                     &seen,
                     Span::default(),
                     &mut arm_of,
@@ -6938,6 +6991,8 @@ fn trace_tree(
                     &then_state,
                     &else_state,
                     shape,
+                    module,
+                    captured,
                     &seen,
                     Span::default(),
                     &mut arm_of,
@@ -7070,6 +7125,8 @@ fn trace_tree(
                     pc,
                     &state,
                     shape,
+                    module,
+                    captured,
                     &seen,
                     &mut arm_of,
                     &prepare,

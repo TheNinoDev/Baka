@@ -15,8 +15,11 @@ semantic versioning once the engine leaves 0.x.
   after it. With no effects on either side the loop is a `repeat ... until`;
   an effect stays on its own path inside a `while true`. A cycle that returns
   through a different state, or to a state an enclosing path already emitted,
-  still keeps the dispatcher, and an arm that declares a local is refused
-  rather than moved into the loop without hoisting it.
+  still keeps the dispatcher. A top-level declaration in the arm is hoisted
+  before the loop and assigned on every lap, so a binding the visit's prefix
+  declared keeps its scope; a captured, nested or `_ENV`
+  declaration keeps the dispatcher, as does a path that merges into the
+  enclosing trace after a hoist: the binding would be out of scope there.
 - **A nested state choice ends at the loop exit**: a leaf of a recovered
   choice may now stop at the loop exit or by a break instead of returning from
   the enclosing function. The branch replaces the loop, so falling out of it
