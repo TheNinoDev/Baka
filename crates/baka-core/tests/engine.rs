@@ -527,3 +527,26 @@ fn a_luau_global_env_write_verifies_as_lua() {
         report.verification
     );
 }
+
+#[test]
+fn a_lua_local_attribute_keeps_lua_number_semantics() {
+    // `<const>` is Lua 5.4 syntax, not Luau. It used to count as Luau
+    // evidence, so the chunk ran with Luau's single-number model and the
+    // output printed `1` where the reference prints `1.0`.
+    let src = "local a <const> = 1.0\nprint(a)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
+    assert_eq!(report.language, "lua");
+    assert!(report.code.contains("1.0"), "{}", report.code);
+}
+
+#[test]
+fn a_lua_to_be_closed_local_is_still_a_faithful_refusal() {
+    // `__close` is not modelled yet, so the honest answer is the unchanged
+    // input; the dialect must still be reported as Lua.
+    let src = "local a <close> = nil\nprint(\"ok\")\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Error);
+    assert_eq!(report.code, src);
+    assert_eq!(report.language, "lua");
+}

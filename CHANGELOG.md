@@ -191,6 +191,11 @@ semantic versioning once the engine leaves 0.x.
   literal, which the printer can only spell `(0/0)`; that re-parses as a
   division, so an otherwise correct chunk failed verification. Every fold that
   can produce NaN now keeps the original call, which the sandbox evaluates.
+- **A Lua 5.4 local attribute was read as Luau syntax**: `local a <const> =
+  1.0` made the whole chunk Luau, so it ran and printed with Luau's
+  single-number model (`1`) where the reference prints `1.0`. Attribute syntax
+  is Lua 5.4 only, so `<const>` and `<close>` now select the Lua dialect; a
+  `<close>` local is still refused honestly because `__close` is not modelled.
 - **A repeated assignment target kept the wrong value in Lua**: the sandbox
   stored every assignment target left to right, so `x, y, x = 3, 4, 5` left
   `x = 5` where the reference Lua compiler stores targets right to left and
