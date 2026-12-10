@@ -7137,6 +7137,136 @@ return acc"#;
 }
 
 #[test]
+fn unflattens_a_cycle_that_returns_to_its_entry_state() {
+    // The loop body and its condition live in two different states. The fork
+    // back to state 1 is the dispatcher's own loop, so the visits between the
+    // two states become the lap of a plain loop.
+    let src = r#"local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then
+    acc = acc + 3
+    state = 2
+  elseif state == 2 then
+    if acc > 20 then state = 0 else state = 1 end
+  end
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[21]|[]", "wrong result: {sig}\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the cycle was not recovered:\n{unflattened}");
+    assert!(
+        !unflattened.contains("state =="),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("repeat") || unflattened.contains("while"),
+        "the cycle was not rebuilt as a loop:\n{unflattened}"
+    );
+    assert_eq!(
+        signature(&run(&unflattened)),
+        sig,
+        "the printed loop changed behaviour:\n{unflattened}"
+    );
+}
+
+#[test]
+fn keeps_a_guard_that_exits_at_the_stored_state() {
+    // Storing state 1 does not repeat a lap: the trailing guard ends the loop
+    // there, so the fork is a split exit and not an ancestor cycle.
+    let src = r#"local state = 1
+local acc = 0
+while true do
+  if state == 1 then
+    acc = acc + 1
+    state = 2
+  elseif state == 2 then
+    if acc > 5 then state = 9 else state = 1 end
+  end
+  if state == 1 then break end
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[1]|[]", "wrong result: {sig}\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "the cycle was rebuilt: {unflattened}");
+}
+
+#[test]
+fn unflattens_a_repeat_cycle_that_returns_to_its_entry_state() {
+    // A repeat-until dispatcher tests its exit after the lap, so the
+    // reprinting cycle reader refuses it. The moved region keeps the same
+    // order: the lap runs, then the fork's exit test is evaluated.
+    let src = r#"local state = 1
+local acc = 0
+repeat
+  if state == 1 then
+    acc = acc + 3
+    state = 2
+  elseif state == 2 then
+    if acc > 20 then state = 0 else state = 1 end
+  end
+until state == 0
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[21]|[]", "wrong result: {sig}\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the cycle was not recovered:\n{unflattened}");
+    assert!(
+        !unflattened.contains("state =="),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("repeat"),
+        "the repeat lap was not rebuilt:\n{unflattened}"
+    );
+    assert_eq!(
+        signature(&run(&unflattened)),
+        sig,
+        "the printed loop changed behaviour:\n{unflattened}"
+    );
+}
+
+#[test]
+fn unflattens_an_ancestor_cycle_whose_lap_captures_a_local() {
+    // The lap declares a local that a closure captures. Reprinting the visit
+    // would give the closure one cell for the whole loop, so the reprinting
+    // reader refuses it; moving the lap into the loop body declares a fresh
+    // binding on every lap, exactly like the original visit.
+    let src = r#"local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then
+    local step = 3
+    local get = function() return step end
+    acc = acc + get()
+    state = 2
+  elseif state == 2 then
+    if acc > 20 then state = 0 else state = 1 end
+  end
+end
+return acc"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[21]|[]", "wrong result: {sig}\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the cycle was not recovered:\n{unflattened}");
+    assert!(
+        !unflattened.contains("state =="),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("local step = 3"),
+        "the lap declaration was not kept:\n{unflattened}"
+    );
+    assert_eq!(
+        signature(&run(&unflattened)),
+        sig,
+        "the printed loop changed behaviour:\n{unflattened}"
+    );
+}
+
+#[test]
 fn unflattens_a_dispatcher_whose_states_are_negative_literals() {
     // The parser keeps `-1` as a unary node, so the trace has to read it as
     // the literal state it is without constant propagation folding it first.

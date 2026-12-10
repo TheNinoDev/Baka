@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **A cycle through an earlier state becomes a loop**: a fork side that stores
+  a state the trace already visited closes a loop over the visits in between.
+  The region is moved into the loop body instead of being reprinted, so a lap
+  that declares a captured or nested local keeps a fresh binding on every lap
+  without hoisting, and a `repeat ... until` dispatcher, which the reprinting
+  cycle reader refuses, is rebuilt in the same order. With no effects on
+  either side the loop is a `repeat ... until`; otherwise the leaving side's
+  effects run before the break and the repeating side's effects close the lap
+  inside a `while true`. The trace continues from the leaving side's state. A
+  cycle that closes after a branch or another cycle was emitted, or whose
+  stored state the loop already exits at, keeps the dispatcher.
 - **A self-cycle met on a fork path becomes a loop**: when a fork reached while
   following another fork's path stores the state the fork was met in on one
   side, that side re-enters the same arm. The arm and its test are now rebuilt
