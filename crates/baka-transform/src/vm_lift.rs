@@ -3166,7 +3166,7 @@ fn binds_var(stmt: &Statement, var: VarId) -> bool {
 }
 
 fn writes_var(stmt: &Statement, var: VarId) -> bool {
-    let mut block = Block { stmts: vec![stmt.clone()] };
+    let block = Block { stmts: vec![stmt.clone()] };
     assigns_any(&block, &BTreeSet::from([var]))
 }
 
