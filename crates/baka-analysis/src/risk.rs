@@ -932,47 +932,79 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// One alias binding and the shape that carries it.
+struct AliasCandidate {
+    value: Expr,
+    /// The binding is declared bare and stored once in the following
+    /// statements, so the facts count the declaration as a second definition.
+    deferred: bool,
+}
+
+/// Collect the bindings whose visible value is exactly one expression.
+///
+/// Two shapes count: a declaration with the expression as its initialiser, and
+/// a bare declaration followed by a single unconditional store in the same
+/// block. The second is the shape that hides the target from a name-based
+/// reader: `local run` then `run = os.execute`. The store is only accepted
+/// when nothing between the declaration and it can read or write the binding,
+/// so every read the alias covers happens after the store.
 fn resolve_aliases(module: &Module, facts: &ModuleFacts) -> BTreeMap<VarId, String> {
-    let mut defs: BTreeMap<VarId, u32> = BTreeMap::new();
-    let mut raw: BTreeMap<VarId, Expr> = BTreeMap::new();
+    let mut candidates: BTreeMap<VarId, AliasCandidate> = BTreeMap::new();
     for function in &module.functions {
+        // A label can be reached from anywhere in the body, so a store that
+        // looks like it dominates every read may not.
+        if facts::has_goto(&function.body) {
+            continue;
+        }
         crate::walk::each_block(&function.body, &mut |block| {
-            for st in &block.stmts {
-                match &st.kind {
-                    StmtKind::Local { vars, values } => {
-                        for var in vars {
-                            *defs.entry(*var).or_default() += 1;
-                        }
+            for (index, st) in block.stmts.iter().enumerate() {
+                let StmtKind::Local { vars, values } = &st.kind else {
+                    continue;
+                };
+                for (slot, var) in vars.iter().enumerate() {
+                    if let Some(value) = values.get(slot) {
                         if vars.len() == 1 && values.len() == 1 {
-                            raw.insert(vars[0], values[0].clone());
+                            candidates.insert(
+                                *var,
+                                AliasCandidate { value: value.clone(), deferred: false },
+                            );
+                        }
+                        continue;
+                    }
+                    // A later target of a declaration that does have values
+                    // may receive a multiple return, so only a fully bare
+                    // declaration is the deferred shape.
+                    if values.is_empty() {
+                        if let Some(value) = deferred_alias_value(block, index, *var) {
+                            candidates.insert(
+                                *var,
+                                AliasCandidate { value, deferred: true },
+                            );
                         }
                     }
-                    StmtKind::Assign { targets, values } => {
-                        for target in targets {
-                            if let Place::Var(var) = target {
-                                *defs.entry(*var).or_default() += 1;
-                            }
-                        }
-                        if targets.len() == 1 && values.len() == 1 {
-                            if let Place::Var(var) = &targets[0] {
-                                raw.insert(*var, values[0].clone());
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         });
     }
-    let eligible: Vec<(VarId, Expr)> = raw
+    let eligible: Vec<(VarId, Expr)> = candidates
         .into_iter()
-        .filter(|(var, _)| {
-            defs.get(var).copied() == Some(1)
-                && facts
-                    .vars
-                    .get(*var as usize)
-                    .is_some_and(|v| v.is_single_assignment())
+        .filter(|(var, candidate)| {
+            let Some(vf) = facts.vars.get(*var as usize) else {
+                return false;
+            };
+            if vf.captured || vf.captured_write {
+                return false;
+            }
+            if !candidate.deferred {
+                // An initialiser is the only write; a loop only re-runs it.
+                return vf.defs == 1;
+            }
+            // A deferred store is the declaration's nil write plus one store.
+            // A loop body is refused: the store would run once per lap, which
+            // the single-store shape does not model.
+            !vf.assigned_in_loop && vf.defs == 2
         })
+        .map(|(var, candidate)| (var, candidate.value))
         .collect();
     let mut resolved: BTreeMap<VarId, String> = BTreeMap::new();
     loop {
@@ -991,6 +1023,45 @@ fn resolve_aliases(module: &Module, facts: &ModuleFacts) -> BTreeMap<VarId, Stri
         }
     }
     resolved
+}
+
+/// The stored value of a bare declaration followed by one assignment.
+///
+/// `local run` followed by `run = os.execute` is the same alias as
+/// `local run = os.execute`, but the declaration writes nil first. The store
+/// is only accepted while every statement between it and the declaration is
+/// another assignment that neither reads nor writes the binding: then the
+/// store runs unconditionally before any read the alias would cover.
+fn deferred_alias_value(block: &Block, decl: usize, var: VarId) -> Option<Expr> {
+    for later in &block.stmts[decl + 1..] {
+        let StmtKind::Assign { targets, values } = &later.kind else {
+            return None;
+        };
+        let mut stored = None;
+        for (slot, target) in targets.iter().enumerate() {
+            match target {
+                Place::Var(w) if *w == var => {
+                    if stored.is_some() {
+                        return None;
+                    }
+                    stored = Some(values.get(slot)?.clone());
+                }
+                Place::Var(_) | Place::Global(_) => {}
+                Place::Index { obj, key } => {
+                    if facts::mentions_var(obj, var) || facts::mentions_var(key, var) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if values.iter().any(|value| facts::mentions_var(value, var)) {
+            return None;
+        }
+        if let Some(value) = stored {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Resolve an expression to a dotted API path. Only globals, single-assignment
