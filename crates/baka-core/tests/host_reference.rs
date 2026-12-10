@@ -209,13 +209,11 @@ const CASES: &[(&str, &str)] = &[
          local t = os.date(\"!*t\", 1234567890)\n\
          print(t.year, t.month, t.day, t.hour, t.min, t.sec, t.wday, t.yday, t.isdst)",
     ),
-
     (
         "integer identity",
         "print(1 == 1.0, 1 < 1.5, math.maxinteger + 0.0 == math.maxinteger)\n\
          print(math.tointeger(3.0), math.tointeger(3.5), math.type(3), math.type(3.0))",
     ),
-
 ];
 
 #[test]

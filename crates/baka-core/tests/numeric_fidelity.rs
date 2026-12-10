@@ -9,7 +9,7 @@
 
 use baka_core::*;
 
-fn verified(src: &str) -> Report {
+fn verified(src: &str) -> DeobfuscateReport {
     let report = deobfuscate(src, &EngineOptions::default());
     assert_eq!(
         report.status,
