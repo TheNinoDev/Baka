@@ -4541,6 +4541,7 @@ fn luau_prints_an_exact_shortest_decimal_tie_toward_even() {
     );
 }
 
+#[test]
 fn constructors_assign_fields_in_the_dialect_order() {
     // Verified against Lua 5.4.5 and Luau 0.749. PUC Lua buffers the list
     // fields and flushes a batch after the keyed field that follows, so a list
