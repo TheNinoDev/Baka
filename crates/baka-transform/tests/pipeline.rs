@@ -17492,3 +17492,49 @@ return a"#,
     );
     assert!(code.contains("while i <= 3 do"), "{code}");
 }
+
+#[test]
+fn folds_tonumber_with_the_reference_numeral_grammar() {
+    // A hexadecimal float stays a float even when its value is integral, and
+    // Rust's "nan"/"inf" spellings are not Lua numerals. The fold shares the
+    // sandbox parser, so a folded literal can never disagree with the run that
+    // verifies it.
+    let (code, sig) = check_passes(
+        r#"local hexfloat = tonumber("0x1p4")
+           local hexinteger = tonumber("0x10")
+           local nan = tonumber("nan")
+           local inf = tonumber("inf")
+           return hexfloat, hexinteger, nan, inf, math.type(hexfloat)"#,
+    );
+    assert!(code.contains("16.0"), "the hexadecimal float lost its type:\n{code}");
+    assert_eq!(sig, "Completed|[16, 16, nil, nil, \"float\"]|[]");
+}
+
+#[test]
+fn folds_fmod_in_the_reference_integer_form() {
+    // PUC Lua keeps an integer result when both arguments are integers; the
+    // float form is the only one that fmods doubles. `math.type` observes the
+    // difference, so a float fold cannot hide behind an equal value.
+    let (code, sig) = check_passes(
+        r#"return math.fmod(6, 4), math.fmod(-6, 4), math.fmod(-6, -4),
+                  math.type(math.fmod(6, 4)), math.fmod(6.0, 4)"#,
+    );
+    assert!(!code.contains("math.fmod(6, 4)"), "the integer call was not folded:\n{code}");
+    assert_eq!(sig, "Completed|[2, -2, -2, \"integer\", 2]|[]");
+}
+
+#[test]
+fn keeps_a_nan_result_unfolded() {
+    // NaN has no literal spelling that survives the printer fixed point, and
+    // the text of a NaN is a host property. The call has to stay in the source
+    // so the sandbox computes it in the rewritten program.
+    let (code, sig) = check_passes(
+        r#"local root = math.sqrt(-1)
+           local modulo = math.fmod(1.0, 0.0)
+           return root ~= root, modulo ~= modulo"#,
+    );
+    assert!(code.contains("math.sqrt(-1)"), "a NaN fold replaced the sqrt:\n{code}");
+    assert!(code.contains("math.fmod(1.0, 0.0)"), "a NaN fold replaced the fmod:\n{code}");
+    assert!(!code.contains("0/0"), "a NaN literal was folded:\n{code}");
+    assert_eq!(sig, "Completed|[true, true]|[]");
+}

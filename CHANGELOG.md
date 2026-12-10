@@ -5,6 +5,16 @@ semantic versioning once the engine leaves 0.x.
 
 ## [Unreleased]
 
+### Added
+
+- **An independent host oracle for reconstructions**: a curated corpus of
+  deterministic Lua programs is reconstructed, then the input and the printed
+  output are both executed by a real Lua 5.4 and must agree on stdout, stderr
+  and exit status. The engine's own verifier runs the sandbox on both sides, so
+  a fold that agrees with a wrong sandbox and disagrees with the reference
+  compiler passed unnoticed; this suite is what catches that class. It skips,
+  and says so, when no Lua 5.4 executable is available.
+
 ### Changed
 
 - **A cycle through an earlier state becomes a loop**: a fork side that stores
@@ -154,6 +164,25 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **`tonumber` folded with Rust's numeral grammar**: the folder accepted
+  `"nan"` and `"inf"`, which are Rust spellings and not Lua numerals, and a
+  hexadecimal float such as `"0x1p4"` was round-tripped through an integer
+  check and folded as the integer 16, so the constant printed `16` where the
+  reference prints `16.0` and `math.type` observed the wrong type. Text that is
+  not a numeral now folds to `nil` instead of staying a call, and numerals are
+  read with the sandbox parser shared with the runtime, which is itself checked
+  against the reference. That parser no longer accepts whitespace between a
+  sign and the digits: the reference reads `"+ 5"` as nil and `"  +5"` as 5.
+- **`math.fmod` folded every call as a float**: an integer call printed `2.0`
+  instead of the reference's `2` and `math.type` disagreed, while
+  `math.fmod(1, 0)` folded a value where the reference raises. The folder now
+  keeps the integer overload for two integer operands, refuses an integer zero
+  divisor, keeps the `-1` overflow special case, and refuses a NaN result.
+- **A NaN fold broke the printer fixed point**: `math.sqrt(-1)`, `x ^ 0.5` of a
+  negative base and `math.fmod` with a float zero divisor were folded to a NaN
+  literal, which the printer can only spell `(0/0)`; that re-parses as a
+  division, so an otherwise correct chunk failed verification. Every fold that
+  can produce NaN now keeps the original call, which the sandbox evaluates.
 - **A repeated assignment target kept the wrong value in Lua**: the sandbox
   stored every assignment target left to right, so `x, y, x = 3, 4, 5` left
   `x = 5` where the reference Lua compiler stores targets right to left and
