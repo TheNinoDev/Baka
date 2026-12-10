@@ -683,15 +683,18 @@ the merge that continues after the branch, and a fork where both paths leave
 the loop is accepted. When the paths leave at one state the state is written
 back after the block if a later read observes it; when they leave at different
 states each side writes its own value, or nothing when nothing reads the state
-after the loop. A fork met while following a path still needs both sides to
-leave at one state. A `while true` body whose first statement is the exit guard
+after the loop. A fork met while following a path may split the same way: each
+nested side writes its own value, and the enclosing path ends where the branch
+ends; a split inside a nested state choice is still kept. A `while true` body
+whose first statement is the exit guard
 (`if pc == 0 then break end`) is traced as a header test, because the guard runs
 before the dispatch. Either fork target may
 be an effect helper call: the call stays inside the selected branch, after that
 branch's effects and before the target arm, with its state argument replaced by
 the visit's literal, and the trace continues from the literal it returns. A path
 may meet a second fork: it is traced the same way and emitted as a nested
-branch, and the state it reaches continues the trace. One side of a fork may
+branch, the state it reaches continues the trace, and a nested fork whose sides
+leave at different states ends the path like any other split exit. One side of a fork may
 instead return from the enclosing function: the return stays on its side of the
 branch after that side's effects, with every state read replaced by the visit's
 literal, and the trace continues from the state the other side stores. A
@@ -737,10 +740,10 @@ update that does not fold for the state the trace reaches, a resolved guard
 whose update reads a local it declares, and a handler closure that is also
 called outside the dispatcher. A fork is preserved when both paths return to the fork state,
 when a returning path meets a nested fork or a returning fork, when the
-dispatcher is a `repeat ... until` loop, when a fork met while following a path
-leaves the loop at two different states, when a returning side writes the state
-or jumps out of the recovered region, when the repeated region declares a
-local, or when the dispatcher has a trailing guard.
+dispatcher is a `repeat ... until` loop, when a split exit appears inside a
+nested state choice, when a returning side writes the state or jumps out of the
+recovered region, when the repeated region declares a local, or when the
+dispatcher has a trailing guard.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or
