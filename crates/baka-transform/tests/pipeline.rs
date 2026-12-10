@@ -7387,13 +7387,14 @@ return tostring(run(1)) .. "," .. tostring(run(20)) .. "," .. tostring(run(3))"#
 }
 
 #[test]
-fn keeps_a_nested_state_choice_when_a_path_does_not_return() {
-    // One leaf leaves the dispatcher with a break instead of returning, so the
-    // branch would fall out of the loop rather than out of the function. The
-    // choice cannot be emitted as a branch and the loop must stay.
+fn unflattens_a_nested_state_choice_that_breaks() {
+    // One leaf leaves the dispatcher with a break instead of returning. The
+    // branch replaces the loop, so falling out of it continues exactly where
+    // the break did; the state is never read after the loop, so no leaf needs
+    // to write it.
     // The value carries a runtime-dependent term: with a plain literal the
-    // constant folder resolves the whole example before the structural pass
-    // can decide, which would test the folder instead of the refusal.
+    // constant folder would resolve the whole example before the structural
+    // pass can decide.
     let src = r#"local st = 1
 local r = 5 + #_G
 while true do
@@ -7416,9 +7417,52 @@ while true do
   end
 end
 return r"#;
-    let (code, _sig) = check_passes(src);
-    assert!(code.contains("while"), "a non-returning path was recovered:\n{code}");
+    let (code, sig) = check_passes(src);
+    assert!(sig.contains("6"), "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the dispatcher survived:\n{code}");
 }
+
+#[test]
+fn unflattens_a_split_inside_a_nested_state_choice() {
+    // One leaf of the choice runs an arm whose own fork leaves the loop at two
+    // different states. Each side of that fork writes its own final state, the
+    // choice leaf ends at the split, and the state read after the loop sees the
+    // value the executed path actually stopped at.
+    let src = r#"local st = 1
+local r = 3 + #_G
+while st ~= 0 do
+  if st == 1 then
+    if r > 2 then
+      if r > 5 then
+        st = 2
+      else
+        st = 3
+      end
+    else
+      st = 4
+    end
+  elseif st == 2 then
+    r = r + 2
+    if r > 10 then
+      st = 0
+    else
+      st = 7
+    end
+  elseif st == 3 then
+    st = 7
+  elseif st == 4 then
+    st = 0
+  elseif st == 7 then
+    break
+  end
+end
+return st, r"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[7, 3]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the dispatcher survived:\n{code}");
+    assert!(!code.contains("st == 2"), "the dispatcher survived:\n{code}");
+}
+
 #[test]
 fn unflattens_a_multi_target_state_update() {
     // Lua evaluates every value before it assigns any target, so the tag keeps
