@@ -353,6 +353,21 @@ fn getfenv_reads_the_environment_of_a_rewritten_closure() {
 }
 
 #[test]
+fn a_getfenv_alias_of_the_environment_folds_a_library_call() {
+    // `getfenv()` with no level argument names this chunk's environment, so
+    // the alias is the global table and the literal member is foldable.
+    let src = "local G = getfenv()\nreturn G.string.sub(\"abcdef\", 2, 3)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(report.code.contains("\"bc\""), "{}", report.code);
+}
+#[test]
 fn a_reader_built_chunk_verifies() {
     // Obfuscators split the payload into pieces and hand `load` a reader
     // closure. The sandbox has to execute that loader, otherwise the run only

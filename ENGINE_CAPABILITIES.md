@@ -334,15 +334,23 @@ like replacing `setmetatable` or `load`.
 Captured locals that hold literals are bound directly. A capture that aliases a
 pristine standard library (`local S = string`) is resolved to the sandbox's own
 library, and Luau `buffer` is supported the same way, so buffer-backed decoders
-fold. A single-definition alias of the environment (`local D = _G`) resolves
-its literal library members (`D.string.char`) like the direct form, but the
-alias itself is never bound as a library capture: the sandbox environment is
-not the host's. A captured closure is followed when it is the single definition
-of that name and passes the same purity proof, recursively, so a decoder split
-over several helpers evaluates as one call; a recursive or impure helper chain
-is refused. Library mutation is detected through alias-aware reachability, so a
-write that cannot reach a standard library or the global environment no longer
-disables evaluation.
+fold. A single-definition alias of the environment (`local D = _G`, or
+`local D = getfenv()` with no level argument) resolves its literal library
+members (`D.string.char`) like the direct form, but the alias itself is never
+bound as a library capture: the sandbox environment is not the host's. A
+`setfenv` anywhere already disables the proof, and a level argument can name
+an environment the chunk does not own, so both keep the refusal. The alias
+must also stay a direct member read: a value that names a library table or
+the environment may not be passed to a call, stored in a table, assigned to
+a global or returned, because an unknown callee could replace a member the
+fold then assumes is stock; naming `setfenv` first does not hide it, because
+the alias resolves to the same refusal. A captured
+closure is followed when it is the single definition of that name and passes
+the same purity proof, recursively, so a decoder split over several helpers
+evaluates as one call; a recursive or impure helper chain is refused. Library
+mutation is detected through alias-aware reachability, so a write that cannot
+reach a standard library or the global environment no longer disables
+evaluation.
 
 A helper whose body is one order-independent table reduction and whose last
 statement returns the accumulator is evaluated against its literal table

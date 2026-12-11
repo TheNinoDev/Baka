@@ -15,8 +15,9 @@
 //!   names (s -> ["string"]) or to the global environment it holds
 //!   (D -> ["_G"]);
 //! * pristine is false when the program writes a library root or the global
-//!   environment, writes a module-global that is folded by name, or calls a
-//!   library mutator on one.
+//!   environment, writes a module-global that is folded by name, calls a
+//!   library mutator on one, or lets such a value escape through a call, a
+//!   table, a global or a return.
 //!
 //! Verification remains the final authority, but refusing these folds up front
 //! avoids presenting a rejected rewrite when the input simply redefines the
@@ -40,6 +41,12 @@ const FOLDED_GLOBALS: &[&str] = &[
     "setmetatable",
     "load",
     "loadstring",
+    // Both are resolved by `path_with`: a zero-argument `getfenv()` names the
+    // global environment, and any `setfenv` invalidates the proof. Aliasing
+    // either one must be seen, or `local sf = setfenv; sf(1, {})` would hide
+    // the replacement from every check.
+    "getfenv",
+    "setfenv",
     // The callback fold executes a closure exactly as `pcall` would, and the
     // prefix evaluator treats a callback argument as synchronous. A program
     // that replaces the global runs different code, so folding must stop.
@@ -266,11 +273,12 @@ fn resolve_aliases(defs: &BTreeMap<VarId, Vec<Option<Expr>>>) -> BTreeMap<VarId,
                 // pristine proof still covers it.
                 let is_folded_global =
                     path.len() == 1 && FOLDED_GLOBALS.contains(&path[0].as_str());
-                // `local D = _G` binds the environment table itself, so
-                // `D.string` names the same table as `_G.string`. Resolving
-                // the alias makes every lookup it feeds identical to the
-                // literal `_G` form; a write through it is still caught by
-                // the pristine and environment proofs.
+                // `local D = _G` (or a zero-argument `getfenv()`, which
+                // `path_with` resolves the same way) binds the environment
+                // table itself, so `D.string` names the same table as
+                // `_G.string`. Resolving the alias makes every lookup it feeds
+                // identical to the literal `_G` form; a write through it is
+                // still caught by the pristine and environment proofs.
                 let is_environment = path.len() == 1 && path[0] == "_G";
                 if (is_library && path.len() <= 3) || is_folded_global || is_environment {
                     aliases.insert(*v, path);
@@ -299,6 +307,20 @@ pub(crate) fn path_with(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> Opt
             normalize(path)
         }
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => path_with(aliases, inner),
+        // A zero-argument `getfenv()` returns the environment of the calling
+        // function. `check_pristine` refuses every `setfenv`, so no function
+        // can have an environment other than the global table, and the call is
+        // a read of `_G`. The callee goes through `path_with` so an alias
+        // (`local f = getfenv; f()`) resolves the same way. A level argument
+        // is left unresolved because it can name a function the chunk does not
+        // own.
+        Expr::Call { func, args } => {
+            if !args.is_empty() {
+                return None;
+            }
+            let path = path_with(aliases, func)?;
+            (path.len() == 1 && path[0] == "getfenv").then(|| vec!["_G".to_string()])
+        }
         _ => None,
     }
 }
@@ -340,7 +362,154 @@ fn check_pristine(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bo
             return false;
         }
     }
-    pristine
+    pristine && check_value_escapes(module, aliases)
+}
+
+/// A value that names a standard-library table or the global environment must
+/// stay a direct member read.
+///
+/// Passing such a value to a call lets an unknown function retain or mutate it,
+/// a table field or a global assignment hides it from the alias proof, and
+/// returning it hands it to the caller. Any of those would make a later
+/// `S.member(...)` fold assume that a library the program could have replaced
+/// is still stock. The declaration of a tracked alias (`local S = string`) is
+/// the one place where holding the value is the whole point, and it is already
+/// resolved by `resolve_aliases`. A library member is a function or a
+/// primitive in every supported table, so only the table itself is confined.
+fn check_value_escapes(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    module.functions.iter().all(|f| block_confined(&f.body, aliases))
+}
+
+/// Whether an expression evaluates to a library table or the global
+/// environment itself.
+fn names_library_value(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> bool {
+    let Some(path) = path_with(aliases, e) else {
+        return false;
+    };
+    path.len() == 1
+        && path
+            .first()
+            .map(|root| root == "_G" || LibraryKnowledge::is_library_root(root))
+            .unwrap_or(false)
+}
+
+fn block_confined(block: &Block, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    block.stmts.iter().all(|st| stmt_confined(st, aliases))
+}
+
+fn stmt_confined(st: &Statement, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    match &st.kind {
+        StmtKind::Local { vars, values } => values.iter().enumerate().all(|(i, value)| {
+            if names_library_value(aliases, value) {
+                let tracked = vars
+                    .get(i)
+                    .and_then(|v| aliases.get(v))
+                    .zip(path_with(aliases, value))
+                    .is_some_and(|(alias, path)| alias.as_slice() == path.as_slice());
+                if !tracked {
+                    return false;
+                }
+            }
+            expr_confined(value, aliases)
+        }),
+        StmtKind::Assign { targets, values } => {
+            values.iter().all(|value| {
+                !names_library_value(aliases, value) && expr_confined(value, aliases)
+            }) && targets.iter().all(|target| place_confined(target, aliases))
+        }
+        StmtKind::Expr(e) => expr_confined(e, aliases),
+        StmtKind::Do(inner) => block_confined(inner, aliases),
+        StmtKind::If { branches, else_block } => {
+            branches
+                .iter()
+                .all(|(cond, body)| expr_confined(cond, aliases) && block_confined(body, aliases))
+                && else_block
+                    .as_ref()
+                    .map(|body| block_confined(body, aliases))
+                    .unwrap_or(true)
+        }
+        StmtKind::While { cond, body } | StmtKind::Repeat { body, cond } => {
+            expr_confined(cond, aliases) && block_confined(body, aliases)
+        }
+        StmtKind::NumericFor { start, limit, step, body, .. } => {
+            expr_confined(start, aliases)
+                && expr_confined(limit, aliases)
+                && step
+                    .as_ref()
+                    .map(|e| expr_confined(e, aliases))
+                    .unwrap_or(true)
+                && block_confined(body, aliases)
+        }
+        StmtKind::GenericFor { exprs, body, .. } => {
+            exprs.iter().all(|e| expr_confined(e, aliases)) && block_confined(body, aliases)
+        }
+        StmtKind::Return { values } => values
+            .iter()
+            .all(|value| !names_library_value(aliases, value) && expr_confined(value, aliases)),
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto(_)
+        | StmtKind::Label(_)
+        | StmtKind::TypeAlias { .. } => true,
+    }
+}
+
+fn place_confined(place: &Place, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    match place {
+        Place::Var(_) | Place::Global(_) => true,
+        Place::Index { obj, key } => expr_confined(obj, aliases) && expr_confined(key, aliases),
+    }
+}
+
+fn expr_confined(e: &Expr, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Var(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => true,
+        Expr::Index(obj, key) => expr_confined(obj, aliases) && expr_confined(key, aliases),
+        Expr::Call { func, args } => {
+            // The callee may be the library member that is being called; the
+            // arguments must not name the library table or the environment.
+            expr_confined(func, aliases)
+                && args.iter().all(|arg| {
+                    !names_library_value(aliases, arg) && expr_confined(arg, aliases)
+                })
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            // A method call on a library table passes it as the receiver, which
+            // an unknown method could mutate.
+            !names_library_value(aliases, obj)
+                && expr_confined(obj, aliases)
+                && args.iter().all(|arg| {
+                    !names_library_value(aliases, arg) && expr_confined(arg, aliases)
+                })
+        }
+        Expr::Table(entries) => entries.iter().all(|entry| match entry {
+            TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                !names_library_value(aliases, value) && expr_confined(value, aliases)
+            }
+            TableEntry::Indexed { key, value } => {
+                expr_confined(key, aliases)
+                    && !names_library_value(aliases, value)
+                    && expr_confined(value, aliases)
+            }
+        }),
+        Expr::Binary { lhs, rhs, .. } => expr_confined(lhs, aliases) && expr_confined(rhs, aliases),
+        Expr::Unary { operand, .. } => expr_confined(operand, aliases),
+        Expr::FastPow { base, .. } => expr_confined(base, aliases),
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => expr_confined(inner, aliases),
+        Expr::IfExpr { cond, then_body, else_body } => {
+            expr_confined(cond, aliases)
+                && !names_library_value(aliases, then_body)
+                && expr_confined(then_body, aliases)
+                && !names_library_value(aliases, else_body)
+                && expr_confined(else_body, aliases)
+        }
+        Expr::Interp(parts) => parts.iter().all(|part| match part {
+            InterpPartIr::Str(_) => true,
+            InterpPartIr::Expr(inner) => {
+                !names_library_value(aliases, inner) && expr_confined(inner, aliases)
+            }
+        }),
+    }
 }
 
 fn check_block_pristine(
@@ -408,7 +577,13 @@ fn check_block_pristine(
         }
         if let Expr::Call { func, args } = e {
             if let Some(path) = path_with(aliases, func) {
-                if path.len() == 1 && (path[0] == "setfenv" || path[0] == "getfenv") {
+                if path.len() == 1 && path[0] == "setfenv" {
+                    *pristine = false;
+                }
+                // A zero-argument `getfenv()` only reads the global table.
+                // With a level argument the returned environment is not
+                // proven to be this chunk's, so keep the conservative refusal.
+                if path.len() == 1 && path[0] == "getfenv" && !args.is_empty() {
                     *pristine = false;
                 }
                 if is_mutator(&path) {
@@ -441,7 +616,11 @@ fn check_environment(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) ->
                     return;
                 };
                 match path.as_slice() {
-                    [name] if name == "setfenv" || name == "getfenv" => plain = false,
+                    [name] if name == "setfenv" => plain = false,
+                    // A zero-argument `getfenv()` is a read of `_G`, which the
+                    // metatable checks below still guard. A level argument can
+                    // name an environment this chunk does not own.
+                    [name] if name == "getfenv" && !args.is_empty() => plain = false,
                     [name] if name == "getmetatable" || name == "setmetatable" => {
                         // Any metatable access can reach _G through a variable
                         // we do not model; be conservative.
