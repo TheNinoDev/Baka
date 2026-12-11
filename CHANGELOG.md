@@ -96,6 +96,14 @@ semantic versioning once the engine leaves 0.x.
   declared keeps its scope; a captured, nested or `_ENV`
   declaration keeps the dispatcher, as does a path that merges into the
   enclosing trace after a hoist: the binding would be out of scope there.
+- **A fork side that keeps the state is recovered as a loop**: an arm may do
+  its work and store nothing, which leaves the dispatcher at the state the fork
+  was entered with, so the next iteration re-enters the same arm. That side now
+  becomes the lap of a self-cycle instead of refusing the whole dispatcher; the
+  other side's target arm continues after the loop, and both a scalar local and
+  a literal table cell are covered. The side must be call-free, because a call
+  could write the state through an upvalue and no later store would overwrite
+  it before the next test.
 - **A nested state choice ends at the loop exit**: a leaf of a recovered
   choice may now stop at the loop exit or by a break instead of returning from
   the enclosing function. The branch replaces the loop, so falling out of it

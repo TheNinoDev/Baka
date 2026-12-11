@@ -7576,6 +7576,46 @@ return acc"#;
 }
 
 #[test]
+fn unflattens_a_cycle_whose_one_side_keeps_the_state() {
+    // The inner branch does its work and leaves the state alone, so the same
+    // arm runs again on the next iteration. That is the dispatcher's own loop,
+    // not a reason to keep the flattened tree.
+    let src = r#"local state = 1
+local acc = 0
+while state ~= 0 do
+  if state <= 10 then
+    if state <= 5 then
+      if acc < 3 then
+        acc = acc + 1
+      else
+        state = 6
+      end
+    else
+      state = 0
+    end
+  else
+    state = 0
+  end
+end
+return acc"#;
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 1,
+        "the cycle was not recovered:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("while acc < 3"),
+        "the cycle did not become a loop:\n{unflattened}"
+    );
+    assert!(
+        !unflattened.contains("state <"),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong result: {sig}\n{code}");
+}
+
+#[test]
 fn unflattens_a_cycle_with_a_runtime_bound() {
     // A bound computed at run time cannot be unrolled, but the cycle still
     // becomes a plain loop: its condition is evaluated exactly where the
@@ -7710,6 +7750,34 @@ fn keeps_a_cycle_whose_both_fork_sides_repeat() {
     assert!(code.contains("while"), "the dispatcher was removed: {code}");
 }
 #[test]
+fn keeps_a_cycle_whose_repeating_side_calls_a_function() {
+    // The side that keeps the state calls a local function. The call could
+    // write the state through an upvalue the trace cannot follow, so the
+    // implicit self-cycle is refused.
+    let src = r#"local state = 1
+local acc = 0
+local function bump()
+  acc = acc + 1
+end
+while state ~= 0 do
+  if state == 1 then
+    if acc < 3 then
+      bump()
+    else
+      state = 0
+    end
+  end
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 0,
+        "a call on the repeating side was accepted:\n{code}"
+    );
+    assert!(code.contains("while"), "the dispatcher was removed:\n{code}");
+}
+
+#[test]
 fn unflattens_a_cell_cycle_into_a_loop() {
     // The same counted cycle, but the dispatcher state lives in a table cell:
     // one side of the fork writes the current cell value back, so the whole
@@ -7749,6 +7817,38 @@ end"#;
     );
     let sig = signature(&transformed);
     assert!(sig.contains("aaaaaaaaaa|20"), "{sig}\n{code}");
+}
+
+#[test]
+fn unflattens_a_cell_cycle_whose_one_side_keeps_the_value() {
+    // The cell form of the same implicit hold: the arm advances other state
+    // and leaves the cell alone, so the next iteration re-enters it.
+    let src = r#"local tb = { 1 }
+local acc = 0
+while true do
+  local s = tb[1]
+  if s == 1 then
+    if acc < 3 then
+      acc = acc + 1
+    else
+      tb[1] = 0
+    end
+  elseif s == 0 then
+    break
+  end
+end
+return acc"#;
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 1,
+        "the cell cycle was not recovered:\n{unflattened}"
+    );
+    assert!(
+        !unflattened.contains("s == 1"),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong result: {sig}\n{code}");
 }
 
 #[test]

@@ -5963,6 +5963,70 @@ fn branch_store(block: &Block, source: StateSource) -> Option<BranchStore> {
     })
 }
 
+/// One side of a fork that performs work but stores no state.
+///
+/// The side leaves the dispatcher at the state the fork was entered with, so
+/// the same arm runs again on the next iteration: the fork is a self-cycle
+/// whose other target is `current`. The side's effects still run where they
+/// ran before, once per lap or once after the loop.
+///
+/// The block must be call-free. A call could write the state through an
+/// upvalue or a debug hook the trace cannot see, and unlike a storing side
+/// nothing overwrites that write before the next test. Everything else is
+/// checked like [`branch_store`]: no jump out of the dispatcher and no other
+/// write to the state.
+fn branch_hold(block: &Block, source: StateSource) -> Option<Option<Block>> {
+    let escapes = contains_kind(block, |kind| {
+        matches!(
+            kind,
+            StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Goto(_)
+                | StmtKind::Label(_)
+                | StmtKind::Return { .. }
+        )
+    });
+    if escapes {
+        return None;
+    }
+    let mut calls = false;
+    baka_analysis::walk::each_block_expr(block, &mut |e| {
+        if matches!(e, Expr::Call { .. } | Expr::MethodCall { .. }) {
+            calls = true;
+        }
+    });
+    if calls {
+        return None;
+    }
+    if block.stmts.iter().any(|st| stmt_unsafe_state(st, source)) {
+        return None;
+    }
+    Some(if block.stmts.is_empty() {
+        None
+    } else {
+        Some(block.clone())
+    })
+}
+
+/// The expression that stores the state a branch already holds. A scalar
+/// dispatcher re-enters the same local; a cell dispatcher reads the cell again,
+/// through the per-iteration snapshot when the arm has one.
+fn held_state(source: StateSource) -> Expr {
+    match source {
+        StateSource::Var(pc) => Expr::Var(pc),
+        StateSource::Cell(cell, snapshot) => match snapshot {
+            Some(snapshot) => Expr::Var(snapshot),
+            None => Expr::Index(
+                Box::new(Expr::Var(cell.table)),
+                Box::new(Expr::Const(match &cell.key {
+                    CellKey::Int(n) => Literal::Int(*n),
+                    CellKey::Str(s) => Literal::Str(s.clone()),
+                })),
+            ),
+        },
+    }
+}
+
 /// The literal next state of one branch, used when every path of the
 /// conditional stores the same state.
 fn branch_update(block: &Block, source: StateSource) -> Option<(Option<Block>, State)> {
@@ -6033,6 +6097,10 @@ fn conditional_update(
 /// targets stay as expressions so the trace can resolve an effect helper call
 /// against the state the visit carries; the call then runs inside the branch
 /// it belongs to.
+///
+/// A branch that stores no state at all keeps the state the fork was entered
+/// with, so it becomes a self-cycle target instead of refusing the arm. Its
+/// effects are the lap of that cycle.
 fn conditional_fork(
     stmt: &Statement,
     source: StateSource,
@@ -6049,25 +6117,46 @@ fn conditional_fork(
     }
     let else_block = else_block.as_ref()?;
     let (cond, then_block) = &branches[0];
-    let then_store = branch_store(then_block, source)?;
-    let else_store = branch_store(else_block, source)?;
+    let then_store = branch_store(then_block, source);
+    let else_store = branch_store(else_block, source);
+    let (then_effects, then_value, else_effects, else_value) = match (then_store, else_store) {
+        (Some(then_store), Some(else_store)) => (
+            then_store.effects,
+            then_store.value,
+            else_store.effects,
+            else_store.value,
+        ),
+        // A side that stores nothing keeps the state the fork was entered
+        // with, so the fork re-enters the same arm: a self-cycle whose lap is
+        // that side's effects.
+        (Some(then_store), None) => (
+            then_store.effects,
+            then_store.value,
+            branch_hold(else_block, source)?,
+            held_state(source),
+        ),
+        (None, Some(else_store)) => (
+            branch_hold(then_block, source)?,
+            held_state(source),
+            else_store.effects,
+            else_store.value,
+        ),
+        (None, None) => return None,
+    };
     // Two identical literal targets are a same-state update, which
     // `conditional_update` handles or refuses; a fork must differ. A target
     // that only folds at trace time is compared there instead.
-    if let (Some(a), Some(b)) = (
-        literal_value(&then_store.value),
-        literal_value(&else_store.value),
-    ) {
+    if let (Some(a), Some(b)) = (literal_value(&then_value), literal_value(&else_value)) {
         if a == b {
             return None;
         }
     }
     Some((
         cond.clone(),
-        then_store.effects,
-        else_store.effects,
-        then_store.value,
-        else_store.value,
+        then_effects,
+        else_effects,
+        then_value,
+        else_value,
     ))
 }
 
