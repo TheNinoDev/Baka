@@ -24,7 +24,7 @@
 //! function being folded.
 
 use baka_ir::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Library tables whose pure members may be evaluated on literals.
 pub const ROOTS: &[&str] = &["string", "table", "math", "bit32", "utf8", "buffer", "vector"];
@@ -89,21 +89,30 @@ pub struct LibraryKnowledge {
     pub aliases: BTreeMap<VarId, Vec<String>>,
     /// The module uses Luau number formatting (no artificial `.0` suffix).
     pub luau: bool,
+    /// Function bodies nothing in the module can create or call. A proof that
+    /// scans every function for a global write or a value escape skips them,
+    /// because an unreachable body cannot change the value being proven.
+    pub dead: BTreeSet<FuncId>,
 }
 
 impl LibraryKnowledge {
     pub fn analyze(module: &Module) -> Self {
         let defs = collect_definitions(module);
         let aliases = resolve_aliases(&defs);
-        let pristine = check_pristine(module, &aliases);
-        let environment_plain = check_environment(module, &aliases);
-        let root_env = crate::root_env::root_env_ok_with(module, &aliases);
+        // A body that cannot run must not refuse a proof about the bodies that
+        // can. The reachability proof is independent of the alias map and is
+        // computed once per analysis.
+        let dead = crate::reach::dead_functions(module);
+        let pristine = check_pristine(module, &aliases, &dead);
+        let environment_plain = check_environment(module, &aliases, &dead);
+        let root_env = crate::root_env::root_env_ok_with_dead(module, &aliases, &dead);
         Self {
             pristine,
             environment_plain,
             root_env,
             aliases,
             luau: module.language.as_str() == "luau",
+            dead,
         }
     }
 
@@ -118,6 +127,7 @@ impl LibraryKnowledge {
             root_env: true,
             aliases: BTreeMap::new(),
             luau: false,
+            dead: BTreeSet::new(),
         }
     }
 
@@ -375,15 +385,22 @@ pub(crate) fn call_mutates(path: &[String]) -> bool {
     is_mutator(path)
 }
 
-fn check_pristine(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+fn check_pristine(
+    module: &Module,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+    dead: &BTreeSet<FuncId>,
+) -> bool {
     let mut pristine = true;
     for f in &module.functions {
+        if dead.contains(&f.id) {
+            continue;
+        }
         check_block_pristine(&f.body, aliases, &mut pristine);
         if !pristine {
             return false;
         }
     }
-    pristine && check_value_escapes(module, aliases)
+    pristine && check_value_escapes(module, aliases, dead)
 }
 
 /// A value that names a standard-library table or the global environment must
@@ -397,8 +414,15 @@ fn check_pristine(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bo
 /// the one place where holding the value is the whole point, and it is already
 /// resolved by `resolve_aliases`. A library member is a function or a
 /// primitive in every supported table, so only the table itself is confined.
-fn check_value_escapes(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
-    module.functions.iter().all(|f| block_confined(&f.body, aliases))
+fn check_value_escapes(
+    module: &Module,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+    dead: &BTreeSet<FuncId>,
+) -> bool {
+    module
+        .functions
+        .iter()
+        .all(|f| dead.contains(&f.id) || block_confined(&f.body, aliases))
 }
 
 /// Whether an expression evaluates to a library table or the global
@@ -628,9 +652,16 @@ fn check_block_pristine(
 
 /// A metatable on the global environment or a replaced environment can make any
 /// global read call arbitrary code. Reads are only pure when neither happened.
-fn check_environment(module: &Module, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
+fn check_environment(
+    module: &Module,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+    dead: &BTreeSet<FuncId>,
+) -> bool {
     let mut plain = true;
     for f in &module.functions {
+        if dead.contains(&f.id) {
+            continue;
+        }
         baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
             if let Expr::Call { func, args } = e {
                 let Some(path) = path_with(aliases, func) else {

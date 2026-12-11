@@ -51,8 +51,8 @@ impl<'a> Propagator<'a> {
             }
         }
         let libs = LibraryKnowledge::analyze(module);
-        let string_metatable_stock = !module.functions.iter().enumerate().any(|(index, f)| {
-            if !reachable.get(index).copied().unwrap_or(true) {
+        let string_metatable_stock = !module.functions.iter().any(|f| {
+            if libs.dead.contains(&f.id) {
                 return false;
             }
             crate::root_env::body_reaches_metatable(&f.body, &libs.aliases, libs.root_env)

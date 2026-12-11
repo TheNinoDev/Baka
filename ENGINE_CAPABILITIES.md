@@ -1275,10 +1275,34 @@ pure stores, including the residual stores left after flow-sensitive table
 folding, plus a modelled `table.move`, `rawset` or `setmetatable` on it. A
 discarded `setmetatable` on a fresh constructor is removed as well.
 
+The reachability proof itself is occurrence-based and is shared with the
+certificates that decide whether a fold is safe. A closure literal bound
+directly to a local that no expression reads, or stored as the value of a field
+no expression reads of a local table whose sole definition is a constructor
+followed by a contiguous literal-key store prefix, is dead: its body cannot
+run, so its global reads, writes, escapes and library mutation are not evidence
+against a fold. A nested constructor in an unread field makes its own fields
+unread as well. The walk starts at the main chunk, never enters a dead
+occurrence and treats a function with no occurrence as dead, so a helper nested
+inside a dead closure is dead too. Library knowledge, the root-environment
+certificate, whole-program purity, closed-region neutrality, handler recovery,
+VM lifting and constant propagation all skip a dead body.
+
 Limit: statements with observable effects are never removed. A nil or NaN table
 key, a metatable that may define `__newindex` or `__gc`, an unmodelled
-mutation and an unproven environment all keep the setup. Reachability is
-computed conservatively from every closure value in a reachable body.
+mutation and an unproven environment all keep the setup. Deadness is a
+permission to ignore a body, never a rewrite: a bare or dynamic-key use of the
+table, a field written after the construction prefix, a table captured under
+two names, a `goto` or label in the function, a closure reached from a live
+body, any mention of `debug` as a free name or a literal string (which covers
+`_G.debug` and `debug.getlocal`), and any environment access in a body that
+can run -- a `_G`, `_ENV` or `getfenv` read, or a `setfenv`, `load`,
+`loadstring` or `dofile` call -- keep the body live and every conservative
+refusal, because a dynamically indexed environment can select `debug`. `debug.getlocal` and
+`debug.getupvalue` can read a binding no expression reads; a `debug` name
+assembled at run time is not recognised, and the sandbox models
+`debug.getlocal` as unsupported, so that case is a documented limit.
+Reachability for removal stays the conservative closure-value walk.
 
 ### Independent output verification - supported
 

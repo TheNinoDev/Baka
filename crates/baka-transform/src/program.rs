@@ -302,6 +302,13 @@ fn pure_module(module: &Module, depth: u32, outer: bool) -> bool {
         return false;
     }
     for function in &module.functions {
+        // A body the reachability proof marks dead never runs, so a global it
+        // reads, a loader it calls or an ordered iteration it performs is not
+        // an observation the replay has to keep. Leaving the proof unchanged
+        // for live bodies keeps the certificate conservative.
+        if libs.dead.contains(&function.id) {
+            continue;
+        }
         let mut ok = true;
         let mut load_globals = 0usize;
         let mut load_calls = 0usize;

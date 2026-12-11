@@ -19,6 +19,7 @@ pub mod simplify;
 pub mod region;
 pub mod program;
 pub mod root_env;
+mod reach;
 pub mod reduction;
 pub mod tables;
 pub mod tableflow;

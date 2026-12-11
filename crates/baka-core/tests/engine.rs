@@ -251,6 +251,75 @@ fn an_uncopyable_field_refuses_the_frozen_table_capture() {
 }
 
 #[test]
+fn folds_a_program_whose_dead_table_field_names_the_environment() {
+    // A dispatch table can carry a decoy handler that nothing reads. Its body
+    // names `_G`, but the field is never read, so the closure cannot run and
+    // the whole-program proof must not see its environment use.
+    let src = "local ops = {\n  [1] = function(v) return v + 1 end,\n  dead = function() return _G end,\n}\nprint(ops[1](3))\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(
+        report.code.contains("print(\"4\")"),
+        "the dead decoy blocked the fold:\n{}",
+        report.code
+    );
+    assert!(!report.code.contains("ops[1]"), "{}", report.code);
+    // The decoy used to block every evaluation path, so at least one of them
+    // must have run now. Which one folds the print is an implementation detail.
+    let evaluated = report.transform.evaluated_programs
+        + report.transform.evaluated_regions
+        + report.transform.evaluated_calls;
+    assert!(evaluated > 0, "nothing was evaluated:\n{}", report.code);
+}
+
+#[test]
+fn a_table_that_escapes_keeps_its_closure_fields_live() {
+    // `type(ops)` observes the table itself, so no field can be proven
+    // unread. The decoy stays live and its `_G` use still refuses the fold.
+    let src = "local ops = {\n  [1] = function(v) return v + 1 end,\n  dead = function() return _G end,\n}\nprint(type(ops), ops[1] ~= nil)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(
+        report.code.contains("ops[1]"),
+        "an escaped table must keep its fields live:\n{}",
+        report.code
+    );
+}
+
+#[test]
+fn naming_debug_refuses_every_dead_closure_proof() {
+    // `debug.getlocal` can read a binding no expression reads, so a module
+    // that names the library gets no deadness at all, even when the name only
+    // appears inside the closure whose field is unread.
+    let src = "local ops = {\n  [1] = function(v) return v + 1 end,\n  dead = function()\n    local d = debug\n    return _G\n  end,\n}\nprint(ops[1](3))\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(
+        report.code.contains("ops[1]"),
+        "debug must disable the deadness proof:\n{}",
+        report.code
+    );
+}
+
+#[test]
 fn folds_a_chunk_that_defines_an_uncalled_helper() {
     // A helper that is defined but never invoked must not block the whole
     // program proof: nothing in the chunk can call it, so it has no effect.

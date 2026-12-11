@@ -234,16 +234,14 @@ pub fn run(module: &mut Module) -> EvalStats {
     // conservative path to those names. The scan resolves aliases and literal
     // indexes, so `_G.getmetatable` is caught while a certified `_G.string`
     // read is not.
-    let metatables_reachable = module
-        .functions
-        .iter()
-        .any(|function| {
-            crate::root_env::body_reaches_metatable(
+    let metatables_reachable = module.functions.iter().any(|function| {
+        !libs.dead.contains(&function.id)
+            && crate::root_env::body_reaches_metatable(
                 &function.body,
                 &libs.aliases,
                 libs.root_env,
             )
-        });
+    });
     // A frozen table is immutable after its construction prefix, so a decoder
     // that reads it may evaluate against a private copy of the fields it
     // observes. The same proof feeds direct calls through a table field.
@@ -4144,12 +4142,16 @@ pub(crate) fn module_mutates_library(module: &Module) -> bool {
     // Only a write that can reach a standard library table or the global
     // environment invalidates compile-time library evaluation. An ordinary
     // user global (`result = 1`) is unrelated and must not disable it.
-    if !crate::library::LibraryKnowledge::analyze(module).pristine {
+    let libs = crate::library::LibraryKnowledge::analyze(module);
+    if !libs.pristine {
         return true;
     }
     let functions: Vec<&Function> = module.functions.iter().collect();
     let aliases = library_aliases(&functions);
     for func in &module.functions {
+        if libs.dead.contains(&func.id) {
+            continue;
+        }
         let mut mutating_call = false;
         baka_analysis::walk::each_block_expr(&func.body, &mut |e| {
             if let Expr::Call { func: callee, args } = e {
