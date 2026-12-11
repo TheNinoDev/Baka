@@ -535,6 +535,14 @@ pub struct Interp<'a> {
     pub(crate) io_reads: u64,
     pub(crate) func_seq: u64,
     pub(crate) thread_seq: u64,
+    /// The main thread. The reference creates one for every state, so
+    /// `coroutine.running` reports it and `coroutine.status` calls it
+    /// running; nothing ever schedules it.
+    pub(crate) main_thread: Rc<RefCell<Thread>>,
+    /// Eager resume chain, innermost last. A thread in the chain that is not
+    /// at the end is normal, the last one is running. Real suspension would
+    /// save native stacks here, but the observable status is the same.
+    pub(crate) running_threads: Vec<Rc<RefCell<Thread>>>,
     pub(crate) luau: bool,
     pub(crate) world: crate::roblox::World,
     pub(crate) rng: u64,
@@ -593,6 +601,8 @@ impl<'a> Interp<'a> {
         let world = crate::roblox::World::new();
         let source_rc = Rc::new(source.to_string());
         let map = SourceMap::new(source);
+        let main_thread = Rc::new(RefCell::new(Thread::new(0, Value::Nil)));
+        main_thread.borrow_mut().status = ThreadStatus::Running;
         Interp {
             module,
             config,
@@ -628,6 +638,8 @@ impl<'a> Interp<'a> {
             io_reads: 0,
             func_seq: 1,
             thread_seq: 1,
+            main_thread,
+            running_threads: Vec::new(),
             luau: module.language == Language::Luau,
             world,
             rng: 0x2545F4914F6CDD1D,
@@ -647,6 +659,23 @@ impl<'a> Interp<'a> {
 
     pub fn module(&self) -> &'a Module {
         self.module
+    }
+
+    /// True when `co` is the innermost executing thread, or the main thread
+    /// while no resume is in progress. A nested resume runs the callee body
+    /// synchronously, so the resumer is only normal in between.
+    pub(crate) fn thread_is_current(&self, co: &Rc<RefCell<Thread>>) -> bool {
+        match self.running_threads.last() {
+            Some(last) => Rc::ptr_eq(last, co),
+            None => Rc::ptr_eq(&self.main_thread, co),
+        }
+    }
+
+    /// True when `co` is active anywhere in the resume chain. The main thread
+    /// is the implicit bottom while a resume is running, so it is normal then.
+    pub(crate) fn thread_is_active(&self, co: &Rc<RefCell<Thread>>) -> bool {
+        self.running_threads.iter().any(|t| Rc::ptr_eq(t, co))
+            || (!self.running_threads.is_empty() && Rc::ptr_eq(&self.main_thread, co))
     }
 
     pub fn globals(&self) -> TableRef {

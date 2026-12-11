@@ -574,6 +574,7 @@ fn fmod_missing_operands_raise_catchable_errors() {
     );
     assert_eq!(luau[0], false);
     assert_eq!(luau[1], true);
+
 }
 
 #[test]
@@ -800,11 +801,170 @@ fn coroutines_are_eager_and_the_status_reflects_a_finished_body() {
         werr.contains("cannot resume dead coroutine"),
         "unexpected wrap error: {werr:?}"
     );
-    assert_eq!(r[9], true);
-    assert!(r[10].is_null());
-    assert_eq!(r[11], true);
+    assert_eq!(r[9], false, "the main thread is not yieldable in Lua 5.4");
+    assert_eq!(r[10], "thread", "running reports the main thread object");
+    assert_eq!(r[11], true, "the main thread reports itself as main");
 }
 
+
+#[test]
+fn coroutine_running_reports_the_dialect_shape() {
+    // Lua 5.4 reports the main thread plus an ismain flag and refuses to
+    // call itself yieldable; Luau returns the thread alone and reports
+    // the main thread as yieldable. Both answer "running" for its status.
+    let lua = lua_returns(
+        r##"local co, main = coroutine.running()
+           return type(co), main, coroutine.status(co),
+                  coroutine.isyieldable(), select("#", coroutine.running())"##,
+    );
+    assert_eq!(lua[0], "thread");
+    assert_eq!(lua[1], true);
+    assert_eq!(lua[2], "running");
+    assert_eq!(lua[3], false);
+    assert_eq!(lua[4], 2);
+
+    let luau = luau_returns(
+        r##"local co = coroutine.running()
+           return type(co), coroutine.status(co), coroutine.isyieldable(),
+                  select("#", coroutine.running())"##,
+    );
+    assert_eq!(luau[0], "thread");
+    assert_eq!(luau[1], "running");
+    assert_eq!(luau[2], true);
+    assert_eq!(luau[3], 1);
+}
+
+#[test]
+fn coroutine_status_separates_running_from_normal() {
+    // While a nested resume runs its body, that body is running and every
+    // thread below it in the chain (including the main thread) is normal.
+    let r = returns(
+        r#"local main = coroutine.running()
+           local seen
+           local after
+           local resumer
+           local inner
+           inner = coroutine.create(function()
+             seen = { coroutine.status(coroutine.running()),
+                      coroutine.status(resumer), coroutine.status(main) }
+           end)
+           resumer = coroutine.create(function()
+             coroutine.resume(inner)
+             after = coroutine.status(resumer)
+           end)
+           coroutine.resume(resumer)
+           return seen[1], seen[2], seen[3], after, coroutine.status(main)"#,
+    );
+    assert_eq!(r[0], "running");
+    assert_eq!(r[1], "normal");
+    assert_eq!(r[2], "normal");
+    assert_eq!(r[3], "running");
+    assert_eq!(r[4], "running");
+}
+
+#[test]
+fn resuming_a_running_or_normal_coroutine_uses_the_dialect_message() {
+    let body = r#"local ok, err
+        local a
+        local b = coroutine.create(function() ok, err = coroutine.resume(a) end)
+        a = coroutine.create(function() coroutine.resume(b) end)
+        coroutine.resume(a)
+        return ok, err"#;
+    let lua = lua_returns(body);
+    assert_eq!(lua[0], false);
+    assert_eq!(lua[1], "cannot resume non-suspended coroutine");
+    let luau = luau_returns(body);
+    assert_eq!(luau[0], false);
+    assert_eq!(luau[1], "cannot resume normal coroutine");
+    // Resuming the thread that is executing the resume reports the running
+    // wording, which Luau distinguishes from a normal resumer.
+    // The body must return the message itself: a body that returns the
+    // whole failed resume would hand its `false` back as the second value
+    // of the successful outer resume.
+    let self_resume = r#"local co
+        co = coroutine.create(function()
+          local ok, err = coroutine.resume(co)
+          return err
+        end)
+        local ok, msg = coroutine.resume(co)
+        return msg"#;
+    assert_eq!(lua_returns(self_resume)[0], "cannot resume non-suspended coroutine");
+    assert_eq!(luau_returns(self_resume)[0], "cannot resume running coroutine");
+}
+
+#[test]
+fn coroutine_close_refuses_running_and_normal_threads() {
+    let lua = lua_returns(
+        r#"local main = coroutine.running()
+           local ok1, e1 = pcall(coroutine.close, main)
+           local ok2, e2 = pcall(coroutine.close, 5)
+           return ok1, string.find(e1, "cannot close a running coroutine", 1, true) ~= nil,
+                  ok2, string.find(e2, "thread expected", 1, true) ~= nil"#,
+    );
+    assert_eq!(lua[0], false);
+    assert_eq!(lua[1], true);
+    assert_eq!(lua[2], false);
+    assert_eq!(lua[3], true);
+
+    let luau = luau_returns(
+        r#"local main = coroutine.running()
+           local ok, err = pcall(coroutine.close, main)
+           return ok, string.find(err, "cannot close running coroutine", 1, true) ~= nil"#,
+    );
+    assert_eq!(luau[0], false);
+    assert_eq!(luau[1], true);
+
+    // A library function passed as a value is not retargeted to a short call
+    // name, so the diagnostic keeps the qualified global spelling, exactly as
+    // the reference does when pcall invokes the function directly.
+    let indirect = lua_returns(
+        r#"local ok, err = pcall(coroutine.status)
+           return ok, err"#
+    );
+    assert_eq!(indirect[0], false);
+    assert_eq!(
+        indirect[1],
+        "bad argument #1 to 'coroutine.status' (thread expected, got no value)"
+    );
+    let indirect_luau = luau_returns(
+        r#"local ok, err = pcall(coroutine.status)
+           return ok, err"#
+    );
+    assert_eq!(indirect_luau[0], false);
+    assert_eq!(indirect_luau[1], "missing argument #1 to 'status' (thread expected)");
+
+    // A resumer is normal while its callee runs and cannot be closed either.
+    let normal = lua_returns(
+        r#"local main = coroutine.running()
+           local err
+           local inner = coroutine.create(function()
+             local _, e = pcall(coroutine.close, main)
+             err = e
+           end)
+           coroutine.resume(inner)
+           return string.find(err, "cannot close a normal coroutine", 1, true) ~= nil"#,
+    );
+    assert_eq!(normal[0], true);
+}
+
+#[test]
+fn coroutine_close_reports_a_failed_body_once() {
+    let r = returns(
+        r#"local co = coroutine.create(function() error("bad") end)
+           local ok1, e1 = coroutine.resume(co)
+           local ok2, e2 = coroutine.close(co)
+           local ok3 = coroutine.close(co)
+           return ok1, string.find(e1, "bad", 1, true) ~= nil,
+                  ok2, string.find(e2, "bad", 1, true) ~= nil, ok3,
+                  coroutine.status(co)"#
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], "dead");
+}
 #[test]
 fn pcall_and_xpcall_validate_their_arguments() {
     let r = returns(

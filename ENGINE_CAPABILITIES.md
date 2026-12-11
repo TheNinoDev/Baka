@@ -1587,10 +1587,18 @@ Documented limitations inside the runtime:
   arguments to the running body, records a simulation note, and the first
   `coroutine.resume` runs the body to completion, so `coroutine.status` reports
   `dead` when that resume returns and a second resume answers
-  `cannot resume dead coroutine`. Code whose observable result depends on
-  suspension (a producer driven by repeated resume, or a state machine that
-  continues after a yield) is marked simulated instead of being replayed.
-  Suspension and resumption are planned in [ROADMAP.md](ROADMAP.md) (M4).
+  `cannot resume dead coroutine`. The identity around the body is
+  reference-shaped: `coroutine.running` returns the main thread object (with
+  the `ismain` flag in Lua 5.4 and the thread alone in Luau), `status` reports
+  the executing body as `running` and every resumer, including the main
+  thread, as `normal`, `isyieldable` is false on the Lua main thread and true
+  inside a body, and `coroutine.close` validates its argument, refuses a
+  running or normal thread with the dialect wording, runs a registered
+  finalizer and reports a failed body's stored error once. Code whose
+  observable result depends on suspension (a producer driven by repeated
+  resume, or a state machine that continues after a yield) is marked
+  simulated instead of being replayed. Suspension and resumption are planned
+  in [ROADMAP.md](ROADMAP.md) (M4).
 - `os.time` without a date table and `os.clock` return deterministic sandbox
   values.
 - `io` and `require` of host modules do not touch the filesystem or network.
