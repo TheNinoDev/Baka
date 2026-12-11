@@ -813,9 +813,9 @@ fn coroutine_running_reports_the_dialect_shape() {
     // call itself yieldable; Luau returns the thread alone and reports
     // the main thread as yieldable. Both answer "running" for its status.
     let lua = lua_returns(
-        r#"local co, main = coroutine.running()
+        r##"local co, main = coroutine.running()
            return type(co), main, coroutine.status(co),
-                  coroutine.isyieldable(), select("#", coroutine.running())"#,
+                  coroutine.isyieldable(), select("#", coroutine.running())"##,
     );
     assert_eq!(lua[0], "thread");
     assert_eq!(lua[1], true);
@@ -824,9 +824,9 @@ fn coroutine_running_reports_the_dialect_shape() {
     assert_eq!(lua[4], 2);
 
     let luau = luau_returns(
-        r#"local co = coroutine.running()
+        r##"local co = coroutine.running()
            return type(co), coroutine.status(co), coroutine.isyieldable(),
-                  select("#", coroutine.running())"#,
+                  select("#", coroutine.running())"##,
     );
     assert_eq!(luau[0], "thread");
     assert_eq!(luau[1], "running");
