@@ -579,12 +579,26 @@ pub(crate) struct Coro {
 }
 
 impl Coro {
-    pub(crate) fn new(fork: Fork, func: Value) -> Coro {
-        Coro {
-            fiber: corosensei::Coroutine::new(move |yielder, args| fork.run(yielder, func, args)),
-        }
+    pub(crate) fn new(fork: Fork, func: Value) -> LuaResult<Coro> {
+        let stack = corosensei::stack::DefaultStack::new(COROUTINE_STACK_BYTES)
+            .map_err(|_| LuaError::fatal(ErrorKind::Budget, "not enough memory"))?;
+        Ok(Coro {
+            fiber: corosensei::Coroutine::with_stack(stack, move |yielder, args| {
+                fork.run(yielder, func, args)
+            }),
+        })
     }
 }
+
+/// Native stack reserved for one coroutine fiber.
+///
+/// The call-depth gate is the semantic limit and the reservation is only its
+/// safety margin. A run-sized reserve would be wasteful because a coroutine may
+/// stay suspended, while the default depth needs a few MiB even in an
+/// unoptimised build; this margin keeps the gate first with room to spare. Both
+/// stack implementations reserve address space lazily and commit pages as the
+/// body touches them, so an untouched part of the reservation costs no memory.
+const COROUTINE_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 impl std::fmt::Debug for Coro {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -665,6 +679,7 @@ impl Fork {
             string_lib: shared.string_lib.clone(),
             type_metatables: shared.type_metatables.clone(),
             steps: shared.steps.clone(),
+            resume_depth: shared.resume_depth.clone(),
             native_epoch: StdCell::new(0),
             trace: shared.trace.clone(),
             stdout: shared.stdout.clone(),
@@ -704,6 +719,7 @@ pub(crate) struct SharedHandles {
     pub(crate) string_lib: TableRef,
     pub(crate) type_metatables: Rc<RefCell<BTreeMap<&'static str, TableRef>>>,
     pub(crate) steps: Rc<StdCell<u64>>,
+    pub(crate) resume_depth: Rc<StdCell<u32>>,
     pub(crate) trace: Rc<RefCell<Trace>>,
     pub(crate) stdout: Rc<RefCell<Output>>,
     pub(crate) stdout_file: Value,
@@ -811,6 +827,11 @@ pub struct Interp<'a> {
     /// Operations executed by every context of the run. Counting is shared so a
     /// coroutine cannot get a fresh budget from its resumer.
     pub(crate) steps: Rc<StdCell<u64>>,
+    /// Suspended resumer frames across the whole run. A resume starts a fresh
+    /// execution context with its own call depth, so the per-context stack
+    /// limit cannot see the resumer chain; this shared count stops a body that
+    /// resumes itself from allocating fibers without bound.
+    pub(crate) resume_depth: Rc<StdCell<u32>>,
     /// Monotone counter of native invocations in this execution context. A
     /// library error records the frame that raised it, so the call site can
     /// rename the diagnostic only when its own callee produced it, not a
@@ -931,6 +952,7 @@ impl<'a> Interp<'a> {
             string_lib,
             type_metatables: Rc::new(RefCell::new(type_metatables)),
             steps: Rc::new(StdCell::new(0)),
+            resume_depth: Rc::new(StdCell::new(0)),
             native_epoch: StdCell::new(0),
             trace,
             stdout: Rc::new(RefCell::new(Output::default())),
@@ -958,6 +980,7 @@ impl<'a> Interp<'a> {
             string_lib: self.string_lib.clone(),
             type_metatables: self.type_metatables.clone(),
             steps: self.steps.clone(),
+            resume_depth: self.resume_depth.clone(),
             trace: self.trace.clone(),
             stdout: self.stdout.clone(),
             stdout_file: self.stdout_file.clone(),
@@ -993,7 +1016,7 @@ impl<'a> Interp<'a> {
     ///
     /// The body is not executed here. `coroutine.resume` switches to the fiber
     /// and the body interpreter is built inside it on the first resume.
-    pub(crate) fn create_thread(&mut self, func: Value) -> Rc<RefCell<Thread>> {
+    pub(crate) fn create_thread(&mut self, func: Value) -> LuaResult<Rc<RefCell<Thread>>> {
         let id = self.thread_seq.get();
         self.thread_seq.set(id + 1);
         let fork = Fork {
@@ -1008,9 +1031,9 @@ impl<'a> Interp<'a> {
             shared: self.shared_handles(),
         };
         let thread = Rc::new(RefCell::new(Thread::new(id, func.clone())));
-        thread.borrow_mut().coro = Some(Coro::new(fork, func));
+        thread.borrow_mut().coro = Some(Coro::new(fork, func)?);
         self.threads.borrow_mut().push(Rc::downgrade(&thread));
-        thread
+        Ok(thread)
     }
 
     /// Drop every suspended coroutine without running its remaining body.
