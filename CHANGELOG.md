@@ -7,6 +7,14 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A dispatcher leaf that returns on every path of a nested test is recovered**:
+  a compiled switch arm may call into the interpreter and leave the function
+  from both sides of a test over the result. The arm's trailing `if`/`elseif`
+  chain now ends the trace like a bare `return`, with the branch kept at its
+  position; a branch that breaks instead still keeps the dispatcher. A
+  range-tree test covers the split and a nested split whose condition is
+  derived from the visit state.
+
 - **An independent host oracle for reconstructions**: a curated corpus of
   deterministic Lua programs is reconstructed, then the input and the printed
   output are both executed by a real Lua 5.4 and must agree on stdout, stderr

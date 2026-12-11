@@ -6957,6 +6957,108 @@ fn unflattens_a_scalar_range_tree_with_a_break_arm() {
 }
 
 #[test]
+fn unflattens_a_range_tree_whose_leaf_returns_on_every_path() {
+    // A compiled switch leaf can call into the interpreter and leave the
+    // function from both sides of a test over the call's results. Every path
+    // of the trailing branch returns, so the arm ends the trace exactly like
+    // a bare trailing return and the branch is emitted where it ran.
+    let (code, sig) = check_passes(
+        r#"local call = function(a, b) return a, b end
+           local pc = 1
+           local out = ""
+           while pc ~= 9 do
+             if pc <= 2 then
+               if pc <= 1 then
+                 out = out .. "a"
+                 pc = 3
+               else
+                 local q, d
+                 q, d = call(true, "x")
+                 if not q then
+                   return out
+                 else
+                   return d
+                 end
+               end
+             else
+               if pc <= 3 then
+                 out = out .. "b"
+                 pc = 2
+               else
+                 return "end"
+               end
+             end
+           end
+           return out"#,
+    );
+    assert_eq!(sig, "Completed|[\"x\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn unflattens_a_range_tree_with_a_nested_split_return() {
+    // The every-path return may be a nested if/elseif chain, and the tested
+    // value may be derived from the visit state: the state read inside the
+    // branch is replaced with the literal the visit carried.
+    let (code, sig) = check_passes(
+        r#"local pc = 2
+           local out = ""
+           while pc ~= 9 do
+             if pc <= 2 then
+               if pc <= 1 then
+                 out = out .. "a"
+                 pc = 3
+               else
+                 local q = pc
+                 if q == 0 then
+                   return "zero"
+                 elseif q == 2 then
+                   return "two"
+                 else
+                   return "other"
+                 end
+               end
+             else
+               if pc <= 3 then
+                 out = out .. "b"
+                 pc = 1
+               else
+                 return "end"
+               end
+             end
+           end
+           return out"#,
+    );
+    assert_eq!(sig, "Completed|[\"two\"]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("while"), "the range dispatcher survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_range_tree_whose_split_return_can_break() {
+    // One side of the nested test breaks the loop instead of returning. A
+    // break cannot be kept after the loop is removed, so the arm refuses and
+    // the dispatcher stays: only an every-path return is recovered.
+    let (code, _sig) = check_passes(
+        r#"local pc = 1
+           while pc ~= 9 do
+             if pc <= 1 then
+               if pc == 0 then
+                 return "early"
+               elseif pc == 1 then
+                 return "one"
+               else
+                 break
+               end
+             else
+               return "late"
+             end
+           end
+           return "after""#,
+    );
+    assert!(code.contains("while"), "a split break was recovered as a return:\n{code}");
+}
+
+#[test]
 fn keeps_a_large_integral_math_result_an_integer() {
     // Lua pushes every integral result below 2^63 as an integer. The sandbox
     // oracle and const_eval must agree, or a correct fold is a mismatch.

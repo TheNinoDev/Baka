@@ -684,7 +684,10 @@ binary-search tree of ordered comparisons (`<`, `<=`, `>`, `>=`) instead of one
 equality test per state, which is how a compiled switch is often lowered; the
 tree is evaluated against the traced state and only the selected leaf is
 emitted. A leaf may end by returning from the enclosing function instead of
-storing a next state; the return is emitted and the trace stops. A guarded
+storing a next state; the return is emitted and the trace stops. It may also
+leave through a trailing `if`/`elseif` chain whose every branch returns: the
+branch is kept where it ran and the trace stops, because no path can store a
+next state. A branch that breaks still keeps the loop. A guarded
 early `return` before the arm's state store is emitted in place too: it leaves
 the same enclosing function the loop did, and a read of the state inside it is
 replaced with the literal the visit carried. A scalar
