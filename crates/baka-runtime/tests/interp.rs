@@ -5002,6 +5002,7 @@ fn a_protected_metatable_blocks_freeze_and_clone() {
     assert_eq!(r[6], serde_json::Value::Null);
 }
 
+#[test]
 fn hex_float_tonumber_follows_the_reference_conversion() {
     let r = lua_returns(
         r#"return tonumber("0x2p-1075"),
