@@ -376,6 +376,32 @@ fn the_sandbox_step_budget_reaches_closed_program_evaluation() {
 }
 
 #[test]
+fn folds_a_tail_recursive_program_past_the_call_depth_limit() {
+    // A proper tail call replaces the frame, so this chain never nests deeper
+    // than one frame. Before the interpreter reused the frame, both the
+    // whole-program probe and verification stopped at the 180-frame depth
+    // limit, so the fold could not be proven.
+    let src = "local function sum(n, acc)\n  if n == 0 then return acc end\n  return sum(n - 1, acc + n)\nend\nprint(sum(1000, 0))\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    let evaluated = report.transform.evaluated_programs
+        + report.transform.evaluated_regions
+        + report.transform.evaluated_calls;
+    assert!(evaluated > 0, "nothing was evaluated: {:#?}", report.diagnostics);
+    assert!(
+        report.code.contains("print(\"500500\")"),
+        "the tail-recursive sum did not fold:\n{}",
+        report.code
+    );
+}
+
+#[test]
 fn reports_parse_errors_without_output() {
     let report = deobfuscate("local x = )\nreturn x", &opts());
     assert_eq!(report.status, Status::Error);

@@ -7,6 +7,22 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A proper tail call replaces its frame**: `return f(...)`,
+  `return obj:m(...)` and `return t(...)` through a `__call` handler now run
+  as proper tail calls, exactly as Lua 5.1-5.4 and Luau specify. The callee,
+  the receiver and the arguments are still evaluated in reference order in
+  the calling frame, but a call to a closure of the same chunk replaces that
+  frame instead of nesting another, so a tail-recursive decoder, loader, VM
+  dispatch chain or callable-table loop is bounded by the step budget rather
+  than the 180-frame depth limit. A call whose result the caller consumes
+  still counts against the limit; `return (f())` and a Luau type assertion
+  stay ordinary calls because they truncate the result to one value, and a
+  tail call into another loaded chunk or a native function is entered
+  through the ordinary path as one nested call. Whole-program, closed-region
+  and decoder proofs now reach tail-recursive programs they previously could
+  not execute, and differential verification runs both sides through the same
+  replacement.
+
 - **A body nothing can call no longer blocks a fold proof**: reachability is
   decided per closure occurrence. A closure bound to a local that no expression
   reads, or stored directly in a field that no expression reads of a local
