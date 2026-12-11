@@ -224,6 +224,29 @@ semantic versioning once the engine leaves 0.x.
   key; runtime and engine tests cover interleaving, the numeric text, the
   method-name error wording and the closed-file error.
 
+- **A caught error message lost the reference's source position**: a string
+  raised with `error`, `assert` or a failing operation reached `pcall`,
+  `xpcall`, `coroutine.resume`, `coroutine.wrap` and `load` without the
+  reference's `short_src:line: ` prefix. The sandbox now computes the chunk
+  identity with `luaO_chunkid` for both dialects (a `@file` name loses its
+  marker and keeps its tail, a `=literal` keeps its text, plain source becomes
+  `[string "..."]`, truncated at 59 bytes for Lua and 255 for Luau) and
+  prefixes only a string error object, exactly like `lua_error`: nil, false, a
+  PUC Lua number and a table keep their identity. `error` and `assert` follow
+  their level rules across C frames, so `pcall(error, "x")` is unprefixed
+  while level two names the frame above `pcall`; Luau converts a positive-level
+  number to text and words `assert`'s bad message as an invalid argument. A
+  runtime operation is positioned at its failing line, a library argument error
+  at its Lua caller, and `load` and `loadstring` report their own chunk name
+  and line for syntax and lowering failures. `coroutine.wrap` rethrows the
+  already positioned object without prefixing it twice. `debug.getinfo` and
+  `debug.info` now resolve a function's own chunk and source map, report the
+  raw source next to the printable `short_src`, and use the definition line for
+  a function value and the current line for a frame; a level past the top
+  reports nil in Lua and no values in Luau, and a negative Luau level is
+  rejected. Differential verification pins root-chunk lines to zero because a
+  rewrite may move a statement, while a loaded chunk keeps its real line.
+
 - **A hexadecimal subnormal literal was flushed to zero**: the lexer scaled the
   significand by `2^exp` with `f64::powi`, which is already zero for
   `exp <= -1075`, so `0x2p-1075` printed `0.0` and

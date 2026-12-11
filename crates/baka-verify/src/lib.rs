@@ -40,6 +40,12 @@ pub struct VerifyConfig {
     pub game_id: i64,
     /// Code generation settings used for the printer fixed-point check.
     pub codegen: baka_codegen::CodegenConfig,
+    /// Raw name given to the root chunk while the two sides execute. Both
+    /// sides use the same name so a diagnostic that quotes it still compares.
+    pub chunk_name: String,
+    /// Root lines are reported as zero: a rewrite may move a statement, and the
+    /// position itself is not what verification is comparing.
+    pub position_mode: baka_runtime::PositionMode,
 }
 
 impl Default for VerifyConfig {
@@ -53,6 +59,8 @@ impl Default for VerifyConfig {
             place_id: 0,
             game_id: 0,
             codegen: baka_codegen::CodegenConfig::default(),
+            chunk_name: "=(verify)".to_string(),
+            position_mode: baka_runtime::PositionMode::CanonicalRoot,
         }
     }
 }
@@ -366,6 +374,8 @@ fn run_sandbox(module: &Module, source: &str, inputs: &RunInputs, config: &Verif
         simulate_host_io: true,
         place_id: config.place_id,
         game_id: config.game_id,
+        chunk_name: Some(config.chunk_name.clone()),
+        position_mode: config.position_mode,
         ..Default::default()
     };
     execute_module_with_inputs(module, source, &runtime, inputs)
@@ -919,5 +929,49 @@ mod tests {
         let a = value_text(&Value::str(first), false);
         let b = value_text(&Value::str(second), false);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn verification_pins_root_error_lines_but_keeps_loaded_ones() {
+        // A rewrite may move the call that raised in the root chunk. Both sides
+        // run under the same name, and the line is canonicalised, so the
+        // program-visible text still compares.
+        let source = "local ok, e = pcall(function() error('boom') end)\nreturn e";
+        let chunk = parse(source).expect("parse");
+        let module = lower_chunk_as(&chunk, chunk.language).expect("lower");
+        let inputs = RunInputs { varargs: Vec::new(), globals: Vec::new() };
+
+        let real = VerifyConfig {
+            position_mode: baka_runtime::PositionMode::Reference,
+            ..VerifyConfig::default()
+        };
+        let case = summarize(&run_sandbox(&module, source, &inputs, &real), false);
+        assert_eq!(
+            case.returns,
+            vec![value_text(&Value::str("(verify):1: boom"), false)]
+        );
+
+        let canonical = summarize(
+            &run_sandbox(&module, source, &inputs, &VerifyConfig::default()),
+            false,
+        );
+        assert_eq!(
+            canonical.returns,
+            vec![value_text(&Value::str("(verify):0: boom"), false)]
+        );
+
+        // A chunk built by `load` is not rewritten, so its line stays real
+        // even when the root chunk is canonicalised.
+        let loaded = "local f = load(\"error('inner')\", '@in.lua')\nlocal _, e = pcall(f)\nreturn e";
+        let chunk = parse(loaded).expect("parse");
+        let module = lower_chunk_as(&chunk, chunk.language).expect("lower");
+        let case = summarize(
+            &run_sandbox(&module, loaded, &inputs, &VerifyConfig::default()),
+            false,
+        );
+        assert_eq!(
+            case.returns,
+            vec![value_text(&Value::str("in.lua:1: inner"), false)]
+        );
     }
 }

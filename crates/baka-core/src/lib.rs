@@ -96,6 +96,10 @@ pub struct EngineOptions {
     pub trace: baka_runtime::TraceLevel,
     /// Maximum number of trace events kept at full detail.
     pub trace_cap: usize,
+    /// Raw root-chunk name in the reference forms `@file`, `=literal` or
+    /// plain text. `None` keeps sandbox values free of a root position,
+    /// which is what library-style callers without a source name want.
+    pub chunk_name: Option<String>,
 }
 
 impl Default for EngineOptions {
@@ -121,6 +125,7 @@ impl Default for EngineOptions {
             game_id: 0,
             trace: baka_runtime::TraceLevel::Off,
             trace_cap: 20_000,
+            chunk_name: None,
         }
     }
 }
@@ -680,6 +685,7 @@ fn dynamic_chunks(
         trace_cap: 2_000,
         place_id: options.place_id,
         game_id: options.game_id,
+        chunk_name: options.chunk_name.clone(),
         ..Default::default()
     };
     let profiles = [
@@ -1357,6 +1363,7 @@ fn run_sandboxed_impl(
         trace_cap: options.trace_cap,
         place_id: options.place_id,
         game_id: options.game_id,
+        chunk_name: options.chunk_name.clone(),
         ..Default::default()
     };
     let result = match catch_unwind(AssertUnwindSafe(|| {

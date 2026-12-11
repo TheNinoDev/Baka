@@ -1,3 +1,4 @@
+use crate::chunkid::chunk_id;
 use crate::error::*;
 use crate::trace::{Trace, TraceKind, TraceLevel};
 use crate::value::*;
@@ -54,6 +55,13 @@ pub struct RuntimeConfig {
     /// not portable. Transform passes set this to turn a successful run into a
     /// proof that every executed conversion observed a primitive value.
     pub stable_strings: bool,
+    /// The raw name of the root chunk, in the reference forms `@file`,
+    /// `=literal` or plain source text. `None` keeps the engine's historical
+    /// behaviour: no root-chunk position is attached to a program value.
+    pub chunk_name: Option<String>,
+    /// Whether a root-chunk line is reported verbatim or canonicalised for
+    /// differential verification.
+    pub position_mode: PositionMode,
     pub deadline: Option<Instant>,
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -77,6 +85,8 @@ impl Default for RuntimeConfig {
             max_output_bytes: 16 * 1024 * 1024,
             watch: Vec::new(),
             stable_strings: false,
+            chunk_name: None,
+            position_mode: PositionMode::Reference,
             deadline: None,
             cancel: None,
         }
@@ -452,7 +462,67 @@ impl<'a, 'm> Compiler<'a, 'm> {
 #[derive(Clone, Debug)]
 pub(crate) struct CallInfo {
     name: String,
+    /// The line currently executing in this frame. It is updated for every
+    /// operation of a Lua frame and stays on the call expression while a
+    /// callee runs, which is exactly what `lua_getstack` reports.
     line: u32,
+    /// Raw chunk name, or `None` for a C frame and for a root chunk without a
+    /// configured name.
+    source: Option<Rc<String>>,
+    /// Printable chunk identity used in a `short_src:line:` prefix.
+    display: Option<Rc<str>>,
+    /// The frame belongs to the root chunk (not a `load` chunk).
+    root: bool,
+    /// A Lua frame updates its line and can carry a position; a native or
+    /// builtin frame is a C frame and reports no position.
+    is_lua: bool,
+    /// The function value this frame is running, when it exists as one. The
+    /// root main chunk is executed through its lowered function rather than a
+    /// closure, so its frame has none.
+    function: Option<Value>,
+    /// Definition line for a Lua frame, resolved in that function's own chunk.
+    /// The main chunk reports zero, exactly like `lua_getinfo`.
+    defined: Option<u32>,
+    /// Last definition line for a Lua frame.
+    last_defined: Option<u32>,
+}
+
+impl CallInfo {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn line(&self) -> u32 {
+        self.line
+    }
+
+    pub(crate) fn source(&self) -> Option<&Rc<String>> {
+        self.source.as_ref()
+    }
+
+    pub(crate) fn display(&self) -> Option<&Rc<str>> {
+        self.display.as_ref()
+    }
+
+    pub(crate) fn is_lua(&self) -> bool {
+        self.is_lua
+    }
+
+    pub(crate) fn is_root(&self) -> bool {
+        self.root
+    }
+
+    pub(crate) fn function(&self) -> Option<&Value> {
+        self.function.as_ref()
+    }
+
+    pub(crate) fn defined(&self) -> Option<u32> {
+        self.defined
+    }
+
+    pub(crate) fn last_defined(&self) -> Option<u32> {
+        self.last_defined
+    }
 }
 
 /// How a call expression spells its callee. The name is only materialised
@@ -553,6 +623,10 @@ pub struct Interp<'a> {
     pub(crate) root_module: &'a Module,
     pub(crate) root_source: Rc<String>,
     pub(crate) root_map: SourceMap,
+    /// Raw name of the root chunk, when the caller supplied one.
+    pub(crate) root_name: Option<Rc<String>>,
+    /// Printable identity of the root chunk for `short_src:line:` prefixes.
+    pub(crate) root_display: Option<Rc<str>>,
     /// Distinct chunks compiled by load/loadstring in this run.
     pub(crate) loaded_chunks: u32,
     /// Snapshot of watched main-chunk locals, taken when the main chunk ends.
@@ -603,6 +677,11 @@ impl<'a> Interp<'a> {
         let map = SourceMap::new(source);
         let main_thread = Rc::new(RefCell::new(Thread::new(0, Value::Nil)));
         main_thread.borrow_mut().status = ThreadStatus::Running;
+        let luau = module.language == Language::Luau;
+        let root_name = config.chunk_name.as_ref().map(|name| Rc::new(name.clone()));
+        let root_display = root_name
+            .as_ref()
+            .map(|name| Rc::<str>::from(chunk_id(name.as_bytes(), module.language)));
         Interp {
             module,
             config,
@@ -622,6 +701,8 @@ impl<'a> Interp<'a> {
             root_module: module,
             root_source: source_rc,
             root_map: map,
+            root_name,
+            root_display,
             steps: 0,
             line: 0,
             depth: 0,
@@ -640,7 +721,7 @@ impl<'a> Interp<'a> {
             thread_seq: 1,
             main_thread,
             running_threads: Vec::new(),
-            luau: module.language == Language::Luau,
+            luau,
             world,
             rng: 0x2545F4914F6CDD1D,
             chunk: None,
@@ -696,6 +777,83 @@ impl<'a> Interp<'a> {
 
     pub fn line_of(&self, offset: u32) -> u32 {
         self.map.line_col(offset).0
+    }
+
+    /// Raw name, printable identity and root flag of the chunk that is
+    /// currently executing.
+    fn current_chunk_identity(&self) -> (Option<Rc<String>>, Option<Rc<str>>, bool) {
+        match &self.chunk {
+            Some(chunk) => (Some(chunk.name.clone()), Some(chunk.display.clone()), false),
+            None => (self.root_name.clone(), self.root_display.clone(), true),
+        }
+    }
+
+    /// Chunk identity of a function value, which may belong to a different
+    /// module than the frame that is inspecting it.
+    pub(crate) fn function_chunk_identity(
+        &self,
+        function: &Rc<LuaFunction>,
+    ) -> (Option<Rc<String>>, Option<Rc<str>>, bool) {
+        match &function.chunk {
+            Some(chunk) => (Some(chunk.name.clone()), Some(chunk.display.clone()), false),
+            None => (self.root_name.clone(), self.root_display.clone(), true),
+        }
+    }
+
+    /// The module a function value was lowered from.
+    pub(crate) fn function_module<'b>(&'b self, function: &'b Rc<LuaFunction>) -> &'b Module {
+        match &function.chunk {
+            Some(chunk) => chunk.module(),
+            None => self.root_module,
+        }
+    }
+
+    /// A function's definition line, resolved in its own chunk's source map.
+    pub(crate) fn function_line_of(
+        &self,
+        function: &Rc<LuaFunction>,
+        offset: u32,
+    ) -> u32 {
+        match &function.chunk {
+            Some(chunk) => chunk.map.line_col(offset).0,
+            None => self.root_map.line_col(offset).0,
+        }
+    }
+
+    /// The line a debug or error surface reports. Differential verification
+    /// runs the input and the rewritten output, so a root-chunk line moves
+    /// legitimately; it is pinned to zero there. A loaded chunk keeps its line
+    /// because rewriting never moves it.
+    pub(crate) fn displayed_line(&self, line: u32, root: bool) -> u32 {
+        if root && self.config.position_mode == PositionMode::CanonicalRoot {
+            0
+        } else {
+            line
+        }
+    }
+
+    /// The frame `level` entries below the top, where level zero is the
+    /// native function that is asking (`debug.info` itself).
+    pub(crate) fn frame_level(&self, level: usize) -> Option<&CallInfo> {
+        self.call_stack.iter().rev().nth(level)
+    }
+
+    /// The position `luaL_where(level)` names from the currently running
+    /// native function: level 1 is its caller. C frames count like Lua frames
+    /// and have no position, which is why `pcall(error, "x", 2)` points at the
+    /// frame above `pcall` while `error("x", 2)` inside a protected closure
+    /// points at the C frame and yields no prefix.
+    pub(crate) fn where_position(&self, level: usize) -> Option<Position> {
+        if level == 0 {
+            return None;
+        }
+        let index = self.call_stack.len().checked_sub(level + 1)?;
+        let frame = self.call_stack.get(index)?;
+        if !frame.is_lua || frame.line == 0 {
+            return None;
+        }
+        let display = frame.display.clone()?;
+        Some(Position { display, line: frame.line, root: frame.root })
     }
 
     /// The global table of the currently running function: a table installed
@@ -1365,7 +1523,18 @@ impl<'a> Interp<'a> {
             self.frame.declare(env, value);
         }
         self.call_stack.clear();
-        self.call_stack.push(CallInfo { name: "main chunk".into(), line: 0 });
+        let (source, display, root) = self.current_chunk_identity();
+        self.call_stack.push(CallInfo {
+            name: "main chunk".into(),
+            line: 0,
+            source,
+            display,
+            root,
+            is_lua: true,
+            function: None,
+            defined: Some(0),
+            last_defined: Some(0),
+        });
         let main = self.module.main;
         // The main chunk is a function value too: `setfenv(1, t)` returns it
         // and `getfenv` of that handle must read back the live environment.
@@ -1473,6 +1642,11 @@ impl<'a> Interp<'a> {
             }
             let op = &ops[pc];
             self.line = op.line;
+            if let Some(frame) = self.call_stack.last_mut() {
+                if frame.is_lua {
+                    frame.line = op.line;
+                }
+            }
             let outcome = self.exec_op(op, &mut pc);
             match outcome {
                 Ok(()) => {}
@@ -1484,6 +1658,19 @@ impl<'a> Interp<'a> {
                     }
                     if e.traceback.is_empty() {
                         e.traceback = self.traceback();
+                    }
+                    if !e.settled {
+                        let position = self.call_stack.last().and_then(|frame| {
+                            if !frame.is_lua || frame.line == 0 {
+                                return None;
+                            }
+                            frame.display.clone().map(|display| Position {
+                                display,
+                                line: frame.line,
+                                root: frame.root,
+                            })
+                        });
+                        e.settle(position, self.config.position_mode);
                     }
                     return Err(Flow::Error(e));
                 }
@@ -2071,10 +2258,21 @@ impl<'a> Interp<'a> {
                     return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
                 }
                 self.depth += 1;
-                self.call_stack.push(CallInfo { name: nf.name.to_string(), line: self.line });
+                self.call_stack.push(CallInfo {
+                    name: nf.name.to_string(),
+                    line: self.line,
+                    source: None,
+                    display: None,
+                    root: false,
+                    is_lua: false,
+                    function: Some(f.clone()),
+                    defined: None,
+                    last_defined: None,
+                });
                 self.trace.push(TraceKind::Call, self.line, nf.name.to_string(), Some(self.depth));
                 self.frame_envs.push(self.thread_env.clone());
                 self.active_funcs.push(None);
+                let position = self.where_position(1);
                 let result = (nf.func)(self, args);
                 self.frame_envs.pop();
                 self.active_funcs.pop();
@@ -2101,6 +2299,7 @@ impl<'a> Interp<'a> {
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
                         }
+                        e.settle(position, self.config.position_mode);
                         Err(Flow::Error(e))
                     }
                     Err(other) => Err(other),
@@ -2114,10 +2313,21 @@ impl<'a> Interp<'a> {
                     return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
                 }
                 self.depth += 1;
-                self.call_stack.push(CallInfo { name: bf.name.to_string(), line: 0 });
+                self.call_stack.push(CallInfo {
+                    name: bf.name.to_string(),
+                    line: 0,
+                    source: None,
+                    display: None,
+                    root: false,
+                    is_lua: false,
+                    function: Some(f.clone()),
+                    defined: None,
+                    last_defined: None,
+                });
                 self.trace.counters.stdlib_calls += 1;
                 self.frame_envs.push(self.thread_env.clone());
                 self.active_funcs.push(None);
+                let position = self.where_position(1);
                 let mut state = bf.state.borrow_mut();
                 let result = (bf.func)(self, &mut state, args);
                 drop(state);
@@ -2139,6 +2349,7 @@ impl<'a> Interp<'a> {
                         if e.traceback.is_empty() {
                             e.traceback = self.traceback();
                         }
+                        e.settle(position, self.config.position_mode);
                         Err(Flow::Error(e))
                     }
                     Err(other) => Err(other),
@@ -2396,9 +2607,29 @@ impl<'a> Interp<'a> {
             Err(e) => return Err(e),
         };
         let line = self.map.line_col(func.span.start).0;
+        let main = lf.func == self.module.main;
+        let (defined, last_defined) = if main {
+            (0, 0)
+        } else {
+            (
+                self.map.line_col(func.span.start).0,
+                self.map.line_col(func.span.end).0,
+            )
+        };
         let name = lf.name.clone().unwrap_or_else(|| "anonymous".into());
+        let (source, display, root) = self.current_chunk_identity();
         self.depth += 1;
-        self.call_stack.push(CallInfo { name: name.clone(), line });
+        self.call_stack.push(CallInfo {
+            name: name.clone(),
+            line,
+            source,
+            display,
+            root,
+            is_lua: true,
+            function: Some(Value::Function(lf.clone())),
+            defined: Some(defined),
+            last_defined: Some(last_defined),
+        });
         self.trace.push(TraceKind::Call, self.line, name, Some(self.depth));
         let frame_env = self.function_env(lf);
         self.frame_envs.push(frame_env);
@@ -2439,10 +2670,6 @@ impl<'a> Interp<'a> {
         out
     }
 
-    /// Active call frames, innermost first, for Luau's `debug.info`.
-    pub(crate) fn frames_innermost_first(&self) -> Vec<(String, u32)> {
-        self.call_stack.iter().rev().map(|frame| (frame.name.clone(), frame.line)).collect()
-    }
 
     // -- indexing -----------------------------------------------------------
 

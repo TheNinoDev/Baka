@@ -6,6 +6,7 @@
 //! execution and real network I/O are unavailable.
 
 mod buffer;
+mod chunkid;
 mod error;
 pub mod interp;
 pub mod pack;
@@ -18,7 +19,8 @@ pub mod trace;
 pub mod value;
 mod vector;
 
-pub use error::{ErrorKind, Flow, LuaError, LuaResult, RuntimeError};
+pub use chunkid::chunk_id;
+pub use error::{ErrorKind, Flow, LuaError, LuaResult, Position, PositionMode, RuntimeError};
 pub use interp::{ExecResult, Interp, RuntimeConfig, RunStatus};
 pub use baka_parser::Language;
 pub use trace::{Trace, TraceCounters, TraceEvent, TraceKind, TraceLevel};

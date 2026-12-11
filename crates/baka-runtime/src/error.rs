@@ -1,5 +1,6 @@
 use crate::value::Value;
 use serde::{Deserialize, Serialize};
+use std::rc::Rc;
 
 /// Control transfer inside the interpreter. Anything that is not a normal
 /// completion is represented here so errors cannot be silently discarded.
@@ -18,6 +19,32 @@ impl From<LuaError> for Flow {
     fn from(error: LuaError) -> Flow {
         Flow::Error(error)
     }
+}
+
+/// A reference source position rendered as `short_src:line`.
+///
+/// The display name is resolved once per chunk and shared by every frame the
+/// chunk runs, so a diagnostic does not repeat the truncation and bracketing
+/// rules of `luaO_chunkid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub display: Rc<str>,
+    pub line: u32,
+    /// True when the frame belongs to the root chunk rather than a loaded
+    /// chunk. Differential verification canonicalises only this line.
+    pub root: bool,
+}
+
+/// How the sandbox reports source lines in observable values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PositionMode {
+    /// Report the line the reference interpreter would report.
+    #[default]
+    Reference,
+    /// Report every root-chunk line as zero. Verification uses this because a
+    /// rewrite legitimately moves statements while the chunk name stays the
+    /// same; loaded chunks keep their real lines.
+    CanonicalRoot,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +68,10 @@ pub struct LuaError {
     /// Resource exhaustion and cancellation are not catchable by pcall.
     pub fatal: bool,
     pub kind: ErrorKind,
+    /// True once a boundary has decided the position, including a deliberate
+    /// decision to add none. A later boundary must not prefix the same value a
+    /// second time.
+    pub(crate) settled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +99,52 @@ impl LuaError {
             traceback: Vec::new(),
             fatal: false,
             kind: ErrorKind::Runtime,
+            settled: false,
         }
+    }
+
+    /// Attach the position a boundary chose, once. The program-visible value
+    /// is a string for a reference error; a table, number or nil error keeps
+    /// its identity and receives no prefix, exactly like `lua_error`.
+    ///
+    /// Fatal, unsupported and internal diagnostics are engine concerns rather
+    /// than program errors, so they stay unprefixed even when a caller reports
+    /// them through the sandbox surface.
+    pub(crate) fn settle(&mut self, position: Option<Position>, mode: PositionMode) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if self.fatal
+            || matches!(
+                self.kind,
+                ErrorKind::Unsupported | ErrorKind::Internal | ErrorKind::Syntax
+            )
+        {
+            return;
+        }
+        let Some(mut position) = position else {
+            return;
+        };
+        if mode == PositionMode::CanonicalRoot && position.root {
+            position.line = 0;
+        }
+        let Value::Str(text) = &self.value else {
+            return;
+        };
+        self.value = Value::str(format!(
+            "{}:{}: {}",
+            position.display,
+            position.line,
+            String::from_utf8_lossy(text)
+        ));
+    }
+
+    /// Mark the value as already raised by its original site. Coroutine
+    /// resumption and `coroutine.wrap` hand the same object across frames, and
+    /// the reference does not prefix it again.
+    pub(crate) fn keep_raised_value(&mut self) {
+        self.settled = true;
     }
 
     /// An API that the sandbox deliberately refuses to emulate. The engine
@@ -86,6 +162,7 @@ impl LuaError {
             traceback: Vec::new(),
             fatal: false,
             kind: ErrorKind::Unsupported,
+            settled: false,
         }
     }
 
@@ -103,6 +180,24 @@ impl LuaError {
             traceback: Vec::new(),
             fatal: true,
             kind,
+            settled: false,
+        }
+    }
+
+    /// Replace the diagnostic text inside the program-visible error value,
+    /// keeping any position an outer boundary already attached. The message
+    /// is renamed after the native boundary has settled the value, so the old
+    /// text can be either the whole value or its suffix after
+    /// `short_src:line: `.
+    fn rewrite_value_message(&mut self, message: &str) {
+        let Value::Str(old) = &self.value else {
+            return;
+        };
+        let text = String::from_utf8_lossy(old).into_owned();
+        if text == self.message {
+            self.value = Value::str(message.to_string());
+        } else if let Some(prefix) = text.strip_suffix(self.message.as_str()) {
+            self.value = Value::str(format!("{prefix}{message}"));
         }
     }
 
@@ -142,11 +237,7 @@ impl LuaError {
             Some(n) => format!("bad argument #{n} to '{name}' {detail}"),
             None => format!("bad argument #{number} to '{name}' {detail}"),
         };
-        if let Value::Str(old) = &self.value {
-            if old.as_ref() == self.message.as_bytes() {
-                self.value = Value::str(message.clone());
-            }
-        }
+        self.rewrite_value_message(&message);
         self.message = message;
         true
     }
@@ -209,11 +300,7 @@ impl LuaError {
         } else {
             format!("invalid argument #{number} to '{short}' ({detail})")
         };
-        if let Value::Str(old) = &self.value {
-            if old.as_ref() == self.message.as_bytes() {
-                self.value = Value::str(message.clone());
-            }
-        }
+        self.rewrite_value_message(&message);
         self.message = message;
         true
     }

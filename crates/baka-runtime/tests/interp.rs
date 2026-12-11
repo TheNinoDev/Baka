@@ -2220,8 +2220,14 @@ fn load_errors_propagate_through_pcall() {
 
 #[test]
 fn loadstring_second_argument_is_a_chunk_name() {
-    let r = returns(r#"local f = loadstring("return 5", "=chunkname") return f()"#);
+    let r = returns(
+        r#"local f = loadstring("return 5", "=chunkname")
+           local info = debug.getinfo(f, "S")
+           return f(), info.source, info.short_src"#,
+    );
     assert_eq!(r[0], 5.0);
+    assert_eq!(r[1], "=chunkname");
+    assert_eq!(r[2], "chunkname");
 }
 
 #[test]
