@@ -101,7 +101,7 @@ pub struct CaseOutcome {
     pub stdout: Vec<u8>,
     pub error: Option<String>,
     pub steps: u64,
-    /// Sandbox features the run needed to approximate (e.g. eager coroutines).
+    /// Sandbox features the run needed to approximate (e.g. a hosted stdin read).
     /// Two runs that rely on different simulations are not comparable evidence.
     pub simulated: Vec<String>,
     /// Library calls the sandbox does not implement, in sorted order.
