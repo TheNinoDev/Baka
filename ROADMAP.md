@@ -166,10 +166,10 @@ ignored, `%s` is a C string once a modifier is present, a string of 100 bytes
 or more is appended whole without a precision, width and precision take at most
 two digits, and a precision suppresses zero padding), `os.time` validates and
 normalizes a date table per dialect (including Luau's own `os_timegm` and its
-pre-epoch `nil`), `math.randomseed` follows the dialect's arity and return
-values, `os.date` zero-pads `%U` and `%W`, and Roblox
-`utf8.graphemes`/nfcnormalize/`nfdnormalize` use real grapheme clusters and
-canonical normalization.
+pre-epoch `nil`), `math.randomseed` follows the dialect's arity, return
+values and generator (Lua's xoshiro256**, Luau's PCG32), `os.date` zero-pads
+`%U` and `%W`, and Roblox `utf8.graphemes`/nfcnormalize/`nfdnormalize` use
+real grapheme clusters and canonical normalization.
 Closures expose their shared upvalue cells through `debug.getupvalue`,
 `debug.setupvalue`, `debug.upvalueid` and `debug.upvaluejoin`; the Lua surface
 gains the four entry points while Luau keeps its smaller `debug` library.

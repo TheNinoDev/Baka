@@ -1,5 +1,6 @@
 use crate::chunkid::chunk_id;
 use crate::error::*;
+use crate::rng::Rng;
 use crate::trace::{Trace, TraceKind, TraceLevel};
 use crate::value::*;
 use baka_ir::{Block, Expr, FastPowKind, FuncId, InterpPartIr, Literal, Module, Place, Statement, StmtKind, TableEntry, VarId};
@@ -615,7 +616,7 @@ pub struct Interp<'a> {
     pub(crate) running_threads: Vec<Rc<RefCell<Thread>>>,
     pub(crate) luau: bool,
     pub(crate) world: crate::roblox::World,
-    pub(crate) rng: u64,
+    pub(crate) rng: Rng,
     /// The loaded chunk whose code this interpreter is currently running.
     pub(crate) chunk: Option<Rc<LoadedChunk>>,
     /// The chunk the interpreter was created for, used to re-enter it from a
@@ -723,7 +724,11 @@ impl<'a> Interp<'a> {
             running_threads: Vec::new(),
             luau,
             world,
-            rng: 0x2545F4914F6CDD1D,
+            rng: if luau {
+                crate::rng::default_luau()
+            } else {
+                crate::rng::default_lua()
+            },
             chunk: None,
             loaded_chunks: 0,
             observed: std::collections::BTreeMap::new(),
@@ -1216,17 +1221,7 @@ impl<'a> Interp<'a> {
     }
 
     pub fn rng_next(&mut self) -> u64 {
-        // xorshift64*
-        let mut x = self.rng;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng = x;
-        x.wrapping_mul(0x2545F4914F6CDD1D)
-    }
-
-    pub fn rng_float(&mut self) -> f64 {
-        (self.rng_next() >> 11) as f64 / (1u64 << 53) as f64
+        self.rng.next_u64()
     }
 
     pub fn next_func_id(&mut self) -> u64 {

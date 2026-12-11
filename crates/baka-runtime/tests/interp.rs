@@ -3604,6 +3604,77 @@ fn luau_randomseed_is_silent_and_truncates() {
 }
 
 #[test]
+fn lua_random_sequence_matches_the_reference() {
+    // Draws recorded from PUC Lua 5.4.5 on Windows: xoshiro256** seeded by
+    // setseed, the rejection projection for a non-power-of-two interval and
+    // the masked projection for a power-of-two interval.
+    let r = lua_returns(
+        r##"math.randomseed(42)
+           local a = string.format("%.17g", math.random())
+           local b = math.random(100)
+           local c = math.random(3, 7)
+           math.randomseed(123, 456)
+           local d = string.format("%.17g", math.random())
+           local e = math.random(0)
+           return a, b, c, d, e"##,
+    );
+    assert_eq!(r[0], "0.93081217803956817");
+    assert_eq!(r[1], 50);
+    assert_eq!(r[2], 6);
+    assert_eq!(r[3], "0.59438554497681495");
+    assert_eq!(r[4], -4076395480158212337i64);
+}
+
+#[test]
+fn luau_random_sequence_matches_the_reference() {
+    // Draws recorded from Luau 0.749: two PCG32 words fill the double, and an
+    // integer interval scales one word with a 32.32 multiply.
+    let r = luau_returns(
+        r##"math.randomseed(42)
+           local a = string.format("%.17g", math.random())
+           local b = math.random(100)
+           local c = math.random(3, 7)
+           math.randomseed(123)
+           local d = string.format("%.17g", math.random())
+           local ok, err = pcall(math.random, -2147483648, 2147483647)
+           return a, b, c, d, ok, err"##,
+    );
+    assert_eq!(r[0], "0.22072993115387124");
+    assert_eq!(r[1], 5);
+    assert_eq!(r[2], 7);
+    assert_eq!(r[3], "0.55763420027724708");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "invalid argument #2 to 'random' (interval is too large)");
+}
+
+#[test]
+fn lua_random_argument_errors_advance_the_stream() {
+    // PUC Lua draws the next value before it validates the arguments, so a
+    // protected failure consumes one draw. Luau validates first and consumes
+    // nothing.
+    let lua = lua_returns(
+        r##"math.randomseed(42)
+           pcall(math.random, 5, 1)
+           local a = string.format("%.17g", math.random())
+           math.randomseed(42)
+           pcall(math.random, 1, 2, 3)
+           local b = string.format("%.17g", math.random())
+           return a, b"##,
+    );
+    assert_eq!(lua[0], "0.45178389935924312");
+    assert_eq!(lua[1], "0.45178389935924312");
+
+    let luau = luau_returns(
+        r##"math.randomseed(42)
+           pcall(math.random, 0)
+           return string.format("%.17g", math.random())"##,
+    );
+    assert_eq!(luau[0], "0.22072993115387124");
+}
+
+
+
+#[test]
 fn os_date_matches_the_windows_specifiers() {
     let r = returns(
         r#"local stamp = 1700000000
