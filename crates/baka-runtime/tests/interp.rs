@@ -878,9 +878,15 @@ fn resuming_a_running_or_normal_coroutine_uses_the_dialect_message() {
     assert_eq!(luau[1], "cannot resume normal coroutine");
     // Resuming the thread that is executing the resume reports the running
     // wording, which Luau distinguishes from a normal resumer.
+    // The body must return the message itself: a body that returns the
+    // whole failed resume would hand its `false` back as the second value
+    // of the successful outer resume.
     let self_resume = r#"local co
-        co = coroutine.create(function() return coroutine.resume(co) end)
-        local _, msg = coroutine.resume(co)
+        co = coroutine.create(function()
+          local ok, err = coroutine.resume(co)
+          return err
+        end)
+        local ok, msg = coroutine.resume(co)
         return msg"#;
     assert_eq!(lua_returns(self_resume)[0], "cannot resume non-suspended coroutine");
     assert_eq!(luau_returns(self_resume)[0], "cannot resume running coroutine");
