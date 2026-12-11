@@ -675,6 +675,7 @@ impl Fork {
             watch_last: BTreeMap::new(),
             watch_broken: BTreeSet::new(),
             fiber: Some(FiberHandle { yielder: yielder as *const _ }),
+            yield_barrier: 0,
             owns_sandbox: false,
             string_lib: shared.string_lib.clone(),
             type_metatables: shared.type_metatables.clone(),
@@ -809,6 +810,12 @@ pub struct Interp<'a> {
     watch_broken: BTreeSet<VarId>,
     /// The body this execution is running, when it is a coroutine.
     pub(crate) fiber: Option<FiberHandle>,
+    /// Non-zero while script code runs where the reference refuses to
+    /// suspend: the `xpcall` message handler in both dialects, and every
+    /// VM-invoked metamethod in Luau (whose VM treats them as C calls, except
+    /// `__call`). Every other C boundary is visible as a native frame on
+    /// `call_stack`.
+    pub(crate) yield_barrier: u32,
     /// True only for the interpreter that owns the run and breaks the `_G`
     /// cycle when it is dropped. A coroutine fork must not do that while the
     /// resumer is still alive.
@@ -948,6 +955,7 @@ impl<'a> Interp<'a> {
             watch_last: BTreeMap::new(),
             watch_broken: BTreeSet::new(),
             fiber: None,
+            yield_barrier: 0,
             owns_sandbox: true,
             string_lib,
             type_metatables: Rc::new(RefCell::new(type_metatables)),
@@ -1316,7 +1324,7 @@ impl<'a> Interp<'a> {
 
     pub fn tostring_value(&mut self, v: &Value) -> LuaResult<String> {
         if let Some(mm) = self.metamethod(v, "__tostring") {
-            let r = self.call_value(&mm, vec![v.clone()])?;
+            let r = self.call_vm_metamethod(&mm, vec![v.clone()])?;
             let first = r.into_iter().next().unwrap_or(Value::Nil);
             return match &first {
                 Value::Str(s) => Ok(String::from_utf8_lossy(s).into_owned()),
@@ -2173,7 +2181,7 @@ impl<'a> Interp<'a> {
                         match iter_mm {
                             Some(mm) => {
                                 let mut r =
-                                    self.call_value(&mm, vec![Value::Table(tab.clone())])?;
+                                    self.call_vm_metamethod(&mm, vec![Value::Table(tab.clone())])?;
                                 while r.len() < 3 {
                                     r.push(Value::Nil);
                                 }
@@ -2571,6 +2579,40 @@ impl<'a> Interp<'a> {
     }
 
     // -- calls --------------------------------------------------------------
+
+    /// Whether the current `yield` call sits behind a native frame that
+    /// cannot pass the suspension to its caller.
+    ///
+    /// The reference only allows a yield across a C function that installed a
+    /// continuation; `pcall` and `xpcall` are the standard library's two.
+    /// A native library callback (a `table.sort` comparator, a `gsub`
+    /// replacement, a metamethod reached from a host routine) is a hard
+    /// boundary. The innermost frame is the `yield` call itself, which
+    /// `call_value` pushed before entering it.
+    pub(crate) fn yield_across_native_boundary(&self) -> bool {
+        self.call_stack
+            .iter()
+            .rev()
+            .skip(1)
+            .any(|frame| !frame.is_lua && frame.name != "pcall" && frame.name != "xpcall")
+    }
+
+    /// Call a metamethod the way the virtual machine does.
+    ///
+    /// Luau's VM refuses a yield across every metamethod it invokes except
+    /// `__call`, which is dispatched as an ordinary call. Lua's VM allows a
+    /// yield through its own metamethod calls, so only the Luau dialect takes
+    /// the barrier. A metamethod reached from a native library routine is
+    /// already a native boundary on `call_stack`.
+    fn call_vm_metamethod(&mut self, f: &Value, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+        if !self.luau {
+            return self.call_value(f, args);
+        }
+        self.yield_barrier += 1;
+        let result = self.call_value(f, args);
+        self.yield_barrier -= 1;
+        result
+    }
 
     pub(crate) fn call_value(&mut self, f: &Value, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         match f {
@@ -3108,7 +3150,7 @@ impl<'a> Interp<'a> {
                                 first = false;
                                 continue;
                             }
-                            let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                            let r = self.call_vm_metamethod(&mm, vec![cur.clone(), k.clone()])?;
                             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                         }
                         None => return Ok(Value::Nil),
@@ -3127,7 +3169,7 @@ impl<'a> Interp<'a> {
                                 first = false;
                                 continue;
                             }
-                            let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                            let r = self.call_vm_metamethod(&mm, vec![cur.clone(), k.clone()])?;
                             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                         }
                         None => {
@@ -3146,7 +3188,7 @@ impl<'a> Interp<'a> {
                             first = false;
                             continue;
                         }
-                        let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                        let r = self.call_vm_metamethod(&mm, vec![cur.clone(), k.clone()])?;
                         return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                     }
                     return Err(lua_err(format!(
@@ -3162,7 +3204,7 @@ impl<'a> Interp<'a> {
                             first = false;
                             continue;
                         }
-                        let r = self.call_value(&mm, vec![cur.clone(), k.clone()])?;
+                        let r = self.call_vm_metamethod(&mm, vec![cur.clone(), k.clone()])?;
                         return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                     }
                     let origin = if first { origin.as_deref() } else { None };
@@ -3200,7 +3242,7 @@ impl<'a> Interp<'a> {
                                 cur = mm;
                                 continue;
                             }
-                            let _ = self.call_value(&mm, vec![cur.clone(), key.clone(), value])?;
+                            let _ = self.call_vm_metamethod(&mm, vec![cur.clone(), key.clone(), value])?;
                             return Ok(());
                         }
                         None => {
@@ -3228,7 +3270,7 @@ impl<'a> Interp<'a> {
                             cur = mm;
                             continue;
                         }
-                        let _ = self.call_value(&mm, vec![cur.clone(), key.clone(), value])?;
+                        let _ = self.call_vm_metamethod(&mm, vec![cur.clone(), key.clone(), value])?;
                         return Ok(());
                     }
                     return Err(lua_err(format!("attempt to index {} value", u.type_name())));
@@ -3239,7 +3281,7 @@ impl<'a> Interp<'a> {
                             cur = mm;
                             continue;
                         }
-                        let _ = self.call_value(&mm, vec![cur.clone(), key.clone(), value])?;
+                        let _ = self.call_vm_metamethod(&mm, vec![cur.clone(), key.clone(), value])?;
                         return Ok(());
                     }
                     return Err(lua_err(format!("attempt to index a {} value", other.type_name())));
@@ -3272,7 +3314,7 @@ impl<'a> Interp<'a> {
                 let both_complex = matches!((a, b), (Value::Table(_), Value::Table(_)) | (Value::UserData(_), Value::UserData(_)));
                 if both_complex {
                     if let Some(mm) = self.metamethod2(a, b, "__eq") {
-                        let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+                        let r = self.call_vm_metamethod(&mm, vec![a.clone(), b.clone()])?;
                         return Ok(Value::Bool(r.first().map(|v| v.truthy()).unwrap_or(false)));
                     }
                 }
@@ -3377,7 +3419,7 @@ impl<'a> Interp<'a> {
 
     fn order_lt(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
         if let Some(mm) = self.metamethod2(a, b, "__lt") {
-            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            let r = self.call_vm_metamethod(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.first().map(|v| v.truthy()).unwrap_or(false));
         }
         Err(lua_err(self.order_error_text(BinOp::Lt, a, b)))
@@ -3385,7 +3427,7 @@ impl<'a> Interp<'a> {
 
     fn order_le(&mut self, a: &Value, b: &Value) -> LuaResult<bool> {
         if let Some(mm) = self.metamethod2(a, b, "__le") {
-            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            let r = self.call_vm_metamethod(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.first().map(|v| v.truthy()).unwrap_or(false));
         }
         // Lua 5.4 removed the `not (b < a)` fallback and raises an order
@@ -3394,7 +3436,7 @@ impl<'a> Interp<'a> {
         // swapped __lt call, Lua refuses.
         if self.luau {
             if let Some(mm) = self.metamethod2(b, a, "__lt") {
-                let r = self.call_value(&mm, vec![b.clone(), a.clone()])?;
+                let r = self.call_vm_metamethod(&mm, vec![b.clone(), a.clone()])?;
                 return Ok(!r.first().map(|v| v.truthy()).unwrap_or(false));
             }
         }
@@ -3429,7 +3471,7 @@ impl<'a> Interp<'a> {
             _ => "__add",
         };
         if let Some(mm) = self.metamethod2(a, b, name) {
-            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            let r = self.call_vm_metamethod(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
         }
         let bad = if self.coerce_number(a).is_none() { a } else { b };
@@ -3478,7 +3520,7 @@ impl<'a> Interp<'a> {
             return Ok(Value::Int(r));
         }
         if let Some(mm) = self.metamethod2(a, b, name) {
-            let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+            let r = self.call_vm_metamethod(&mm, vec![a.clone(), b.clone()])?;
             return Ok(r.into_iter().next().unwrap_or(Value::Nil));
         }
         // Lua distinguishes a fractional number ("number has no integer
@@ -3523,7 +3565,7 @@ impl<'a> Interp<'a> {
             }
             _ => {
                 if let Some(mm) = self.metamethod2(a, b, "__concat") {
-                    let r = self.call_value(&mm, vec![a.clone(), b.clone()])?;
+                    let r = self.call_vm_metamethod(&mm, vec![a.clone(), b.clone()])?;
                     return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                 }
                 // Lua 5.4 names the offending value ("a table value"); Luau
@@ -3552,7 +3594,7 @@ impl<'a> Interp<'a> {
                     });
                 }
                 if let Some(mm) = self.metamethod(v, "__unm") {
-                    let r = self.call_value(&mm, vec![v.clone(), v.clone()])?;
+                    let r = self.call_vm_metamethod(&mm, vec![v.clone(), v.clone()])?;
                     return Ok(r.into_iter().next().unwrap_or(Value::Nil));
                 }
                 Err(lua_err(if self.luau {
@@ -3565,7 +3607,7 @@ impl<'a> Interp<'a> {
                 Value::Str(s) => Ok(Value::Int(s.len() as i64)),
                 Value::Table(t) => {
                     if let Some(mm) = t.borrow().get_metamethod("__len") {
-                        let r = self.call_value(&mm, vec![v.clone()])?;
+                        let r = self.call_vm_metamethod(&mm, vec![v.clone()])?;
                         Ok(r.into_iter().next().unwrap_or(Value::Nil))
                     } else {
                         let holey = t.borrow().has_holes();
@@ -3577,7 +3619,7 @@ impl<'a> Interp<'a> {
                 }
                 _ => {
                     if let Some(mm) = self.metamethod(v, "__len") {
-                        let r = self.call_value(&mm, vec![v.clone()])?;
+                        let r = self.call_vm_metamethod(&mm, vec![v.clone()])?;
                         Ok(r.into_iter().next().unwrap_or(Value::Nil))
                     } else {
                         Err(lua_err(format!("attempt to get length of a {} value", self.obj_type_name(v))))
@@ -3588,7 +3630,7 @@ impl<'a> Interp<'a> {
                 Some(i) => Ok(Value::Int(!i)),
                 None => {
                     if let Some(mm) = self.metamethod(v, "__bnot") {
-                        let r = self.call_value(&mm, vec![v.clone(), v.clone()])?;
+                        let r = self.call_vm_metamethod(&mm, vec![v.clone(), v.clone()])?;
                         Ok(r.into_iter().next().unwrap_or(Value::Nil))
                     } else if matches!(v, Value::Int(_) | Value::Num(_)) {
                         Err(lua_err("number has no integer representation"))

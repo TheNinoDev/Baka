@@ -889,6 +889,224 @@ fn coroutine_yield_is_allowed_inside_pcall() {
 }
 
 #[test]
+fn a_yield_across_a_native_library_callback_is_refused() {
+    // The reference only lets a yield cross a C function that installed a
+    // continuation. A sort comparator, a gsub replacement and a metamethod
+    // reached from a host routine are hard boundaries, so the yield raises
+    // and the coroutine dies instead of parking the native frame.
+    let r = returns(
+        r#"local function capture(body)
+             local co = coroutine.create(body)
+             local ok, err = coroutine.resume(co)
+             return ok, err, coroutine.status(co)
+           end
+           local s_ok, s_err, s_st = capture(function()
+             table.sort({3, 1, 2}, function(a, b)
+               coroutine.yield("cmp")
+               return a < b
+             end)
+           end)
+           local g_ok, g_err, g_st = capture(function()
+             ("ab"):gsub(".", function(c)
+               coroutine.yield("g")
+               return c
+             end)
+           end)
+           local t_ok, t_err, t_st = capture(function()
+             tostring(setmetatable({}, { __tostring = function()
+               coroutine.yield("ts")
+               return "x"
+             end }))
+           end)
+           return s_ok, s_err, s_st, g_ok, g_err, g_st, t_ok, t_err, t_st"#,
+    );
+    for base in [0, 3, 6] {
+        assert_eq!(r[base], false);
+        assert_eq!(r[base + 1], "attempt to yield across a C-call boundary");
+        assert_eq!(r[base + 2], "dead");
+    }
+}
+
+#[test]
+fn a_yield_across_a_native_library_callback_uses_the_luau_wording() {
+    let r = luau_returns(
+        r#"local co = coroutine.create(function()
+             local t = {3, 1, 2}
+             table.sort(t, function(a, b)
+               coroutine.yield("cmp")
+               return a < b
+             end)
+           end)
+           local ok, err = coroutine.resume(co)
+           return ok, err, coroutine.status(co)"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(
+        r[1],
+        "attempt to yield across metamethod/C-call boundary"
+    );
+    assert_eq!(r[2], "dead");
+}
+
+#[test]
+fn a_yield_inside_the_load_reader_is_refused() {
+    // load calls its reader through luaD_callnoyield: the reader's error is
+    // caught and returned as load's second value, so the body can keep going
+    // after the attempt, exactly like the reference.
+    let r = lua_returns(
+        r#"local co = coroutine.create(function()
+             local f, err = load(function()
+               coroutine.yield("reader")
+               return nil
+             end)
+             return f, err
+           end)
+           local ok, f, err = coroutine.resume(co)
+           local second_ok, second_err = coroutine.resume(co)
+           return ok, f, err, second_ok, second_err"#,
+    );
+    assert_eq!(r[0], true);
+    assert!(r[1].is_null());
+    assert_eq!(r[2], "attempt to yield across a C-call boundary");
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], "cannot resume dead coroutine");
+}
+
+#[test]
+fn a_luau_yield_inside_a_vm_metamethod_is_refused() {
+    // Luau's VM calls every metamethod as a C function, so a suspension in
+    // one raises the metamethod/C-call boundary error and kills the thread.
+    // `__call` is the exception: it is dispatched like an ordinary call.
+    let r = luau_returns(
+        r#"local function probe(body)
+             local co = coroutine.create(body)
+             local ok, msg = coroutine.resume(co)
+             return ok, msg, coroutine.status(co)
+           end
+           local i_ok, i_msg, i_st = probe(function()
+             local t = setmetatable({}, { __index = function(_, k)
+               coroutine.yield("idx")
+               return k
+             end })
+             return t.x
+           end)
+           local a_ok, a_msg, a_st = probe(function()
+             return setmetatable({}, { __add = function()
+               coroutine.yield("add")
+               return 7
+             end }) + 1
+           end)
+           local e_ok, e_msg, e_st = probe(function()
+             local mt = { __eq = function()
+               coroutine.yield("eq")
+               return true
+             end }
+             return setmetatable({}, mt) == setmetatable({}, mt)
+           end)
+           local n_ok, n_msg, n_st = probe(function()
+             local t = setmetatable({}, { __newindex = function(t, k, v)
+               coroutine.yield("ni")
+               rawset(t, k, v)
+             end })
+             t.x = 5
+             return rawget(t, "x")
+           end)
+           local c_ok, c_msg, c_st = probe(function()
+             return setmetatable({}, { __concat = function()
+               coroutine.yield("cat")
+               return "joined"
+             end }) .. "x"
+           end)
+           local l_ok, l_msg, l_st = probe(function()
+             return #setmetatable({}, { __len = function()
+               coroutine.yield("len")
+               return 3
+             end })
+           end)
+           local co = coroutine.create(function()
+             local t = setmetatable({}, { __call = function(_, x)
+               coroutine.yield("call")
+               return x
+             end })
+             return t(9)
+           end)
+           local call_ok, call_y = coroutine.resume(co)
+           local call_done, call_v = coroutine.resume(co)
+           return i_ok, i_msg, i_st, a_ok, a_msg, a_st,
+                  e_ok, e_msg, e_st, n_ok, n_msg, n_st,
+                  c_ok, c_msg, c_st, l_ok, l_msg, l_st,
+                  call_ok, call_y, call_done, call_v"#,
+    );
+    for base in [0, 3, 6, 9, 12, 15] {
+        assert_eq!(r[base], false);
+        assert_eq!(
+            r[base + 1],
+            "attempt to yield across metamethod/C-call boundary"
+        );
+        assert_eq!(r[base + 2], "dead");
+    }
+    assert_eq!(r[18], true);
+    assert_eq!(r[19], "call");
+    assert_eq!(r[20], true);
+    assert_eq!(r[21], 9.0);
+}
+
+#[test]
+fn a_lua_yield_inside_a_vm_metamethod_is_allowed() {
+    // Lua's VM calls a metamethod as an ordinary Lua call and installs the
+    // continuation, so the same suspension is legal in the Lua dialect.
+    let r = lua_returns(
+        r#"local co = coroutine.create(function()
+             return setmetatable({}, { __add = function()
+               coroutine.yield("add")
+               return 7
+             end }) + 1
+           end)
+           local first_ok, first_y = coroutine.resume(co)
+           local second_ok, second_v = coroutine.resume(co)
+           local co2 = coroutine.create(function()
+             local t = setmetatable({}, { __index = function(_, k)
+               coroutine.yield("idx")
+               return k
+             end })
+             return t.x
+           end)
+           local third_ok, third_y = coroutine.resume(co2)
+           local fourth_ok, fourth_v = coroutine.resume(co2)
+           return first_ok, first_y, second_ok, second_v,
+                  third_ok, third_y, fourth_ok, fourth_v"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], "add");
+    assert_eq!(r[2], true);
+    assert_eq!(r[3], 7);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], "idx");
+    assert_eq!(r[6], true);
+    assert_eq!(r[7], "x");
+}
+
+#[test]
+fn a_yield_inside_the_xpcall_message_handler_is_refused() {
+    // xpcall is yieldable, but the reference calls its message handler with
+    // luaD_callnoyield, so a suspension there becomes "error in error
+    // handling" like any other handler failure.
+    let r = returns(
+        r#"local co = coroutine.create(function()
+             return xpcall(function() error("x") end, function(msg)
+               coroutine.yield("handler")
+               return msg
+             end)
+           end)
+           local ok, handled, err = coroutine.resume(co)
+           return ok, handled, err"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], "error in error handling");
+}
+
+#[test]
 fn coroutine_wrap_propagates_the_body_error() {
     let r = returns(
         r#"local w = coroutine.wrap(function() error("kaput") end)
