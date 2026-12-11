@@ -4973,6 +4973,164 @@ fn refuses_whole_program_evaluation_with_an_unknown_global() {
 }
 
 #[test]
+fn a_certified_environment_alias_folds_a_library_call() {
+    // Both spellings of the stock global table appear in the same chunk. The
+    // shared root-environment certificate proves that neither can have been
+    // replaced, so the literal member is folded.
+    let (code, sig) = check(
+        r#"local G = _G
+local f = getfenv
+return G.string.sub("abcdef", 2, 3)"#,
+    );
+    assert!(sig.contains("bc"), "{sig}");
+    assert!(code.contains("\"bc\""), "the library read was not folded:\n{code}");
+}
+
+#[test]
+fn a_certified_dead_gate_does_not_block_a_closed_region_fold() {
+    // The gate is never called, but its `_G` and `getfenv` reads are still in
+    // the module. Without the certificate the structural scan treats them as
+    // an environment escape, so the deterministic chunk after them never
+    // executes. The comparison is a table identity test and cannot be
+    // constant-propagated, so only the closed-region or whole-program probe
+    // can produce 42.
+    let (code, sig) = check(
+        r#"local function gate()
+  local y = _G
+  local Z = getfenv
+  return Z() or y
+end
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+    );
+    assert_eq!(sig, "Completed|[42]|[]");
+    assert!(code.contains("42"), "the closed chunk was not folded:\n{code}");
+}
+
+#[test]
+fn the_root_environment_certificate_refuses_every_escape() {
+    // Every refused source is its control with one offending write or call
+    // inserted. The control must still fold, so the refusal comes from the
+    // escape and not from the shape of the chunk. A deterministic region that
+    // reads `_G` cannot be folded by propagation alone: the comparison is a
+    // table identity test, so a control that prints 42 proves the probe ran.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "a write through a _G alias",
+            r#"local G = _G
+G.string = {}
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a dynamic _G write",
+            r#"local key = "x"
+_G[key] = 1
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local key = "x"
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "setfenv",
+            r#"setfenv(1, {})
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "an aliased setfenv",
+            r#"local f = setfenv
+f(1, {})
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a getfenv level argument",
+            r#"local G = getfenv(2)
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = getfenv()
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a loader with a custom environment",
+            // The environment is a local table, so the loader is not a
+            // compile-time candidate and its call stays. The loaded function
+            // is called as well: compiling a chunk has no effect, so
+            // dead-code elimination may legally drop an unused loader and
+            // the certificate then holds again.
+            r#"local env = {}
+local f = load("return 1", "", "t", env)
+f()
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "an _ENV rebinding",
+            r#"_ENV = {}
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "the environment passed to a call",
+            r#"local G = _G
+local ignored = f(G)
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a metatable installed on the environment",
+            r#"setmetatable(_G, {})
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+    ];
+    for (name, refused, control) in cases {
+        let (code, _sig) = check(refused);
+        assert!(
+            !code.contains("42"),
+            "{name} was folded despite the escape:\n{code}"
+        );
+        let (code, sig) = check(control);
+        assert!(
+            code.contains("42"),
+            "the control for {name} did not fold:\n{code}\n{sig}"
+        );
+    }
+}
+
+#[test]
 fn a_literal_table_result_survives_its_own_replay() {
     // The result is already the replay, so the pass must be a fixed point and
     // report no rewrite rather than replacing the constructor with itself.
@@ -7418,6 +7576,46 @@ return acc"#;
 }
 
 #[test]
+fn unflattens_a_cycle_whose_one_side_keeps_the_state() {
+    // The inner branch does its work and leaves the state alone, so the same
+    // arm runs again on the next iteration. That is the dispatcher's own loop,
+    // not a reason to keep the flattened tree.
+    let src = r#"local state = 1
+local acc = 0
+while state ~= 0 do
+  if state <= 10 then
+    if state <= 5 then
+      if acc < 3 then
+        acc = acc + 1
+      else
+        state = 6
+      end
+    else
+      state = 0
+    end
+  else
+    state = 0
+  end
+end
+return acc"#;
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 1,
+        "the cycle was not recovered:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("while acc < 3"),
+        "the cycle did not become a loop:\n{unflattened}"
+    );
+    assert!(
+        !unflattened.contains("state <"),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong result: {sig}\n{code}");
+}
+
+#[test]
 fn unflattens_a_cycle_with_a_runtime_bound() {
     // A bound computed at run time cannot be unrolled, but the cycle still
     // becomes a plain loop: its condition is evaluated exactly where the
@@ -7552,6 +7750,34 @@ fn keeps_a_cycle_whose_both_fork_sides_repeat() {
     assert!(code.contains("while"), "the dispatcher was removed: {code}");
 }
 #[test]
+fn keeps_a_cycle_whose_repeating_side_calls_a_function() {
+    // The side that keeps the state calls a local function. The call could
+    // write the state through an upvalue the trace cannot follow, so the
+    // implicit self-cycle is refused.
+    let src = r#"local state = 1
+local acc = 0
+local function bump()
+  acc = acc + 1
+end
+while state ~= 0 do
+  if state == 1 then
+    if acc < 3 then
+      bump()
+    else
+      state = 0
+    end
+  end
+end
+return acc"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 0,
+        "a call on the repeating side was accepted:\n{code}"
+    );
+    assert!(code.contains("while"), "the dispatcher was removed:\n{code}");
+}
+
+#[test]
 fn unflattens_a_cell_cycle_into_a_loop() {
     // The same counted cycle, but the dispatcher state lives in a table cell:
     // one side of the fork writes the current cell value back, so the whole
@@ -7591,6 +7817,38 @@ end"#;
     );
     let sig = signature(&transformed);
     assert!(sig.contains("aaaaaaaaaa|20"), "{sig}\n{code}");
+}
+
+#[test]
+fn unflattens_a_cell_cycle_whose_one_side_keeps_the_value() {
+    // The cell form of the same implicit hold: the arm advances other state
+    // and leaves the cell alone, so the next iteration re-enters it.
+    let src = r#"local tb = { 1 }
+local acc = 0
+while true do
+  local s = tb[1]
+  if s == 1 then
+    if acc < 3 then
+      acc = acc + 1
+    else
+      tb[1] = 0
+    end
+  elseif s == 0 then
+    break
+  end
+end
+return acc"#;
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 1,
+        "the cell cycle was not recovered:\n{unflattened}"
+    );
+    assert!(
+        !unflattened.contains("s == 1"),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong result: {sig}\n{code}");
 }
 
 #[test]

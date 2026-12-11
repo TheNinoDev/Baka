@@ -25,6 +25,18 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **`math.random` reproduces the reference generator**: the sandbox used one
+  private xorshift stream for both dialects, so a seeded program printed values
+  no reference interpreter produces and a reconstruction could only be checked
+  against itself. Lua 5.4 now keeps the reference's xoshiro256** state
+  (`setseed`, the 16 discarded priming draws and the rejection projection) and
+  Luau keeps its PCG32 state (`pcg32_seed`, the two-word double and the 32.32
+  multiply), including Luau's `interval is too large` refusal. Seeded sequences
+  match Lua 5.4.5 and Luau 0.749 value for value, and tests pin the first draws
+  of both dialects. A rejected Lua call still consumes its draw before the
+  argument error, exactly like the reference, while a rejected Luau interval
+  consumes nothing.
+
 - **Printed object identities are compared by relationship, not address**: a
   program that printed a table, function, thread, buffer or userdata used to be
   unverified because two runs never share a process address, and the
@@ -53,6 +65,20 @@ semantic versioning once the engine leaves 0.x.
   native library callback parks that callback instead of raising the
   reference C-boundary error; the barrier is the remaining follow-up.
 
+- **A root-environment certificate unlocks `_G` reads**: `_G` and a
+  zero-argument `getfenv()` used to be refused by every structural gate even
+  when the module only read a stock library through the returned table. One
+  shared certificate now proves the module never replaces or mutates the
+  environment or a library root, never calls `setfenv` (also through an
+  alias), never binds or reads `_ENV`, never installs or reads a metatable
+  through the environment, never passes or stores the table, and uses
+  `getfenv` only as a zero-argument read. Whole-program evaluation,
+  closed-region evaluation, VM lifting, handler recovery, constant propagation
+  and call evaluation consume the same fact. A level argument, `debug`, a
+  dynamic `_G` key, a `getmetatable`/`setmetatable` on the environment, a
+  loader with a custom environment and any write rooted at the environment or
+  a library root keep the old refusal.
+
 - **A cycle through an earlier state becomes a loop**: a fork side that stores
   a state the trace already visited closes a loop over the visits in between.
   The region is moved into the loop body instead of being reprinted, so a lap
@@ -77,6 +103,14 @@ semantic versioning once the engine leaves 0.x.
   declared keeps its scope; a captured, nested or `_ENV`
   declaration keeps the dispatcher, as does a path that merges into the
   enclosing trace after a hoist: the binding would be out of scope there.
+- **A fork side that keeps the state is recovered as a loop**: an arm may do
+  its work and store nothing, which leaves the dispatcher at the state the fork
+  was entered with, so the next iteration re-enters the same arm. That side now
+  becomes the lap of a self-cycle instead of refusing the whole dispatcher; the
+  other side's target arm continues after the loop, and both a scalar local and
+  a literal table cell are covered. The side must be call-free, because a call
+  could write the state through an upvalue and no later store would overwrite
+  it before the next test.
 - **A nested state choice ends at the loop exit**: a leaf of a recovered
   choice may now stop at the loop exit or by a break instead of returning from
   the enclosing function. The branch replaces the loop, so falling out of it
@@ -222,6 +256,13 @@ semantic versioning once the engine leaves 0.x.
   which is the only line fact it needs, so the whole alias is consumed in one
   linear pass. A parser test parses a 20,000-field alias within a generous
   bound and keeps the assignment and return that follow it.
+- **The table-alias fact scan grew superlinearly with the function count**:
+  freezing a local table tested every function body in the module for every
+  candidate, even though an accepted table is never captured and only the
+  function that declares it can name it. The stability check now walks that
+  body alone. A generated module of 8,000 small functions took 60 s to
+  analyze before the change. An analysis test keeps the scan linear within a
+  generous bound.
 
 - **A long returned string could panic the `run` report**: the report caps a
   returned string at 4096 bytes with a byte slice, which panics when the offset

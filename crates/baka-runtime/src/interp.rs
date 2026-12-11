@@ -1,5 +1,6 @@
 use crate::chunkid::chunk_id;
 use crate::error::*;
+use crate::rng::Rng;
 use crate::trace::{Trace, TraceKind, TraceLevel};
 use crate::value::*;
 use baka_ir::{Block, Expr, FastPowKind, FuncId, InterpPartIr, Literal, Module, Place, Statement, StmtKind, TableEntry, VarId};
@@ -716,7 +717,7 @@ pub(crate) struct SharedHandles {
     pub(crate) current_thread: Rc<RefCell<Rc<RefCell<Thread>>>>,
     pub(crate) threads: Rc<RefCell<Vec<Weak<RefCell<Thread>>>>>,
     pub(crate) world: Rc<RefCell<crate::roblox::World>>,
-    pub(crate) rng: Rc<Cell<u64>>,
+    pub(crate) rng: Rc<RefCell<Rng>>,
     pub(crate) loaded_chunks: Rc<Cell<u32>>,
     pub(crate) shared_root: Rc<RefCell<Option<Rc<Module>>>>,
 }
@@ -844,7 +845,7 @@ pub struct Interp<'a> {
     /// drops suspended fibers without executing their remaining bodies.
     pub(crate) threads: Rc<RefCell<Vec<Weak<RefCell<Thread>>>>>,
     pub(crate) world: Rc<RefCell<crate::roblox::World>>,
-    pub(crate) rng: Rc<Cell<u64>>,
+    pub(crate) rng: Rc<RefCell<Rng>>,
     /// Distinct chunks compiled by load/loadstring in this run.
     pub(crate) loaded_chunks: Rc<Cell<u32>>,
     /// The root module owned by the sandbox, filled lazily when the first
@@ -944,7 +945,7 @@ impl<'a> Interp<'a> {
             current_thread,
             threads: Rc::new(RefCell::new(Vec::new())),
             world: Rc::new(RefCell::new(world)),
-            rng: Rc::new(Cell::new(0x2545F4914F6CDD1D)),
+            rng: Rc::new(RefCell::new(if luau { crate::rng::default_luau() } else { crate::rng::default_lua() })),
             loaded_chunks: Rc::new(Cell::new(0)),
             shared_root: Rc::new(RefCell::new(None)),
         }
@@ -1501,17 +1502,7 @@ impl<'a> Interp<'a> {
     }
 
     pub fn rng_next(&mut self) -> u64 {
-        // xorshift64*
-        let mut x = self.rng.get();
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng.set(x);
-        x.wrapping_mul(0x2545F4914F6CDD1D)
-    }
-
-    pub fn rng_float(&mut self) -> f64 {
-        (self.rng_next() >> 11) as f64 / (1u64 << 53) as f64
+        self.rng.borrow_mut().next_u64()
     }
 
     pub fn next_func_id(&mut self) -> u64 {

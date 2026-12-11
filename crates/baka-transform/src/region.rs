@@ -997,7 +997,7 @@ impl<'a> Check<'a> {
                 true
             }
             Expr::Vararg => false,
-            Expr::Global(name) => global_read_ok(name),
+            Expr::Global(name) => global_read_ok(name, self.libs.root_env),
             Expr::Closure(fid) => self.function_ok(*fid, fn_depth),
             Expr::Index(obj, key) => {
                 // Reading an entry selects one of the validated closures; the
@@ -1006,6 +1006,26 @@ impl<'a> Check<'a> {
                 if let Expr::Var(root) = obj.as_ref() {
                     if self.dispatch_tables.contains(root) {
                         return self.expr_ok(key, scope, fn_depth);
+                    }
+                }
+                // A certified `_G` read is neutral only when the literal key
+                // names a stock global or library (`_G.string`). `_G.flag` is
+                // ordinary host state, exactly like the bare global `flag`, so
+                // executing it in a region probe would assume a value the host
+                // may set. Keep the old boundary for anything else.
+                if self
+                    .libs
+                    .path_of(obj)
+                    .is_some_and(|path| path.len() == 1 && path[0] == "_G")
+                {
+                    let name = match key.as_ref() {
+                        Expr::Const(Literal::Str(bytes)) => {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        }
+                        _ => return false,
+                    };
+                    if !global_read_ok(&name, self.libs.root_env) {
+                        return false;
                     }
                 }
                 self.expr_ok(obj, scope, fn_depth) && self.expr_ok(key, scope, fn_depth)
@@ -1223,7 +1243,7 @@ impl<'a> Check<'a> {
                 }
                 vec![0]
             }
-            _ => return call_path_ok(path, args),
+            _ => return call_path_ok(path, args, self.libs.root_env),
         };
         mutated
             .iter()
@@ -1614,7 +1634,7 @@ fn callback_global_ok(name: &str) -> bool {
     )
 }
 
-fn global_read_ok(name: &str) -> bool {
+fn global_read_ok(name: &str, root_env: bool) -> bool {
     ALLOWED_GLOBALS.contains(&name)
         || ABORT_GLOBALS.contains(&name)
         // Taking the value of a standard function executes nothing; only a call
@@ -1626,15 +1646,24 @@ fn global_read_ok(name: &str) -> bool {
         // Output and numeric conversion are deterministic on primitives; a
         // table representation is caught later by the identity check.
         || matches!(name, "print" | "load" | "loadstring" | "tostring" | "tonumber")
+        // The certificate proves the module only reads the stock global table
+        // through these names, so holding the value is as neutral as holding
+        // any other library table.
+        || (root_env && matches!(name, "_G" | "getfenv"))
 }
 
-fn call_path_ok(path: &[String], args: &[Expr]) -> bool {
+fn call_path_ok(path: &[String], args: &[Expr], root_env: bool) -> bool {
     let joined = path.join(".");
     match joined.as_str() {
         // Direct output is replayed as a literal print.
         "print" => true,
         // Loading is a deterministic parse when the source is a literal.
         "load" | "loadstring" => crate::program::literal_load_source(&joined, args).is_some(),
+        // A certified zero-argument `getfenv()` is a read of the stock global
+        // table, like `_G`. A level argument names an environment this chunk
+        // does not own, and replacing an environment changes shared state.
+        "getfenv" => root_env && args.is_empty(),
+        "setfenv" => false,
         // These change a shared table or expose object identity.
         "setmetatable" | "getmetatable" | "rawset" => false,
         _ => {

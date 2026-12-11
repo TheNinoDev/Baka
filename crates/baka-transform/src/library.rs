@@ -80,6 +80,10 @@ pub struct LibraryKnowledge {
     /// The global environment has no metatable that could turn a global read
     /// into a call, and the program never replaces its environment.
     pub environment_plain: bool,
+    /// The shared root-environment certificate holds: the program never
+    /// replaces, mutates or leaks the global environment, so `_G` and a
+    /// zero-argument `getfenv()` always name the sandbox's stock table.
+    pub root_env: bool,
     /// Single-assignment local -> immutable path into a standard library or
     /// the global environment (`["_G"]`).
     pub aliases: BTreeMap<VarId, Vec<String>>,
@@ -93,13 +97,28 @@ impl LibraryKnowledge {
         let aliases = resolve_aliases(&defs);
         let pristine = check_pristine(module, &aliases);
         let environment_plain = check_environment(module, &aliases);
-        Self { pristine, environment_plain, aliases, luau: module.language.as_str() == "luau" }
+        let root_env = crate::root_env::root_env_ok_with(module, &aliases);
+        Self {
+            pristine,
+            environment_plain,
+            root_env,
+            aliases,
+            luau: module.language.as_str() == "luau",
+        }
     }
 
     /// A knowledge value that permits folding library calls but knows no
     /// aliases. Useful for evaluating expressions in isolation.
     pub fn pristine_only() -> Self {
-        Self { pristine: true, environment_plain: true, aliases: BTreeMap::new(), luau: false }
+        Self {
+            pristine: true,
+            environment_plain: true,
+            // An expression evaluated in isolation has no module that could
+            // have replaced or mutated the environment.
+            root_env: true,
+            aliases: BTreeMap::new(),
+            luau: false,
+        }
     }
 
     pub fn path_of(&self, e: &Expr) -> Option<Vec<String>> {
@@ -250,7 +269,9 @@ fn collect_block_defs(block: &Block, defs: &mut BTreeMap<VarId, Vec<Option<Expr>
     }
 }
 
-fn resolve_aliases(defs: &BTreeMap<VarId, Vec<Option<Expr>>>) -> BTreeMap<VarId, Vec<String>> {
+pub(crate) fn resolve_aliases(
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+) -> BTreeMap<VarId, Vec<String>> {
     let mut aliases: BTreeMap<VarId, Vec<String>> = BTreeMap::new();
     // Alias chains are short; a fixed point terminates in at most a few passes.
     for _ in 0..4 {

@@ -325,6 +325,10 @@ fn pure_module(module: &Module, depth: u32, outer: bool) -> bool {
                         // A loader kept in a variable could run code this pass
                         // cannot inspect.
                         load_globals += 1;
+                    } else if (g == "_G" || g == "getfenv") && libs.root_env {
+                        // The certificate proves the module only reads the
+                        // stock environment through this name, so the closed
+                        // chunk can execute the read during replay.
                     } else if !ALLOWED_GLOBALS.contains(&g.as_str())
                         && !ABORT_GLOBALS.contains(&g.as_str())
                         // Direct print is an observation that whole-program
@@ -332,6 +336,47 @@ fn pure_module(module: &Module, depth: u32, outer: bool) -> bool {
                         // be in the deterministic library set.
                         && g != "print"
                     {
+                        ok = false;
+                    }
+                }
+                // A loader reached through the global table or an alias is the
+                // same dynamic chunk as the direct name. A local alias would
+                // also make the reference and call counts disagree, but the
+                // explicit refusal keeps `_G.load` from slipping through the
+                // direct-global scan.
+                _ if !matches!(e, Expr::Global(_))
+                    && crate::library::path_with(&libs.aliases, e)
+                        .is_some_and(|path| {
+                            path.len() == 1
+                                && matches!(path[0].as_str(), "load" | "loadstring")
+                        }) =>
+                {
+                    ok = false;
+                }
+                // `_G.name` reads the same binding as the bare global `name`
+                // (`getfenv().name` and an alias of either included). The
+                // certificate only proves the table is the stock environment,
+                // not what an arbitrary key holds, so replay applies the same
+                // allowlist it applies to a free name. A non-string key names
+                // host state this pass cannot know.
+                Expr::Index(obj, key)
+                    if crate::library::path_with(&libs.aliases, obj)
+                        .is_some_and(|path| path.len() == 1 && path[0] == "_G") =>
+                {
+                    let name = match key.as_ref() {
+                        Expr::Const(Literal::Str(bytes)) => {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        }
+                        _ => {
+                            ok = false;
+                            return;
+                        }
+                    };
+                    let stock = ((name == "_G" || name == "getfenv") && libs.root_env)
+                        || ALLOWED_GLOBALS.contains(&name.as_str())
+                        || ABORT_GLOBALS.contains(&name.as_str())
+                        || name == "print";
+                    if !stock {
                         ok = false;
                     }
                 }

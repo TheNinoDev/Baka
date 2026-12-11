@@ -352,6 +352,18 @@ mutation is detected through alias-aware reachability, so a write that cannot
 reach a standard library or the global environment no longer disables
 evaluation.
 
+Every structural pass consumes one root-environment certificate. A module
+certifies when it never replaces or mutates `_G` or a standard-library root,
+never calls `setfenv` (directly or through an alias), never binds or reads
+`_ENV`, never installs or reads a metatable through the environment, never
+passes or stores the environment value, and uses `getfenv` only as a
+zero-argument call or as a single-assignment alias of one. A certified `_G`
+read and a zero-argument `getfenv()` are then treated like any other pristine
+library read, because no code in the module can replace the table they name.
+A level argument, `debug`, a dynamic `_G` key, a `getmetatable`/`setmetatable`
+on the environment, a loader with a custom environment and any write rooted at
+the environment or a library root keep the old refusal.
+
 A helper whose body is one order-independent table reduction and whose last
 statement returns the accumulator is evaluated against its literal table
 argument. The loop may use `pairs(t)`, the desugared `next, t` form, or Luau
@@ -393,7 +405,12 @@ default is 5,000,000 steps and `max_steps` (`--max-steps` on the CLI) raises
 it for a heavier closed program. Verification profiles use the same limit, so a
 deep fold is checked under the same allowance instead of failing as
 inconclusive. Purity covers literal `load` sources, helper closures,
-deterministic library calls and literal-bound inputs. Output replay is exact for the
+deterministic library calls and literal-bound inputs. A `_G` read and a
+zero-argument `getfenv()` are covered too when the root-environment certificate
+proves the module cannot replace or leak the table, so the read executes during
+replay; a `setfenv`, an `_ENV` binding, a metatable access through the
+environment, an environment escape or a loader with a custom environment keeps
+the refusal. Output replay is exact for the
 deterministic sandbox observation: each captured line becomes one literal
 `print`, and the return values follow it. A returned table is rebuilt as a
 constructor when its contents are literal and its geometry is exact, including
@@ -485,10 +502,14 @@ header therefore stays while the decoder after it is recovered, and a later
 fixpoint round may recover another region after the same host statement.
 Primitives, tables whose contents are entirely literal and whose identity is not
 shared with another live local, and aliases of a pristine library path are
-supported. A live local whose only definition is a global read is replayed as
-that same read: no statement a checked region accepts assigns a global, so a
-captured standard function such as `type`, `pairs` or `getmetatable` stays in
-the live set instead of ending the fold. This recovers the common shape where an
+supported. A certified `_G` read and a zero-argument `getfenv()` are neutral
+statements as well, so a decoder that spells its library through the global
+table folds inside a region; a `setfenv`, an `_ENV` binding, a metatable access
+through the environment, an environment escape or a level-argument `getfenv`
+still ends the region. A live local whose only definition is a global read is
+replayed as that same read: no statement a checked region accepts assigns a
+global, so a captured standard function such as `type`, `pairs` or
+`getmetatable` stays in the live set instead of ending the fold. This recovers the common shape where an
 inline bytecode interpreter or decoder runs before or after the script touches
 `game`, `load` or another host dependency. A table may receive a metatable
 built from literals and other fresh local constructors
@@ -1420,7 +1441,16 @@ cannot represent, while the sandbox computes UTC without a host range limit.
 `os.date` zero-pads `%U` and `%W` to two digits.
 `math.randomseed` returns the two seed halves in Lua and rejects a value without
 an exact integer representation; the Luau form takes one integer and returns
-nothing.
+nothing. `math.random` uses the dialect's own generator, so a seeded sequence
+matches the reference: PUC Lua 5.4 keeps xoshiro256** with its `setseed` state
+and 16 discarded priming draws, projects an integer interval with rejection
+when it is not a power of two, and answers a zero argument with the full bit
+pattern of one draw; Luau keeps one PCG32 word, fills a double from two words
+and scales one word by a 32.32 multiply, and refuses a 32-bit span of
+`UINT_MAX` as `interval is too large`. A Lua call draws before it validates its
+arguments, so a caught interval error still advances the stream; a Luau call
+validates first. A seedless generator starts from a fixed sandbox seed instead
+of the reference's clock and stack address.
 
 The interpreter releases its environment when a run ends. `_G` is the global
 table itself for the whole run, and the self-reference is dropped on teardown so

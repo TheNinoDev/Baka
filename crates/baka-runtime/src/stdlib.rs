@@ -8,6 +8,7 @@
 use crate::chunkid::chunk_id;
 use crate::error::*;
 use crate::pattern;
+use crate::rng::Rng;
 use crate::trace::TraceKind;
 use crate::value::*;
 use crate::interp::{CallInfo, CoroExit, Interp};
@@ -4395,38 +4396,65 @@ fn m_ldexp(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if i.luau {
+        return luau_random(i, args);
+    }
+    // PUC Lua draws the next value before it validates its arguments, so a
+    // call that raises a protected error still advances the generator.
+    let ran = i.rng_next();
     match args.len() {
-        0 => {
-            let r = i.rng_float();
-            one(Value::Num(r))
-        }
+        0 => one(Value::Num(Rng::lua_float(ran))),
         1 => {
             let n = arg_int(i, &args, 0, "random")?;
-            // Lua 5.4 answers a single zero with a full random integer; Luau
-            // treats the same call as an empty interval.
-            if n == 0 && !i.luau {
-                return one(Value::Int(i.rng_next() as i64));
+            // A single zero is a full random integer, not an interval.
+            if n == 0 {
+                return one(Value::Int(ran as i64));
             }
             if n < 1 {
                 return Err(lua_err("bad argument #1 to 'random' (interval is empty)"));
             }
-            let r = (i.rng_next() % n as u64) as i64 + 1;
-            one(Value::Int(r))
+            one(Value::Int(i.rng.borrow_mut().lua_int_from(ran, 1, n)))
         }
         2 => {
             let lo = arg_int(i, &args, 0, "random")?;
             let hi = arg_int(i, &args, 1, "random")?;
             if lo > hi {
-                // Lua numbers the two-argument interval error by its first
-                // argument; Luau numbers it by the upper bound.
-                let number = if i.luau { 2 } else { 1 };
-                return Err(lua_err(format!(
-                    "bad argument #{number} to 'random' (interval is empty)"
-                )));
+                return Err(lua_err(
+                    "bad argument #1 to 'random' (interval is empty)",
+                ));
             }
-            let span = (hi as i128 - lo as i128 + 1) as u128;
-            let r = (i.rng_next() as u128 % span) as i64 + lo;
-            one(Value::Int(r))
+            one(Value::Int(i.rng.borrow_mut().lua_int_from(ran, lo, hi)))
+        }
+        _ => Err(lua_err("wrong number of arguments")),
+    }
+}
+
+fn luau_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    match args.len() {
+        0 => one(Value::Num(i.rng.borrow_mut().luau_float())),
+        1 => {
+            let n = arg_int(i, &args, 0, "random")?;
+            if n < 1 {
+                return Err(lua_err("bad argument #1 to 'random' (interval is empty)"));
+            }
+            one(Value::Int(i.rng.borrow_mut().luau_int(1, n)))
+        }
+        2 => {
+            let lo = arg_int(i, &args, 0, "random")?;
+            let hi = arg_int(i, &args, 1, "random")?;
+            if lo > hi {
+                // Luau numbers the two-argument interval error by its upper
+                // bound.
+                return Err(lua_err(
+                    "bad argument #2 to 'random' (interval is empty)",
+                ));
+            }
+            if crate::rng::luau_interval_too_large(lo, hi) {
+                return Err(lua_err(
+                    "bad argument #2 to 'random' (interval is too large)",
+                ));
+            }
+            one(Value::Int(i.rng.borrow_mut().luau_int(lo, hi)))
         }
         _ => Err(lua_err("wrong number of arguments")),
     }
@@ -4434,12 +4462,10 @@ fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 
 fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if i.luau {
-        // Luau's `math.randomseed` takes one integer and returns nothing.
-        let seed = arg_int(i, &args, 0, "randomseed")? as u64;
-        i.rng.set(seed ^ 0x9E3779B97F4A7C15);
-        for _ in 0..4 {
-            i.rng_next();
-        }
+        // Luau's `math.randomseed` takes one integer, seeds PCG32 and returns
+        // nothing.
+        let seed = arg_int(i, &args, 0, "randomseed")?;
+        *i.rng.borrow_mut() = Rng::luau(seed);
         return Ok(vec![]);
     }
     // Lua 5.4's `math.randomseed([x [, y]])` returns the two seed halves it
@@ -4455,11 +4481,7 @@ fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         let n2 = opt_int(i, &args, 1, "math.randomseed", 0)?;
         (n1, n2)
     };
-    i.rng.set((n1 as u64) ^ (n2 as u64).rotate_left(32) ^ 0x9E3779B97F4A7C15);
-    // Prime the generator so small seeds diverge quickly.
-    for _ in 0..4 {
-        i.rng_next();
-    }
+    *i.rng.borrow_mut() = Rng::lua(n1, n2);
     Ok(vec![Value::Int(n1), Value::Int(n2)])
 }
 

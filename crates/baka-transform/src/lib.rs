@@ -18,6 +18,7 @@ pub mod inline;
 pub mod simplify;
 pub mod region;
 pub mod program;
+pub mod root_env;
 pub mod reduction;
 pub mod tables;
 pub mod tableflow;

@@ -14,6 +14,7 @@ pub mod pattern;
 pub mod roblox;
 pub mod roblox_data;
 pub mod roblox_json;
+mod rng;
 pub mod stdlib;
 pub mod trace;
 pub mod value;
