@@ -7,6 +7,18 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A decoder captures only the fields of an immutable module table it reads**:
+  a local table built by a constructor plus consecutive literal-key stores is
+  frozen when every other use in the module is a literal-key read, a length
+  read or a read-only library argument. A call through one of its fields now
+  receives exactly the fields the evaluated worklist observes, so
+  `local M = {}; M.k = 17; M.decode = function(x) return x + M.k end;
+  return M.decode(5)` folds even though the same table also holds the
+  `M.decode` closure itself. A bare or dynamic-key use, a needed field that
+  holds a closure or an unknown value, a store after the construction prefix
+  and two captured names of one table refuse the capture; a direct call
+  through a literal field path resolves the closure stored there.
+
 - **A dispatcher leaf that returns on every path of a nested test is recovered**:
   a compiled switch arm may call into the interpreter and leave the function
   from both sides of a test over the result. The arm's trailing `if`/`elseif`

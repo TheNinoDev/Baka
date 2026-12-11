@@ -93,6 +93,20 @@ enum ConstValue {
     Table(Vec<(Literal, ConstValue)>),
 }
 
+/// A field of a modelled local table. A table node keeps the recursive shape
+/// so a store into a nested constructor is modelled as well; a closure node is
+/// remembered only to prove that no capture reads it; an unknown value is
+/// present but cannot be copied into a sandbox capture.
+#[derive(Clone)]
+enum Field {
+    Lit(Literal),
+    Table(FieldTable),
+    Closure(FuncId),
+    Other,
+}
+
+type FieldTable = Vec<(Literal, Field)>;
+
 #[derive(Clone)]
 enum CandidateKind {
     Closure { fid: FuncId, captures: Vec<Capture> },
@@ -111,10 +125,11 @@ enum CandidateKind {
 enum Capture {
     /// A local whose single definition is a literal.
     Literal(VarId, Literal),
-    /// A local whose single definition is a literal table that the whole
-    /// program only ever reads (index, length). The sandbox gets its own copy
-    /// because the original is provably immutable after construction.
-    Table(VarId, Vec<(Literal, Literal)>),
+    /// A local whose single definition is a table constructor plus a prefix
+    /// of constant field stores. The table is frozen after that prefix, and
+    /// only the fields this candidate reads are copied into the sandbox, so a
+    /// decoder that shares a module table with helpers still evaluates.
+    Table(VarId, Vec<(Literal, ConstValue)>),
     /// A local aliasing a pristine standard library path, such as
     /// `local S = string` captured by a decoder closure.
     Library(VarId, Vec<String>),
@@ -181,6 +196,10 @@ struct Fold<'a> {
     candidates: &'a BTreeMap<CallKey, Candidate>,
     facts: &'a ModuleFacts,
     libs: &'a LibraryKnowledge,
+    /// The immutable local tables of the module, with the closure fields a
+    /// direct field call resolves through.
+    frozen: &'a FrozenModel,
+    /// Fully literal frozen tables, usable as compile-time call arguments.
     tables: &'a BTreeMap<VarId, Vec<(Literal, Literal)>>,
     /// Locals whose single definition is a call of a certified factory with
     /// literal arguments. A call through such a local folds through the
@@ -225,9 +244,12 @@ pub fn run(module: &mut Module) -> EvalStats {
                 libs.root_env,
             )
         });
-    // A literal table is usable as a compile-time value when nothing in the
-    // program writes it. Passing it to a read-only library call is a read.
-    let tables = constant_tables(module, &libs);
+    // A frozen table is immutable after its construction prefix, so a decoder
+    // that reads it may evaluate against a private copy of the fields it
+    // observes. The same proof feeds direct calls through a table field.
+    let frozen = frozen_model(module, &libs);
+    // Only fully literal tables may be handed to a library call.
+    let tables = constant_tables(&frozen);
     let libraries = &libs.aliases;
     let defs = crate::library::collect_definitions(module);
     let captured = crate::reduction::captured(module);
@@ -237,7 +259,7 @@ pub fn run(module: &mut Module) -> EvalStats {
             module,
             fid,
             &bindings,
-            &tables,
+            &frozen,
             &libraries,
             &facts.closure_of_var,
             &libs,
@@ -308,11 +330,14 @@ pub fn run(module: &mut Module) -> EvalStats {
     // A closure stored in a stable table field is called by a direct
     // `t.field(args)` expression rather than through a local alias, so it
     // needs a candidate under its own function id.
-    let field_fns: BTreeSet<FuncId> = facts
+    let mut field_fns: BTreeSet<FuncId> = facts
         .table_fields
         .values()
         .flat_map(|fields| fields.iter().map(|(_, fid)| *fid))
         .collect();
+    for fields in frozen.tables.values() {
+        collect_field_closures(fields, &mut field_fns);
+    }
     for fid in field_fns {
         if let Some(candidate) = build(fid) {
             candidates.entry(CallKey::Closure(fid)).or_insert(candidate);
@@ -326,6 +351,7 @@ pub fn run(module: &mut Module) -> EvalStats {
         candidates: &candidates,
         facts: &facts,
         libs: &libs,
+        frozen: &frozen,
         tables: &tables,
         produced: &produced,
         literals: &bindings,
@@ -533,20 +559,25 @@ fn eval_expr(
 }
 
 /// The certified candidate an expression calls. Besides a local alias and a
-/// closure literal, a read of a proven stable table field names the closure
-/// stored there: `local M = {}; M.f = function(x) ... end; M.f(41)`.
+/// closure literal, a read of a frozen table field names the closure stored
+/// there, including a nested literal path such as `modules[57][2]`.
 fn callee_candidate<'a>(func: &Expr, fold: &'a Fold<'_>) -> Option<&'a Candidate> {
     match func {
         Expr::Var(v) => fold.candidates.get(&CallKey::Var(*v)),
         Expr::Closure(fid) => fold.candidates.get(&CallKey::Closure(*fid)),
         Expr::Index(obj, key) => {
-            let Expr::Var(table) = obj.as_ref() else {
+            // A one-level read of a table proven stable by the analysis facts
+            // still resolves; the frozen model below covers the rest.
+            if let (Expr::Var(table), Expr::Const(key)) = (obj.as_ref(), key.as_ref()) {
+                if let Some(fid) = fold.facts.field_closure(*table, key) {
+                    return fold.candidates.get(&CallKey::Closure(fid));
+                }
+            }
+            let (root, path) = expr_path(func)?;
+            if path.is_empty() {
                 return None;
-            };
-            let Expr::Const(key) = key.as_ref() else {
-                return None;
-            };
-            let fid = fold.facts.field_closure(*table, key)?;
+            }
+            let fid = field_closure_at(fold.frozen.tables.get(&root)?, &path)?;
             fold.candidates.get(&CallKey::Closure(fid))
         }
         _ => None,
@@ -904,7 +935,7 @@ fn fold_library_path(
                         baka_runtime::CallbackCapture::Literal(*v, lit.clone())
                     }
                     Capture::Table(v, pairs) => {
-                        baka_runtime::CallbackCapture::Table(*v, pairs.clone())
+                        baka_runtime::CallbackCapture::Table(*v, flat_pairs(pairs)?)
                     }
                     Capture::Library(v, path) => {
                         baka_runtime::CallbackCapture::Library(*v, path.clone())
@@ -1007,12 +1038,7 @@ fn callback_argument<'a>(e: &'a Expr, fold: &'a Fold<'_>) -> Option<(FuncId, &'a
 fn capture_size(capture: &Capture) -> usize {
     match capture {
         Capture::Literal(_, lit) => literal_size(lit),
-        Capture::Table(_, pairs) => {
-            32 + pairs
-                .iter()
-                .map(|(k, v)| literal_size(k) + literal_size(v) + 16)
-                .sum::<usize>()
-        }
+        Capture::Table(_, pairs) => table_size(pairs),
         Capture::Library(_, path) => path.iter().map(|p| p.len() + 1).sum(),
         Capture::Helper(_, _) => 8,
     }
@@ -1296,14 +1322,6 @@ fn const_value(e: &Expr) -> Option<ConstValue> {
     Some(ConstValue::Table(literal_table(e)?))
 }
 
-/// The flat form of a literal table, used where a table is passed to a
-/// capture or an environment that only accepts primitive fields.
-/// The flat form of a literal table constructor, used where only primitive
-/// fields are accepted.
-fn literal_pairs(e: &Expr) -> Option<Vec<(Literal, Literal)>> {
-    flat_pairs(&literal_table(e)?)
-}
-
 fn flat_pairs(pairs: &[(Literal, ConstValue)]) -> Option<Vec<(Literal, Literal)>> {
     pairs
         .iter()
@@ -1332,14 +1350,24 @@ fn const_value_to_runtime(v: &ConstValue) -> Option<Value> {
     }
 }
 
-/// Build the runtime value for a captured flat literal table.
-fn flat_table_value(pairs: &[(Literal, Literal)]) -> Option<Value> {
-    let mut table = Table::new();
-    for (k, v) in pairs {
-        let key = LuaKey::from_value(&literal_value(k))?;
-        table.set(key, literal_value(v));
+/// Record every table inside a captured value so a result that aliases one is
+/// refused: the original program can still observe those tables through the
+/// captured name, so rebuilding one as a fresh constructor would change its
+/// identity.
+fn note_capture_identity(value: &Value, seen: &mut BTreeSet<usize>, depth: u32) {
+    if depth > MAX_PROBE_DEPTH {
+        return;
     }
-    Some(Value::Table(Rc::new(RefCell::new(table))))
+    let Value::Table(table) = value else {
+        return;
+    };
+    if !seen.insert(Rc::as_ptr(table) as usize) {
+        return;
+    }
+    let entries = table.borrow().entries();
+    for (_, inner) in entries {
+        note_capture_identity(&inner, seen, depth + 1);
+    }
 }
 
 /// Build the runtime value for a compile-time argument.
@@ -1408,10 +1436,8 @@ fn evaluate(
         match capture {
             Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
             Capture::Table(v, pairs) => {
-                let value = flat_table_value(pairs)?;
-                if let Value::Table(table) = &value {
-                    seen.insert(Rc::as_ptr(table) as usize);
-                }
+                let value = table_value(pairs)?;
+                note_capture_identity(&value, &mut seen, 0);
                 captured.push((*v, value));
             }
             Capture::Library(v, path) => libraries.push((*v, path.clone())),
@@ -1549,10 +1575,8 @@ fn evaluate_returned(
         match capture {
             Capture::Literal(v, lit) => captured.push((*v, literal_value(lit))),
             Capture::Table(v, pairs) => {
-                let value = flat_table_value(pairs)?;
-                if let Value::Table(table) = &value {
-                    seen.insert(Rc::as_ptr(table) as usize);
-                }
+                let value = table_value(pairs)?;
+                note_capture_identity(&value, &mut seen, 0);
                 captured.push((*v, value));
             }
             Capture::Library(v, path) => libraries.push((*v, path.clone())),
@@ -2227,8 +2251,8 @@ fn literal_value(l: &Literal) -> Value {
 /// Prove that a closure with captures may be evaluated out of context.
 ///
 /// Captures are only accepted when they name a local with exactly one write and
-/// that write is a literal, an immutable literal table, a pristine library
-/// alias, or another closure that passes this same proof. Because the binding
+/// that write is a literal, a frozen table whose observed fields can be copied,
+/// a pristine library alias, or another closure that passes this same proof. Because the binding
 /// is never written again, the captured value is the same at every point after
 /// the declaration. Anything else (parameters, mutable tables, loop variables)
 /// is refused, and a cycle of helpers is refused by the visiting set.
@@ -2244,20 +2268,27 @@ fn candidate_captures(
     module: &Module,
     fid: FuncId,
     bindings: &BTreeMap<VarId, Literal>,
-    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    frozen: &FrozenModel,
     libraries: &BTreeMap<VarId, Vec<String>>,
     helpers: &BTreeMap<VarId, FuncId>,
     libs: &LibraryKnowledge,
     metatables_reachable: bool,
     sanitized: Option<&Block>,
 ) -> Option<Vec<Capture>> {
+    // A captured frozen table is copied field by field. The projection covers
+    // every read the candidate and its whole helper worklist can observe, so a
+    // shared module table is not refused because of a field nobody reads.
+    let worklist = capture_worklist(module, fid, helpers);
+    let reads = merged_reads(&frozen.reads, &worklist);
+    let projections = project_all(frozen, &reads);
     let mut visiting = BTreeSet::new();
     visiting.insert(fid);
     candidate_captures_inner(
         module,
         fid,
         bindings,
-        tables,
+        frozen,
+        &projections,
         libraries,
         helpers,
         libs,
@@ -2271,7 +2302,8 @@ fn candidate_captures_inner(
     module: &Module,
     fid: FuncId,
     bindings: &BTreeMap<VarId, Literal>,
-    tables: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    frozen: &FrozenModel,
+    projections: &Projections,
     libraries: &BTreeMap<VarId, Vec<String>>,
     helpers: &BTreeMap<VarId, FuncId>,
     libs: &LibraryKnowledge,
@@ -2318,12 +2350,30 @@ fn candidate_captures_inner(
             }
         }
     }
+    // Two names of one table would materialise as two distinct tables in the
+    // sandbox, and code that compares them would see a different program. A
+    // single capture entry per table keeps identity exact.
+    let mut table_roots: BTreeSet<VarId> = BTreeSet::new();
     let mut captures = Vec::with_capacity(needed.len());
     for v in &needed {
         if let Some(lit) = bindings.get(v) {
             captures.push(Capture::Literal(*v, lit.clone()));
-        } else if let Some(pairs) = tables.get(v) {
-            captures.push(Capture::Table(*v, pairs.clone()));
+        } else if frozen.contains(*v) {
+            // The projection is the exact set of fields this candidate can
+            // observe. A field that could not be copied refuses the capture.
+            if let Some(pairs) = projections.ok.get(v) {
+                if !table_roots.insert(frozen.canonical(*v)) {
+                    return None;
+                }
+                captures.push(Capture::Table(*v, pairs.clone()));
+            } else if projections.unread.contains(v) {
+                // The name is captured by a closure that never reads it. An
+                // empty table keeps the cell bound without inventing a value
+                // any evaluated code could observe.
+                captures.push(Capture::Table(*v, Vec::new()));
+            } else {
+                return None;
+            }
         } else if let Some(path) = libraries.get(v) {
             // The environment table is not a library: a closure that reads a
             // field of it may observe any global, and the sandbox environment
@@ -2345,7 +2395,8 @@ fn candidate_captures_inner(
                 module,
                 *helper,
                 bindings,
-                tables,
+                frozen,
+                projections,
                 libraries,
                 helpers,
                 libs,
@@ -2660,32 +2711,280 @@ fn constant_bindings(module: &Module) -> BTreeMap<VarId, Literal> {
     out
 }
 
-/// The modelled tables of one module, including names that only alias another
-/// modelled binding (`local u = t`). Aliases are entries of `pairs` as well, so
-/// a closure that captures the alias receives its own copy in the sandbox. The
-/// alias map is only needed to invalidate the whole group: the real program has
-/// one table object, so an escape through any name makes every name stale.
-struct TableModel<'a> {
-    pairs: &'a BTreeMap<VarId, Vec<(Literal, Literal)>>,
-    aliases: &'a BTreeMap<VarId, VarId>,
+/// A field key with Lua equality: an integral float and an integer name the
+/// same key, and a NaN is not a key at all.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldKey {
+    Bool(bool),
+    Int(i64),
+    Num(u64),
+    Str(Vec<u8>),
 }
 
-impl TableModel<'_> {
+fn field_key(literal: &Literal) -> Option<FieldKey> {
+    match literal {
+        Literal::Nil => None,
+        Literal::Bool(b) => Some(FieldKey::Bool(*b)),
+        Literal::Int(i) => Some(FieldKey::Int(*i)),
+        Literal::Num(n) => {
+            if n.is_nan() {
+                None
+            } else if let Some(i) = baka_ir::num::float_to_int(*n) {
+                Some(FieldKey::Int(i))
+            } else {
+                Some(FieldKey::Num(n.to_bits()))
+            }
+        }
+        Literal::Str(s) => Some(FieldKey::Str(s.clone())),
+    }
+}
+
+fn field_slot(fields: &FieldTable, key: &Literal) -> Option<usize> {
+    let wanted = field_key(key)?;
+    fields
+        .iter()
+        .position(|(stored, _)| field_key(stored).as_ref() == Some(&wanted))
+}
+
+fn field_at<'a>(fields: &'a FieldTable, path: &[FieldKey]) -> Option<&'a Field> {
+    let (first, rest) = path.split_first()?;
+    let (_, value) = fields
+        .iter()
+        .find(|(stored, _)| field_key(stored).as_ref() == Some(first))?;
+    if rest.is_empty() {
+        return Some(value);
+    }
+    match value {
+        Field::Table(inner) => field_at(inner, rest),
+        Field::Lit(_) | Field::Closure(_) | Field::Other => None,
+    }
+}
+
+fn integer_literal(literal: &Literal) -> Option<i64> {
+    match literal {
+        Literal::Int(i) => Some(*i),
+        Literal::Num(n) => baka_ir::num::float_to_int(*n),
+        _ => None,
+    }
+}
+
+/// The fields of a table constructor whose keys are all literal. A trailing
+/// call or vararg expands to an unknown number of fields, a computed key
+/// depends on runtime state and a duplicate key leaves the final value to an
+/// unspecified assignment order. Nil-valued positional fields are holes whose
+/// length a copied table could not reproduce. Every such shape is refused
+/// instead of guessed.
+fn constructor_model(entries: &[TableEntry]) -> Option<FieldTable> {
+    if matches!(
+        entries.last(),
+        Some(TableEntry::Value(
+            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg
+        ))
+    ) {
+        return None;
+    }
+    // " { 10, [1] = 20 } " stores 20 in Luau and 10 in PUC Lua, because Lua
+    // flushes the buffered list after the keyed field. Refuse the collision.
+    let list = entries
+        .iter()
+        .filter(|entry| matches!(entry, TableEntry::Value(_)))
+        .count() as i64;
+    for entry in entries {
+        if let TableEntry::Indexed { key, .. } = entry {
+            if let Some(index) = key.as_literal().as_ref().and_then(integer_literal) {
+                if (1..=list).contains(&index) {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut fields: FieldTable = Vec::new();
+    let mut seen: BTreeSet<LuaKey> = BTreeSet::new();
+    let mut next = 1i64;
+    for entry in entries {
+        let (key, value) = match entry {
+            TableEntry::Named { name, value } => (Literal::Str(name.clone()), value),
+            TableEntry::Indexed { key, value } => (key.as_literal()?, value),
+            TableEntry::Value(value) => {
+                if matches!(value, Expr::Const(Literal::Nil)) {
+                    return None;
+                }
+                let index = next;
+                next = next.checked_add(1)?;
+                (Literal::Int(index), value)
+            }
+        };
+        if field_key(&key).is_none() {
+            return None;
+        }
+        let lookup = LuaKey::from_value(&literal_value(&key))?;
+        if !seen.insert(lookup) {
+            return None;
+        }
+        if let Some(value) = field_value(value) {
+            fields.push((key, value));
+        }
+    }
+    Some(fields)
+}
+
+/// Classify a field value. A literal is materialisable; a constructor keeps its
+/// fields so a nested read can be projected; a closure is remembered for a
+/// direct field call; anything else is present but cannot be materialised. A
+/// nil value means the key is absent.
+fn field_value(e: &Expr) -> Option<Field> {
+    match e {
+        Expr::Const(Literal::Nil) => None,
+        Expr::Const(lit) => Some(Field::Lit(lit.clone())),
+        Expr::Table(entries) => Some(match constructor_model(entries) {
+            Some(fields) => Field::Table(fields),
+            None => Field::Other,
+        }),
+        Expr::Closure(fid) => Some(Field::Closure(*fid)),
+        _ => Some(Field::Other),
+    }
+}
+
+/// Install a field at a literal path. Every intermediate step must already be
+/// a modelled table, so a store into a value that is not a constructor cannot
+/// create a shape the model did not see. Returns None when the store is not a
+/// construction step.
+fn set_field_path(fields: &mut FieldTable, path: &[Literal], value: Option<Field>) -> Option<()> {
+    let (key, rest) = path.split_first()?;
+    if field_key(key).is_none() {
+        return None;
+    }
+    let index = match field_slot(fields, key) {
+        Some(index) => index,
+        None => {
+            if rest.is_empty() {
+                if let Some(value) = value {
+                    fields.push((key.clone(), value));
+                }
+                return Some(());
+            }
+            return None;
+        }
+    };
+    if rest.is_empty() {
+        match value {
+            Some(value) => fields[index].1 = value,
+            None => {
+                fields.remove(index);
+            }
+        }
+        return Some(());
+    }
+    match &mut fields[index].1 {
+        Field::Table(inner) => set_field_path(inner, rest, value),
+        Field::Lit(_) | Field::Closure(_) | Field::Other => None,
+    }
+}
+
+fn set_field_path_keys(fields: &mut FieldTable, path: &[FieldKey], value: Field) -> Option<()> {
+    let (first, rest) = path.split_first()?;
+    let index = fields
+        .iter()
+        .position(|(stored, _)| field_key(stored).as_ref() == Some(first))?;
+    if rest.is_empty() {
+        fields[index].1 = value;
+        return Some(());
+    }
+    match &mut fields[index].1 {
+        Field::Table(inner) => set_field_path_keys(inner, rest, value),
+        Field::Lit(_) | Field::Closure(_) | Field::Other => None,
+    }
+}
+
+fn place_path(place: &Place) -> Option<(VarId, Vec<Literal>)> {
+    match place {
+        Place::Index { obj, key } => {
+            let key = key.as_literal()?;
+            let (var, mut path) = expr_path(obj)?;
+            path.push(key);
+            Some((var, path))
+        }
+        Place::Var(_) | Place::Global(_) => None,
+    }
+}
+
+/// The root local and the literal keys of an index chain ("t.a[1].b").
+fn expr_path(e: &Expr) -> Option<(VarId, Vec<Literal>)> {
+    match e {
+        Expr::Var(v) => Some((*v, Vec::new())),
+        Expr::Index(obj, key) => {
+            let key = key.as_literal()?;
+            let (var, mut path) = expr_path(obj)?;
+            path.push(key);
+            Some((var, path))
+        }
+        _ => None,
+    }
+}
+
+fn mentions_local(e: &Expr, var: VarId) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_expr(e, &mut |e| {
+        if matches!(e, Expr::Var(v) if *v == var) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn block_has_goto(block: &Block) -> bool {
+    let mut found = false;
+    baka_analysis::walk::each_block(block, &mut |inner| {
+        if inner
+            .stmts
+            .iter()
+            .any(|st| matches!(st.kind, StmtKind::Goto(_) | StmtKind::Label(_)))
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// A table whose fields are fixed by its constructor and the constant stores
+/// directly after it, and which the whole program only ever reads through
+/// literal keys or the length operator. The table cannot be mutated after the
+/// prefix, so a decoder closure may evaluate against a private copy of the
+/// fields it reads.
+#[derive(Default)]
+struct FrozenModel {
+    tables: BTreeMap<VarId, FieldTable>,
+    aliases: BTreeMap<VarId, VarId>,
+    /// Statement offsets of the construction stores, which are part of the
+    /// declaration rather than a later mutation.
+    allowed: BTreeMap<VarId, BTreeSet<u32>>,
+    /// Every observation of every frozen table per function. A candidate is
+    /// evaluated against the union of the reads of its whole helper worklist.
+    reads: FrozenReads,
+}
+
+impl FrozenModel {
     fn canonical(&self, v: VarId) -> VarId {
         self.aliases.get(&v).copied().unwrap_or(v)
     }
 
     fn contains(&self, v: VarId) -> bool {
-        self.pairs.contains_key(&v)
+        self.tables.contains_key(&v)
+    }
+
+    fn is_allowed(&self, v: VarId, span: u32) -> bool {
+        self.allowed
+            .get(&self.canonical(v))
+            .is_some_and(|spans| spans.contains(&span))
     }
 }
 
-/// Resolve `local u = t` chains to the constructor binding. A binding qualifies
+/// Resolve "local u = t" chains to the constructor binding. A binding qualifies
 /// only when its single definition is a bare read of a modelled table or of
 /// another proven alias, so no branch, call or store can change what it names.
 fn collect_table_aliases(
     defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
-    roots: &BTreeMap<VarId, Vec<(Literal, Literal)>>,
+    roots: &BTreeMap<VarId, FieldTable>,
 ) -> BTreeMap<VarId, VarId> {
     let mut aliases: BTreeMap<VarId, VarId> = BTreeMap::new();
     loop {
@@ -2713,74 +3012,776 @@ fn collect_table_aliases(
     }
 }
 
-/// Locals with exactly one literal-table definition that the whole program
-/// only reads. Such a table has the same contents at every call site after its
-/// declaration, so a decoder closure may receive a private copy in the sandbox.
-/// A binding whose single definition is a bare reference to such a table is an
-/// alias of the same immutable object and is modelled the same way.
-fn constant_tables(
-    module: &Module,
-    libs: &LibraryKnowledge,
-) -> BTreeMap<VarId, Vec<(Literal, Literal)>> {
+/// Build the frozen-table model for the module.
+///
+/// A table qualifies when its single definition is a constructor whose keys
+/// are literal and every following statement of the same block is a store into
+/// a literal path of that table. The prefix runs before any other statement,
+/// so no observer can see a partial table. After the prefix every use in the
+/// whole module must be a literal-key read, a length read or a read-only
+/// library argument; aliases are followed, and a bare value use, a call with
+/// the table as an argument, or a store through it discards the model.
+fn frozen_model(module: &Module, libs: &LibraryKnowledge) -> FrozenModel {
     let defs = crate::library::collect_definitions(module);
-    let mut tables = BTreeMap::new();
-    for (v, writes) in &defs {
-        if writes.len() != 1 {
+    let mut tables: BTreeMap<VarId, FieldTable> = BTreeMap::new();
+    let mut allowed: BTreeMap<VarId, BTreeSet<u32>> = BTreeMap::new();
+    let mut goto_functions = BTreeSet::new();
+    for function in &module.functions {
+        if block_has_goto(&function.body) {
+            goto_functions.insert(function.id);
+        }
+    }
+    for function in &module.functions {
+        if goto_functions.contains(&function.id) {
             continue;
         }
-        // The synthetic `_ENV` cell holds the real global table before its
-        // first write; a decoder must not receive a private literal copy.
-        if module.env == Some(*v) {
-            continue;
-        }
-        let Some(Some(expr)) = writes.first() else {
-            continue;
-        };
-        if let Some(pairs) = literal_pairs(expr) {
-            tables.insert(*v, pairs);
-        }
+        baka_analysis::walk::each_block(&function.body, &mut |block| {
+            for (index, st) in block.stmts.iter().enumerate() {
+                let StmtKind::Local { vars, values } = &st.kind else {
+                    continue;
+                };
+                for (slot, var) in vars.iter().enumerate() {
+                    if tables.contains_key(var) || module.env == Some(*var) {
+                        continue;
+                    }
+                    let Some(writes) = defs.get(var) else {
+                        continue;
+                    };
+                    if writes.len() != 1 {
+                        continue;
+                    }
+                    let Some(Expr::Table(entries)) = values.get(slot) else {
+                        continue;
+                    };
+                    let Some(mut fields) = constructor_model(entries) else {
+                        continue;
+                    };
+                    let mut spans = BTreeSet::new();
+                    for later in &block.stmts[index + 1..] {
+                        let StmtKind::Assign { targets, values } = &later.kind else {
+                            break;
+                        };
+                        let ([place], [value]) = (targets.as_slice(), values.as_slice()) else {
+                            break;
+                        };
+                        let Some((target, path)) = place_path(place) else {
+                            break;
+                        };
+                        if target != *var || mentions_local(value, *var) {
+                            break;
+                        }
+                        if set_field_path(&mut fields, &path, field_value(value)).is_none() {
+                            break;
+                        }
+                        spans.insert(later.span.start);
+                    }
+                    tables.insert(*var, fields);
+                    allowed.insert(*var, spans);
+                }
+            }
+        });
     }
     if tables.is_empty() {
-        return tables;
+        return FrozenModel::default();
     }
     let aliases = collect_table_aliases(&defs, &tables);
-    let roots: Vec<(VarId, VarId)> = aliases
-        .iter()
-        .map(|(alias, root)| (*alias, *root))
-        .collect();
-    for (alias, root) in roots {
-        if let Some(pairs) = tables.get(&root).cloned() {
-            tables.insert(alias, pairs);
+    let mut models = tables.clone();
+    for (alias, root) in &aliases {
+        if let Some(fields) = tables.get(root) {
+            models.insert(*alias, fields.clone());
         }
     }
-    let model = TableModel { pairs: &tables, aliases: &aliases };
-    // Everything that is not a plain read is an escape: a store through the
-    // table, an unknown call argument, a method receiver, a capture used in any
-    // other way. A bare table passed to a proven read-only library member
-    // (string.gsub's replacement map, table.concat's source) stays a read
-    // because that member cannot write it. Only a bare index chain and a length
-    // read keep the table provably unchanged.
+    let mut model = FrozenModel {
+        tables: models,
+        aliases,
+        allowed,
+        reads: FrozenReads::default(),
+    };
     let mut escaped = BTreeSet::new();
-    for f in &module.functions {
-        scan_table_escapes_block(&f.body, &model, libs, &mut escaped);
+    for function in &module.functions {
+        scan_table_escapes_block(&function.body, &model, libs, &mut escaped);
     }
     if !escaped.is_empty() {
         let roots: BTreeSet<VarId> = escaped.iter().map(|v| model.canonical(*v)).collect();
-        let stale: Vec<VarId> = tables
+        let stale: Vec<VarId> = model
+            .tables
             .keys()
             .copied()
             .filter(|v| roots.contains(&model.canonical(*v)))
             .collect();
         for v in stale {
-            tables.remove(&v);
+            model.tables.remove(&v);
         }
     }
-    tables
+    // A nested table stored in a field may be observed as a value elsewhere,
+    // for example a local alias followed by a write through that alias. The
+    // outer table is still only read through the root, so the model stays and
+    // the nested field becomes unmaterialisable.
+    let nested = scan_value_uses(module, &model);
+    for (root, path) in &nested {
+        let canonical = model.canonical(*root);
+        let names: Vec<VarId> = model
+            .tables
+            .keys()
+            .copied()
+            .filter(|v| model.canonical(*v) == canonical)
+            .collect();
+        for v in names {
+            if let Some(fields) = model.tables.get_mut(&v) {
+                let _ = set_field_path_keys(fields, path, Field::Other);
+            }
+        }
+    }
+    let reads = frozen_reads(module, &model);
+    model.reads = reads;
+    model
+}
+
+/// Derive the fully literal tables used as compile-time call arguments from
+/// the frozen model. A table with any non-literal field is not a constant
+/// value: the caller could observe the field, and a flat copy cannot reproduce
+/// a closure, a nested table or an unknown value.
+fn constant_tables(model: &FrozenModel) -> BTreeMap<VarId, Vec<(Literal, Literal)>> {
+    let mut out = BTreeMap::new();
+    for (var, fields) in &model.tables {
+        let pairs: Option<Vec<(Literal, Literal)>> = fields
+            .iter()
+            .map(|(key, value)| match value {
+                Field::Lit(lit) => Some((key.clone(), lit.clone())),
+                Field::Table(_) | Field::Closure(_) | Field::Other => None,
+            })
+            .collect();
+        if let Some(pairs) = pairs {
+            out.insert(*var, pairs);
+        }
+    }
+    out
+}
+
+/// Reads observed on one frozen table by one function.
+#[derive(Clone, Default)]
+struct TableReads {
+    /// Paths whose whole value is observed. A literal endpoint copies that
+    /// field; a nested table endpoint copies the entire subtree, because the
+    /// value may be handed to code that reads every field. A dynamic step
+    /// records its prefix, so an unknown key forces the whole table.
+    all: BTreeSet<Vec<FieldKey>>,
+    /// Paths whose length is observed.
+    lengths: BTreeSet<Vec<FieldKey>>,
+    /// The table itself is used as a value.
+    bare: bool,
+}
+
+impl TableReads {
+    fn merge(&mut self, other: &TableReads) {
+        self.all.extend(other.all.iter().cloned());
+        self.lengths.extend(other.lengths.iter().cloned());
+        self.bare |= other.bare;
+    }
+}
+
+type FrozenReads = BTreeMap<FuncId, BTreeMap<VarId, TableReads>>;
+
+fn frozen_reads(module: &Module, model: &FrozenModel) -> FrozenReads {
+    let mut out = BTreeMap::new();
+    for function in &module.functions {
+        let mut reads: BTreeMap<VarId, TableReads> = BTreeMap::new();
+        read_block(&function.body, model, &mut reads);
+        if !reads.is_empty() {
+            out.insert(function.id, reads);
+        }
+    }
+    out
+}
+
+fn merged_reads(
+    reads: &FrozenReads,
+    functions: &BTreeSet<FuncId>,
+) -> BTreeMap<VarId, TableReads> {
+    let mut out: BTreeMap<VarId, TableReads> = BTreeMap::new();
+    for f in functions {
+        let Some(per_function) = reads.get(f) else {
+            continue;
+        };
+        for (var, read) in per_function {
+            out.entry(*var).or_default().merge(read);
+        }
+    }
+    out
+}
+
+/// The root local and its key expressions, from the first key to the last.
+fn chain_parts(e: &Expr) -> Option<(VarId, Vec<&Expr>)> {
+    match e {
+        Expr::Var(v) => Some((*v, Vec::new())),
+        Expr::Index(obj, key) => {
+            let (var, mut keys) = chain_parts(obj)?;
+            keys.push(key);
+            Some((var, keys))
+        }
+        _ => None,
+    }
+}
+
+fn path_below(path: &[FieldKey], node: &[FieldKey]) -> bool {
+    path.len() > node.len() && path.starts_with(node)
+}
+
+fn read_block(block: &Block, model: &FrozenModel, reads: &mut BTreeMap<VarId, TableReads>) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Local { vars, values } => {
+                for (index, e) in values.iter().enumerate() {
+                    // `local u = t` names the same table; it is not a value
+                    // observation. Reads through `u` are recorded under the
+                    // alias and merged into the canonical projection.
+                    let alias_init = vars.get(index).is_some_and(|v| {
+                        model.aliases.contains_key(v)
+                            && matches!(
+                                e,
+                                Expr::Var(src) if model.canonical(*src) == model.canonical(*v)
+                            )
+                    });
+                    if !alias_init {
+                        read_expr(e, model, reads);
+                    }
+                }
+            }
+            StmtKind::Assign { targets, values } => {
+                for target in targets {
+                    if let Place::Index { obj, key } = target {
+                        read_receiver(obj, model, reads);
+                        read_expr(key, model, reads);
+                    }
+                }
+                for e in values {
+                    read_expr(e, model, reads);
+                }
+            }
+            StmtKind::Expr(e) => read_expr(e, model, reads),
+            StmtKind::Do(inner) => read_block(inner, model, reads),
+            StmtKind::If { branches, else_block } => {
+                for (cond, body) in branches {
+                    read_expr(cond, model, reads);
+                    read_block(body, model, reads);
+                }
+                if let Some(body) = else_block {
+                    read_block(body, model, reads);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                read_expr(cond, model, reads);
+                read_block(body, model, reads);
+            }
+            StmtKind::Repeat { body, cond } => {
+                read_block(body, model, reads);
+                read_expr(cond, model, reads);
+            }
+            StmtKind::NumericFor {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                read_expr(start, model, reads);
+                read_expr(limit, model, reads);
+                if let Some(step) = step {
+                    read_expr(step, model, reads);
+                }
+                read_block(body, model, reads);
+            }
+            StmtKind::GenericFor { exprs, body, .. } => {
+                for e in exprs {
+                    read_expr(e, model, reads);
+                }
+                read_block(body, model, reads);
+            }
+            StmtKind::Return { values } => {
+                for e in values {
+                    read_expr(e, model, reads);
+                }
+            }
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Goto(_)
+            | StmtKind::Label(_)
+            | StmtKind::TypeAlias { .. } => {}
+        }
+    }
+}
+
+fn read_receiver(e: &Expr, model: &FrozenModel, reads: &mut BTreeMap<VarId, TableReads>) {
+    match e {
+        Expr::Var(_) => {}
+        Expr::Index(obj, key) => {
+            read_receiver(obj, model, reads);
+            read_expr(key, model, reads);
+        }
+        other => read_expr(other, model, reads),
+    }
+}
+
+fn read_expr(e: &Expr, model: &FrozenModel, reads: &mut BTreeMap<VarId, TableReads>) {
+    match e {
+        Expr::Index(obj, key) => {
+            if let Some((root, keys)) = chain_parts(e) {
+                if model.contains(root) {
+                    let mut prefix: Vec<FieldKey> = Vec::new();
+                    let mut dynamic = false;
+                    for key in &keys {
+                        read_expr(key, model, reads);
+                        if dynamic {
+                            continue;
+                        }
+                        match key.as_literal().as_ref().and_then(field_key) {
+                            Some(next) => prefix.push(next),
+                            None => {
+                                dynamic = true;
+                                reads.entry(root).or_default().all.insert(prefix.clone());
+                            }
+                        }
+                    }
+                    if !dynamic {
+                        // The endpoint is the whole value of this expression:
+                        // a literal field, a nested table passed on, or the
+                        // receiver of an operator. Copying the complete value
+                        // is the only sound reading without a consumer proof.
+                        reads.entry(root).or_default().all.insert(prefix);
+                    }
+                    return;
+                }
+            }
+            read_expr(obj, model, reads);
+            read_expr(key, model, reads);
+        }
+        Expr::Unary {
+            op: baka_parser::UnOp::Len,
+            operand,
+        } => {
+            if let Some((root, keys)) = chain_parts(operand) {
+                if model.contains(root) {
+                    let mut prefix: Vec<FieldKey> = Vec::new();
+                    let mut dynamic = false;
+                    for key in &keys {
+                        read_expr(key, model, reads);
+                        if dynamic {
+                            continue;
+                        }
+                        match key.as_literal().as_ref().and_then(field_key) {
+                            Some(next) => prefix.push(next),
+                            None => dynamic = true,
+                        }
+                    }
+                    let entry = reads.entry(root).or_default();
+                    if dynamic {
+                        entry.all.insert(prefix);
+                    } else {
+                        entry.lengths.insert(prefix);
+                    }
+                    return;
+                }
+            }
+            read_expr(operand, model, reads);
+        }
+        Expr::Unary { operand, .. } => read_expr(operand, model, reads),
+        Expr::FastPow { base, .. } => read_expr(base, model, reads),
+        Expr::Call { func, args } => {
+            read_expr(func, model, reads);
+            for arg in args {
+                read_expr(arg, model, reads);
+            }
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            read_expr(obj, model, reads);
+            for arg in args {
+                read_expr(arg, model, reads);
+            }
+        }
+        Expr::Table(entries) => {
+            for entry in entries {
+                match entry {
+                    TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                        read_expr(value, model, reads);
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        read_expr(key, model, reads);
+                        read_expr(value, model, reads);
+                    }
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            read_expr(lhs, model, reads);
+            read_expr(rhs, model, reads);
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => read_expr(inner, model, reads),
+        Expr::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            read_expr(cond, model, reads);
+            read_expr(then_body, model, reads);
+            read_expr(else_body, model, reads);
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPartIr::Expr(inner) = part {
+                    read_expr(inner, model, reads);
+                }
+            }
+        }
+        Expr::Var(v) => {
+            if model.contains(*v) {
+                reads.entry(*v).or_default().bare = true;
+            }
+        }
+        Expr::Const(_) | Expr::Global(_) | Expr::Closure(_) | Expr::Vararg => {}
+    }
+}
+
+/// Field paths that are observed as a value while the model only proves
+/// literal-key reads. A nested table in such a position may be aliased and
+/// mutated by the alias, so it cannot be copied.
+fn scan_value_uses(module: &Module, model: &FrozenModel) -> BTreeSet<(VarId, Vec<FieldKey>)> {
+    let mut out = BTreeSet::new();
+    for function in &module.functions {
+        value_block(&function.body, model, &mut out);
+    }
+    out
+}
+
+type ValueUses = BTreeSet<(VarId, Vec<FieldKey>)>;
+
+fn value_block(block: &Block, model: &FrozenModel, out: &mut ValueUses) {
+    for st in &block.stmts {
+        match &st.kind {
+            StmtKind::Local { vars, values } => {
+                for (index, e) in values.iter().enumerate() {
+                    let alias_init = vars.get(index).is_some_and(|v| {
+                        model.aliases.contains_key(v)
+                            && matches!(
+                                e,
+                                Expr::Var(src) if model.canonical(*src) == model.canonical(*v)
+                            )
+                    });
+                    if !alias_init {
+                        value_expr(e, model, out);
+                    }
+                }
+            }
+            StmtKind::Assign { targets, values } => {
+                for target in targets {
+                    if let Place::Index { obj, key } = target {
+                        value_receiver(obj, model, out);
+                        value_expr(key, model, out);
+                    }
+                }
+                for e in values {
+                    value_expr(e, model, out);
+                }
+            }
+            StmtKind::Expr(e) => value_expr(e, model, out),
+            StmtKind::Do(inner) => value_block(inner, model, out),
+            StmtKind::If { branches, else_block } => {
+                for (cond, body) in branches {
+                    value_expr(cond, model, out);
+                    value_block(body, model, out);
+                }
+                if let Some(body) = else_block {
+                    value_block(body, model, out);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                value_expr(cond, model, out);
+                value_block(body, model, out);
+            }
+            StmtKind::Repeat { body, cond } => {
+                value_block(body, model, out);
+                value_expr(cond, model, out);
+            }
+            StmtKind::NumericFor {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                value_expr(start, model, out);
+                value_expr(limit, model, out);
+                if let Some(step) = step {
+                    value_expr(step, model, out);
+                }
+                value_block(body, model, out);
+            }
+            StmtKind::GenericFor { exprs, body, .. } => {
+                for e in exprs {
+                    value_expr(e, model, out);
+                }
+                value_block(body, model, out);
+            }
+            StmtKind::Return { values } => {
+                for e in values {
+                    value_expr(e, model, out);
+                }
+            }
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Goto(_)
+            | StmtKind::Label(_)
+            | StmtKind::TypeAlias { .. } => {}
+        }
+    }
+}
+
+fn value_receiver(e: &Expr, model: &FrozenModel, out: &mut ValueUses) {
+    match e {
+        Expr::Var(_) => {}
+        Expr::Index(obj, key) => {
+            value_receiver(obj, model, out);
+            value_expr(key, model, out);
+        }
+        other => value_expr(other, model, out),
+    }
+}
+
+fn value_expr(e: &Expr, model: &FrozenModel, out: &mut ValueUses) {
+    match e {
+        Expr::Index(obj, key) => {
+            if let Some((root, keys)) = chain_parts(e) {
+                if model.contains(root) {
+                    let path: Option<Vec<FieldKey>> = keys
+                        .iter()
+                        .map(|k| k.as_literal().as_ref().and_then(field_key))
+                        .collect();
+                    if let Some(path) = path {
+                        if matches!(
+                            field_at(&model.tables[&root], &path),
+                            Some(Field::Table(_))
+                        ) {
+                            out.insert((root, path));
+                        }
+                    }
+                    for key in &keys {
+                        value_expr(key, model, out);
+                    }
+                    return;
+                }
+            }
+            value_expr(obj, model, out);
+            value_expr(key, model, out);
+        }
+        Expr::Unary {
+            op: baka_parser::UnOp::Len,
+            operand,
+        } => {
+            if let Some((root, keys)) = chain_parts(operand) {
+                if model.contains(root) {
+                    for key in &keys {
+                        value_expr(key, model, out);
+                    }
+                    return;
+                }
+            }
+            value_expr(operand, model, out);
+        }
+        Expr::Unary { operand, .. } => value_expr(operand, model, out),
+        Expr::FastPow { base, .. } => value_expr(base, model, out),
+        Expr::Call { func, args } => {
+            value_expr(func, model, out);
+            for arg in args {
+                value_expr(arg, model, out);
+            }
+        }
+        Expr::MethodCall { obj, args, .. } => {
+            value_expr(obj, model, out);
+            for arg in args {
+                value_expr(arg, model, out);
+            }
+        }
+        Expr::Table(entries) => {
+            for entry in entries {
+                match entry {
+                    TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                        value_expr(value, model, out);
+                    }
+                    TableEntry::Indexed { key, value } => {
+                        value_expr(key, model, out);
+                        value_expr(value, model, out);
+                    }
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            value_expr(lhs, model, out);
+            value_expr(rhs, model, out);
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => value_expr(inner, model, out),
+        Expr::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            value_expr(cond, model, out);
+            value_expr(then_body, model, out);
+            value_expr(else_body, model, out);
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPartIr::Expr(inner) = part {
+                    value_expr(inner, model, out);
+                }
+            }
+        }
+        Expr::Const(_) | Expr::Global(_) | Expr::Var(_) | Expr::Closure(_) | Expr::Vararg => {}
+    }
+}
+
+/// A materialised projection of one frozen table. "ok" holds exactly the
+/// fields a candidate can observe; a table whose reads cannot be copied is
+/// simply absent, so a capture of it is refused. "unread" names a table the
+/// evaluated code never observes at all: an empty copy is indistinguishable.
+#[derive(Default)]
+struct Projections {
+    ok: BTreeMap<VarId, Vec<(Literal, ConstValue)>>,
+    unread: BTreeSet<VarId>,
+}
+
+fn project_all(model: &FrozenModel, reads: &BTreeMap<VarId, TableReads>) -> Projections {
+    // A read through an alias observes the shared table. Merge every name of
+    // one table into its canonical binding first, so a candidate that reads
+    // through a local alias still gets a complete projection.
+    let mut grouped: BTreeMap<VarId, TableReads> = BTreeMap::new();
+    for (var, read) in reads {
+        if !model.contains(*var) {
+            continue;
+        }
+        grouped.entry(model.canonical(*var)).or_default().merge(read);
+    }
+    let mut out = Projections::default();
+    for var in reads.keys() {
+        let Some(fields) = model.tables.get(var) else {
+            continue;
+        };
+        let canonical = model.canonical(*var);
+        let empty = TableReads::default();
+        let read = grouped.get(&canonical).unwrap_or(&empty);
+        if read.bare {
+            continue;
+        }
+        if let Some(pairs) = project_fields(fields, &[], read) {
+            out.ok.insert(*var, pairs);
+        }
+    }
+    for var in model.tables.keys() {
+        if !reads.contains_key(var) {
+            out.unread.insert(*var);
+        }
+    }
+    out
+}
+
+/// Copy the fields the candidate reads. A field that is required but holds a
+/// closure or an unknown value refuses the projection: the sandbox would see
+/// nil where the program sees a real value.
+fn project_fields(
+    fields: &FieldTable,
+    prefix: &[FieldKey],
+    reads: &TableReads,
+) -> Option<Vec<(Literal, ConstValue)>> {
+    let force_all = reads.all.contains(prefix) || reads.lengths.contains(prefix);
+    let mut out = Vec::new();
+    for (key, value) in fields {
+        let Some(field) = field_key(key) else {
+            continue;
+        };
+        let mut child = prefix.to_vec();
+        child.push(field);
+        let observed = force_all
+            || reads.all.contains(&child)
+            || reads.lengths.contains(&child)
+            || reads.all.iter().any(|path| path_below(path, &child))
+            || reads.lengths.iter().any(|path| path_below(path, &child));
+        if !observed {
+            continue;
+        }
+        let projected = match value {
+            Field::Lit(lit) => ConstValue::Lit(lit.clone()),
+            Field::Table(inner) => ConstValue::Table(project_fields(inner, &child, reads)?),
+            Field::Closure(_) | Field::Other => return None,
+        };
+        out.push((key.clone(), projected));
+    }
+    Some(out)
+}
+
+/// Walk the functions a candidate evaluation can reach: the candidate itself,
+/// every closure created inside it, and every captured helper transitively.
+fn capture_worklist(
+    module: &Module,
+    fid: FuncId,
+    helpers: &BTreeMap<VarId, FuncId>,
+) -> BTreeSet<FuncId> {
+    let mut functions = BTreeSet::new();
+    collect_nested_functions(module, fid, &mut functions);
+    functions.insert(fid);
+    loop {
+        let mut added = false;
+        let snapshot: Vec<FuncId> = functions.iter().copied().collect();
+        for f in snapshot {
+            for var in &module.function(f).upvalues {
+                let Some(helper) = helpers.get(var) else {
+                    continue;
+                };
+                if functions.insert(*helper) {
+                    collect_nested_functions(module, *helper, &mut functions);
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    functions
+}
+
+/// The closure stored at a literal field path, if every step is a modelled
+/// table and the final field holds a closure.
+fn field_closure_at(fields: &FieldTable, path: &[Literal]) -> Option<FuncId> {
+    let (key, rest) = path.split_first()?;
+    let wanted = field_key(key)?;
+    let (_, value) = fields
+        .iter()
+        .find(|(stored, _)| field_key(stored).as_ref() == Some(&wanted))?;
+    if rest.is_empty() {
+        return match value {
+            Field::Closure(fid) => Some(*fid),
+            Field::Lit(_) | Field::Table(_) | Field::Other => None,
+        };
+    }
+    match value {
+        Field::Table(inner) => field_closure_at(inner, rest),
+        Field::Lit(_) | Field::Closure(_) | Field::Other => None,
+    }
+}
+
+fn collect_field_closures(fields: &FieldTable, out: &mut BTreeSet<FuncId>) {
+    for (_, value) in fields {
+        match value {
+            Field::Closure(fid) => {
+                out.insert(*fid);
+            }
+            Field::Table(inner) => collect_field_closures(inner, out),
+            Field::Lit(_) | Field::Other => {}
+        }
+    }
 }
 
 fn scan_table_escapes_block(
     block: &Block,
-    tables: &TableModel<'_>,
+    tables: &FrozenModel,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
@@ -2791,7 +3792,7 @@ fn scan_table_escapes_block(
 
 fn scan_table_stmt(
     st: &Statement,
-    tables: &TableModel<'_>,
+    tables: &FrozenModel,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
@@ -2818,7 +3819,7 @@ fn scan_table_stmt(
                 match target {
                     Place::Index { obj, key } => {
                         if let Some(v) = index_root_var(obj) {
-                            if tables.contains(v) {
+                            if tables.contains(v) && !tables.is_allowed(v, st.span.start) {
                                 escaped.insert(tables.canonical(v));
                             }
                         }
@@ -2889,7 +3890,7 @@ fn index_root_var(e: &Expr) -> Option<VarId> {
 
 fn scan_table_use(
     e: &Expr,
-    tables: &TableModel<'_>,
+    tables: &FrozenModel,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
@@ -2999,7 +4000,7 @@ fn scan_table_use(
 /// other expression keeps the ordinary escape rules.
 fn scan_table_argument(
     e: &Expr,
-    tables: &TableModel<'_>,
+    tables: &FrozenModel,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {
@@ -3013,7 +4014,7 @@ fn scan_table_argument(
 /// expression is an ordinary value use.
 fn scan_table_read_root(
     e: &Expr,
-    tables: &TableModel<'_>,
+    tables: &FrozenModel,
     libs: &LibraryKnowledge,
     escaped: &mut BTreeSet<VarId>,
 ) {

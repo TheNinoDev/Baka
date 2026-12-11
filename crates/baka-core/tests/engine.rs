@@ -106,6 +106,151 @@ fn evaluates_string_decoder() {
 }
 
 #[test]
+fn evaluates_decode_and_advance_through_a_captured_module_table() {
+    // A module table holds literals and the closures that read them. The
+    // decoder must evaluate against a copy of exactly the fields it observes,
+    // even though the same table also holds other closures.
+    let src = r#"local M = {}
+M.k = 17
+M.t = { 7, 11, 13 }
+M.decode = function(seed)
+  local out = {}
+  for i = 1, #M.t do
+    out[i] = (M.t[i] * 29 + seed + M.k) % 101
+  end
+  return out
+end
+M.advance = function(x, h)
+  return (x * 31 + h * 7 + M.k) % 4093
+end
+local d = M.decode(5)
+local h = (d[1] + d[2] * 3 + d[3] * 5) % 4093
+local s, n = 7, 0
+while s ~= 0 do
+  n = n + 1
+  if s == 7 then
+    s = M.advance(11, h)
+  else
+    s = 0
+  end
+end
+print(n, h)
+"#;
+    let options = EngineOptions {
+        transform: baka_transform::TransformConfig {
+            whole_program: false,
+            closed_region: false,
+            ..Default::default()
+        },
+        ..opts()
+    };
+    let report = deobfuscate(src, &options);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(
+        report.transform.evaluated_calls >= 2,
+        "captured-table calls were not folded: {:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert!(!report.code.contains("M.decode(5)"), "{}", report.code);
+    assert!(!report.code.contains("M.advance(11"), "{}", report.code);
+    assert!(report.code.contains("617"), "{}", report.code);
+}
+
+#[test]
+fn a_dynamic_key_read_refuses_the_frozen_table_capture() {
+    // `M[key]` may observe any field, including the closures the model cannot
+    // copy, so the capture must refuse rather than materialise a partial table.
+    let src = "local M = {}\nM.k = 17\nM.decode = function(x, key)\n  return x + M[key]\nend\nreturn M.decode(5, \"k\")\n";
+    let options = EngineOptions {
+        transform: baka_transform::TransformConfig {
+            whole_program: false,
+            closed_region: false,
+            ..Default::default()
+        },
+        ..opts()
+    };
+    let report = deobfuscate(src, &options);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert_eq!(
+        report.transform.evaluated_calls, 0,
+        "a dynamic-key read must refuse the capture: {}",
+        report.code
+    );
+    assert!(report.code.contains("M.decode"), "{}", report.code);
+}
+
+#[test]
+fn a_write_through_a_frozen_table_refuses_its_capture() {
+    // The evaluated call would mutate a private copy, so a table written after
+    // its construction prefix is not frozen at all.
+    let src = "local M = {}\nM.k = 17\nM.decode = function(x)\n  M.k = x\n  return M.k\nend\nreturn M.decode(5)\n";
+    let options = EngineOptions {
+        transform: baka_transform::TransformConfig {
+            whole_program: false,
+            closed_region: false,
+            ..Default::default()
+        },
+        ..opts()
+    };
+    let report = deobfuscate(src, &options);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert_eq!(
+        report.transform.evaluated_calls, 0,
+        "a written table must refuse the capture: {}",
+        report.code
+    );
+    assert!(report.code.contains("M.decode"), "{}", report.code);
+}
+
+#[test]
+fn an_uncopyable_field_refuses_the_frozen_table_capture() {
+    // The read path descends into a nested constructor the model refuses to
+    // model, so no partial copy can stand in for the real field.
+    let src = "local M = {}\nM.k = { 1, 2, [1] = 3 }\nM.decode = function(x)\n  return x + M.k[1]\nend\nreturn M.decode(5)\n";
+    let options = EngineOptions {
+        transform: baka_transform::TransformConfig {
+            whole_program: false,
+            closed_region: false,
+            ..Default::default()
+        },
+        ..opts()
+    };
+    let report = deobfuscate(src, &options);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert_eq!(
+        report.transform.evaluated_calls, 0,
+        "an uncopyable field must refuse the capture: {}",
+        report.code
+    );
+    assert!(report.code.contains("M.decode"), "{}", report.code);
+}
+
+#[test]
 fn folds_a_chunk_that_defines_an_uncalled_helper() {
     // A helper that is defined but never invoked must not block the whole
     // program proof: nothing in the chunk can call it, so it has no effect.

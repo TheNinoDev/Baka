@@ -352,6 +352,21 @@ mutation is detected through alias-aware reachability, so a write that cannot
 reach a standard library or the global environment no longer disables
 evaluation.
 
+A captured local whose single definition is a table constructor is bound as an
+immutable table when the whole module only observes it through literal keys, a
+length read or a read-only library argument, and every later store is part of
+the consecutive construction prefix. Instead of requiring every field to be a
+literal, each evaluated call receives a copy of exactly the fields its own
+worklist can observe: a candidate that reads `M.k` and `M.t[1]` gets those
+cells, while a closure stored in `M.decode` and never read by the candidate is
+not copied. A direct call through a literal field path such as `M.decode(5)`
+resolves to the closure stored there when every step is such a modelled table,
+so a module of frozen tables and decoders folds without an alias local. The
+copy refuses a bare or dynamic-key use that could observe the whole table, a
+needed field that holds a closure or an unknown value, two captured names of
+the same table because their identity would differ in the sandbox, and a table
+written after its construction prefix.
+
 Every structural pass consumes one root-environment certificate. A module
 certifies when it never replaces or mutates `_G` or a standard-library root,
 never calls `setfenv` (directly or through an alias), never binds or reads
@@ -388,13 +403,15 @@ reads no global folds as well, because both runs produce the same result. Extra
 `loadstring` arguments are never honoured: that call has no mode or environment
 slot.
 
-Limit: only closures whose captures are literals, immutable literal tables,
-pristine library aliases or other proven-pure closures, with no global writes
-and whitelisted deterministic library calls. A closure
-created by the body is allowed only when a library call invokes it during the
-same call and never retains it; closures handed to an arbitrary function are
-refused because they can outlive the rewrite. Decoders that need runtime state,
-IO or randomness are left intact.
+Limit: only closures whose captures are literals, frozen literal-key tables
+copied per observed field, pristine library aliases or other proven-pure
+closures, with no global writes and whitelisted deterministic library calls. A
+closure created by the body is allowed only when a library call invokes it
+during the same call and never retains it; closures handed to an arbitrary
+function are refused because they can outlive the rewrite. A synchronous
+callback capture of a frozen table still needs flat literal fields, because the
+callback binder materialises a flat table. Decoders that need runtime state, IO
+or randomness are left intact.
 
 ### Whole-program evaluation - partial
 
