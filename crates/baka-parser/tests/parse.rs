@@ -289,3 +289,29 @@ fn hex_float_literals_follow_the_reference_conversion() {
     assert_eq!(number_of("local x = 0x1p4"), 16.0);
     assert_eq!(number_of("local x = 0xA.8p0"), 10.5);
 }
+
+#[test]
+fn a_large_multiline_type_alias_skips_in_one_pass() {
+    // A type-heavy module can put a whole schema in a single alias. The skip
+    // asks whether a token starts a later line by scanning the bytes since
+    // the previous token; walking from the start of the file for every token
+    // instead is quadratic, and this input took seconds on the release binary.
+    let mut src = String::from("type Big = {\n");
+    for i in 0..20_000 {
+        src.push_str("    field");
+        src.push_str(&i.to_string());
+        src.push_str(": number,\n");
+    }
+    src.push_str("}\nlocal x = 1\nreturn x\n");
+
+    let started = std::time::Instant::now();
+    let chunk = parse(&src).expect("parse a large multiline type alias");
+    let elapsed = started.elapsed();
+
+    assert_eq!(chunk.block.stmts.len(), 3, "the alias, the local and the return");
+    assert_eq!(chunk.language, Language::Luau);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the alias skip is quadratic again: {elapsed:?}"
+    );
+}
