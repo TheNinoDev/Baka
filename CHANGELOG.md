@@ -155,6 +155,20 @@ semantic versioning once the engine leaves 0.x.
 - The randomized state-family suite grows a counted-cycle generator, so every
   future change is checked against random lap counts, bounds and payload words
   instead of the committed shapes only.
+- **A `getfenv()` alias resolves like `_G`**: `local G = getfenv()` now binds
+  the global environment for a literal library call (`G.string.sub(...)`,
+  including a chain through a library table) exactly like `local G = _G`. Only
+  the zero-argument call is resolved: any `setfenv` already disables the
+  pristine proof, and a level argument can name an environment the chunk does
+  not own, so both keep the call.
+- **A library table or the environment must stay a direct member read**: the
+  pristine proof only inspected write targets, so `local S = string` followed
+  by `mutate(S)` or `local t = { S }` still certified the library as stock,
+  and a later `S.member(...)` folded against a table the program could have
+  replaced. Passing the table to a call, storing it in a constructor, assigning
+  it to a global or returning it now refuses folding, and `local sf = setfenv;
+  sf(1, {})` is caught through the alias too. Constant-evaluation tests cover
+  every escape.
 - **Calls through a `_G` alias fold like the direct form**: a single-assignment
   `local D = _G` now resolves a literal library member (`D.string.char`) to
   the same pristine path as `_G.string.char`, including a chain such as

@@ -913,3 +913,134 @@ fn nan_producing_folds_are_refused() {
     assert_eq!(eval_pristine("return math.sqrt(-1)"), None);
     assert_eq!(eval_pristine("return (-1) ^ 0.5"), None);
 }
+
+#[test]
+fn folds_calls_through_a_getfenv_alias() {
+    assert_eq!(
+        eval_analyzed(r#"local G = getfenv() return G.string.sub("abcdef", 2, 3)"#),
+        Some(Literal::Str(b"bc".to_vec()))
+    );
+}
+
+#[test]
+fn folds_members_reached_through_a_getfenv_alias_chain() {
+    assert_eq!(
+        eval_analyzed(r#"local G = getfenv() local S = G.string return S.char(65)"#),
+        Some(Literal::Str(b"A".to_vec()))
+    );
+}
+
+#[test]
+fn refuses_a_getfenv_alias_after_the_environment_is_replaced() {
+    // `setfenv` is refused even though the alias itself is resolved, because
+    // the environment the call returns is no longer proven.
+    assert_eq!(
+        eval_analyzed(
+            r#"local G = getfenv() setfenv(1, {}) return G.string.sub("xyz", 2, 3)"#
+        ),
+        None
+    );
+}
+
+#[test]
+fn refuses_a_getfenv_alias_with_a_level_argument() {
+    // A level names a function the chunk does not own; only the zero-argument
+    // form is proven to be the global environment.
+    assert_eq!(
+        eval_analyzed(r#"local G = getfenv(2) return G.string.sub("xyz", 2, 3)"#),
+        None
+    );
+}
+
+#[test]
+fn refuses_a_getfenv_alias_with_two_writes() {
+    assert_eq!(
+        eval_analyzed(r#"local G = getfenv() G = {} return G.string.sub("xyz", 2, 3)"#),
+        None
+    );
+}
+
+#[test]
+fn refuses_a_write_through_a_getfenv_alias() {
+    assert_eq!(
+        eval_analyzed(r#"local G = getfenv() G.string = {} return G.string.sub("xyz", 2, 3)"#),
+        None
+    );
+}
+
+#[test]
+fn folds_a_getfenv_alias_through_an_aliased_function() {
+    // The #88 shape: the environment function itself is named first, then
+    // called. `path_with` follows the callee through the alias.
+    assert_eq!(
+        eval_analyzed(
+            r#"local f = getfenv local G = f() return G.string.sub("abcdef", 2, 3)"#
+        ),
+        Some(Literal::Str(b"bc".to_vec()))
+    );
+}
+
+#[test]
+fn refuses_a_library_table_passed_to_an_unknown_callee() {
+    // `replace` is not a library function, so it may mutate the table it is
+    // given; a later `S.upper` fold would assume the stock library.
+    assert_eq!(
+        eval_analyzed(
+            r#"local S = string
+               local function replace(t) t.upper = function() return "X" end end
+               replace(S)
+               return S.upper("a")"#
+        ),
+        None
+    );
+    // The same escape through the environment table.
+    assert_eq!(
+        eval_analyzed(
+            r#"local G = getfenv()
+               local function replace(t) t.string = {} end
+               replace(G)
+               return G.string.sub("xyz", 2, 3)"#
+        ),
+        None
+    );
+}
+
+#[test]
+fn refuses_a_library_table_stored_in_a_constructor() {
+    // A constructor hides the table behind another value, so a mutation
+    // through `t[1]` would not be caught by the alias proof.
+    assert_eq!(
+        eval_analyzed(
+            r#"local S = string
+               local t = { S }
+               local z = t
+               return S.char(65)"#
+        ),
+        None
+    );
+}
+
+#[test]
+fn refuses_a_library_table_returned_by_a_helper() {
+    // Returning the table hands it to the caller, which may replace a member.
+    assert_eq!(
+        eval_analyzed(
+            r#"local S = string
+               local function get() return S end
+               local t = get()
+               local z = t
+               return S.char(65)"#
+        ),
+        None
+    );
+}
+
+#[test]
+fn refuses_an_aliased_setfenv() {
+    // The call-side check only sees a plain `setfenv`; naming it first must
+    // not hide the environment replacement.
+    assert_eq!(
+        eval_analyzed(r#"local sf = setfenv sf(1, {}) return string.sub("xyz", 2, 3)"#),
+        None
+    );
+}
