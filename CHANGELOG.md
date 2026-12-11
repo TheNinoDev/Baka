@@ -325,10 +325,10 @@ semantic versioning once the engine leaves 0.x.
   restores the depth budget so a later call still runs. An uncaught overflow
   keeps the budget report status, and every run that reaches the limit records
   a simulated note so compile-time folding never relies on the sandbox limit.
-  A recursive `coroutine.resume` chain stops
-  with the reference `C stack overflow` instead of aborting, so its caller
-  can fall back. Runtime tests cover `pcall`, `xpcall`, the restored depth, a
-  fiber body that overflows and a recursive resume chain.
+  A recursive `coroutine.resume` chain stops with the reference
+  `C stack overflow` instead of aborting, so its caller can fall back. Runtime
+  tests cover `pcall`, `xpcall`, the restored depth, a fiber body that overflows
+  and a recursive resume chain.
 
 - **A large Luau type alias was skipped in quadratic time**: a `type Name =`
   body is consumed token by token, and the skip asked a line lookup that walks
