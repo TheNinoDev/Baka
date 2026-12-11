@@ -65,6 +65,16 @@ semantic versioning once the engine leaves 0.x.
   native library callback parks that callback instead of raising the
   reference C-boundary error; the barrier is the remaining follow-up.
 
+- **A coroutine can no longer overflow its sandbox stack**: every resume runs
+  its body in a fresh execution context, so the call-depth gate could not see
+  the resumer chain, and the body ran on corosensei's 1 MiB default stack
+  instead of the margin the gate needs. A self-resuming chain grew without a
+  logical bound and a deeply recursing body faulted the process. The suspended
+  resumer frames are counted in the shared budget now, so a recursive resume
+  chain ends with `stack depth limit exceeded`, and each fiber reserves native
+  stack for the permitted call depth, so a deep body reports the same budget
+  error as the main chunk.
+
 - **A root-environment certificate unlocks `_G` reads**: `_G` and a
   zero-argument `getfenv()` used to be refused by every structural gate even
   when the module only read a stock library through the returned table. One

@@ -954,6 +954,82 @@ fn coroutine_step_budget_is_shared_with_the_run() {
     assert!(result.steps >= 10_000);
 }
 
+#[test]
+fn a_recursive_resume_chain_hits_the_stack_limit() {
+    // A resume runs its body in a fresh execution context with its own call
+    // depth, so the per-context stack limit cannot see the resumer chain. The
+    // shared resume count stops the chain at the same budget instead of
+    // allocating one fiber per level until the process stack dies.
+    let mut config = RuntimeConfig::default();
+    config.max_depth = 24;
+    let result = execute(
+        r#"local function nest(n)
+             if n <= 0 then return 0 end
+             local co = coroutine.create(function() return nest(n - 1) end)
+             local ok, value = coroutine.resume(co)
+             if not ok then error(value) end
+             return value
+           end
+           return nest(200)"#,
+        &config,
+    )
+    .expect("parse")
+    .clone();
+    assert_eq!(
+        result.status,
+        RunStatus::BudgetExceeded,
+        "unexpected result: {:?}",
+        result.error
+    );
+    let message = result
+        .error
+        .as_ref()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        message.contains("stack depth limit exceeded"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn a_coroutine_body_reaches_the_depth_limit_before_its_native_stack() {
+    // A resume runs its body on a fiber, so the call-depth gate must trip
+    // before that fiber's native stack does. The fiber reserves native stack
+    // sized for the permitted call depth for exactly this reason; a body that
+    // recurses past the limit gets the same budget error as the main chunk
+    // instead of faulting the process. This runs at the default depth, so the
+    // test proves the real limit fits the reservation in a debug build.
+    let config = RuntimeConfig::default();
+    let result = execute(
+        r#"local function nest(n)
+             if n == 0 then return 0 end
+             return nest(n - 1) + 1
+           end
+           local co = coroutine.create(function() return nest(500) end)
+           local ok, value = coroutine.resume(co)
+           if ok then return value end
+           error(value)"#,
+        &config,
+    )
+    .expect("parse")
+    .clone();
+    assert_eq!(
+        result.status,
+        RunStatus::BudgetExceeded,
+        "unexpected result: {:?}",
+        result.error
+    );
+    let message = result
+        .error
+        .as_ref()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        message.contains("stack depth limit exceeded"),
+        "unexpected error: {message}"
+    );
+}
 
 #[test]
 fn coroutine_running_reports_the_dialect_shape() {

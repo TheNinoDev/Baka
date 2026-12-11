@@ -4861,7 +4861,7 @@ fn create_thread(
             arg_description(&args, 0)
         )));
     }
-    Ok(i.create_thread(f))
+    i.create_thread(f)
 }
 
 /// Resume a coroutine thread and translate its fiber result into the
@@ -4909,6 +4909,14 @@ fn resume_thread(
             ]);
         }
     };
+    // A resume starts a fresh execution context with its own call depth, so the
+    // per-context stack limit cannot see the resumer chain. Count the suspended
+    // resumers in the shared budget; without this a body that resumes itself
+    // allocates one fiber per level instead of ending at the sandbox limit.
+    if i.resume_depth.get() >= i.config.max_depth {
+        co.borrow_mut().coro = Some(coro);
+        return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
+    }
     let resumer = i.current_thread.borrow().clone();
     {
         let mut thread = resumer.borrow_mut();
@@ -4923,7 +4931,9 @@ fn resume_thread(
         thread.resumed = true;
     }
     *i.current_thread.borrow_mut() = co.clone();
+    i.resume_depth.set(i.resume_depth.get() + 1);
     let result = coro.fiber.resume(args);
+    i.resume_depth.set(i.resume_depth.get() - 1);
     *i.current_thread.borrow_mut() = resumer.clone();
     {
         let mut thread = resumer.borrow_mut();
