@@ -1409,13 +1409,27 @@ fn pcall_catches_a_stack_overflow_and_the_depth_recovers() {
 fn xpcall_hands_the_overflow_to_the_message_handler() {
     // xpcall runs the message handler after the overflowing frames have
     // unwound and passes it the same settled error value pcall would return.
-    let values = returns(
+    // The limit is lowered because a test thread has far less stack than the
+    // 64 MiB interpreter thread the default limit is sized for.
+    let mut config = RuntimeConfig::default();
+    config.max_depth = 24;
+    let result = execute(
         r#"local function nest(n) return 1 + nest(n + 1) end
            local ok, message = xpcall(nest, function(err)
              return "handled " .. tostring(err)
            end, 1)
            return ok, message:sub(1, 8), message:find("stack overflow") ~= nil"#,
+        &config,
+    )
+    .expect("parse")
+    .clone();
+    assert_eq!(
+        result.status,
+        RunStatus::Completed,
+        "unexpected result: {:?}",
+        result.error
     );
+    let values = result.returned_json();
     assert_eq!(values[0], false);
     assert_eq!(values[1], "handled ");
     assert_eq!(values[2], true);
