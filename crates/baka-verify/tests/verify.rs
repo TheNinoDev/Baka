@@ -178,19 +178,25 @@ fn printed_identity_text_is_compared_by_relationship() {
     // changes on every run. The verifier now compares the per-run ordinal:
     // one object keeps one number, two distinct objects keep different ones,
     // and the address itself is not part of the evidence.
-    let src = "local a = {}\nlocal b = {}\nprint(a)\nprint(a)\nprint(b)\n"\
-              "print(coroutine.running())\nreturn \"done\"";
+    let src = r#"local a = {}
+local b = {}
+print(a)
+print(a)
+print(b)
+print(coroutine.create(function() end))"#;
     let report = run(src);
     assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
     assert_eq!(report.mismatched_cases, 0, "{report:#?}");
     let case = report.cases.first().expect("one case");
-    let lines = &case.original.output;
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    assert_eq!(lines[0], lines[1], "one object must keep one ordinal");
-    assert_ne!(lines[0], lines[2], "distinct objects must differ");
-    assert!(
-        lines.iter().all(|line| !line.contains("0x7")),
-        "an address leaked into the comparison: {lines:?}"
+    assert_eq!(
+        case.original.output,
+        vec![
+            "table: 0x00000001".to_string(),
+            "table: 0x00000001".to_string(),
+            "table: 0x00000002".to_string(),
+            "thread: 0x00000003".to_string(),
+        ],
+        "the addresses must be replaced by their ordinals"
     );
     assert_eq!(
         case.transformed.output, case.original.output,
@@ -202,8 +208,14 @@ fn printed_identity_text_is_compared_by_relationship() {
 fn reusing_one_identity_where_two_were_printed_is_a_mismatch() {
     // Two distinct tables printed on two lines must stay distinct after
     // normalization; printing the same table twice is not equivalent.
-    let original = "local a = {}\nlocal b = {}\nprint(a)\nprint(b)";
-    let changed = "local a = {}\nlocal b = {}\nprint(a)\nprint(a)";
+    let original = r#"local a = {}
+local b = {}
+print(a)
+print(b)"#;
+    let changed = r#"local a = {}
+local b = {}
+print(a)
+print(a)"#;
     let module = lower(original);
     let report = verify(&module, original, changed, &quick(VerifyConfig::default()));
     assert_eq!(report.status, VerifyStatus::Mismatch, "{report:#?}");
@@ -212,13 +224,28 @@ fn reusing_one_identity_where_two_were_printed_is_a_mismatch() {
 
 #[test]
 fn a_table_error_object_is_comparable() {
-    // An error value that is a table is rendered through tostring when it is
-    // printed, so the same identity normalization has to cover the message.
-    let src = "local ok, err = pcall(function() error({ code = 7 }) end)\n"\
-              "print(ok, err)";
+    // An error value that is a table reaches the caller unchanged and is
+    // rendered through tostring when it is printed, so the normalization has
+    // to cover a line that mixes a plain value and an object.
+    let src = r#"local ok, err = pcall(function() error({ code = 7 }) end)
+print(ok, err)"#;
     let report = run(src);
     assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
     assert_eq!(report.mismatched_cases, 0, "{report:#?}");
+}
+
+#[test]
+fn an_uncaught_error_message_may_carry_an_identity() {
+    // The message itself is compared, so a raised string that concatenated
+    // tostring of a table carries the same address problem as printed output.
+    let src = r#"local t = {}
+error("boom " .. tostring(t))"#;
+    let report = run(src);
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    let case = report.cases.first().expect("one case");
+    let error = case.original.error.as_deref().expect("the run must fail");
+    assert!(error.contains("boom table: 0x00000001"), "{error:?}");
+    assert_eq!(case.transformed.error, case.original.error);
 }
 #[test]
 fn structural_counts_are_positive() {
