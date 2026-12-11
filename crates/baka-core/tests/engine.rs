@@ -214,6 +214,21 @@ fn sandbox_executes_in_isolation() {
 }
 
 #[test]
+fn a_long_multibyte_return_truncates_on_a_character_boundary() {
+    // The JSON report caps a returned string at 4096 bytes. The byte at that
+    // offset falls inside the two-byte character, so the cap must walk back
+    // instead of slicing a UTF-8 string at a non-boundary (a panic).
+    let report = run_sandboxed(
+        "return string.rep(\"a\", 4095) .. string.char(195, 169)",
+        &Default::default(),
+    )
+    .expect("sandbox");
+    let text = &report.returns[0];
+    assert!(text.ends_with("... (4097 bytes)"), "{text}");
+    assert_eq!(text.trim_end_matches("... (4097 bytes)").len(), 4095);
+}
+
+#[test]
 fn sandbox_reports_parse_failure() {
     let err = run_sandboxed("return )", &Default::default()).expect_err("must fail");
     assert!(err.has_errors());
