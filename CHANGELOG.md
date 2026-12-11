@@ -200,7 +200,8 @@ semantic versioning once the engine leaves 0.x.
   value slots, `setmetatable` checked the frozen table before an invalid second
   argument, and the fixed-width buffer accessors named `b_readu8` and turned an
   absent offset into an explicit nil. Each check now reports the reference
-  text, with the buffer function named by its library entry (`readu8`).- **`tonumber` folded with Rust's numeral grammar**: the folder accepted
+  text, with the buffer function named by its library entry (`readu8`).
+- **`tonumber` folded with Rust's numeral grammar**: the folder accepted
   `"nan"` and `"inf"`, which are Rust spellings and not Lua numerals, and a
   hexadecimal float such as `"0x1p4"` was round-tripped through an integer
   check and folded as the integer 16, so the constant printed `16` where the
