@@ -1561,9 +1561,10 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_fork_where_both_sides_return() {
-    // Neither side stores a next state, so the arm has no transition the
-    // straight-line trace could follow; the dispatcher stays.
+fn unflattens_a_fork_where_both_sides_return() {
+    // Neither side stores a next state, but every path of the arm leaves the
+    // function, so the dispatcher is a single visit that ends at the fork. The
+    // fork is kept and the loop disappears.
     let src = r#"local function go(flag)
   local pc = 1
   while true do
@@ -1574,8 +1575,9 @@ fn keeps_a_fork_where_both_sides_return() {
 end
 return go(true), go(false)"#;
     let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a returning fork was linearised: {code}");
-    assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+    assert_eq!(dispatchers, 0, "a returning fork was not linearised: {code}");
+    assert!(!code.contains("while"), "dispatcher was unflattened: {code}");
+    assert!(code.contains("return \"a\""), "{code}");
 }
 
 #[test]
@@ -7037,25 +7039,32 @@ fn unflattens_a_range_tree_with_a_nested_split_return() {
 fn keeps_a_range_tree_whose_split_return_can_break() {
     // One side of the nested test breaks the loop instead of returning. A
     // break cannot be kept after the loop is removed, so the arm refuses and
-    // the dispatcher stays: only an every-path return is recovered.
+    // the dispatcher stays: only an every-path return is recovered. The test
+    // value is a parameter so constant propagation cannot select a branch.
     let (code, _sig) = check_passes(
-        r#"local pc = 1
-           while pc ~= 9 do
-             if pc <= 1 then
-               if pc == 0 then
-                 return "early"
-               elseif pc == 1 then
-                 return "one"
+        r#"local pick = function(x) return x end
+           local function go(flag)
+             local pc = 1
+             while pc ~= 9 do
+               if pc <= 1 then
+                 local q = pick(flag)
+                 if q == 0 then
+                   return "early"
+                 elseif q == 1 then
+                   return "one"
+                 else
+                   break
+                 end
                else
-                 break
+                 return "late"
                end
-             else
-               return "late"
              end
+             return "after"
            end
-           return "after""#,
+           return go(0), go(1), go(2)"#,
     );
     assert!(code.contains("while"), "a split break was recovered as a return:\n{code}");
+}
 }
 
 #[test]
