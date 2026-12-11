@@ -1581,10 +1581,11 @@ return go(true), go(false)"#;
 }
 
 #[test]
-fn keeps_a_returning_fork_on_a_fork_path() {
+fn unflattens_a_returning_fork_on_a_fork_path() {
     // The outer fork's true path reaches an arm whose own trailing `if`
-    // returns on one side. A returning fork met while following a path is
-    // not placed yet, so the whole dispatcher is kept rather than half of it.
+    // returns on one side and stores the next state on the other. The return
+    // stays on its side of the branch and the path continues from the stored
+    // state, so the dispatcher is recovered instead of being kept whole.
     let src = r#"local function go(flag, ret)
   local pc = 1
   local out = ""
@@ -1600,9 +1601,120 @@ fn keeps_a_returning_fork_on_a_fork_path() {
   return out
 end
 return go(true, true), go(true, false), go(false, true)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(
+        code.matches("out = out .. \"x\"").count(),
+        1,
+        "the returning effect was dropped or duplicated:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_returning_fork_that_stores_a_visited_state() {
+    // The storing side of a returning fork re-enters the state the trace was
+    // already at. The lap would have to be rebuilt around a path that belongs
+    // to the enclosing trace, which this pass does not place, so the whole
+    // dispatcher is kept.
+    let src = r#"local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then
+    if acc < 2 then state = 2 else state = 9 end
+  elseif state == 2 then
+    if acc > 5 then return 99 else state = 1 end
+  else
+    return -1
+  end
+end
+return acc"#;
     let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a returning fork on a path was linearised: {code}");
+    assert_eq!(dispatchers, 0, "a returning fork was linearised: {code}");
     assert!(code.contains("while"), "dispatcher was unflattened: {code}");
+}
+
+#[test]
+fn unflattens_a_lap_that_ends_through_a_return_fork() {
+    // A path reaches an arm whose trailing `if` returns on one side and stores
+    // a state this path already visited on the other. The region from that
+    // visit is one lap and the return is its only exit, so it becomes a
+    // `while true` instead of keeping the dispatcher.
+    let src = r#"local state = 1
+local acc = 0
+while state ~= 0 do
+  if state == 1 then
+    if acc < 2 then state = 2 else state = 9 end
+  elseif state == 2 then
+    acc = acc + 1
+    state = 3
+  elseif state == 3 then
+    if acc >= 3 then return acc else state = 2 end
+  else
+    return -1
+  end
+end
+return acc"#;
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the lap was not recovered:\n{unflattened}");
+    assert!(
+        unflattened.contains("while true"),
+        "the lap is not a loop:\n{unflattened}"
+    );
+    assert!(
+        !unflattened.contains("state =="),
+        "the dispatcher survived:\n{unflattened}"
+    );
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[3]|[]", "wrong result: {sig}\n{code}");
+}
+
+#[test]
+fn unflattens_a_cell_returning_fork_on_a_fork_path() {
+    // The cell form of the same rule: a returning fork met on a fork path is
+    // emitted where the original evaluated it and the path continues from the
+    // state its storing side reaches.
+    let src = r#"local function go(flag, ret)
+  local state = { 1 }
+  local out = ""
+  while state[1] ~= 0 do
+    if state[1] == 1 then
+      out = out .. "a"
+      if flag then state[1] = 2 else state[1] = 3 end
+    elseif state[1] == 2 then
+      out = out .. "b"
+      if ret then state[1] = 4 else return out .. "x" end
+    elseif state[1] == 3 then
+      out = out .. "c"
+      state[1] = 5
+    elseif state[1] == 4 then
+      out = out .. "d"
+      state[1] = 5
+    elseif state[1] == 5 then
+      break
+    end
+  end
+  return out
+end
+return go(true, true), go(true, false), go(false, true)"#;
+    let original = run(src);
+    let mut module = lower(src);
+    let stats = baka_transform::unflatten::run(&mut module);
+    assert_eq!(stats.dispatchers, 1, "{stats:?}");
+    let transformed = run_module(&module, src);
+    assert_eq!(signature(&transformed), signature(&original));
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(!code.contains("while"), "dispatcher survived:\n{code}");
+    assert_eq!(
+        code.matches("out = out .. \"x\"").count(),
+        1,
+        "the returning effect was dropped or duplicated:\n{code}"
+    );
 }
 
 #[test]
