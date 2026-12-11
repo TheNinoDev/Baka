@@ -1288,6 +1288,9 @@ pub struct SandboxReport {
     pub steps: u64,
     pub elapsed_ms: f64,
     pub returns: Vec<String>,
+    /// Exact captured standard-output bytes as lossy UTF-8. `output` is the
+    /// line view; this keeps interleaving and a missing final newline.
+    pub stdout: String,
     pub output: Vec<String>,
     pub error: Option<String>,
     /// 1-based source line of the failing operation, when the run stopped with
@@ -1386,6 +1389,7 @@ fn run_sandboxed_impl(
         steps: result.steps,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         returns: result.returns.iter().map(value_text).collect(),
+        stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
         output: result.output.clone(),
         error: result.error.as_ref().map(|e| format!("{:?}: {}", e.kind, e.message)),
         error_line: result.error.as_ref().map(|e| e.line).filter(|line| *line > 0),

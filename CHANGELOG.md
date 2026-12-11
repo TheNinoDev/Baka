@@ -178,6 +178,18 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **`io.write` was unsupported and stdout had no byte identity**: the sandbox
+  captured only `print` lines, so `io.write`, `io.stdout:write`, the
+  `print`/`io.write` interleaving and the reference argument errors could not be
+  executed or compared. The runtime now captures exact stdout bytes (bounded by
+  a fatal 16 MiB output budget), keeps `io.stdout` as a stable `userdata` with
+  `write`, `flush` and `close`, converts numbers with the reference `%.14g`
+  rule without invoking `__tostring`, preserves a partial write before a bad
+  argument, and derives the display lines from the captured stream.
+  Differential verification compares the bytes and includes them in the outcome
+  key; runtime and engine tests cover interleaving, the numeric text, the
+  method-name error wording and the closed-file error.
+
 - **A hexadecimal subnormal literal was flushed to zero**: the lexer scaled the
   significand by `2^exp` with `f64::powi`, which is already zero for
   `exp <= -1075`, so `0x2p-1075` printed `0.0` and

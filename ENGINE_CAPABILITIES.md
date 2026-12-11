@@ -1240,6 +1240,10 @@ read-only flag and its metatable's own contents; an identity-bearing key and a
 function-valued field fall back to a coarse form, because those identities
 cannot be equal across two runs.
 
+Standard output is captured as exact bytes, so the interleaving of `print` and
+`io.write` and a missing final newline are part of the compared observation. A
+run that exceeds the 16 MiB output budget is inconclusive, never a match.
+
 A verification run models an empty standard input for `io.read` and records
 how many reads it served. Both sides must observe the same simulation labels
 before the case counts as evidence, so a rewrite that adds or drops a read stays
@@ -1310,13 +1314,18 @@ the Roblox `utf8` extensions (`utf8.graphemes`, `utf8.nfcnormalize`,
 them. An undetected chunk keeps the
 union, because it used no dialect-specific name to prove otherwise. Host I/O
 entry points (`os.execute`, `os.remove`, `os.rename`, `os.setlocale`,
-`os.tmpname`, `io.*`, `debug` hooks) exist as functions that record an
-unsupported note, so probing the library shape does not change the result but
-no host action is simulated. Integer argument conversion also follows the
-dialect: Lua rejects a fractional position and a `table.remove` outside
-`[0, size+1]`, while Luau truncates the position, stores an out-of-range
-`table.insert` directly and returns no values from an out-of-range
-`table.remove`.
+`os.tmpname`, `io.open`, `io.lines`, `io.popen`, `io.output`, `debug` hooks)
+exist as functions that record an unsupported note, so probing the library
+shape does not change the result but no host action is simulated. Integer
+argument conversion also follows the dialect: Lua rejects a fractional position
+and a `table.remove` outside `[0, size+1]`, while Luau truncates the
+position, stores an out-of-range `table.insert` directly and returns no values
+from an out-of-range `table.remove`.
+
+The captured standard output is the exception: `io.write` and
+`io.stdout:write` append the reference string and number text to one exact
+byte stream, `:flush` succeeds and `:close` closes the handle for later
+writes.
 
 A Luau chunk's library tables are frozen, as in the reference sandbox:
 `table.isfrozen(string)` is true for every library and for the shared string
@@ -1488,7 +1497,8 @@ The sandbox implements the following as real behaviour, not stubs:
   exact Perlin `noise` field (single precision, the reference permutation and
   gradient tables);
 - `os` with deterministic clock/date/time and no host process access;
-- `io` with no host filesystem access;
+- `io` with exact captured standard-output bytes (`io.write`, `io.stdout:write`,
+  `:flush` and `:close`) and no host filesystem access;
 - `coroutine` (see limitation), `utf8` (plus `graphemes`, `nfcnormalize` and
   `nfdnormalize` for Roblox, computed with real UAX #29 grapheme clusters and
   canonical normalization), `bit32`, and `debug` with `info`/`getinfo`,

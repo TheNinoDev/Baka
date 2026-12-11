@@ -335,6 +335,7 @@ Execute a script in the sandbox. Same request shape as `/deobfuscate`.
   "steps": 42,
   "elapsed_ms": 0.8,
   "returns": ["5"],
+  "stdout": "hi\n",
   "output": ["hi"],
   "error": null,
   "simulated": [],

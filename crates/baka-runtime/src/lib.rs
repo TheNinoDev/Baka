@@ -70,6 +70,7 @@ pub fn execute_chunk_as(
         Err(e) => ExecResult {
             status: RunStatus::Error,
             returns: Vec::new(),
+            stdout: Vec::new(),
             output: Vec::new(),
             error: Some(RuntimeError {
                 message: format!("lowering error: {}", e.message),

@@ -4989,3 +4989,93 @@ fn luau_format_pads_non_finite_values_with_spaces() {
     assert_eq!(r[2], "inf");
     assert_eq!(r[3], "       inf");
 }
+
+#[test]
+fn print_and_io_write_interleave_into_exact_stdout_bytes() {
+    let result = run("print(\"x\")\nio.write(\"y\")\nprint(\"z\")");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.stdout, b"x\nyz\n");
+    assert_eq!(result.output, vec!["x".to_string(), "yz".to_string()]);
+}
+
+#[test]
+fn io_write_uses_the_reference_number_text() {
+    let result = run("io.write(1, \"|\", 2.0, \"|\", 3.5, \"|\", 2^63)");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    // Integers print as integers, floats use %.14g without tostring's .0.
+    assert_eq!(result.stdout, b"1|2|3.5|9.2233720368548e+18");
+}
+
+#[test]
+fn io_write_rejects_a_non_string_after_writing_earlier_arguments() {
+    let result = run(r#"local ok, err = pcall(io.write, "a", {})
+return ok, err"#);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let values = result.returned_json();
+    assert_eq!(values[0], false);
+    assert_eq!(
+        values[1],
+        "bad argument #2 to 'io.write' (string expected, got table)"
+    );
+    assert_eq!(result.stdout, b"a");
+}
+
+#[test]
+fn io_stdout_is_a_stable_userdata_with_file_methods() {
+    let result = run(
+        r#"local same = io.write("") == io.stdout
+local kind = type(io.stdout)
+local written = io.stdout:write("x")
+local flushed = io.stdout:flush()
+return same, kind, written == io.stdout, flushed, io.write() == io.stdout"#,
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let values = result.returned_json();
+    assert_eq!(values[0], true);
+    assert_eq!(values[1], "userdata");
+    assert_eq!(values[2], true);
+    assert_eq!(values[3], true);
+    assert_eq!(values[4], true);
+    assert_eq!(result.stdout, b"x");
+}
+
+#[test]
+fn print_with_no_arguments_writes_one_newline() {
+    let result = run("print()");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.stdout, b"\n");
+    assert_eq!(result.output, vec![String::new()]);
+}
+
+#[test]
+fn file_write_argument_errors_skip_the_receiver() {
+    // A method call drops the receiver from the reported argument number, so
+    // the first data argument is #1 and the function is named without io.
+    let result = run(
+        r#"local ok, err = pcall(function() io.stdout:write({}) end)
+return ok, err"#,
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let values = result.returned_json();
+    assert_eq!(values[0], false);
+    assert_eq!(
+        values[1],
+        "bad argument #1 to 'write' (string expected, got table)"
+    );
+    assert_eq!(result.stdout, b"");
+}
+
+#[test]
+fn a_closed_stdout_file_refuses_further_writes() {
+    let result = run(
+        r#"local closed = io.stdout:close()
+local ok, err = pcall(io.stdout.write, io.stdout, "x")
+return closed, ok, err"#,
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let values = result.returned_json();
+    assert_eq!(values[0], true);
+    assert_eq!(values[1], false);
+    assert_eq!(values[2], "attempt to use a closed file");
+    assert_eq!(result.stdout, b"");
+}
