@@ -1419,7 +1419,13 @@ fn value_text(v: &baka_runtime::Value) -> String {
         Value::Str(s) => {
             let text = String::from_utf8_lossy(s);
             if text.len() > 4096 {
-                format!("{}... ({} bytes)", &text[..4096], s.len())
+                // The limit is in bytes, but a slice must end on a character
+                // boundary: a multi-byte character at the offset would panic.
+                let mut cut = 4096;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}... ({} bytes)", &text[..cut], s.len())
             } else {
                 text.into_owned()
             }

@@ -178,6 +178,11 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A long returned string could panic the `run` report**: the report caps a
+  returned string at 4096 bytes with a byte slice, which panics when the offset
+  falls inside a multi-byte character. The cap now walks back to the nearest
+  character boundary, so `BAKA run` reports a long UTF-8 value instead of
+  aborting. An engine test covers the boundary.
 - **`io.write` was unsupported and stdout had no byte identity**: the sandbox
   captured only `print` lines, so `io.write`, `io.stdout:write`, the
   `print`/`io.write` interleaving and the reference argument errors could not be
