@@ -2526,6 +2526,26 @@ fn build_split_return_family(rng: &mut Rng) -> Program {
     }
 }
 
+fn build_path_return_family(rng: &mut Rng) -> Program {
+    // A fork side reaches an arm whose trailing `if` returns on one side and
+    // stores a state the path already visited on the other. The visits between
+    // become one lap whose only exit is that return, so the dispatcher collapses
+    // to the loop it always was. The other fork side stops at the loop exit.
+    let first_word = word(rng);
+    let lap_word = word(rng);
+    let tail_word = word(rng);
+    let result_word = word(rng);
+    let source = format!(
+        "local function go(flag, laps)\n  local pc = 1\n  local out = \"\"\n  local count = 0\n  while pc < 10 do\n    if pc == 1 then\n      if flag then out = out .. \"{first_word}\" pc = 2 else out = out .. \"{tail_word}\" pc = 9 end\n    elseif pc == 2 then\n      count = count + 1\n      out = out .. \"{lap_word}\"\n      pc = 3\n    elseif pc == 3 then\n      if count >= laps then\n        return out .. \"{result_word}\"\n      else\n        pc = 2\n      end\n    elseif pc == 9 then\n      out = out .. \"!{tail_word}\"\n      pc = 10\n    end\n  end\n  return out\nend\nreturn go(true, 3) .. \"/\" .. go(false, 3)\n"
+    );
+    Program {
+        source,
+        expected: format!(
+            "{first_word}{lap_word}{lap_word}{lap_word}{result_word}/{tail_word}!{tail_word}"
+        ),
+    }
+}
+
 /// Case count for one randomized family.
 ///
 /// The committed defaults keep the suite fast. `BAKA_FUZZ_CASES=N` reuses the
@@ -3433,6 +3453,75 @@ fn randomized_split_return_families_round_trip() {
         );
     }
 }
+
+#[test]
+fn randomized_path_return_families_round_trip() {
+    // A returning fork met on a fork path stores a state the path already
+    // visited, so the region becomes one lap ending at that return. The output
+    // must keep that lap as a loop, carry no state comparison and still return
+    // the same value on every seed.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    // Keep the pure call so the recovered lap stays visible: with call
+    // evaluation on, the whole call folds to one literal string.
+    options.transform.evaluate_calls = false;
+    for case in 0..cases(16) {
+        let seed = 0x64A3_1C29_F8D5_7B0Eu64
+            .wrapping_mul(case + 1)
+            .rotate_left(17)
+            ^ 0xD2F8_6B31_9E4A_05C7u64;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_path_return_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("pc =="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            report.code.contains("while true"),
+            "seed {seed}: the lap was not rebuilt as a loop\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
 
 #[test]
 fn randomized_flag_families_round_trip() {

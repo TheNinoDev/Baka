@@ -822,11 +822,16 @@ helper that captures the dispatcher state, an effect helper argument that would
 read the dispatcher state or the state cell after the loop is removed, an
 update that does not fold for the state the trace reaches, a resolved guard
 whose update reads a local it declares, and a handler closure that is also
-called outside the dispatcher. A fork is preserved when both paths return to the fork state,
-when a returning path meets a nested fork or a returning fork, when the
-dispatcher is a `repeat ... until` loop, when a returning side writes the
-state or jumps out of the recovered region, or when the repeated region
-declares a local.
+called outside the dispatcher. A fork is preserved when a path cycles through a
+state other than the one the fork was met in or closes that cycle after a branch
+or another cycle was already emitted, when the loop already exits at the stored
+state, when the arm that would become the loop declares a captured, nested or
+`_ENV` local, when a hoisted arm's path merges into the enclosing trace, or when
+a returning side writes the state, jumps out of the recovered region or contains
+another return. A fork path is also preserved when it reaches a returning fork
+whose storing side re-enters a state the enclosing trace emitted, and a side that
+stores no state but contains a call is preserved because the call could write
+the state through an upvalue.
 A handler table that mixes state-assignment and return-form
 handlers is preserved. A field-installed handler table is preserved when the
 install is conditional or repeated, when the root is aliased, escaped or

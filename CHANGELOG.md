@@ -111,6 +111,16 @@ semantic versioning once the engine leaves 0.x.
   a literal table cell are covered. The side must be call-free, because a call
   could write the state through an upvalue and no later store would overwrite
   it before the next test.
+- **A return fork met on a fork path is placed or closes its lap**: a
+  trailing `if` whose one side returns from the enclosing function and whose
+  other side stores the next state used to keep the whole dispatcher when the
+  path reached it. The return now stays on its side at the position the
+  original evaluated it, with every state read replaced by the visit's literal,
+  and the path continues from the state the storing side reaches. When that
+  state is one the path already visited, the region from that visit becomes the
+  lap of a `while true` whose only exit is the return, so the dispatcher
+  collapses to the loop it always was. A storing side that re-enters a state the
+  enclosing trace emitted still keeps the dispatcher.
 - **A nested state choice ends at the loop exit**: a leaf of a recovered
   choice may now stop at the loop exit or by a break instead of returning from
   the enclosing function. The branch replaces the loop, so falling out of it

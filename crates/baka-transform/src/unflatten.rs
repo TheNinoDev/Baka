@@ -4526,6 +4526,11 @@ enum PathAction {
     /// second fork met while following a path is emitted as a nested branch
     /// instead of refusing the whole dispatcher.
     Fork(ForkAction),
+    /// The arm returns from the enclosing function on one side and stores the
+    /// next state on the other. The return stays on its side and the path
+    /// continues from the stored state, or closes into a lap when that state
+    /// is one the path already visited.
+    ReturnFork(ReturnForkAction),
     Stop,
     Return,
 }
@@ -4537,6 +4542,23 @@ struct ForkAction {
     else_effects: Option<Block>,
     then_state: State,
     else_state: State,
+}
+
+/// A resolved return fork met while following a path.
+///
+/// One side returns from the enclosing function and the other stores a state
+/// the trace continues from. The store itself disappears with the flattened
+/// tree, like every other state write, and the return stays on its side at the
+/// position the original evaluated it.
+struct ReturnForkAction {
+    cond: Expr,
+    store_effects: Option<Block>,
+    /// The state the storing side reaches, resolved at the visit.
+    next_state: State,
+    /// The return side's statements, ending in the return.
+    return_block: Block,
+    /// Whether the storing side is the `then` branch.
+    store_in_then: bool,
 }
 
 /// How a traced fork path ends.
@@ -4567,7 +4589,11 @@ struct PathTrace {
 ///
 /// The path must be acyclic, may only take ordinary state updates or effect
 /// helper calls, and stops at the loop exit or at a state in `stop`. A state
-/// already emitted by the main trace is a back edge and refuses the fork.
+/// already emitted by the main trace is a back edge and refuses the fork. A
+/// return fork may be met on the way: the return stays on its side and the path
+/// continues from the state the other side stores, and a storing side that
+/// re-enters a visit the path already made closes the region into a lap whose
+/// only exit is that return.
 /// A second fork met on the path is traced by [`fork_branch`] and emitted as a
 /// nested branch, so a chain of two-way choices is recovered instead of being
 /// left behind as a dispatcher. When the enclosing fork may split, a nested
@@ -4702,6 +4728,66 @@ fn trace_path(
                     }
                 }
             }
+            PathAction::ReturnFork(fork) => {
+                // The return stays on its side of the branch and the storing
+                // side continues the path. The store itself is dropped with the
+                // flattened tree, so the branch only keeps the work both sides
+                // did before their transition.
+                let mut then_body: Vec<Statement> = Vec::new();
+                let mut else_body: Vec<Statement> = Vec::new();
+                let store_body: Vec<Statement> = fork
+                    .store_effects
+                    .map(|block| block.stmts)
+                    .unwrap_or_default();
+                if fork.store_in_then {
+                    then_body.extend(store_body);
+                    else_body.extend(fork.return_block.stmts);
+                } else {
+                    then_body.extend(fork.return_block.stmts);
+                    else_body.extend(store_body);
+                }
+                let mut branch = Block::new(vec![build_if(
+                    fork.cond,
+                    then_body,
+                    else_body,
+                    span,
+                )]);
+                if !prepare(&mut branch, &current) {
+                    return None;
+                }
+                stmts.push(branch.stmts.pop()?);
+                match states.iter().position(|(state, _)| *state == fork.next_state) {
+                    // The storing side re-enters a visit this path already made,
+                    // so the region from that visit is one lap and the fork's
+                    // return is the only way out. The lap runs the first visit's
+                    // statements once, then repeats them: the region moves into
+                    // a `while true`, so a declaration it makes is still made once
+                    // per lap and nothing has to be hoisted.
+                    Some(at) => {
+                        // A binding hoisted by an earlier self-cycle would move
+                        // into the lap; refuse rather than share it across the
+                        // loop.
+                        if hoisted {
+                            return None;
+                        }
+                        let region = stmts.split_off(at);
+                        stmts.push(Statement::new(
+                            StmtKind::While {
+                                cond: Expr::Const(Literal::Bool(true)),
+                                body: Block::new(region),
+                            },
+                            span,
+                        ));
+                        return Some(PathTrace {
+                            stmts,
+                            states,
+                            end: PathEnd::Return,
+                        });
+                    }
+                    None => fork.next_state,
+                }
+            }
+
             PathAction::Stop => {
                 return Some(PathTrace {
                     stmts,
@@ -5462,7 +5548,7 @@ fn trace_cycle_side(
                     final_state: current,
                 });
             }
-            PathAction::Fork(_) => return None,
+            PathAction::Fork(_) | PathAction::ReturnFork(_) => return None,
         }
     }
     None
@@ -6682,7 +6768,24 @@ fn cell_arm(
         }
         ArmEnd::Stop => PathAction::Stop,
         ArmEnd::Return => PathAction::Return,
-        ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
+        ArmEnd::ReturnFork {
+            cond,
+            store_effects,
+            store_next,
+            return_block,
+            store_in_then,
+        } => {
+            let (next_state, store) =
+                resolve_fork_cell_store(store_next, cell, snapshot, s, effect_fns)?;
+            PathAction::ReturnFork(ReturnForkAction {
+                cond: cond.clone(),
+                store_effects: append_fork_store(store_effects.clone(), store),
+                next_state,
+                return_block: return_block.clone(),
+                store_in_then: *store_in_then,
+            })
+        }
+        ArmEnd::Choice(_) => return None,
     };
     Some((block, action))
 }
@@ -6741,7 +6844,24 @@ fn scalar_arm(
         }
         ArmEnd::Stop => PathAction::Stop,
         ArmEnd::Return => PathAction::Return,
-        ArmEnd::ReturnFork { .. } | ArmEnd::Choice(_) => return None,
+        ArmEnd::ReturnFork {
+            cond,
+            store_effects,
+            store_next,
+            return_block,
+            store_in_then,
+        } => {
+            let (next_state, store) =
+                resolve_fork_store(store_next, pc, s, transition_fns, effect_fns)?;
+            PathAction::ReturnFork(ReturnForkAction {
+                cond: cond.clone(),
+                store_effects: append_fork_store(store_effects.clone(), store),
+                next_state,
+                return_block: return_block.clone(),
+                store_in_then: *store_in_then,
+            })
+        }
+        ArmEnd::Choice(_) => return None,
     };
     Some((path_block, action))
 }
