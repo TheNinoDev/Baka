@@ -15,10 +15,11 @@ semantic versioning once the engine leaves 0.x.
   handler that only mentions `_G` therefore no longer stops a dispatch table
   from folding, and a decoy local no longer blocks whole-program purity. A bare
   or dynamic-key use of the table, a store after the construction prefix, a
-  `goto` in the function, any mention of `debug` and any read, rebind or
-  load of the environment in a body that can run keep every body live, because
-  a dynamically indexed environment can select `debug`; verification still
-  compares the rewritten program with the input.
+  `goto` in the function, a live mention of `debug` (a mention inside a body
+  proven dead is unobservable) and any read, rebind or load of the environment
+  in a body that can run keep every body live, because a dynamically indexed
+  environment can select `debug`; verification still compares the rewritten
+  program with the input.
 
 - **A decoder captures only the fields of an immutable module table it reads**:
   a local table built by a constructor plus consecutive literal-key stores is

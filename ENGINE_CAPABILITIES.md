@@ -1294,12 +1294,13 @@ mutation and an unproven environment all keep the setup. Deadness is a
 permission to ignore a body, never a rewrite: a bare or dynamic-key use of the
 table, a field written after the construction prefix, a table captured under
 two names, a `goto` or label in the function, a closure reached from a live
-body, any mention of `debug` as a free name or a literal string (which covers
-`_G.debug` and `debug.getlocal`), and any environment access in a body that
-can run -- a `_G`, `_ENV` or `getfenv` read, or a `setfenv`, `load`,
+body, a `debug` free name or literal string in a body that can run (which
+covers `_G.debug` and `debug.getlocal`), and any environment access in a body
+that can run -- a `_G`, `_ENV` or `getfenv` read, or a `setfenv`, `load`,
 `loadstring` or `dofile` call -- keep the body live and every conservative
-refusal, because a dynamically indexed environment can select `debug`. `debug.getlocal` and
-`debug.getupvalue` can read a binding no expression reads; a `debug` name
+refusal, because a dynamically indexed environment can select `debug`. A
+mention inside a body proven dead cannot run and is ignored. `debug.getlocal`
+and `debug.getupvalue` can read a binding no expression reads; a `debug` name
 assembled at run time is not recognised, and the sandbox models
 `debug.getlocal` as unsupported, so that case is a documented limit.
 Reachability for removal stays the conservative closure-value walk.

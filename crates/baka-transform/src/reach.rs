@@ -14,10 +14,10 @@
 //! table constructor, the constructor and the contiguous field stores that
 //! follow it are all literal-keyed, every other use of the table is a
 //! literal-key read or a `#` length operand, and the field is not read. The
-//! table must not carry a goto in its function, and the module must not name
-//! `debug`: `debug.getlocal` and `debug.getupvalue` can hand out a binding
-//! that no source expression reads, so every deadness proof is refused for the
-//! whole module. That includes a literal `"debug"` string, because
+//! table must not carry a goto in its function, and a body that can run must
+//! not name `debug`: `debug.getlocal` and `debug.getupvalue` can hand out a
+//! binding that no source expression reads, so every deadness proof is refused
+//! for the module. That includes a literal `"debug"` string, because
 //! `_G.debug`, `_ENV.debug` and `getfenv().debug` all spell the same key.
 //! A body that can run must also not obtain, replace or load the environment:
 //! a live `_G`, `_ENV` or `getfenv` read, or a `setfenv`, `load`,
@@ -78,11 +78,11 @@ pub(crate) fn dead_functions(module: &Module) -> BTreeSet<FuncId> {
     let unread = unread_occurrences(module);
     let live = live_functions(module, &unread);
     // `debug.getlocal` can read a binding no expression names, and a
-    // dynamically indexed environment can select `debug`. The literal name is
-    // checked everywhere because a decoy body is not worth a second pass, while
-    // environment access is checked only in bodies that can run: a decoy
-    // handler returning `_G` must not void the proof for the code around it.
-    if mentions_debug(module) || environment_obtained(module, &live) {
+    // dynamically indexed environment can select `debug`. Both the literal name
+    // and environment access are checked only in bodies that can run: a mention
+    // inside a decoy body is unobservable, while a live mention voids every
+    // deadness proof because that body can hand out any unread binding.
+    if mentions_debug(module, &live) || environment_obtained(module, &live) {
         return BTreeSet::new();
     }
     module
@@ -167,8 +167,8 @@ fn environment_obtained(module: &Module, live: &[bool]) -> bool {
 
 /// Expression addresses of closure literals that nothing can call.
 ///
-/// Positions only: the module-wide `debug` guard and the live-environment
-/// guard are applied by `dead_functions` once liveness is known.
+/// Positions only: the `debug` and environment guards are applied by
+/// `dead_functions` once liveness is known.
 fn unread_occurrences(module: &Module) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     unread_locals(module, &mut out);
@@ -176,17 +176,21 @@ fn unread_occurrences(module: &Module) -> BTreeSet<usize> {
     out
 }
 
-/// Whether the module names the `debug` library.
+/// Whether a body that can run names the `debug` library.
 ///
 /// The name is either a free global or a literal string, which covers
 /// `_G.debug`, `_ENV.debug`, `getfenv().debug` and a key built as a
 /// literal. A name assembled at run time is not recognised here; obtaining it
 /// needs a dynamic read, rebind or `load` of the environment, and
 /// `environment_obtained` voids the proof for any body that can run and does
-/// one of those.
-fn mentions_debug(module: &Module) -> bool {
+/// one of those. A mention in a body the reachability proof marked dead cannot
+/// run and is ignored.
+fn mentions_debug(module: &Module, live: &[bool]) -> bool {
     let mut found = false;
     for function in &module.functions {
+        if !live.get(function.id as usize).copied().unwrap_or(false) {
+            continue;
+        }
         baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
             match e {
                 Expr::Global(name) if name == "debug" => found = true,
