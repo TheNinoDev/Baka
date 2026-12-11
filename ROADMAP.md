@@ -191,6 +191,11 @@ bare `missing argument #N` where the check is omitted, and the dialect's own
 `math.random` numbering. The remaining differences are documented host
 spellings (NaN text, timezone, addresses, the host `mktime` range, the location
 prefix of a caught error message and the identity text of an object).
+Differential verification no longer compares a raw address: a printed table,
+function, thread, buffer or userdata is replaced by the ordinal of the object
+in that run, so identity relationships are checked without a guaranteed
+mismatch, and the determinism rerun of a program that prints an object no
+longer reports the address churn as nondeterminism.
 
 The table library and `ipairs` in Lua mode now follow `__len`/`__index`/
 `__newindex`; Lua's `pairs` honours `__pairs` on every value type, reads it

@@ -1614,6 +1614,10 @@ Documented limitations inside the runtime:
    profiles (5 by default).
 4. Status, returns, captured output, normalized error text and the simulation
    labels are compared; a different set of labels makes the case inconclusive.
+   A printed table, function, thread, buffer or userdata is rendered with a
+   per-run ordinal in place of its process address, so the run compares the
+   identity relationships the program can observe (one object keeps one
+   number, two objects keep two) instead of two addresses that can never agree.
 5. The original is executed twice to detect nondeterminism.
 
 Verdicts are `Verified`, `Unverified`, `Mismatch` and `Failed`. On a mismatch the

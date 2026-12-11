@@ -25,6 +25,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **Printed object identities are compared by relationship, not address**: a
+  program that printed a table, function, thread, buffer or userdata used to be
+  unverified because two runs never share a process address, and the
+  determinism rerun reported the address churn as nondeterminism. The verifier
+  now replaces each identity token with the ordinal of the first time that
+  object was rendered in the same run: a repeated object keeps one number
+  while two distinct objects stay distinct, so the relationships the program
+  can observe are compared exactly. `%p` output keeps its runtime simulation
+  note and `tostring` still shows a real address in the program's own output.
+
 - **A cycle through an earlier state becomes a loop**: a fork side that stores
   a state the trace already visited closes a loop over the visits in between.
   The region is moved into the loop body instead of being reprinted, so a lap

@@ -173,6 +173,81 @@ fn plain_lua_output_still_verifies_as_lua() {
 }
 
 #[test]
+fn printed_identity_text_is_compared_by_relationship() {
+    // A printed table used to look nondeterministic because its address
+    // changes on every run. The verifier now compares the per-run ordinal:
+    // one object keeps one number, two distinct objects keep different ones,
+    // and the address itself is not part of the evidence.
+    let src = r#"local a = {}
+local b = {}
+print(a)
+print(a)
+print(b)
+print(coroutine.create(function() end))"#;
+    let report = run(src);
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    assert_eq!(report.mismatched_cases, 0, "{report:#?}");
+    let case = report.cases.first().expect("one case");
+    assert_eq!(
+        case.original.output,
+        vec![
+            "table: 0x00000001".to_string(),
+            "table: 0x00000001".to_string(),
+            "table: 0x00000002".to_string(),
+            "thread: 0x00000003".to_string(),
+        ],
+        "the addresses must be replaced by their ordinals"
+    );
+    assert_eq!(
+        case.transformed.output, case.original.output,
+        "the reprint must observe the same relationships"
+    );
+}
+
+#[test]
+fn reusing_one_identity_where_two_were_printed_is_a_mismatch() {
+    // Two distinct tables printed on two lines must stay distinct after
+    // normalization; printing the same table twice is not equivalent.
+    let original = r#"local a = {}
+local b = {}
+print(a)
+print(b)"#;
+    let changed = r#"local a = {}
+local b = {}
+print(a)
+print(a)"#;
+    let module = lower(original);
+    let report = verify(&module, original, changed, &quick(VerifyConfig::default()));
+    assert_eq!(report.status, VerifyStatus::Mismatch, "{report:#?}");
+    assert!(report.mismatched_cases >= 1, "{report:#?}");
+}
+
+#[test]
+fn a_table_error_object_is_comparable() {
+    // An error value that is a table reaches the caller unchanged and is
+    // rendered through tostring when it is printed, so the normalization has
+    // to cover a line that mixes a plain value and an object.
+    let src = r#"local ok, err = pcall(function() error({ code = 7 }) end)
+print(ok, err)"#;
+    let report = run(src);
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    assert_eq!(report.mismatched_cases, 0, "{report:#?}");
+}
+
+#[test]
+fn an_uncaught_error_message_may_carry_an_identity() {
+    // The message itself is compared, so a raised string that concatenated
+    // tostring of a table carries the same address problem as printed output.
+    let src = r#"local t = {}
+error("boom " .. tostring(t))"#;
+    let report = run(src);
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    let case = report.cases.first().expect("one case");
+    let error = case.original.error.as_deref().expect("the run must fail");
+    assert!(error.contains("boom table: 0x00000001"), "{error:?}");
+    assert_eq!(case.transformed.error, case.original.error);
+}
+#[test]
 fn structural_counts_are_positive() {
     let module = lower("local a = 1 if a then return a else return 0 end");
     let (stmts, exprs) = structural_counts(&module);
