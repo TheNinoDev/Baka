@@ -316,6 +316,20 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **The call-stack limit is a catchable `stack overflow`**: the sandbox used
+  to raise a fatal budget error at its 180-frame call-depth limit, so
+  `pcall` and `xpcall` could not catch it and a program that overflowed deep
+  inside a protected loader aborted the whole run. Lua and Luau raise a
+  catchable runtime error there; the sandbox now raises `stack overflow`,
+  settled with the reference `short_src:line:` prefix, and the unwinding
+  restores the depth budget so a later call still runs. An uncaught overflow
+  keeps the budget report status, and every run that reaches the limit records
+  a simulated note so compile-time folding never relies on the sandbox limit.
+  A recursive `coroutine.resume` chain stops with the reference
+  `C stack overflow` instead of aborting, so its caller can fall back. Runtime
+  tests cover `pcall`, `xpcall`, the restored depth, a fiber body that overflows
+  and a recursive resume chain.
+
 - **A large Luau type alias was skipped in quadratic time**: a `type Name =`
   body is consumed token by token, and the skip asked a line lookup that walks
   from the start of the file for every token, so a schema with tens of

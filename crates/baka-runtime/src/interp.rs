@@ -2695,7 +2695,8 @@ impl<'a> Interp<'a> {
                 self.native_epoch.set(epoch);
                 let argc = args.len();
                 if self.depth >= self.config.max_depth {
-                    return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
+                    self.note_simulated("sandbox stack limit reached");
+                    return Err(Flow::Error(LuaError::stack_overflow()));
                 }
                 self.depth += 1;
                 self.call_stack.push(CallInfo {
@@ -2750,7 +2751,8 @@ impl<'a> Interp<'a> {
                 self.native_epoch.set(epoch);
                 let argc = args.len();
                 if self.depth >= self.config.max_depth {
-                    return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
+                    self.note_simulated("sandbox stack limit reached");
+                    return Err(LuaError::stack_overflow().into());
                 }
                 self.depth += 1;
                 self.call_stack.push(CallInfo {
@@ -3091,7 +3093,8 @@ impl<'a> Interp<'a> {
         // nested.
         loop {
             if self.depth >= self.config.max_depth {
-                let mut error = LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded");
+                self.note_simulated("sandbox stack limit reached");
+                let mut error = LuaError::stack_overflow();
                 // A tail-call chain has no enclosing `exec_ops` left to build
                 // the traceback, so record the frames that are still active
                 // here, exactly as an ordinary nested call would.

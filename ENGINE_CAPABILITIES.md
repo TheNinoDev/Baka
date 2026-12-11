@@ -1389,6 +1389,15 @@ value. A tail call into another loaded chunk or a native function is entered
 through the ordinary path, so it counts as one nested call rather than
 replacing a frame.
 
+The call-depth limit is the reference's catchable `stack overflow`, not a
+fatal abort: a `pcall` or `xpcall` around the overflowing call receives the
+error value with its `short_src:line:` prefix and the run continues with the
+depth budget restored, while an uncaught overflow reports the run as a budget
+limit. A run that reaches the limit records a simulated note, so compile-time
+evaluation never folds a value that depended on the sandbox limit. A recursive
+`coroutine.resume` chain stops with the reference `C stack overflow` the same
+way.
+
 Error values carry the reference position. A string raised by `error`,
 `assert` or a failing operation is `short_src:line: text`; nil, false, a PUC
 Lua number and a table keep their identity, exactly as `lua_error` only
@@ -1717,10 +1726,11 @@ Documented limitations inside the runtime:
   registered finalizer once and reports a failed body's stored error once. A
   suspended body is dropped at the end of the run instead of being completed.
   Suspended resumer frames are counted in the shared stack budget, so a body
-  that resumes itself stops at the depth limit instead of allocating a fiber
-  per level, and each fiber reserves native stack for the permitted call depth
-  so a deep body reports the same budget error as the main chunk. A yield
-  from the main thread raises `attempt to yield from outside a coroutine`,
+  that resumes itself stops with the reference catchable `C stack overflow`
+  instead of allocating a fiber per level, and each fiber reserves native stack
+  for the permitted call depth so a deep body reports the reference
+  `stack overflow` error through `resume` instead of faulting the process. A
+  yield from the main thread raises `attempt to yield from outside a coroutine`,
   and a yield inside a native library callback (a `table.sort` comparator, a
   `gsub` replacement, a metamethod reached from a host routine) raises the
   reference's C-boundary error (`attempt to yield across a C-call boundary`,
