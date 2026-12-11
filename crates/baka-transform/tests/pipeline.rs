@@ -9922,11 +9922,12 @@ fn writes_each_split_state_from_a_guarded_fork() {
 }
 
 #[test]
-fn keeps_a_guarded_fork_whose_side_cycles() {
-    // A side that returns to a state the visit already emitted is a back edge.
-    // The straight-line trace cannot place the loop, so the dispatcher stays.
-    let (code, sig) = check_passes(
-        r#"local state = 1
+fn unflattens_a_guarded_fork_whose_side_cycles() {
+    // A fork side that reaches the fork's entry state through an intermediate
+    // linear arm is a back edge: the visit becomes a loop body and the other
+    // side leaves. The dispatcher pass rewrites one lap as a `while` and the
+    // recovered code no longer observes the state variable.
+    let src = r#"local state = 1
            local x = 0
            while true do
              if state == 1 then
@@ -9941,11 +9942,22 @@ fn keeps_a_guarded_fork_whose_side_cycles() {
              end
              if state == 0 then break end
            end
-           return x"#,
+           return x"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 1, "the cycle was not recovered:\n{code}");
+    assert!(
+        !code.contains("state =="),
+        "the dispatcher survived:\n{code}"
     );
-    assert!(code.contains("while"), "dispatcher was recovered:
-{code}");
-    assert_eq!(sig, "Completed|[101]|[]", "wrong result: {sig}");
+    assert!(
+        code.contains("while x > 2"),
+        "the recovered lap is missing:\n{code}"
+    );
+    assert_eq!(
+        signature(&run(&code)),
+        signature(&run(src)),
+        "the recovered loop changed behaviour:\n{code}"
+    );
 }
 
 #[test]
