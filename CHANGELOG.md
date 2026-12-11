@@ -25,6 +25,18 @@ semantic versioning once the engine leaves 0.x.
 
 ### Changed
 
+- **`math.random` reproduces the reference generator**: the sandbox used one
+  private xorshift stream for both dialects, so a seeded program printed values
+  no reference interpreter produces and a reconstruction could only be checked
+  against itself. Lua 5.4 now keeps the reference's xoshiro256** state
+  (`setseed`, the 16 discarded priming draws and the rejection projection) and
+  Luau keeps its PCG32 state (`pcg32_seed`, the two-word double and the 32.32
+  multiply), including Luau's `interval is too large` refusal. Seeded sequences
+  match Lua 5.4.5 and Luau 0.749 value for value, and tests pin the first draws
+  of both dialects. A rejected Lua call still consumes its draw before the
+  argument error, exactly like the reference, while a rejected Luau interval
+  consumes nothing.
+
 - **Printed object identities are compared by relationship, not address**: a
   program that printed a table, function, thread, buffer or userdata used to be
   unverified because two runs never share a process address, and the

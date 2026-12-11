@@ -350,6 +350,15 @@ const CASES: &[(&str, &str)] = &[
          print(math.tointeger(2.0), math.tointeger(2.25))",
     ),
     (
+        "seeded random draws",
+        "math.randomseed(42)\n\
+         print(string.format(\"%.17g\", math.random()))\n\
+         print(math.random(100), math.random(3, 7))\n\
+         math.randomseed(123, 456)\n\
+         print(string.format(\"%.17g\", math.random()))\n\
+         print(math.random(0))",
+    ),
+    (
         "os date week numbers",
         "print(os.date(\"!%U-%W\", 1767225600), os.date(\"!%U %W\", 1767484800), os.date(\"!%U %W\", 1767571200))",
     ),

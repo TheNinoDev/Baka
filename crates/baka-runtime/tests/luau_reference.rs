@@ -141,6 +141,16 @@ const CASES: &[(&str, &str)] = &[
          print(math.nan ~= math.nan, math.huge, -math.huge)",
     ),
     (
+        "seeded random draws",
+        "math.randomseed(42)\n\
+         print(string.format(\"%.17g\", math.random()))\n\
+         print(math.random(100), math.random(3, 7))\n\
+         math.randomseed(123)\n\
+         print(string.format(\"%.17g\", math.random()))\n\
+         local ok, err = pcall(math.random, -2147483648, 2147483647)\n\
+         print(ok, err)",
+    ),
+    (
         "library surface",
         "print(_VERSION)\n\
          print(type(math.type), type(math.tointeger), type(math.ult), math.maxinteger, math.mininteger)\n\

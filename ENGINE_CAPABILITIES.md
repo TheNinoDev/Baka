@@ -1420,7 +1420,16 @@ cannot represent, while the sandbox computes UTC without a host range limit.
 `os.date` zero-pads `%U` and `%W` to two digits.
 `math.randomseed` returns the two seed halves in Lua and rejects a value without
 an exact integer representation; the Luau form takes one integer and returns
-nothing.
+nothing. `math.random` uses the dialect's own generator, so a seeded sequence
+matches the reference: PUC Lua 5.4 keeps xoshiro256** with its `setseed` state
+and 16 discarded priming draws, projects an integer interval with rejection
+when it is not a power of two, and answers a zero argument with the full bit
+pattern of one draw; Luau keeps one PCG32 word, fills a double from two words
+and scales one word by a 32.32 multiply, and refuses a 32-bit span of
+`UINT_MAX` as `interval is too large`. A Lua call draws before it validates its
+arguments, so a caught interval error still advances the stream; a Luau call
+validates first. A seedless generator starts from a fixed sandbox seed instead
+of the reference's clock and stack address.
 
 The interpreter releases its environment when a run ends. `_G` is the global
 table itself for the whole run, and the self-reference is dropped on teardown so
