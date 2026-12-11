@@ -4920,7 +4920,14 @@ fn resume_thread(
     // allocates one fiber per level instead of ending at the sandbox limit.
     if i.resume_depth.get() >= i.config.max_depth {
         co.borrow_mut().coro = Some(coro);
-        return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
+        // The reference raises a catchable `C stack overflow` when a resume
+        // chain exhausts the native stack. Keep the fiber suspended and raise
+        // the same program-visible error so a caller can fall back instead of
+        // the whole run being aborted; the sandbox budget is still the limit.
+        i.note_simulated("sandbox stack limit reached");
+        let mut error = LuaError::new("C stack overflow");
+        error.kind = ErrorKind::Budget;
+        return Err(error.into());
     }
     let resumer = i.current_thread.borrow().clone();
     {

@@ -180,8 +180,10 @@ impl LuaError {
         }
     }
 
-    /// Resource limits and cancellation cannot be caught by pcall; reporting
-    /// them as ordinary errors would let analyzed code swallow the budget.
+    /// A hard resource limit or cancellation is not catchable by pcall;
+    /// reporting it as an ordinary error would let analyzed code swallow the
+    /// budget. The call-stack limit is the one exception: the reference raises
+    /// a catchable error there, see [`LuaError::stack_overflow`].
     pub fn fatal(kind: ErrorKind, message: impl Into<String>) -> Self {
         let message = message.into();
         Self {
@@ -196,6 +198,20 @@ impl LuaError {
             kind,
             settled: false,
         }
+    }
+
+    /// The reference's call-stack limit.
+    ///
+    /// Lua and Luau raise a catchable `stack overflow` runtime error when the
+    /// call stack is exhausted, so a script that protects its work with
+    /// `pcall` or `xpcall` can observe the failure and take another path. The
+    /// sandbox keeps the budget kind so an uncaught overflow is still reported
+    /// as a resource limit rather than a program fault, and the ordinary error
+    /// boundary settles the reference `short_src:line:` prefix.
+    pub fn stack_overflow() -> Self {
+        let mut error = Self::new("stack overflow");
+        error.kind = ErrorKind::Budget;
+        error
     }
 
     /// Replace the diagnostic text inside the program-visible error value,

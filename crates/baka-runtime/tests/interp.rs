@@ -1173,14 +1173,14 @@ fn coroutine_step_budget_is_shared_with_the_run() {
 }
 
 #[test]
-fn a_recursive_resume_chain_hits_the_stack_limit() {
+fn a_recursive_resume_chain_reports_a_catchable_overflow() {
     // A resume runs its body in a fresh execution context with its own call
     // depth, so the per-context stack limit cannot see the resumer chain. The
     // shared resume count stops the chain at the same budget instead of
-    // allocating one fiber per level until the process stack dies.
-    let mut config = RuntimeConfig::default();
-    config.max_depth = 24;
-    let result = execute(
+    // allocating one fiber per level until the process stack dies. The
+    // reference raises a catchable `C stack overflow` there, so a protected
+    // caller recovers instead of the whole run being aborted.
+    let result = run(
         r#"local function nest(n)
              if n <= 0 then return 0 end
              local co = coroutine.create(function() return nest(n - 1) end)
@@ -1188,26 +1188,18 @@ fn a_recursive_resume_chain_hits_the_stack_limit() {
              if not ok then error(value) end
              return value
            end
-           return nest(200)"#,
-        &config,
-    )
-    .expect("parse")
-    .clone();
+           local ok, err = pcall(nest, 400)
+           return ok, tostring(err):find("C stack overflow") ~= nil"#,
+    );
     assert_eq!(
         result.status,
-        RunStatus::BudgetExceeded,
+        RunStatus::Completed,
         "unexpected result: {:?}",
         result.error
     );
-    let message = result
-        .error
-        .as_ref()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-    assert!(
-        message.contains("stack depth limit exceeded"),
-        "unexpected error: {message}"
-    );
+    let values = result.returned_json();
+    assert_eq!(values[0], false);
+    assert_eq!(values[1], true);
 }
 
 #[test]
@@ -1215,38 +1207,29 @@ fn a_coroutine_body_reaches_the_depth_limit_before_its_native_stack() {
     // A resume runs its body on a fiber, so the call-depth gate must trip
     // before that fiber's native stack does. The fiber reserves native stack
     // sized for the permitted call depth for exactly this reason; a body that
-    // recurses past the limit gets the same budget error as the main chunk
-    // instead of faulting the process. This runs at the default depth, so the
-    // test proves the real limit fits the reservation in a debug build.
-    let config = RuntimeConfig::default();
-    let result = execute(
+    // recurses past the limit reports the reference `stack overflow` error
+    // through resume instead of faulting the process. This runs at the
+    // default depth, so the test proves the real limit fits the reservation
+    // in a debug build.
+    let result = run(
         r#"local function nest(n)
              if n == 0 then return 0 end
              return nest(n - 1) + 1
            end
            local co = coroutine.create(function() return nest(500) end)
            local ok, value = coroutine.resume(co)
-           if ok then return value end
-           error(value)"#,
-        &config,
-    )
-    .expect("parse")
-    .clone();
+           return ok, tostring(value):find("stack overflow") ~= nil, coroutine.status(co)"#,
+    );
     assert_eq!(
         result.status,
-        RunStatus::BudgetExceeded,
+        RunStatus::Completed,
         "unexpected result: {:?}",
         result.error
     );
-    let message = result
-        .error
-        .as_ref()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-    assert!(
-        message.contains("stack depth limit exceeded"),
-        "unexpected error: {message}"
-    );
+    let values = result.returned_json();
+    assert_eq!(values[0], false);
+    assert_eq!(values[1], true);
+    assert_eq!(values[2], "dead");
 }
 
 #[test]
@@ -1381,9 +1364,61 @@ fn nested_recursion_still_hits_the_depth_limit() {
         .map(|error| error.to_string())
         .unwrap_or_default();
     assert!(
-        message.contains("stack depth limit exceeded"),
+        message.contains("stack overflow"),
         "unexpected error: {message}"
     );
+}
+
+#[test]
+fn pcall_catches_a_stack_overflow_and_the_depth_recovers() {
+    // The reference raises a catchable runtime error when the call stack is
+    // exhausted, so a protected loader can observe it and take another path.
+    // Unwinding restores the depth budget, so a later call still runs.
+    let mut config = RuntimeConfig::default();
+    config.max_depth = 24;
+    let result = execute(
+        r#"local function nest(n)
+             if n == 0 then return 0 end
+             return 1 + nest(n - 1)
+           end
+           local ok, err = pcall(nest, 100)
+           local function probe(n)
+             if n == 0 then return 0 end
+             return 1 + probe(n - 1)
+           end
+           return ok, type(err), tostring(err):find("stack overflow") ~= nil,
+                  probe(10)"#,
+        &config,
+    )
+    .expect("parse")
+    .clone();
+    assert_eq!(
+        result.status,
+        RunStatus::Completed,
+        "unexpected result: {:?}",
+        result.error
+    );
+    let values = result.returned_json();
+    assert_eq!(values[0], false);
+    assert_eq!(values[1], "string");
+    assert_eq!(values[2], true);
+    assert_eq!(values[3], 10);
+}
+
+#[test]
+fn xpcall_hands_the_overflow_to_the_message_handler() {
+    // xpcall runs the message handler after the overflowing frames have
+    // unwound and passes it the same settled error value pcall would return.
+    let values = returns(
+        r#"local function nest(n) return 1 + nest(n + 1) end
+           local ok, message = xpcall(nest, function(err)
+             return "handled " .. tostring(err)
+           end, 1)
+           return ok, message:sub(1, 8), message:find("stack overflow") ~= nil"#,
+    );
+    assert_eq!(values[0], false);
+    assert_eq!(values[1], "handled ");
+    assert_eq!(values[2], true);
 }
 
 #[test]
