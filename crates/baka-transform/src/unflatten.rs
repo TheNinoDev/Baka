@@ -6359,6 +6359,43 @@ fn flag_stores_are_terminal(block: &Block, flag: VarId) -> bool {
     true
 }
 
+/// Whether a block leaves the enclosing function on every path.
+///
+/// A trailing `return` with safe effects, or a trailing `if` whose every
+/// branch (including a required `else`) leaves the same way, ends the arm
+/// exactly like a bare trailing return. A path that could fall through,
+/// break the dispatcher loop or continue to the next statement is refused:
+/// the recovered trace has already removed the loop, so nothing may continue
+/// after a split exit.
+fn leaves_on_every_path(block: &Block, source: StateSource) -> bool {
+    let Some(last) = block.stmts.last() else {
+        return false;
+    };
+    let effects = &block.stmts[..block.stmts.len() - 1];
+    if effects.iter().any(|st| stmt_unsafe_state(st, source)) {
+        return false;
+    }
+    match &last.kind {
+        StmtKind::Return { .. } => return_branch(block, source).is_some(),
+        StmtKind::If {
+            branches,
+            else_block,
+        } => {
+            let Some(else_block) = else_block else {
+                return false;
+            };
+            if branches.is_empty() {
+                return false;
+            }
+            if !branches.iter().all(|(_, branch)| leaves_on_every_path(branch, source)) {
+                return false;
+            }
+            leaves_on_every_path(else_block, source)
+        }
+        _ => false,
+    }
+}
+
 /// Reduce one leaf to its payload and the way it leaves the dispatcher.
 fn dispatch_arm(
     block: &Block,
@@ -6438,6 +6475,12 @@ fn dispatch_arm(
                         then_next,
                         else_next,
                     }
+                } else if leaves_on_every_path(&Block::new(vec![last.clone()]), source) {
+                    // Every path of the trailing branch leaves the enclosing
+                    // function, so the arm ends the dispatcher exactly like a
+                    // bare trailing return. The branch stays: its effects and
+                    // returns run where they ran before.
+                    ArmEnd::Return
                 } else {
                     let span = last.span;
                     let (residual, targets, values) = split_state_update(last)?;
@@ -6471,10 +6514,14 @@ fn dispatch_arm(
             }
         }
     };
-    // The arm's own termination is settled above; nothing else may jump out of
-    // the recovered region or write the state behind the trace's back. A
-    // trailing return is exempt because it is the arm's own exit.
-    let checked = if matches!(end, ArmEnd::Return) {
+    // The arm's own termination is settled above; nothing else may jump out
+    // of the recovered region or write the state behind the trace's back. A
+    // bare trailing return is exempt because it is the arm's own exit. A
+    // split return keeps its branch, which is checked like any other
+    // statement so a `break` inside a branch refuses the arm.
+    let trailing_return = matches!(end, ArmEnd::Return)
+        && matches!(seq.last().map(|st| &st.kind), Some(StmtKind::Return { .. }));
+    let checked = if trailing_return {
         &seq[..seq.len().saturating_sub(1)]
     } else {
         &seq[..]
