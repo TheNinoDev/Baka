@@ -6,7 +6,7 @@ use crate::value::*;
 use baka_ir::{Block, Expr, FastPowKind, FuncId, InterpPartIr, Literal, Module, Place, Statement, StmtKind, TableEntry, VarId};
 use baka_parser::{BinOp, Language, SourceMap, Span, UnOp};
 use serde::{Deserialize, Serialize};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{BTreeSet, BTreeMap, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -665,7 +665,7 @@ impl Fork {
             string_lib: shared.string_lib.clone(),
             type_metatables: shared.type_metatables.clone(),
             steps: shared.steps.clone(),
-            native_epoch: Cell::new(0),
+            native_epoch: StdCell::new(0),
             trace: shared.trace.clone(),
             stdout: shared.stdout.clone(),
             stdout_file: shared.stdout_file.clone(),
@@ -703,22 +703,22 @@ pub(crate) struct SharedHandles {
     pub(crate) root_globals: TableRef,
     pub(crate) string_lib: TableRef,
     pub(crate) type_metatables: Rc<RefCell<BTreeMap<&'static str, TableRef>>>,
-    pub(crate) steps: Rc<Cell<u64>>,
+    pub(crate) steps: Rc<StdCell<u64>>,
     pub(crate) trace: Rc<RefCell<Trace>>,
     pub(crate) stdout: Rc<RefCell<Output>>,
     pub(crate) stdout_file: Value,
-    pub(crate) stdout_closed: Rc<Cell<bool>>,
+    pub(crate) stdout_closed: Rc<StdCell<bool>>,
     pub(crate) unsupported: Rc<RefCell<BTreeSet<String>>>,
     pub(crate) simulated: Rc<RefCell<BTreeSet<String>>>,
-    pub(crate) io_reads: Rc<Cell<u64>>,
-    pub(crate) func_seq: Rc<Cell<u64>>,
-    pub(crate) thread_seq: Rc<Cell<u64>>,
+    pub(crate) io_reads: Rc<StdCell<u64>>,
+    pub(crate) func_seq: Rc<StdCell<u64>>,
+    pub(crate) thread_seq: Rc<StdCell<u64>>,
     pub(crate) main_thread: Rc<RefCell<Thread>>,
     pub(crate) current_thread: Rc<RefCell<Rc<RefCell<Thread>>>>,
     pub(crate) threads: Rc<RefCell<Vec<Weak<RefCell<Thread>>>>>,
     pub(crate) world: Rc<RefCell<crate::roblox::World>>,
     pub(crate) rng: Rc<RefCell<Rng>>,
-    pub(crate) loaded_chunks: Rc<Cell<u32>>,
+    pub(crate) loaded_chunks: Rc<StdCell<u32>>,
     pub(crate) shared_root: Rc<RefCell<Option<Rc<Module>>>>,
 }
 
@@ -810,13 +810,13 @@ pub struct Interp<'a> {
     pub(crate) type_metatables: Rc<RefCell<BTreeMap<&'static str, TableRef>>>,
     /// Operations executed by every context of the run. Counting is shared so a
     /// coroutine cannot get a fresh budget from its resumer.
-    pub(crate) steps: Rc<Cell<u64>>,
+    pub(crate) steps: Rc<StdCell<u64>>,
     /// Monotone counter of native invocations in this execution context. A
     /// library error records the frame that raised it, so the call site can
     /// rename the diagnostic only when its own callee produced it, not a
     /// callback deeper inside. Every coroutine starts its own counter; a
     /// suspension never retargets an error across contexts.
-    pub(crate) native_epoch: Cell<u64>,
+    pub(crate) native_epoch: StdCell<u64>,
     pub(crate) trace: Rc<RefCell<Trace>>,
     /// Exact bytes written to the captured standard output.
     pub(crate) stdout: Rc<RefCell<Output>>,
@@ -824,15 +824,15 @@ pub struct Interp<'a> {
     /// comparisons (`io.write("") == io.stdout`) hold.
     pub(crate) stdout_file: Value,
     /// Whether `io.stdout` was closed by the script.
-    pub(crate) stdout_closed: Rc<Cell<bool>>,
+    pub(crate) stdout_closed: Rc<StdCell<bool>>,
     pub(crate) unsupported: Rc<RefCell<BTreeSet<String>>>,
     pub(crate) simulated: Rc<RefCell<BTreeSet<String>>>,
     /// Simulated `io.read` calls in this run. The result reports the total in
     /// its simulation set, so a rewrite that adds or removes a read cannot
     /// look identical to the verifier.
-    pub(crate) io_reads: Rc<Cell<u64>>,
-    pub(crate) func_seq: Rc<Cell<u64>>,
-    pub(crate) thread_seq: Rc<Cell<u64>>,
+    pub(crate) io_reads: Rc<StdCell<u64>>,
+    pub(crate) func_seq: Rc<StdCell<u64>>,
+    pub(crate) thread_seq: Rc<StdCell<u64>>,
     /// The main thread. The reference creates one for every state, so
     /// `coroutine.running` reports it and `coroutine.status` calls it
     /// running; nothing ever schedules it.
@@ -847,7 +847,7 @@ pub struct Interp<'a> {
     pub(crate) world: Rc<RefCell<crate::roblox::World>>,
     pub(crate) rng: Rc<RefCell<Rng>>,
     /// Distinct chunks compiled by load/loadstring in this run.
-    pub(crate) loaded_chunks: Rc<Cell<u32>>,
+    pub(crate) loaded_chunks: Rc<StdCell<u32>>,
     /// The root module owned by the sandbox, filled lazily when the first
     /// coroutine needs to outlive the interpreter that was built from a borrow.
     pub(crate) shared_root: Rc<RefCell<Option<Rc<Module>>>>,
@@ -930,23 +930,23 @@ impl<'a> Interp<'a> {
             owns_sandbox: true,
             string_lib,
             type_metatables: Rc::new(RefCell::new(type_metatables)),
-            steps: Rc::new(Cell::new(0)),
-            native_epoch: Cell::new(0),
+            steps: Rc::new(StdCell::new(0)),
+            native_epoch: StdCell::new(0),
             trace,
             stdout: Rc::new(RefCell::new(Output::default())),
             stdout_file: Value::Nil,
-            stdout_closed: Rc::new(Cell::new(false)),
+            stdout_closed: Rc::new(StdCell::new(false)),
             unsupported: Rc::new(RefCell::new(BTreeSet::new())),
             simulated: Rc::new(RefCell::new(BTreeSet::new())),
-            io_reads: Rc::new(Cell::new(0)),
-            func_seq: Rc::new(Cell::new(1)),
-            thread_seq: Rc::new(Cell::new(1)),
+            io_reads: Rc::new(StdCell::new(0)),
+            func_seq: Rc::new(StdCell::new(1)),
+            thread_seq: Rc::new(StdCell::new(1)),
             main_thread,
             current_thread,
             threads: Rc::new(RefCell::new(Vec::new())),
             world: Rc::new(RefCell::new(world)),
             rng: Rc::new(RefCell::new(if luau { crate::rng::default_luau() } else { crate::rng::default_lua() })),
-            loaded_chunks: Rc::new(Cell::new(0)),
+            loaded_chunks: Rc::new(StdCell::new(0)),
             shared_root: Rc::new(RefCell::new(None)),
         }
     }
