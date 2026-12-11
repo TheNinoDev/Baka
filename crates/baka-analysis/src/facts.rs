@@ -181,8 +181,9 @@ pub fn collect(module: &Module) -> ModuleFacts {
 /// The fact feeds `closure_of_var` for aliases and `table_fields` for direct
 /// `t.field(args)` calls.
 ///
-/// Preconditions, all checked on the whole module:
-///   * `t` is never captured, so no closure can mutate its fields;
+/// Preconditions, checked before a table is frozen:
+///   * `t` is never captured, so no closure can mutate its fields and only
+///     the function that declares it can name it;
 ///   * `t` has exactly one definition, a table constructor;
 ///   * every constructor key is a literal and a positional field does not
 ///     collide with a keyed field, whose store order differs by dialect;
@@ -249,11 +250,10 @@ fn collect_table_closure_aliases(module: &Module, f: &mut ModuleFacts) {
                     if closures.is_empty() {
                         continue;
                     }
-                    if module
-                        .functions
-                        .iter()
-                        .all(|func| stable_block(&func.body, *var, &allowed))
-                    {
+                    // A captured table is rejected above, so no other
+                    // function can name this variable. The declaring
+                    // function is the only body the check has to walk.
+                    if stable_block(&function.body, *var, &allowed) {
                         stable.insert(*var, closures);
                     }
                 }

@@ -215,6 +215,13 @@ semantic versioning once the engine leaves 0.x.
   which is the only line fact it needs, so the whole alias is consumed in one
   linear pass. A parser test parses a 20,000-field alias within a generous
   bound and keeps the assignment and return that follow it.
+- **The table-alias fact scan grew superlinearly with the function count**:
+  freezing a local table tested every function body in the module for every
+  candidate, even though an accepted table is never captured and only the
+  function that declares it can name it. The stability check now walks that
+  body alone. A generated module of 8,000 small functions took 60 s to
+  analyze before the change. An analysis test keeps the scan linear within a
+  generous bound.
 
 - **A long returned string could panic the `run` report**: the report caps a
   returned string at 4096 bytes with a byte slice, which panics when the offset
