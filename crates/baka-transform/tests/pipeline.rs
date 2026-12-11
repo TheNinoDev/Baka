@@ -5070,7 +5070,14 @@ return x + 22"#,
         ),
         (
             "a loader with a custom environment",
-            r#"local f = load("return 1", "", "t", {})
+            // The environment is a local table, so the loader is not a
+            // compile-time candidate and its call stays. The loaded function
+            // is called as well: compiling a chunk has no effect, so
+            // dead-code elimination may legally drop an unused loader and
+            // the certificate then holds again.
+            r#"local env = {}
+local f = load("return 1", "", "t", env)
+f()
 local G = _G
 local x = (G == _G) and 20 or 0
 return x + 22"#,
