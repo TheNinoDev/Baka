@@ -1575,8 +1575,8 @@ fn unflattens_a_fork_where_both_sides_return() {
 end
 return go(true), go(false)"#;
     let (code, dispatchers) = unflatten_only(src);
-    assert_eq!(dispatchers, 0, "a returning fork was not linearised: {code}");
-    assert!(!code.contains("while"), "dispatcher was unflattened: {code}");
+    assert_eq!(dispatchers, 1, "a returning fork was not recovered: {code}");
+    assert!(!code.contains("while"), "dispatcher survived: {code}");
     assert!(code.contains("return \"a\""), "{code}");
 }
 
@@ -7040,8 +7040,9 @@ fn keeps_a_range_tree_whose_split_return_can_break() {
     // One side of the nested test breaks the loop instead of returning. A
     // break cannot be kept after the loop is removed, so the arm refuses and
     // the dispatcher stays: only an every-path return is recovered. The test
-    // value is a parameter so constant propagation cannot select a branch.
-    let (code, _sig) = check_passes(
+    // runs the dispatcher pass alone, because later constant evaluation can
+    // fold the three literal calls and hide the structural refusal.
+    let (code, dispatchers) = unflatten_only(
         r#"local pick = function(x) return x end
            local function go(flag)
              local pc = 1
@@ -7062,6 +7063,10 @@ fn keeps_a_range_tree_whose_split_return_can_break() {
              return "after"
            end
            return go(0), go(1), go(2)"#,
+    );
+    assert_eq!(
+        dispatchers, 0,
+        "a break leaf was recovered as a returning leaf:\n{code}"
     );
     assert!(code.contains("while"), "a split break was recovered as a return:\n{code}");
 }

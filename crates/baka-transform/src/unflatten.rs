@@ -6514,9 +6514,6 @@ fn dispatch_arm(
             }
         }
     };
-    // The arm's own termination is settled above; nothing else may jump out of
-    // the recovered region or write the state behind the trace's back. A
-    // trailing return is exempt because it is the arm's own exit.
     // The arm's own termination is settled above; nothing else may jump out
     // of the recovered region or write the state behind the trace's back. A
     // bare trailing return is exempt because it is the arm's own exit. A
