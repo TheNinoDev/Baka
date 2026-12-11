@@ -39,6 +39,11 @@ pub struct RuntimeConfig {
     /// false, so no compiled constant can ever depend on hosted input.
     pub simulate_host_io: bool,
     pub print_limit: usize,
+    /// Maximum number of bytes kept in [`ExecResult::stdout`]. A write that
+    /// would exceed it raises a fatal budget error, so a runaway `io.write`
+    /// can neither grow the sandbox without bound nor leave a truncated
+    /// stream that could pass as differential evidence.
+    pub max_output_bytes: usize,
     /// Main-chunk locals whose final value is captured in
     /// [`ExecResult::watched`]. Transform passes use this as a runtime type
     /// certificate for a value the program does not return.
@@ -69,6 +74,7 @@ impl Default for RuntimeConfig {
             capture_output: true,
             simulate_host_io: false,
             print_limit: 20_000,
+            max_output_bytes: 16 * 1024 * 1024,
             watch: Vec::new(),
             stable_strings: false,
             deadline: None,
@@ -105,6 +111,11 @@ pub enum RunStatus {
 pub struct ExecResult {
     pub status: RunStatus,
     pub returns: Vec<Value>,
+    /// Exact captured standard-output bytes, in write order.
+    pub stdout: Vec<u8>,
+    /// Display line list derived from [`Self::stdout`] by splitting on `\n`
+    /// and dropping exactly one trailing empty segment when the text ends
+    /// with a newline. The API, UI, CLI and transform consume this view.
     pub output: Vec<String>,
     pub error: Option<RuntimeError>,
     pub trace: Trace,
@@ -121,6 +132,24 @@ pub struct ExecResult {
     /// inside the exact-integer range, so the transform can read the final
     /// value as a certificate for a reduction over an unordered table.
     pub watched_monotone: std::collections::BTreeSet<VarId>,
+}
+
+/// Derive the display line list from the exact captured stream.
+///
+/// An empty stream has no lines. A stream that ends in a newline drops exactly
+/// that one trailing empty segment, so `"x\nyz\n"` becomes `["x", "yz"]` and
+/// `"\n"` becomes one empty line. Invalid UTF-8 is rendered lossily for
+/// display; the bytes in `ExecResult::stdout` stay exact.
+fn display_lines(stdout: &[u8]) -> Vec<String> {
+    if stdout.is_empty() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    if stdout.last() == Some(&b'\n') {
+        lines.pop();
+    }
+    lines
 }
 
 impl ExecResult {
@@ -484,7 +513,20 @@ pub struct Interp<'a> {
     pub(crate) native_epoch: u64,
     pub(crate) call_stack: Vec<CallInfo>,
     pub(crate) trace: Trace,
-    pub(crate) output: Vec<String>,
+    /// Exact bytes written to the captured standard output.
+    pub(crate) stdout: Vec<u8>,
+    /// Newline count in `stdout`, kept in step with every append so the
+    /// `print_limit` line budget stays O(1) per write.
+    stdout_lines: usize,
+    /// Set when a write would exceed `RuntimeConfig::max_output_bytes`.
+    /// `conclude` turns the run into a budget failure even when a protected
+    /// call swallowed the fatal error.
+    stdout_overflowed: bool,
+    /// The `io.stdout` file value, shared by every access so identity
+    /// comparisons (`io.write("") == io.stdout`) hold.
+    pub(crate) stdout_file: Value,
+    /// Whether `io.stdout` was closed by the script.
+    pub(crate) stdout_closed: bool,
     pub(crate) unsupported: BTreeSet<String>,
     pub(crate) simulated: BTreeSet<String>,
     /// Simulated `io.read` calls in this run. The result reports the total in
@@ -576,7 +618,11 @@ impl<'a> Interp<'a> {
             native_epoch: 0,
             call_stack: Vec::new(),
             trace,
-            output: Vec::new(),
+            stdout: Vec::new(),
+            stdout_lines: 0,
+            stdout_overflowed: false,
+            stdout_file: Value::Nil,
+            stdout_closed: false,
             unsupported: BTreeSet::new(),
             simulated: BTreeSet::new(),
             io_reads: 0,
@@ -940,6 +986,48 @@ impl<'a> Interp<'a> {
         self.simulated.insert(what.to_string());
     }
 
+    /// Append bytes to the captured standard output.
+    ///
+    /// This is the only path into the captured stream. A write is dropped
+    /// once the newline count reaches `print_limit`, preserving the old
+    /// line-count capture limit, and a write that would push the stream past
+    /// `RuntimeConfig::max_output_bytes` raises a fatal budget error and
+    /// latches `stdout_overflowed` so the run can never be verification
+    /// evidence even if a protected call caught the error.
+    pub(crate) fn write_stdout(&mut self, bytes: &[u8]) -> LuaResult<()> {
+        if !self.config.capture_output || bytes.is_empty() {
+            return Ok(());
+        }
+        let remaining = self.config.print_limit.saturating_sub(self.stdout_lines);
+        if remaining == 0 {
+            return Ok(());
+        }
+        // Keep whole lines: append through the newline that fills the line
+        // budget and drop the rest of a multi-line write.
+        let mut seen = 0usize;
+        let mut take = bytes.len();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                seen += 1;
+                if seen == remaining {
+                    take = index + 1;
+                    break;
+                }
+            }
+        }
+        let accepted = &bytes[..take];
+        if self.stdout.len().saturating_add(accepted.len()) > self.config.max_output_bytes {
+            self.stdout_overflowed = true;
+            return Err(Flow::Error(LuaError::fatal(
+                ErrorKind::Budget,
+                "output byte budget exceeded",
+            )));
+        }
+        self.stdout.extend_from_slice(accepted);
+        self.stdout_lines += accepted.iter().filter(|byte| **byte == b'\n').count();
+        Ok(())
+    }
+
     pub fn rng_next(&mut self) -> u64 {
         // xorshift64*
         let mut x = self.rng;
@@ -1142,10 +1230,28 @@ impl<'a> Interp<'a> {
                 self.io_reads
             ));
         }
+        let stdout = std::mem::take(&mut self.stdout);
+        let output = display_lines(&stdout);
+        self.stdout_lines = 0;
+        let overflowed = std::mem::take(&mut self.stdout_overflowed);
+        // A swallowed fatal budget error still disqualifies the run: a
+        // truncated stream must never look like a successful comparison.
+        let (status, error) = if overflowed {
+            (
+                RunStatus::BudgetExceeded,
+                Some(RuntimeError::from(LuaError::fatal(
+                    ErrorKind::Budget,
+                    "output byte budget exceeded",
+                ))),
+            )
+        } else {
+            (status, error)
+        };
         ExecResult {
             status,
             returns,
-            output: std::mem::take(&mut self.output),
+            stdout,
+            output,
             error,
             trace: self.trace.clone(),
             steps: self.steps,
@@ -1173,9 +1279,7 @@ impl<'a> Interp<'a> {
             match self.call_value(&task.func, task.args) {
                 Ok(_) => {}
                 Err(Flow::Error(e)) if !e.fatal => {
-                    if self.config.capture_output && self.output.len() < self.config.print_limit {
-                        self.output.push(format!("[task error] {}", e.message));
-                    }
+                    self.write_stdout(format!("[task error] {}\n", e.message).as_bytes())?;
                 }
                 Err(other) => return Err(other),
             }

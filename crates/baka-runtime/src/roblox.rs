@@ -708,9 +708,9 @@ fn fire_signal(i: &mut Interp, sig: &Rc<Signal>, args: Vec<Value>) {
         match i.call_value(&handler.func, args.clone()) {
             Ok(_) => {}
             Err(Flow::Error(e)) => {
-                if i.config.capture_output && i.output.len() < i.config.print_limit {
-                    i.output.push(format!("[event error] {}", e.message));
-                }
+                // A budget failure here latches the stdout overflow flag;
+                // `conclude` turns the whole run into a budget failure.
+                let _ = i.write_stdout(format!("[event error] {}\n", e.message).as_bytes());
             }
             Err(_) => {}
         }
@@ -1923,9 +1923,7 @@ fn advance_clock(i: &mut Interp, dt: f64) -> LuaResult<()> {
         match i.call_value(&task.func, task.args) {
             Ok(_) => {}
             Err(Flow::Error(e)) if !e.fatal => {
-                if i.config.capture_output && i.output.len() < i.config.print_limit {
-                    i.output.push(format!("[task error] {}", e.message));
-                }
+                i.write_stdout(format!("[task error] {}\n", e.message).as_bytes())?;
             }
             Err(other) => return Err(other),
         }
@@ -2022,9 +2020,7 @@ fn rb_warn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     for v in &args {
         parts.push(i.tostring_value(v)?);
     }
-    if i.config.capture_output && i.output.len() < i.config.print_limit {
-        i.output.push(format!("[warn] {}", parts.join(" ")));
-    }
+    i.write_stdout(format!("[warn] {}\n", parts.join(" ")).as_bytes())?;
     Ok(Vec::new())
 }
 
@@ -2696,8 +2692,10 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
 fn complete_tween_callback(i: &mut Interp, args: &[Value], inst: &InstanceRef, which: &str) {
     if let Some(cb) = args.iter().find(|v| v.as_function().is_some()).cloned() {
         if let Err(Flow::Error(e)) = i.call_value(&cb, vec![Value::Bool(true)]) {
-            if !e.fatal && i.config.capture_output && i.output.len() < i.config.print_limit {
-                i.output.push(format!("[tween error] {}", e.message));
+            if !e.fatal {
+                // A budget failure latches the stdout overflow flag; the
+                // enclosing simulation continues but the run cannot verify.
+                let _ = i.write_stdout(format!("[tween error] {}\n", e.message).as_bytes());
             }
         }
     }

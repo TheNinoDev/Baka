@@ -7,7 +7,7 @@
 //! 1. the emitted source must parse and lower again,
 //! 2. printing the re-lowered module must be a fixed point, and
 //! 3. the input and the re-parsed output must produce the same observable
-//!    results (returns, output, error class) under deterministic sandboxed
+//!    results (returns, exact stdout bytes, error class) under deterministic sandboxed
 //!    execution, across several vararg profiles when the chunk accepts them.
 //!
 //! The original is executed twice on every profile so nondeterminism in the
@@ -16,7 +16,7 @@
 use baka_ir::{lower_chunk_as, Block, Expr, Module};
 use baka_parser::parse;
 use baka_runtime::{execute_module_with_inputs, RunInputs, RunStatus, Value};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -83,6 +83,11 @@ pub struct CaseOutcome {
     pub status: String,
     pub returns: Vec<String>,
     pub output: Vec<String>,
+    /// Exact captured standard-output bytes. Comparison uses these bytes, so
+    /// dropping a final newline or interleaving `print` and `io.write`
+    /// differently cannot hide behind the display line list.
+    #[serde(serialize_with = "serialize_stdout")]
+    pub stdout: Vec<u8>,
     pub error: Option<String>,
     pub steps: u64,
     /// Sandbox features the run needed to approximate (e.g. eager coroutines).
@@ -376,6 +381,7 @@ fn summarize(r: &baka_runtime::ExecResult, luau: bool) -> CaseOutcome {
         .into(),
         returns: r.returns.iter().map(|value| value_text(value, luau)).collect(),
         output: r.output.clone(),
+        stdout: r.stdout.clone(),
         error: r.error.as_ref().map(|e| format!("{:?}: {}", e.kind, normalize_error(&e.message))),
         steps: r.steps,
         simulated: r.simulated.iter().cloned().collect(),
@@ -388,7 +394,10 @@ fn inconclusive(o: &CaseOutcome) -> bool {
 }
 
 fn outcome_key(o: &CaseOutcome) -> String {
-    format!("{}|{:?}|{:?}|{:?}", o.status, o.returns, o.output, o.error)
+    format!(
+        "{}|{:?}|{:?}|{:?}|{:?}",
+        o.status, o.returns, o.stdout, o.output, o.error
+    )
 }
 
 fn simulation_difference(a: &CaseOutcome, b: &CaseOutcome) -> Option<String> {
@@ -411,7 +420,7 @@ fn first_outcome_difference(a: &CaseOutcome, b: &CaseOutcome) -> String {
     if a.returns != b.returns {
         return format!("returns differ: {:?} vs {:?}", a.returns, b.returns);
     }
-    if a.output != b.output {
+    if a.stdout != b.stdout {
         return "printed output differs".into();
     }
     if a.error != b.error {
@@ -428,6 +437,15 @@ fn cap_outcome(o: &mut CaseOutcome) {
             s.push_str(&tail);
         }
     }
+}
+
+/// Serialize the exact stdout bytes as lossy UTF-8 for the human-readable
+/// report. The proof comparison uses the bytes themselves.
+fn serialize_stdout<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&String::from_utf8_lossy(bytes))
 }
 
 fn value_text(v: &Value, luau: bool) -> String {

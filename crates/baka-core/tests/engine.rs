@@ -583,3 +583,20 @@ fn a_hex_subnormal_value_reprints_as_the_reference_text() {
     assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
     assert!(report.code.contains("4.9406564584125e-324"), "{}", report.code);
 }
+
+#[test]
+fn a_chunk_using_io_write_verifies_with_exact_stdout() {
+    let src = "io.write(\"x\", 1 + 2)\nprint(\"y\")\nreturn 3\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    let run = baka_runtime::execute(&report.code, &baka_runtime::RuntimeConfig::default())
+        .expect("parse generated output");
+    assert_eq!(run.stdout, b"x3y\n");
+    assert_eq!(run.output, vec!["x3y"]);
+}

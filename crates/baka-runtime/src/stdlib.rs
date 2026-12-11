@@ -1,7 +1,7 @@
 //! Standard library for the analysis runtime.
 //!
 //! Semantics follow Lua 5.4 with Luau extensions where the language is Luau.
-//! I/O, process control and dynamic code loading are intentionally absent:
+//! Host I/O, process control and dynamic code loading are intentionally absent:
 //! functions that would touch the host return a descriptive unsupported error
 //! and are recorded in the trace instead of being silently stubbed.
 
@@ -313,12 +313,29 @@ pub fn install(interp: &mut Interp) {
     interp.set_global("debug", Value::Table(debug_lib));
 
     let io_lib = interp.table_ref(vec![]);
-    for name in ["open", "close", "write", "lines", "input", "output", "flush", "popen", "tmpfile", "type"] {
+    for name in ["open", "close", "lines", "input", "output", "flush", "popen", "tmpfile", "type"] {
         interp.register_in(&io_lib, name, io_unsupported);
     }
     interp.register_in(&io_lib, "read", io_read);
+    interp.register_in(&io_lib, "write", io_write);
+    // `io.stdout` is a real userdata handle. Its identity is stable, its
+    // writes land in the captured byte stream, and its method table follows
+    // the reference file surface for the standard output stream.
+    let file_methods = interp.table_ref(vec![]);
+    interp.register_in(&file_methods, "write", file_write);
+    interp.register_in(&file_methods, "flush", file_flush);
+    interp.register_in(&file_methods, "close", file_close);
+    let file_metatable = interp.table_ref(vec![("__index", Value::Table(file_methods))]);
+    let stdout_file = Value::UserData(Rc::new(UserData {
+        kind: UserDataKind::Opaque {
+            kind: "FILE*".into(),
+            fields: RefCell::new(Default::default()),
+        },
+        metatable: RefCell::new(Some(file_metatable)),
+    }));
+    interp.stdout_file = stdout_file.clone();
     io_lib.borrow_mut().set_str("stdin", Value::Nil);
-    io_lib.borrow_mut().set_str("stdout", Value::Nil);
+    io_lib.borrow_mut().set_str("stdout", stdout_file);
     io_lib.borrow_mut().set_str("stderr", Value::Nil);
     interp.set_global("io", Value::Table(io_lib));
 
@@ -581,24 +598,22 @@ fn l_print(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
         line.push_str(&i.tostring_value(v)?);
     }
+    line.push('\n');
     i.trace.push(TraceKind::Stdlib, i.line, "print", None);
-    if i.config.capture_output && i.output.len() < i.config.print_limit {
-        i.output.push(line);
-    }
+    i.write_stdout(line.as_bytes())?;
     Ok(vec![])
 }
 
 fn l_warn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let mut line = String::new();
+    let mut line = String::from("[warn] ");
     for (n, v) in args.iter().enumerate() {
         if n > 0 {
             line.push('\t');
         }
         line.push_str(&i.tostring_value(v)?);
     }
-    if i.config.capture_output && i.output.len() < i.config.print_limit {
-        i.output.push(format!("[warn] {line}"));
-    }
+    line.push('\n');
+    i.write_stdout(line.as_bytes())?;
     Ok(vec![])
 }
 
@@ -1482,6 +1497,93 @@ fn io_unsupported(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Err(i.unsupported_api("io"))
 }
 
+/// `io.write(...)`: convert every argument in order into the captured
+/// standard output and return the `io.stdout` handle.
+///
+/// Only strings and numbers are accepted. A number uses the C conversion the
+/// reference performs: integers print as integers and floats use `%.14g`
+/// without `tostring`'s trailing `.0`. No `__tostring` is consulted.
+fn io_write(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    require_open_stdout(i)?;
+    write_arguments(i, &args, "io.write", 1)?;
+    Ok(vec![i.stdout_file.clone()])
+}
+
+/// The method form `file:write(...)`. The diagnostic counts the receiver as
+/// argument #1, and the call-site rewrite drops it for a method call, exactly
+/// like `luaL_argerror`.
+fn file_write(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    stdout_handle(&args, "write")?;
+    require_open_stdout(i)?;
+    write_arguments(i, &args[1..], "write", 2)?;
+    Ok(vec![i.stdout_file.clone()])
+}
+
+fn file_flush(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    stdout_handle(&args, "flush")?;
+    require_open_stdout(i)?;
+    Ok(vec![Value::Bool(true)])
+}
+
+fn file_close(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    stdout_handle(&args, "close")?;
+    require_open_stdout(i)?;
+    i.stdout_closed = true;
+    Ok(vec![Value::Bool(true)])
+}
+
+/// Check that `self` is the sandbox's `io.stdout` handle.
+fn stdout_handle(args: &[Value], method: &str) -> LuaResult<()> {
+    if matches!(
+        arg(args, 0),
+        Value::UserData(u)
+            if matches!(&u.kind, UserDataKind::Opaque { kind, .. } if kind == "FILE*")
+    ) {
+        Ok(())
+    } else {
+        Err(lua_err(format!(
+            "bad argument #1 to '{}' (FILE* expected, got {})",
+            method,
+            arg_description(args, 0)
+        )))
+    }
+}
+
+fn require_open_stdout(i: &Interp<'_>) -> LuaResult<()> {
+    if i.stdout_closed {
+        Err(lua_err("attempt to use a closed file"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Write each value in order. Bytes already written by earlier arguments stay
+/// in the stream when a later argument is rejected, matching `g_write`.
+fn write_arguments(
+    i: &mut Interp,
+    args: &[Value],
+    fname: &str,
+    first_argno: usize,
+) -> LuaResult<()> {
+    for (offset, value) in args.iter().enumerate() {
+        let argno = first_argno + offset;
+        match value {
+            Value::Str(bytes) => i.write_stdout(bytes)?,
+            Value::Int(n) => i.write_stdout(n.to_string().as_bytes())?,
+            Value::Num(n) => i.write_stdout(format_g(*n, 14, false, false).as_bytes())?,
+            other => {
+                return Err(lua_err(format!(
+                    "bad argument #{} to '{}' (string expected, got {})",
+                    argno,
+                    fname,
+                    other.type_name()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reading standard input.
 ///
 /// Verification may approximate an empty standard input so a program that
@@ -2041,8 +2143,8 @@ pub fn format_values(
                     }
                 } else {
                     match &v {
-                        // Preserve raw bytes; tostring_value is lossy because
-                        // the captured output stream is UTF-8.
+                        // Preserve raw bytes; tostring_value returns text,
+                        // which would replace invalid UTF-8 sequences.
                         Value::Str(s) => s.to_vec(),
                         _ => render(&v)?,
                     }
