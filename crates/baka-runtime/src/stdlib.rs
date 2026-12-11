@@ -4752,25 +4752,46 @@ fn c_resume(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         Value::Thread(t) => t,
         _ => {
             return Err(lua_err(format!(
-                "bad argument #1 to 'resume' (thread expected, got {})",
+                "bad argument #1 to 'coroutine.resume' (thread expected, got {})",
                 arg_description(&args, 0)
             )))
         }
     };
-    {
-        let t = co.borrow();
-        if t.dead || t.status == ThreadStatus::Dead {
-            return Ok(vec![Value::Bool(false), Value::from_str("cannot resume dead coroutine")]);
-        }
-        if t.status == ThreadStatus::Running {
-            return Ok(vec![Value::Bool(false), Value::from_str("cannot resume non-suspended coroutine")]);
-        }
+    if co.borrow().dead || co.borrow().status == ThreadStatus::Dead {
+        return Ok(vec![Value::Bool(false), Value::from_str("cannot resume dead coroutine")]);
+    }
+    // A thread is resumable only while it is suspended. The main thread is
+    // always running; a thread already on the resume chain is running (its own
+    // resume) or normal (a resumer below it). The dialect wording differs.
+    if i.thread_is_current(&co) {
+        let message = if i.luau {
+            "cannot resume running coroutine"
+        } else {
+            "cannot resume non-suspended coroutine"
+        };
+        return Ok(vec![Value::Bool(false), Value::from_str(message)]);
+    }
+    if i.thread_is_active(&co) {
+        let message = if i.luau {
+            "cannot resume normal coroutine"
+        } else {
+            "cannot resume non-suspended coroutine"
+        };
+        return Ok(vec![Value::Bool(false), Value::from_str(message)]);
+    }
+    if co.borrow().status == ThreadStatus::Running {
+        return Ok(vec![Value::Bool(false), Value::from_str("cannot resume non-suspended coroutine")]);
     }
     let func = co.borrow().func.clone();
     co.borrow_mut().status = ThreadStatus::Running;
     co.borrow_mut().started = true;
     let call_args = args.iter().skip(1).cloned().collect();
+    // The callee body runs synchronously. The chain still records who is
+    // running and who is waiting, so a body that asks for its own identity,
+    // its resumer status or its own closeability sees the reference answer.
+    i.running_threads.push(co.clone());
     let result = i.call_value(&func, call_args);
+    i.running_threads.pop();
     co.borrow_mut().status = ThreadStatus::Dead;
     co.borrow_mut().dead = true;
     let finisher = co.borrow_mut().finally.take();
@@ -4783,7 +4804,11 @@ fn c_resume(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             out.append(&mut vals);
             Ok(out)
         }
-        Err(Flow::Error(e)) if !e.fatal => Ok(vec![Value::Bool(false), e.value]),
+        Err(Flow::Error(e)) if !e.fatal => {
+            // A failed thread keeps its error for coroutine.close.
+            co.borrow_mut().error = Some(e.value.clone());
+            Ok(vec![Value::Bool(false), e.value])
+        }
         Err(other) => Err(other),
     }
 }
@@ -4795,22 +4820,31 @@ fn c_yield(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(args)
 }
 
-fn c_status(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn c_status(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let co = match arg(&args, 0) {
         Value::Thread(t) => t,
         _ => {
             return Err(lua_err(format!(
-                "bad argument #1 to 'status' (thread expected, got {})",
+                "bad argument #1 to 'coroutine.status' (thread expected, got {})",
                 arg_description(&args, 0)
             )))
         }
     };
-    let status = match co.borrow().status {
-        ThreadStatus::Suspended if co.borrow().dead => "dead",
-        ThreadStatus::Suspended => "suspended",
-        ThreadStatus::Running => "running",
-        ThreadStatus::Normal => "normal",
-        ThreadStatus::Dead => "dead",
+    // The running thread and its resumers are not stored statuses: a body is
+    // running while its own resume executes, and every thread below it in the
+    // chain (including the main thread) is normal until it resumes again.
+    let status = if i.thread_is_current(&co) {
+        "running"
+    } else if i.thread_is_active(&co) {
+        "normal"
+    } else {
+        match co.borrow().status {
+            ThreadStatus::Suspended if co.borrow().dead => "dead",
+            ThreadStatus::Suspended => "suspended",
+            ThreadStatus::Running => "running",
+            ThreadStatus::Normal => "normal",
+            ThreadStatus::Dead => "dead",
+        }
     };
     one(Value::from_str(status))
 }
@@ -4835,20 +4869,75 @@ fn wrap_body(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaRes
     Ok(r)
 }
 
-fn c_running(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    Ok(vec![Value::Nil, Value::Bool(true)])
-}
-
-fn c_isyieldable(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    one(Value::Bool(true))
-}
-
-fn c_close(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    if let Value::Thread(t) = arg(&args, 0) {
-        t.borrow_mut().dead = true;
-        t.borrow_mut().status = ThreadStatus::Dead;
+fn c_running(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    // Lua reports the thread plus whether it is the main one; Luau returns the
+    // thread alone. Both use the same object for every call in one state, so
+    // identity comparisons work.
+    let co = match i.running_threads.last() {
+        Some(t) => Value::Thread(t.clone()),
+        None => Value::Thread(i.main_thread.clone()),
+    };
+    if i.luau {
+        one(co)
+    } else {
+        Ok(vec![co, Value::Bool(i.running_threads.is_empty())])
     }
-    one(Value::Bool(true))
+}
+
+fn c_isyieldable(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    // Luau reports the main thread as yieldable; Lua 5.4 does not, because the
+    // main thread is permanently inside the non-yieldable base level.
+    one(Value::Bool(i.luau || !i.running_threads.is_empty()))
+}
+
+fn c_close(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let co = match arg(&args, 0) {
+        Value::Thread(t) => t,
+        _ => {
+            return Err(lua_err(format!(
+                "bad argument #1 to 'coroutine.close' (thread expected, got {})",
+                arg_description(&args, 0)
+            )))
+        }
+    };
+    if i.thread_is_current(&co) {
+        let message = if i.luau {
+            "cannot close running coroutine"
+        } else {
+            "cannot close a running coroutine"
+        };
+        return Err(lua_err(message));
+    }
+    if i.thread_is_active(&co) {
+        let message = if i.luau {
+            "cannot close normal coroutine"
+        } else {
+            "cannot close a normal coroutine"
+        };
+        return Err(lua_err(message));
+    }
+    // Closing a failed thread reports its stored error once; closing an
+    // ordinary or already closed one succeeds. A registered finalizer runs at
+    // the close, like the reference does when a suspended thread is discarded.
+    let finisher = co.borrow_mut().finally.take();
+    if let Some(finisher) = finisher {
+        match i.call_value(&finisher, Vec::new()) {
+            Ok(_) => {}
+            Err(Flow::Error(e)) if !e.fatal => {
+                co.borrow_mut().dead = true;
+                co.borrow_mut().status = ThreadStatus::Dead;
+                return Ok(vec![Value::Bool(false), e.value]);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    let error = co.borrow_mut().error.take();
+    co.borrow_mut().dead = true;
+    co.borrow_mut().status = ThreadStatus::Dead;
+    match error {
+        Some(value) => Ok(vec![Value::Bool(false), value]),
+        None => one(Value::Bool(true)),
+    }
 }
 
 /// Luau's `coroutine.finally`: register a handler that runs once when the

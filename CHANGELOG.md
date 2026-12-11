@@ -35,6 +35,17 @@ semantic versioning once the engine leaves 0.x.
   can observe are compared exactly. `%p` output keeps its runtime simulation
   note and `tostring` still shows a real address in the program's own output.
 
+- **The coroutine identity around an eager body matches the reference**:
+  `coroutine.running` returns the main thread object (the `ismain` flag in
+  Lua 5.4, the thread alone in Luau) instead of `nil, true`, so identity
+  comparisons and `coroutine.status` work. `status` reports the executing
+  body as `running` and every resumer, including the main thread, as
+  `normal`; `isyieldable` is false on the Lua main thread and true inside a
+  body; `coroutine.close` validates its argument, refuses a running or
+  normal thread with the dialect wording, runs a registered finalizer and
+  reports a failed body's stored error once instead of silently succeeding.
+  Suspension itself remains the documented M4 limitation.
+
 - **A cycle through an earlier state becomes a loop**: a fork side that stores
   a state the trace already visited closes a loop over the visits in between.
   The region is moved into the loop body instead of being reprinted, so a lap

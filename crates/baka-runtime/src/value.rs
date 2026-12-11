@@ -1541,6 +1541,9 @@ pub struct Thread {
     pub resumed: bool,
     /// `coroutine.finally` handler, run once when the body finishes.
     pub finally: Option<Value>,
+    /// The error value that ended the body, kept so `coroutine.close` can
+    /// report it once, exactly as the reference does for a failed thread.
+    pub error: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1553,7 +1556,16 @@ pub enum ThreadStatus {
 
 impl Thread {
     pub fn new(id: u64, func: Value) -> Thread {
-        Thread { id, status: ThreadStatus::Suspended, func, started: false, dead: false, resumed: false, finally: None }
+        Thread {
+            id,
+            status: ThreadStatus::Suspended,
+            func,
+            started: false,
+            dead: false,
+            resumed: false,
+            finally: None,
+            error: None,
+        }
     }
 }
 
