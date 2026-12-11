@@ -1093,28 +1093,15 @@ fn valid_decimal_float(body: &str) -> bool {
     i == b.len()
 }
 
+/// A hexadecimal float as Lua 5.4 converts it.
+///
+/// The reference keeps at most 30 significant digits in a `double` and
+/// scales once with `ldexp`, which is not always the correctly rounded
+/// value; `baka_parser::number::lua_hex_float` reproduces that conversion
+/// digit for digit, so `tonumber` and a literal agree with the oracle even
+/// where a perfect conversion would differ.
 fn parse_hex_float(hex: &str) -> Option<f64> {
-    let (mantissa, exp) = match hex.find(['p', 'P']) {
-        Some(i) => (&hex[..i], hex[i + 1..].parse::<i32>().ok()?),
-        None => (hex, 0),
-    };
-    let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((a, b)) => (a, b),
-        None => (mantissa, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return None;
-    }
-    let mut value = 0f64;
-    for c in int_part.chars() {
-        value = value * 16.0 + c.to_digit(16)? as f64;
-    }
-    let mut scale = 1.0 / 16.0;
-    for c in frac_part.chars() {
-        value += c.to_digit(16)? as f64 * scale;
-        scale /= 16.0;
-    }
-    Some(value * 2f64.powf(exp as f64))
+    baka_parser::number::lua_hex_float(hex)
 }
 
 /// C `printf("%.*g", precision, n)` formatting, which is what Lua and Luau

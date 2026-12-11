@@ -396,6 +396,16 @@ const CASES: &[(&str, &str)] = &[
          show(\"random-two\", math.random, 5, 1)\n\
          show(\"random-zero\", math.random, 0)",
     ),
+    (
+        "hex subnormals and log base",
+        "print(0x1p-1074, 0x2p-1075, 0x1p-1075, 0x1.8p-1075)\n\
+         print(0x1.17003b6bp-1075, 0x1.17003b6bp-1075 * 2)\n\
+         print(0x2p-1075 == 0x1p-1074, 0x1.17003b6bp-1075 < 0x1p-1074)\n\
+         print(string.format(\"%a\", 0x1.17003b6bp-1075))\n\
+         print(tonumber(\"0x2p-1075\"), tonumber(\"0x1p-1075\"))\n\
+         print(string.format(\"%a %a\", math.log(10, 2), math.log(3, 2)))\n\
+         print(math.log(10, 2) == math.log(10) / math.log(2))",
+    ),
 ];
 
 #[test]

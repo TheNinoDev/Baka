@@ -824,6 +824,17 @@ takes the double form. A fold whose result is NaN keeps the original call:
 divisor are evaluated by the sandbox at run time, because the printer has no
 NaN spelling that survives a parse/print round trip.
 
+Hexadecimal literals and `tonumber` convert a hexadecimal float the way Lua
+5.4's `lua_strx2number` does: at most 30 significant digits are accumulated in
+a `double`, every further digit and the fraction move the binary exponent, and
+the value is scaled once. The reference's conversion is not always the
+correctly rounded value (a 34-digit literal loses its tail), but it is the
+oracle, so `0x2p-1075` is the minimum positive subnormal and
+`0x2p-1075 == 0x1p-1074` holds. `math.log(x, 2)` similarly reproduces the
+reference's own expression for the platform: Windows Lua is compiled with
+`LUA_USE_C89`, so it is `log(x)/log(2)` (one ulp from the C `log2` for inputs
+such as 10), while the other platforms keep the `log2` shortcut.
+
 Limit: only members proven independent of time, randomness, table iteration
 order, object identity, output and mutation. Buffer functions are excluded
 because their arguments are non-primitive, and a library result that is not

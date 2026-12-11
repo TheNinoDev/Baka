@@ -1,4 +1,5 @@
 use crate::error::ParseError;
+use crate::number::lua_hex_float;
 use crate::span::Span;
 use crate::token::{InterpPart, Keyword, NumberTok, Sym, Token, TokenKind};
 
@@ -117,7 +118,6 @@ impl<'a> Lexer<'a> {
 
         if self.peek(0) == Some(b'0') && matches!(self.peek(1), Some(b'x') | Some(b'X')) {
             self.pos += 2;
-            let mut mantissa = 0f64;
             // Lua reads a hexadecimal integer as an unsigned 64-bit value and
             // wraps; 0xFFFFFFFFFFFFFFFF is -1, not a float.
             let mut int_acc: u64 = 0;
@@ -128,7 +128,6 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 if let Some(d) = hex_digit(c) {
-                    mantissa = mantissa * 16.0 + d as f64;
                     int_acc = int_acc.wrapping_mul(16).wrapping_add(d as u64);
                     digits += 1;
                     self.pos += 1;
@@ -136,18 +135,16 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
+            let mut is_float = false;
             if self.peek(0) == Some(b'.') && self.peek(1) != Some(b'.') {
-                is_int = false;
+                is_float = true;
                 self.pos += 1;
-                let mut frac = 1.0 / 16.0;
                 while let Some(c) = self.peek(0) {
                     if c == b'_' {
                         self.pos += 1;
                         continue;
                     }
-                    if let Some(d) = hex_digit(c) {
-                        mantissa += d as f64 * frac;
-                        frac /= 16.0;
+                    if hex_digit(c).is_some() {
                         digits += 1;
                         self.pos += 1;
                     } else {
@@ -155,39 +152,44 @@ impl<'a> Lexer<'a> {
                     }
                 }
             }
-            let mut exp = 0i32;
             if matches!(self.peek(0), Some(b'p') | Some(b'P')) {
-                is_int = false;
+                is_float = true;
                 self.pos += 1;
-                let mut sign = 1i32;
-                if self.peek(0) == Some(b'-') {
-                    sign = -1;
-                    self.pos += 1;
-                } else if self.peek(0) == Some(b'+') {
+                if matches!(self.peek(0), Some(b'+') | Some(b'-')) {
                     self.pos += 1;
                 }
-                let mut e = 0i32;
-                let mut exp_digits = 0;
+                let exp_start = self.pos;
                 while let Some(c) = self.peek(0) {
-                    if let Some(d) = (c as char).to_digit(10) {
-                        e = e.saturating_mul(10).saturating_add(d as i32);
-                        exp_digits += 1;
-                        self.pos += 1;
-                    } else {
+                    if !c.is_ascii_digit() {
                         break;
                     }
+                    self.pos += 1;
                 }
-                if exp_digits == 0 {
+                if self.pos == exp_start {
                     return Err(ParseError::new(self.src, Span::new(start, self.pos), "malformed hexadecimal exponent"));
                 }
-                exp = e * sign;
             }
             if digits == 0 {
                 return Err(ParseError::new(self.src, Span::new(start, self.pos), "malformed hexadecimal number"));
             }
-            let value = if is_int { int_acc as i64 as f64 } else { mantissa * (2f64).powi(exp) };
             let raw = self.src[start..self.pos].to_string();
-            let int_value = if is_int { Some(int_acc as i64) } else { None };
+            let (value, int_value) = if is_float {
+                // The lexer accepts `_` digit separators, which Lua's numeral
+                // converter does not; strip them before reproducing it.
+                let text = &raw[2..];
+                let value = if text.contains('_') {
+                    lua_hex_float(&text.replace('_', ""))
+                } else {
+                    lua_hex_float(text)
+                };
+                let Some(value) = value else {
+                    return Err(ParseError::new(self.src, Span::new(start, self.pos), "malformed hexadecimal number"));
+                };
+                (value, None)
+            } else {
+                let int_value = int_acc as i64;
+                (int_value as f64, Some(int_value))
+            };
             return Ok(Token::new(
                 TokenKind::Number(NumberTok { raw, value, int_value, is_int: int_value.is_some() }),
                 Span::new(start, self.pos),

@@ -3763,20 +3763,45 @@ fn m_atan2(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     one(Value::Num(y.atan2(x)))
 }
 
-fn m_log(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn m_log(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let x = arg_num(&args, 0, "log")?;
     match args.get(1) {
         None | Some(Value::Nil) => one(Value::Num(x.ln())),
         Some(b) => {
             let base = expect_number(b, "log", 2)?;
-            if base == 2.0 {
-                one(Value::Num(x.log2()))
-            } else if base == 10.0 {
-                one(Value::Num(x.log10()))
-            } else {
-                one(Value::Num(x.ln() / base.ln()))
+            one(Value::Num(log_with_base(x, base, i.luau)))
+        }
+    }
+}
+
+/// `math.log(x, base)` exactly as the reference computes it.
+///
+/// On Windows PUC Lua's `luaconf.h` defines `LUA_USE_C89` ("broadly, Windows
+/// is C89"), which compiles out the `log2` shortcut, so a base-2 logarithm is
+/// the expression `log(x)/log(2)`. That expression differs by one ulp from the
+/// C `log2` for inputs such as 10, and the difference is observable through
+/// equality and `string.format("%a")`. Every other platform keeps the
+/// shortcut, and Luau keeps it on Windows too because it does not inherit the
+/// PUC Lua configuration. Reproduce the reference expression for the dialect
+/// and platform instead of picking one "more accurate" form everywhere.
+fn log_with_base(x: f64, base: f64, luau: bool) -> f64 {
+    if base == 2.0 {
+        if luau {
+            x.log2()
+        } else {
+            #[cfg(windows)]
+            {
+                x.ln() / 2f64.ln()
+            }
+            #[cfg(not(windows))]
+            {
+                x.log2()
             }
         }
+    } else if base == 10.0 {
+        x.log10()
+    } else {
+        x.ln() / base.ln()
     }
 }
 
