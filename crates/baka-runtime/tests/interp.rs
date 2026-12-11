@@ -1250,6 +1250,143 @@ fn a_coroutine_body_reaches_the_depth_limit_before_its_native_stack() {
 }
 
 #[test]
+fn proper_tail_calls_reuse_the_frame() {
+    // Lua and Luau both replace the calling frame for `return f(...)`. A
+    // tail-recursive function is therefore bounded by the step budget rather
+    // than by the call-depth limit, even when the chain is far deeper than the
+    // default 180-frame sandbox limit.
+    let values = returns(
+        r#"local function count(n)
+             if n == 0 then return 0 end
+             return count(n - 1)
+           end
+           return count(5000)"#,
+    );
+    assert_eq!(values[0], 0);
+}
+
+#[test]
+fn mutual_tail_calls_reuse_the_frame() {
+    let values = returns(
+        r#"local even, odd
+           function even(n)
+             if n == 0 then return true end
+             return odd(n - 1)
+           end
+           function odd(n)
+             if n == 0 then return false end
+             return even(n - 1)
+           end
+           return even(5000)"#,
+    );
+    assert_eq!(values[0], true);
+}
+
+#[test]
+fn callable_table_tail_calls_reuse_the_frame() {
+    // `return self(n - 1)` calls a table through `__call`. The reference VM
+    // reaches the handler through the same tail-call path, so the handler's
+    // frame is replaced for every link instead of growing the native stack.
+    let values = returns(
+        r#"local callable = {}
+           callable.__call = function(self, n)
+             if n == 0 then return 0 end
+             return self(n - 1)
+           end
+           setmetatable(callable, callable)
+           return callable(5000)"#,
+    );
+    assert_eq!(values[0], 0);
+}
+
+#[test]
+fn method_tail_calls_reuse_the_frame() {
+    let values = returns(
+        r#"local counter = { value = 0 }
+           function counter:step(n)
+             if n == 0 then return self.value end
+             self.value = self.value + 1
+             return self:step(n - 1)
+           end
+           return counter:step(5000)"#,
+    );
+    assert_eq!(values[0], 5000);
+}
+
+#[test]
+fn a_protected_tail_call_keeps_every_return_value() {
+    let values = returns(
+        r#"local function many() return 1, 2, 3 end
+           local function wrap() return many() end
+           local ok, a, b, c = pcall(wrap)
+           return ok, a, b, c"#,
+    );
+    assert_eq!(values, vec![serde_json::json!(true), serde_json::json!(1), serde_json::json!(2), serde_json::json!(3)]);
+}
+
+#[test]
+fn a_parenthesised_tail_position_call_keeps_one_value() {
+    // `return (f())` lowers to a truncation wrapper and is not a proper tail
+    // call: the callee could return several values, but the parentheses keep
+    // only the first. A tail-recursive dispatcher reaches it after 1000
+    // frame replacements.
+    let values = returns(
+        r#"local function many() return 1, 2, 3 end
+           local function wrap() return (many()) end
+           local function dispatch(n)
+             if n == 0 then return wrap() end
+             return dispatch(n - 1)
+           end
+           return dispatch(1000)"#,
+    );
+    assert_eq!(values, vec![serde_json::json!(1)]);
+}
+
+#[test]
+fn a_tail_call_expands_a_trailing_multi_return_argument() {
+    let values = returns(
+        r#"local function many() return 1, 2, 3 end
+           local function collect(a, b, c) return a, b, c end
+           local function wrap() return collect(many()) end
+           local function dispatch(n)
+             if n == 0 then return wrap() end
+             return dispatch(n - 1)
+           end
+           return dispatch(1000)"#,
+    );
+    assert_eq!(values, vec![serde_json::json!(1), serde_json::json!(2), serde_json::json!(3)]);
+}
+
+#[test]
+fn nested_recursion_still_hits_the_depth_limit() {
+    // Only a call in tail position replaces the frame; a call whose result is
+    // consumed by the caller is still a nested frame and must be refused at
+    // the configured limit.
+    let mut config = RuntimeConfig::default();
+    config.max_depth = 24;
+    let result = execute(
+        r#"local function nest(n)
+             if n == 0 then return 0 end
+             return 1 + nest(n - 1)
+           end
+           return nest(100)"#,
+        &config,
+    )
+    .expect("parse")
+    .clone();
+    assert_eq!(result.status, RunStatus::BudgetExceeded);
+    let message = result
+        .error
+        .as_ref()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        message.contains("stack depth limit exceeded"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
 fn coroutine_running_reports_the_dialect_shape() {
     // Lua 5.4 reports the main thread plus an ismain flag and refuses to
     // call itself yieldable; Luau returns the thread alone and reports

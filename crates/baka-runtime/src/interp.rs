@@ -1888,6 +1888,13 @@ impl<'a> Interp<'a> {
         self.frame_envs.pop();
         self.active_funcs.pop();
         self.call_stack.pop();
+        // A tail call from the main chunk leaves its frame: the callee runs
+        // after the chunk frame is gone, so its traceback does not list the
+        // chunk, exactly as a replaced Lua frame behaves.
+        let result = match result {
+            Err(Flow::TailCall { func, args }) => self.call_value(&func, args),
+            other => other,
+        };
         self.observed = self
             .config
             .watch
@@ -2080,6 +2087,47 @@ impl<'a> Interp<'a> {
                 *pc += 1;
             }
             OpKind::Return(values) => {
+                // `return f(...)` and `return obj:m(...)` are proper tail
+                // calls in Lua and Luau: the current frame is replaced by the
+                // callee instead of stacking another one. The callee and its
+                // arguments are still evaluated here, in reference order, so
+                // an error before the call is positioned in this frame. A
+                // parenthesised or type-asserted call lowers to `Truncate`
+                // and keeps the ordinary call path, because it adjusts the
+                // return list to one value.
+                if values.len() == 1 {
+                    match &values[0] {
+                        Expr::Call { func, args } => {
+                            let (f, call_args) = self.eval_call_parts(func, args)?;
+                            if let Some((handler, handler_args)) =
+                                self.tail_handler(&f, &call_args)
+                            {
+                                return Err(Flow::TailCall {
+                                    func: handler,
+                                    args: handler_args,
+                                });
+                            }
+                            let vals =
+                                self.call_with_site(&f, call_args, CallSite::Expression(func.as_ref()))?;
+                            return Err(Flow::Return(vals));
+                        }
+                        Expr::MethodCall { obj, method, args } => {
+                            let (f, call_args) = self.eval_method_parts(obj, method, args)?;
+                            if let Some((handler, handler_args)) =
+                                self.tail_handler(&f, &call_args)
+                            {
+                                return Err(Flow::TailCall {
+                                    func: handler,
+                                    args: handler_args,
+                                });
+                            }
+                            let vals =
+                                self.call_with_site(&f, call_args, CallSite::Method(method.as_slice()))?;
+                            return Err(Flow::Return(vals));
+                        }
+                        _ => {}
+                    }
+                }
                 let vals = self.eval_list(values)?;
                 return Err(Flow::Return(vals));
             }
@@ -2443,23 +2491,48 @@ impl<'a> Interp<'a> {
     pub(crate) fn eval_multi(&mut self, e: &'a Expr) -> LuaResult<Vec<Value>> {
         match e {
             Expr::Call { func, args } => {
-                let f = self.eval(func)?;
-                let call_args = self.eval_list(args)?;
+                let (f, call_args) = self.eval_call_parts(func, args)?;
                 self.call_with_site(&f, call_args, CallSite::Expression(func.as_ref()))
             }
             Expr::MethodCall { obj, method, args } => {
-                let o = self.eval(obj)?;
-                let key = Value::Str(Rc::from(method.clone().into_boxed_slice()));
-                let origin = self.index_origin(obj);
-                let f = self.get_index_at(&o, &key, origin)?;
-                let mut call_args = Vec::with_capacity(args.len() + 1);
-                call_args.push(o);
-                call_args.extend(self.eval_list(args)?);
+                let (f, call_args) = self.eval_method_parts(obj, method, args)?;
                 self.call_with_site(&f, call_args, CallSite::Method(method.as_slice()))
             }
             Expr::Vararg => Ok(self.frame.varargs.clone()),
             _ => Ok(vec![self.eval(e)?]),
         }
+    }
+
+    /// Evaluate the callee and the arguments of a direct call without invoking
+    /// it. A proper tail call uses this so its frame can be replaced by the
+    /// callee's frame after both sides are evaluated in reference order.
+    fn eval_call_parts(
+        &mut self,
+        func: &'a Expr,
+        args: &'a [Expr],
+    ) -> LuaResult<(Value, Vec<Value>)> {
+        let f = self.eval(func)?;
+        let call_args = self.eval_list(args)?;
+        Ok((f, call_args))
+    }
+
+    /// Evaluate a method receiver, the method value and the arguments without
+    /// invoking the method. The receiver is prepended exactly as a normal
+    /// method call does.
+    fn eval_method_parts(
+        &mut self,
+        obj: &'a Expr,
+        method: &[u8],
+        args: &'a [Expr],
+    ) -> LuaResult<(Value, Vec<Value>)> {
+        let o = self.eval(obj)?;
+        let key = Value::Str(Rc::from(method.to_vec().into_boxed_slice()));
+        let origin = self.index_origin(obj);
+        let f = self.get_index_at(&o, &key, origin)?;
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(o);
+        call_args.extend(self.eval_list(args)?);
+        Ok((f, call_args))
     }
 
     pub(crate) fn eval_list(&mut self, exprs: &'a [Expr]) -> LuaResult<Vec<Value>> {
@@ -2918,13 +2991,87 @@ impl<'a> Interp<'a> {
         out
     }
 
-    fn call_lua(&mut self, lf: &Rc<LuaFunction>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-        let same = match (&lf.chunk, &self.chunk) {
+    /// Whether a function value belongs to the chunk this interpreter is
+    /// currently executing. A tail call may only replace the frame when both
+    /// sides run the same module (and therefore the same compiled operations);
+    /// a cross-chunk target is entered through the ordinary call path, which
+    /// switches the module first.
+    fn same_module(&self, lf: &Rc<LuaFunction>) -> bool {
+        match (&lf.chunk, &self.chunk) {
             (Some(target), Some(active)) => Rc::ptr_eq(target, active),
             (None, None) => true,
             _ => false,
-        };
-        if same {
+        }
+    }
+
+    /// Whether a value is a Lua closure whose body the current `exec_ops`
+    /// loop can execute without switching modules.
+    fn is_local_function(&self, value: &Value) -> bool {
+        match value {
+            Value::Function(lf) => self.same_module(lf),
+            _ => false,
+        }
+    }
+
+    /// The `__call` handler of a callable value, read exactly as the ordinary
+    /// call path reads it.
+    fn call_handler(&self, value: &Value) -> Option<Value> {
+        match value {
+            Value::Table(t) => t.borrow().get_metamethod("__call"),
+            Value::UserData(u) => u.metatable.borrow().as_ref().and_then(|mt| {
+                let handler = mt.borrow().get_str("__call");
+                if handler.is_nil() { None } else { Some(handler) }
+            }),
+            _ => None,
+        }
+    }
+
+    /// Follow `__call` handlers from a callable target to the value a call
+    /// would enter, prepending each callable as the ordinary call path does.
+    /// `None` means no handler was resolved, so the target is not callable and
+    /// the ordinary call path reports it. The chain is bounded: a target that
+    /// keeps resolving to callable values is left to that path.
+    fn resolve_call_handler(&self, f: &Value, args: &[Value]) -> Option<(Value, Vec<Value>)> {
+        let mut callee = f.clone();
+        let mut call_args = args.to_vec();
+        let mut resolved = false;
+        for _ in 0..64 {
+            let Some(handler) = self.call_handler(&callee) else {
+                return resolved.then_some((callee, call_args));
+            };
+            let mut full = Vec::with_capacity(call_args.len() + 1);
+            full.push(callee);
+            full.extend(call_args);
+            callee = handler;
+            call_args = full;
+            resolved = true;
+        }
+        resolved.then_some((callee, call_args))
+    }
+
+    /// The local Lua closure a tail call would enter for `f`, with the
+    /// arguments the ordinary call path would pass it. A callable table or
+    /// userdata resolves through its `__call` handlers, exactly as a direct
+    /// call does, so `return t(...)` replaces the frame when the handler is a
+    /// closure of this chunk. `None` means the ordinary path must run the
+    /// call: the value is not callable, or it resolves to something that is
+    /// not a local closure.
+    fn tail_handler(&self, f: &Value, args: &[Value]) -> Option<(Value, Vec<Value>)> {
+        if self.is_local_function(f) {
+            return Some((f.clone(), args.to_vec()));
+        }
+        match f {
+            Value::Table(_) | Value::UserData(_) => {
+                let (handler, handler_args) = self.resolve_call_handler(f, args)?;
+                self.is_local_function(&handler)
+                    .then_some((handler, handler_args))
+            }
+            _ => None,
+        }
+    }
+
+    fn call_lua(&mut self, lf: &Rc<LuaFunction>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+        if self.same_module(lf) {
             return self.call_lua_active(lf, args);
         }
         let saved = self.enter_module(lf.chunk.clone());
@@ -2934,93 +3081,119 @@ impl<'a> Interp<'a> {
     }
 
     fn call_lua_active(&mut self, lf: &Rc<LuaFunction>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-        if self.depth >= self.config.max_depth {
-            return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
-        }
-        let func = self.module.function(lf.func);
-        let nparams = func.params.len();
-        let varargs: Vec<Value> = if func.vararg && args.len() > nparams {
-            args[nparams..].to_vec()
-        } else {
-            Vec::new()
-        };
-        let frame = Frame::child(lf.env.clone(), varargs);
-        // Bind the exact cells captured when the closure was created.
-        for (id, cell) in lf.captures.borrow().iter() {
-            frame.slots.borrow_mut().insert(*id, cell.clone());
-        }
-        // A loaded chunk's main function has no closure captures, so its
-        // implicit `_ENV` cell starts from the chunk environment instead.
-        // A cell already bound by the closure is the persistent upvalue and
-        // must not be replaced: every call of a loaded chunk shares it.
-        if lf.func == self.module.main {
-            if let Some(env) = self.module.env {
-                let bound = frame.slots.borrow().contains_key(&env);
-                if !bound {
-                    let value = if self.nil_env {
-                        Value::Nil
-                    } else {
-                        Value::Table(self.globals.clone())
-                    };
-                    frame.declare(env, value);
+        let mut current = lf.clone();
+        let mut current_args = args;
+        // A proper tail call replaces the calling frame, so the loop below
+        // reuses this native frame for every link of a tail-recursive chain.
+        // The depth counter is decremented when the old frame is popped and
+        // incremented again for the replacement, so a tail call never grows
+        // the call stack and the budget only measures frames that are truly
+        // nested.
+        loop {
+            if self.depth >= self.config.max_depth {
+                let mut error = LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded");
+                // A tail-call chain has no enclosing `exec_ops` left to build
+                // the traceback, so record the frames that are still active
+                // here, exactly as an ordinary nested call would.
+                error.traceback = self.traceback();
+                return Err(Flow::Error(error));
+            }
+            let func = self.module.function(current.func);
+            let nparams = func.params.len();
+            let varargs: Vec<Value> = if func.vararg && current_args.len() > nparams {
+                current_args[nparams..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let frame = Frame::child(current.env.clone(), varargs);
+            // Bind the exact cells captured when the closure was created.
+            for (id, cell) in current.captures.borrow().iter() {
+                frame.slots.borrow_mut().insert(*id, cell.clone());
+            }
+            // A loaded chunk's main function has no closure captures, so its
+            // implicit `_ENV` cell starts from the chunk environment instead.
+            // A cell already bound by the closure is the persistent upvalue and
+            // must not be replaced: every call of a loaded chunk shares it.
+            if current.func == self.module.main {
+                if let Some(env) = self.module.env {
+                    let bound = frame.slots.borrow().contains_key(&env);
+                    if !bound {
+                        let value = if self.nil_env {
+                            Value::Nil
+                        } else {
+                            Value::Table(self.globals.clone())
+                        };
+                        frame.declare(env, value);
+                    }
                 }
             }
-        }
-        for (i, p) in func.params.iter().enumerate() {
-            frame.declare(*p, args.get(i).cloned().unwrap_or(Value::Nil));
-        }
-        let ops = match self.ops_for(lf.func) {
-            Ok(o) => o,
-            Err(e) => return Err(e),
-        };
-        let line = self.map.line_col(func.span.start).0;
-        let main = lf.func == self.module.main;
-        let (defined, last_defined) = if main {
-            (0, 0)
-        } else {
-            (
-                self.map.line_col(func.span.start).0,
-                self.map.line_col(func.span.end).0,
-            )
-        };
-        let name = lf.name.clone().unwrap_or_else(|| "anonymous".into());
-        let (source, display, root) = self.current_chunk_identity();
-        self.depth += 1;
-        self.call_stack.push(CallInfo {
-            name: name.clone(),
-            line,
-            source,
-            display,
-            root,
-            is_lua: true,
-            function: Some(Value::Function(lf.clone())),
-            defined: Some(defined),
-            last_defined: Some(last_defined),
-        });
-        self.trace.borrow_mut().push(TraceKind::Call, self.line, name, Some(self.depth));
-        let frame_env = self.function_env(lf);
-        self.frame_envs.push(frame_env);
-        self.active_funcs.push(Some(lf.clone()));
-        let old = std::mem::replace(&mut self.frame, frame);
-        let result = self.exec_ops(ops);
-        self.frame_envs.pop();
-        self.active_funcs.pop();
-        self.frame = old;
-        self.call_stack.pop();
-        self.depth -= 1;
-        match result {
-            Ok(v) => {
-                self.trace.borrow_mut().push(TraceKind::Return, self.line, "return", None);
-                Ok(v)
+            for (i, p) in func.params.iter().enumerate() {
+                frame.declare(*p, current_args.get(i).cloned().unwrap_or(Value::Nil));
             }
-            Err(Flow::Error(mut e)) => {
-                if e.traceback.is_empty() {
-                    e.traceback = self.traceback();
+            let ops = match self.ops_for(current.func) {
+                Ok(o) => o,
+                Err(e) => return Err(e),
+            };
+            let line = self.map.line_col(func.span.start).0;
+            let main = current.func == self.module.main;
+            let (defined, last_defined) = if main {
+                (0, 0)
+            } else {
+                (
+                    self.map.line_col(func.span.start).0,
+                    self.map.line_col(func.span.end).0,
+                )
+            };
+            let name = current.name.clone().unwrap_or_else(|| "anonymous".into());
+            let (source, display, root) = self.current_chunk_identity();
+            self.depth += 1;
+            self.call_stack.push(CallInfo {
+                name: name.clone(),
+                line,
+                source,
+                display,
+                root,
+                is_lua: true,
+                function: Some(Value::Function(current.clone())),
+                defined: Some(defined),
+                last_defined: Some(last_defined),
+            });
+            self.trace.borrow_mut().push(TraceKind::Call, self.line, name, Some(self.depth));
+            let frame_env = self.function_env(&current);
+            self.frame_envs.push(frame_env);
+            self.active_funcs.push(Some(current.clone()));
+            let old = std::mem::replace(&mut self.frame, frame);
+            let result = self.exec_ops(ops);
+            self.frame_envs.pop();
+            self.active_funcs.pop();
+            self.frame = old;
+            self.call_stack.pop();
+            self.depth -= 1;
+            match result {
+                Ok(v) => {
+                    self.trace.borrow_mut().push(TraceKind::Return, self.line, "return", None);
+                    return Ok(v);
                 }
-                Err(Flow::Error(e))
+                Err(Flow::TailCall { func: next, args: next_args }) => {
+                    self.trace.borrow_mut().push(TraceKind::Return, self.line, "return", None);
+                    match next {
+                        Value::Function(next) if self.same_module(&next) => {
+                            current = next;
+                            current_args = next_args;
+                            continue;
+                        }
+                        other => return self.call_value(&other, next_args),
+                    }
+                }
+                Err(Flow::Error(mut e)) => {
+                    if e.traceback.is_empty() {
+                        e.traceback = self.traceback();
+                    }
+                    return Err(Flow::Error(e));
+                }
+                Err(Flow::Return(v)) => return Ok(v),
+                Err(other) => return Err(other),
             }
-            Err(Flow::Return(v)) => Ok(v),
-            Err(other) => Err(other),
         }
     }
 

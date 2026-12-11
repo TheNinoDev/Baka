@@ -1377,6 +1377,18 @@ cells through `debug.getupvalue`, `debug.setupvalue`, `debug.upvalueid` and
 table key, and joining two closures shares subsequent writes. The four entry
 points are part of the Lua surface only, as in the reference.
 
+A call in tail position is a proper tail call, as in both reference
+implementations: `return f(...)`, `return obj:m(...)` and a call of a table or
+userdata whose `__call` handler is a closure of the same chunk evaluate the
+callee, receiver and arguments in the caller, then replace the caller's frame
+instead of nesting another one. A tail-recursive function therefore runs to
+the step budget, while a call whose result the caller consumes still counts
+against the call-depth limit. `return (f())` and a Luau `::` assertion lower to
+a truncation wrapper and stay ordinary calls, because they keep exactly one
+value. A tail call into another loaded chunk or a native function is entered
+through the ordinary path, so it counts as one nested call rather than
+replacing a frame.
+
 Error values carry the reference position. A string raised by `error`,
 `assert` or a failing operation is `short_src:line: text`; nil, false, a PUC
 Lua number and a table keep their identity, exactly as `lua_error` only

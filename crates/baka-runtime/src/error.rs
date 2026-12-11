@@ -8,6 +8,10 @@ use std::rc::Rc;
 pub enum Flow {
     Error(LuaError),
     Return(Vec<Value>),
+    /// A proper tail call. The current Lua frame leaves through the call, so
+    /// the interpreter replaces it with the callee's frame instead of growing
+    /// the native stack. The callee and arguments are already evaluated.
+    TailCall { func: Value, args: Vec<Value> },
     Break,
     Continue,
     Goto(String),
