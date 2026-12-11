@@ -58,6 +58,20 @@ semantic versioning once the engine leaves 0.x.
   reports a failed body's stored error once instead of silently succeeding.
   Suspension itself remains the documented M4 limitation.
 
+- **A root-environment certificate unlocks `_G` reads**: `_G` and a
+  zero-argument `getfenv()` used to be refused by every structural gate even
+  when the module only read a stock library through the returned table. One
+  shared certificate now proves the module never replaces or mutates the
+  environment or a library root, never calls `setfenv` (also through an
+  alias), never binds or reads `_ENV`, never installs or reads a metatable
+  through the environment, never passes or stores the table, and uses
+  `getfenv` only as a zero-argument read. Whole-program evaluation,
+  closed-region evaluation, VM lifting, handler recovery, constant propagation
+  and call evaluation consume the same fact. A level argument, `debug`, a
+  dynamic `_G` key, a `getmetatable`/`setmetatable` on the environment, a
+  loader with a custom environment and any write rooted at the environment or
+  a library root keep the old refusal.
+
 - **A cycle through an earlier state becomes a loop**: a fork side that stores
   a state the trace already visited closes a loop over the visits in between.
   The region is moved into the loop body instead of being reprinted, so a lap

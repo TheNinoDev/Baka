@@ -19,8 +19,9 @@ pub struct Propagator<'a> {
     /// No reachable code can obtain the shared string metatable. A string
     /// receiver can then be replaced by its literal, because indexing or
     /// calling a method on a string is the stock builtin lookup. When the
-    /// program can reach `getmetatable`, `debug` or `_G`, the metatable may
-    /// be replaced and a failure message may also name the receiver local.
+    /// program can reach `getmetatable`, `debug` or, without the root
+    /// environment certificate, the global table, the metatable may be
+    /// replaced and a failure message may also name the receiver local.
     string_metatable_stock: bool,
     pub substitutions: u64,
 }
@@ -54,15 +55,7 @@ impl<'a> Propagator<'a> {
             if !reachable.get(index).copied().unwrap_or(true) {
                 return false;
             }
-            let mut reached = false;
-            baka_analysis::walk::each_block_expr(&f.body, &mut |e| {
-                if let Expr::Global(name) = e {
-                    if matches!(name.as_str(), "getmetatable" | "debug" | "_G") {
-                        reached = true;
-                    }
-                }
-            });
-            reached
+            crate::root_env::body_reaches_metatable(&f.body, &libs.aliases, libs.root_env)
         });
         Self { module, pinned, libs, string_metatable_stock, substitutions: 0 }
     }

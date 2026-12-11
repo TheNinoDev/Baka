@@ -28,10 +28,12 @@
 //!   * a local table receiver is a variable with a single definition and it is
 //!     never assigned, returned, passed to a call or stored in another table;
 //!     a captured table is tracked only when the module uses no environment
-//!     or debug introspection and never indexes `_G` or `_ENV`, because
-//!     `_G.debug`, `_ENV.debug`, `_G.getfenv`, `_G.setfenv`,
-//!     `debug.setupvalue` and `debug.upvaluejoin` could otherwise rebind the
-//!     upvalue cell without a visible write;
+//!     or debug introspection. Without the root-environment certificate it
+//!     must also never index `_G` or `_ENV`, because `_G.debug`, `_ENV.debug`,
+//!     `_G.getfenv`, `_G.setfenv`, `debug.setupvalue` and
+//!     `debug.upvaluejoin` could otherwise rebind the upvalue cell without a
+//!     visible write. The certificate refuses a dynamic key, `_G.debug` and
+//!     `_G.setfenv`, so a certified literal-key library read is safe;
 //!   * a handler may read or write an upvalue only when the same variable is
 //!     visible at the call site, including a parameter or root-block local of
 //!     an enclosing function that the call-site function does not itself use;
@@ -280,7 +282,9 @@ pub fn run(module: &mut Module) -> HandlerStats {
     if !has_closure_table(module, &aliases) {
         return HandlerStats::default();
     }
-    let env_tampered = env_introspection(module);
+    let library_aliases = crate::library::resolve_aliases(&defs);
+    let root_env = crate::root_env::root_env_ok_with(module, &library_aliases);
+    let env_tampered = env_introspection(module, root_env);
     let setmetatable_written = global_written(module, "setmetatable");
     let reachable = crate::reachable_functions(module);
     let captured: BTreeSet<VarId> = module
@@ -301,7 +305,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
     // A field read through the global table can reach the same introspection
     // as a direct name: `_G.debug`, `_G.getfenv` and `_G.setfenv` are real
     // aliases, and `_G[key]` may select one at run time.
-    let allow_captured = !env_tampered && !global_table_indexed(module);
+    let allow_captured = !env_tampered && !global_table_indexed(module, root_env);
     collect_local_tables(
         module,
         &defs,
@@ -818,7 +822,16 @@ fn entry_is_closure(entry: &TableEntry, aliases: &BTreeMap<VarId, FuncId>) -> bo
 /// True when any expression indexes the global table. `_G.debug`,
 /// `_ENV.debug`, `_G.getfenv` and `_G.setfenv` reach the same introspection
 /// the direct names do, and a computed key may select one at run time.
-pub(crate) fn global_table_indexed(module: &Module) -> bool {
+///
+/// A module that holds the root-environment certificate only reaches `_G`
+/// through a literal-key read of a safe path (the certificate refuses a
+/// computed key, `_G.debug`, `_G.setfenv` and any escape), so indexing the
+/// global table there is an ordinary library read and does not hide a cell
+/// rebind.
+pub(crate) fn global_table_indexed(module: &Module, root_env: bool) -> bool {
+    if root_env {
+        return false;
+    }
     module.functions.iter().any(|function| {
         let mut found = false;
         walk::each_block_expr(&function.body, &mut |e| {
@@ -865,13 +878,17 @@ fn global_written(module: &Module, name: &str) -> bool {
 /// table: `setfenv`, `debug`, `getfenv`, `_G` as a value and a dynamic `_G`
 /// write are all refused. `_G.field` reads and writes stay allowed because the
 /// only write that would matter, `setmetatable`, is checked separately.
-pub(crate) fn env_introspection(module: &Module) -> bool {
+///
+/// A certified module may name `_G` or `getfenv` for a zero-argument read,
+/// because the certificate proves the environment cannot be replaced or
+/// mutated; every other mention keeps the conservative refusal.
+pub(crate) fn env_introspection(module: &Module, root_env: bool) -> bool {
     if module.env.is_some() {
         return true;
     }
-    fn stmt(st: &Statement) -> bool {
+    fn stmt(st: &Statement, root_env: bool) -> bool {
         match &st.kind {
-            StmtKind::Local { values, .. } => values.iter().any(expr),
+            StmtKind::Local { values, .. } => values.iter().any(|e| expr(e, root_env)),
             StmtKind::Assign { targets, values } => {
                 targets.iter().any(|target| match target {
                     Place::Global(name) => name == "_G",
@@ -879,32 +896,41 @@ pub(crate) fn env_introspection(module: &Module) -> bool {
                         if matches!(obj, Expr::Global(name) if name == "_G" || name == "_ENV") {
                             !matches!(key, Expr::Const(Literal::Str(_)))
                         } else {
-                            expr(obj) || expr(key)
+                            expr(obj, root_env) || expr(key, root_env)
                         }
                     }
                     Place::Var(_) => false,
-                }) || values.iter().any(expr)
+                }) || values.iter().any(|e| expr(e, root_env))
             }
-            StmtKind::Expr(e) => expr(e),
-            StmtKind::Do(b) => block(b),
+            StmtKind::Expr(e) => expr(e, root_env),
+            StmtKind::Do(b) => block(b, root_env),
             StmtKind::If {
                 branches,
                 else_block,
             } => {
-                branches.iter().any(|(cond, b)| expr(cond) || block(b))
-                    || else_block.as_ref().is_some_and(block)
+                branches
+                    .iter()
+                    .any(|(cond, b)| expr(cond, root_env) || block(b, root_env))
+                    || else_block.as_ref().is_some_and(|b| block(b, root_env))
             }
-            StmtKind::While { cond, body } => expr(cond) || block(body),
-            StmtKind::Repeat { body, cond } => block(body) || expr(cond),
+            StmtKind::While { cond, body } => expr(cond, root_env) || block(body, root_env),
+            StmtKind::Repeat { body, cond } => block(body, root_env) || expr(cond, root_env),
             StmtKind::NumericFor {
                 start,
                 limit,
                 step,
                 body,
                 ..
-            } => expr(start) || expr(limit) || step.as_ref().is_some_and(expr) || block(body),
-            StmtKind::GenericFor { exprs, body, .. } => exprs.iter().any(expr) || block(body),
-            StmtKind::Return { values } => values.iter().any(expr),
+            } => {
+                expr(start, root_env)
+                    || expr(limit, root_env)
+                    || step.as_ref().is_some_and(|e| expr(e, root_env))
+                    || block(body, root_env)
+            }
+            StmtKind::GenericFor { exprs, body, .. } => {
+                exprs.iter().any(|e| expr(e, root_env)) || block(body, root_env)
+            }
+            StmtKind::Return { values } => values.iter().any(|e| expr(e, root_env)),
             StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Goto(_)
@@ -912,38 +938,53 @@ pub(crate) fn env_introspection(module: &Module) -> bool {
             | StmtKind::TypeAlias { .. } => false,
         }
     }
-    fn block(b: &Block) -> bool {
-        b.stmts.iter().any(stmt)
+    fn block(b: &Block, root_env: bool) -> bool {
+        b.stmts.iter().any(|st| stmt(st, root_env))
     }
-    fn expr(e: &Expr) -> bool {
+    fn expr(e: &Expr, root_env: bool) -> bool {
         match e {
-            Expr::Global(name) => matches!(
-                name.as_str(),
-                "setfenv" | "getfenv" | "debug" | "_G" | "_ENV"
-            ),
+            Expr::Global(name) => match name.as_str() {
+                "setfenv" | "debug" | "_ENV" => true,
+                "getfenv" | "_G" => !root_env,
+                _ => false,
+            },
             Expr::Index(obj, key) => {
                 if matches!(obj.as_ref(), Expr::Global(name) if name == "_G" || name == "_ENV") {
-                    expr(key)
+                    expr(key, root_env)
                 } else {
-                    expr(obj) || expr(key)
+                    expr(obj, root_env) || expr(key, root_env)
                 }
             }
-            Expr::Call { func, args } => expr(func) || args.iter().any(expr),
-            Expr::MethodCall { obj, args, .. } => expr(obj) || args.iter().any(expr),
+            Expr::Call { func, args } => {
+                expr(func, root_env) || args.iter().any(|e| expr(e, root_env))
+            }
+            Expr::MethodCall { obj, args, .. } => {
+                expr(obj, root_env) || args.iter().any(|e| expr(e, root_env))
+            }
             Expr::Table(entries) => entries.iter().any(|entry| match entry {
-                TableEntry::Value(value) | TableEntry::Named { value, .. } => expr(value),
-                TableEntry::Indexed { key, value } => expr(key) || expr(value),
+                TableEntry::Value(value) | TableEntry::Named { value, .. } => {
+                    expr(value, root_env)
+                }
+                TableEntry::Indexed { key, value } => {
+                    expr(key, root_env) || expr(value, root_env)
+                }
             }),
-            Expr::Binary { lhs, rhs, .. } => expr(lhs) || expr(rhs),
-            Expr::Unary { operand, .. } | Expr::FastPow { base: operand, .. } => expr(operand),
-            Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => expr(inner),
+            Expr::Binary { lhs, rhs, .. } => expr(lhs, root_env) || expr(rhs, root_env),
+            Expr::Unary { operand, .. } | Expr::FastPow { base: operand, .. } => {
+                expr(operand, root_env)
+            }
+            Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => expr(inner, root_env),
             Expr::IfExpr {
                 cond,
                 then_body,
                 else_body,
-            } => expr(cond) || expr(then_body) || expr(else_body),
+            } => {
+                expr(cond, root_env)
+                    || expr(then_body, root_env)
+                    || expr(else_body, root_env)
+            }
             Expr::Interp(parts) => parts.iter().any(|part| match part {
-                InterpPartIr::Expr(inner) => expr(inner),
+                InterpPartIr::Expr(inner) => expr(inner, root_env),
                 InterpPartIr::Str(_) => false,
             }),
             Expr::Closure(_) | Expr::Const(_) | Expr::Var(_) | Expr::Vararg => false,
@@ -952,7 +993,7 @@ pub(crate) fn env_introspection(module: &Module) -> bool {
     module
         .functions
         .iter()
-        .any(|function| block(&function.body))
+        .any(|function| block(&function.body, root_env))
 }
 
 fn collect_global_names(module: &Module, out: &mut BTreeSet<String>) {
