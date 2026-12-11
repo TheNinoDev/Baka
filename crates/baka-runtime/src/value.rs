@@ -244,6 +244,11 @@ pub struct LoadedChunk {
     pub(crate) ops: RefCell<HashMap<baka_ir::FuncId, Rc<Vec<crate::interp::Op<'static>>>>>,
     pub(crate) module: Box<baka_ir::Module>,
     pub(crate) source: Rc<String>,
+    /// The raw chunk name, exactly as `debug.getinfo` reports `source`.
+    /// Loaded chunks always have one; they are created by `load`.
+    pub(crate) name: Rc<String>,
+    /// The printable identity used in a diagnostic prefix (`short_src`).
+    pub(crate) display: Rc<str>,
     pub(crate) map: baka_parser::SourceMap,
     /// The environment table this chunk resolves globals against. Loaded
     /// chunks inherit the caller's current environment unless `load` given an
@@ -1610,6 +1615,19 @@ pub fn tostring(v: &Value, luau: bool) -> String {
             _ => format!("{}: 0x{:08x}", u.type_name(), Rc::as_ptr(u) as *const u8 as usize),
         },
         Value::Thread(t) => format!("thread: 0x{:08x}", Rc::as_ptr(t) as *const u8 as usize),
+    }
+}
+
+/// The text an error object contributes to a diagnostic without invoking a
+/// metamethod. `error` and `assert` accept any value; only strings are
+/// positioned by the reference, and a number is coerced to text by Luau's
+/// error path. A table, function, userdata, buffer or thread keeps its
+/// identity and is never rendered here.
+pub fn safe_error_text(v: &Value, luau: bool) -> String {
+    match v {
+        Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
+        Value::Int(_) | Value::Num(_) => tostring(v, luau),
+        other => other.type_name().to_string(),
     }
 }
 

@@ -173,6 +173,12 @@ canonical normalization.
 Closures expose their shared upvalue cells through `debug.getupvalue`,
 `debug.setupvalue`, `debug.upvalueid` and `debug.upvaluejoin`; the Lua surface
 gains the four entry points while Luau keeps its smaller `debug` library.
+A caught string error now carries the reference `short_src:line:` prefix:
+`error` and `assert` follow their level rules across C frames, a runtime
+operation is positioned at its failing line, a loaded chunk keeps its own name,
+and `debug.getinfo`/`debug.info` resolve a function against its own chunk.
+The root main frame reports no function handle because it runs from the
+lowered body; every frame entered through a call carries one.
 Dialect inference treats the `math` names Luau inherits from Lua 5.1/5.2
 (`atan2`, `frexp`, `ldexp`, `log10`, `cosh`, `sinh`, `tanh`, `pow`) as neutral
 evidence instead of proof of Luau. Differential probes of the reference
@@ -189,8 +195,8 @@ dropped, a plain range or option error kept `invalid` for an absent slot, a
 bare `missing argument #N` where the check is omitted, and the dialect's own
 `string.format` option text, `os.date` message, `utf8` range checks and
 `math.random` numbering. The remaining differences are documented host
-spellings (NaN text, timezone, addresses, the host `mktime` range, the location
-prefix of a caught error message and the identity text of an object).
+spellings (NaN text, timezone, addresses, the host `mktime` range and the
+identity text of an object).
 Differential verification no longer compares a raw address: a printed table,
 function, thread, buffer or userdata is replaced by the ordinal of the object
 in that run, so identity relationships are checked without a guaranteed

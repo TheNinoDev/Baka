@@ -5,11 +5,12 @@
 //! functions that would touch the host return a descriptive unsupported error
 //! and are recorded in the trace instead of being silently stubbed.
 
+use crate::chunkid::chunk_id;
 use crate::error::*;
 use crate::pattern;
 use crate::trace::TraceKind;
 use crate::value::*;
-use crate::interp::Interp;
+use crate::interp::{CallInfo, Interp};
 use baka_parser::Language;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -975,23 +976,73 @@ fn l_assert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if arg(&args, 0).truthy() {
         return Ok(args);
     }
-    let msg = arg(&args, 1);
-    if msg.is_nil() {
-        Err(lua_err("assertion failed!"))
+    let value = if i.luau {
+        // Luau's assert requires its message to be a string or number. An
+        // absent or nil message becomes the default text; any other type is a
+        // reference argument error and is positioned at the caller.
+        match args.get(1) {
+            None | Some(Value::Nil) => Value::from_str("assertion failed!"),
+            Some(value @ (Value::Str(_) | Value::Int(_) | Value::Num(_))) => match value {
+                Value::Int(_) | Value::Num(_) => {
+                    Value::string(safe_error_text(value, true))
+                }
+                _ => value.clone(),
+            },
+            Some(other) => {
+                return Err(lua_err(format!(
+                    "bad argument #2 to 'assert' (string expected, got {})",
+                    other.type_name()
+                )));
+            }
+        }
     } else {
-        Err(error_value(i, msg))
-    }
+        // PUC Lua raises the second argument itself, including nil, false and
+        // tables, and substitutes "assertion failed!" only when it is absent.
+        match args.get(1) {
+            Some(value) => value.clone(),
+            None => Value::from_str("assertion failed!"),
+        }
+    };
+    let mut error = make_error(i, value);
+    error.settle(i.where_position(1), i.config.position_mode);
+    Err(Flow::Error(error))
+}
+
+/// Build the error object a Lua `error` or `assert` would raise. Only a
+/// string carries a position; every other value keeps its identity, so a
+/// protected call observes the same object the script raised.
+fn make_error(i: &Interp<'_>, value: Value) -> LuaError {
+    let message = safe_error_text(&value, i.luau);
+    let mut error = LuaError::new(message);
+    error.value = value;
+    error
 }
 
 pub fn error_value(i: &mut Interp, v: Value) -> Flow {
-    let mut e = LuaError::new(i.tostring_value(&v).unwrap_or_else(|_| "<error>".into()));
-    e.value = v;
-    Flow::Error(e)
+    Flow::Error(make_error(i, v))
 }
 
 fn l_error(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let v = arg(&args, 0);
-    Err(error_value(i, v))
+    // `luaL_optinteger(L, 2, 1)`: nil means level 1, and both dialects accept
+    // a numeric string. Lua rejects a fractional number while Luau truncates.
+    let level = match args.get(1) {
+        None | Some(Value::Nil) => 1,
+        Some(value) => i.check_int(value, "error", 2)?,
+    };
+    let mut value = arg(&args, 0);
+    // Luau's error path converts a number through `lua_tostring`, so the
+    // object becomes the prefixed text; PUC Lua keeps the number unchanged.
+    if i.luau && level > 0 {
+        if matches!(value, Value::Int(_) | Value::Num(_)) {
+            value = Value::string(safe_error_text(&value, true));
+        }
+    }
+    let mut error = make_error(i, value);
+    let position = usize::try_from(level)
+        .ok()
+        .and_then(|level| i.where_position(level));
+    error.settle(position, i.config.position_mode);
+    Err(Flow::Error(error))
 }
 
 fn l_pcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -1067,13 +1118,19 @@ fn l_xpcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             }
             i.note_simulated("captured error message");
             match i.call_value(&handler, vec![e.value]) {
-            Ok(mut vals) => {
-                let mut out = vec![Value::Bool(false)];
-                out.append(&mut vals);
-                Ok(out)
-            }
-            Err(Flow::Error(e2)) => Ok(vec![Value::Bool(false), e2.value]),
-            Err(other) => Err(other),
+                Ok(mut vals) => {
+                    let mut out = vec![Value::Bool(false)];
+                    out.append(&mut vals);
+                    Ok(out)
+                }
+                // The reference replaces an error raised inside the message
+                // handler with its own fixed text; the handler's value never
+                // reaches the caller.
+                Err(Flow::Error(e2)) if !e2.fatal => Ok(vec![
+                    Value::Bool(false),
+                    Value::from_str("error in error handling"),
+                ]),
+                Err(other) => Err(other),
             }
         }
         Err(other) => Err(other),
@@ -1251,8 +1308,10 @@ fn default_load_env(i: &Interp, thread: bool) -> LoadedEnv {
 /// Result of collecting a `load` reader.
 enum ReaderSource {
     Text(Vec<u8>),
-    /// `load` reports this as its second return value, not as an error.
-    Failed(String),
+    /// `load` reports this as its second return value, not as an error. The
+    /// reader may raise any value, and the reference returns that object
+    /// unchanged, so the value is kept rather than flattened to text.
+    Failed(Value),
 }
 
 /// Collect the pieces a reader function returns, mirroring `generic_reader`.
@@ -1260,7 +1319,7 @@ enum ReaderSource {
 /// The reader is called until it returns nil or an empty string; every other
 /// string is concatenated. A number becomes its string form, exactly as
 /// `lua_tolstring` converts it. A non-string return and an error raised inside
-/// the reader both make `load` return nil plus the message, while a sandbox
+/// the reader both make `load` return nil plus that value, while a sandbox
 /// abort (step or time limit) propagates.
 fn read_chunk_source(i: &mut Interp, reader: &Value) -> LuaResult<ReaderSource> {
     let mut source = Vec::new();
@@ -1268,7 +1327,7 @@ fn read_chunk_source(i: &mut Interp, reader: &Value) -> LuaResult<ReaderSource> 
         let values = match i.call_value(reader, Vec::new()) {
             Ok(values) => values,
             Err(Flow::Error(error)) if error.fatal => return Err(Flow::Error(error)),
-            Err(Flow::Error(error)) => return Ok(ReaderSource::Failed(error.message)),
+            Err(Flow::Error(error)) => return Ok(ReaderSource::Failed(error.value)),
             Err(other) => return Err(other),
         };
         let value = values.into_iter().next().unwrap_or(Value::Nil);
@@ -1285,15 +1344,15 @@ fn read_chunk_source(i: &mut Interp, reader: &Value) -> LuaResult<ReaderSource> 
                 source.extend_from_slice(tostring(&value, i.luau).as_bytes());
             }
             _ => {
-                return Ok(ReaderSource::Failed(
-                    "reader function must return a string".to_string(),
-                ));
+                return Ok(ReaderSource::Failed(Value::from_str(
+                    "reader function must return a string",
+                )));
             }
         }
         if source.len() > i.config().max_string_len {
-            return Ok(ReaderSource::Failed(
-                "loaded chunk exceeds the sandbox string limit".to_string(),
-            ));
+            return Ok(ReaderSource::Failed(Value::from_str(
+                "loaded chunk exceeds the sandbox string limit",
+            )));
         }
     }
     Ok(ReaderSource::Text(source))
@@ -1334,7 +1393,8 @@ fn load_source_error(luau: bool, which: &str, got: Option<&str>) -> Flow {
 /// Lua, instead of raising. `load` accepts a source string, a number or a
 /// reader function, honours the `mode` string and applies an optional
 /// environment table. `loadstring` mirrors Lua 5.1/Luau: string or number
-/// source only, no mode and no environment slot, extra arguments ignored.
+/// source only, the optional second argument is the chunk name, and there is
+/// no mode or environment slot.
 fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<Vec<Value>> {
     // Lua resolves the mode before it decides whether argument 1 is a string,
     // a reader or invalid, so a bad mode wins over a bad source.
@@ -1353,6 +1413,26 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     } else {
         "bt".to_string()
     };
+    // The name is resolved before the source is called or parsed. A string
+    // chunk defaults its name to its own text, while a reader chunk defaults
+    // to `=(load)`, exactly like `luaB_load`; Lua 5.1's `loadstring` takes
+    // the same optional chunk name.
+    let default_name = match args.first() {
+        Some(Value::Str(text)) => text.to_vec(),
+        Some(value @ (Value::Int(_) | Value::Num(_))) => tostring(value, i.luau).into_bytes(),
+        _ => b"=(load)".to_vec(),
+    };
+    let raw_name = match args.get(1) {
+        Some(Value::Str(name)) => name.to_vec(),
+        Some(value @ (Value::Int(_) | Value::Num(_))) => tostring(value, i.luau).into_bytes(),
+        Some(Value::Nil) | None => default_name,
+        Some(other) => {
+            return Err(lua_err(format!(
+                "bad argument #2 to '{which}' (string expected, got {})",
+                other.type_name()
+            )));
+        }
+    };
     let source = match args.first() {
         Some(Value::Str(text)) => text.to_vec(),
         Some(value @ (Value::Int(_) | Value::Num(_))) => tostring(value, i.luau).into_bytes(),
@@ -1361,14 +1441,17 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         {
             match read_chunk_source(i, reader)? {
                 ReaderSource::Text(text) => text,
-                ReaderSource::Failed(message) => {
-                    return Ok(vec![Value::Nil, Value::string(message)]);
-                }
+                // The reader raised an object; `load` returns it unchanged.
+                ReaderSource::Failed(value) => return Ok(vec![Value::Nil, value]),
             }
         }
         Some(other) => return Err(load_source_error(i.luau, which, Some(other.type_name()))),
         None => return Err(load_source_error(i.luau, which, None)),
     };
+    let display: Rc<str> = Rc::from(chunk_id(
+        &raw_name,
+        if i.luau { Language::Luau } else { Language::Lua },
+    ));
     // Lua's checkmode inspects only the first byte of the chunk.
     let binary = source.first() == Some(&0x1b);
     if binary && !mode.contains('b') {
@@ -1401,18 +1484,26 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
             ]);
         }
     };
+    let map = baka_parser::SourceMap::new(text);
     let parsed = match baka_parser::parse(text) {
         Ok(c) => c,
         Err(e) => {
             i.trace.capture_chunk(text, which == "load", false);
-            return Ok(vec![Value::Nil, Value::string(e.message)]);
+            return Ok(vec![
+                Value::Nil,
+                Value::string(format!("{}:{}: {}", display, e.line, e.message)),
+            ]);
         }
     };
     let module = match baka_ir::lower_chunk(&parsed) {
         Ok(m) => m,
         Err(e) => {
             i.trace.capture_chunk(text, which == "load", false);
-            return Ok(vec![Value::Nil, Value::string(e.message)]);
+            let line = map.line_col(e.span.start).0;
+            return Ok(vec![
+                Value::Nil,
+                Value::string(format!("{}:{}: {}", display, line, e.message)),
+            ]);
         }
     };
     i.trace.capture_chunk(text, which == "load", true);
@@ -1445,7 +1536,6 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
             Value::from_str("loaded chunk limit reached in the analysis runtime"),
         ]);
     }
-    let map = baka_parser::SourceMap::new(text);
     // When the chunk assigns `_ENV`, the implicit environment is a genuine
     // upvalue of its main closure: create the cell once here so every call
     // shares it. A chunk that rebinds `_ENV` then keeps the new table across
@@ -1462,6 +1552,8 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         ops: RefCell::new(Default::default()),
         module: Box::new(module),
         source: Rc::new(text.to_string()),
+        name: Rc::new(String::from_utf8_lossy(&raw_name).into_owned()),
+        display,
         map,
         env,
     });
@@ -4863,7 +4955,11 @@ fn wrap_body(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaRes
     let ok = r.first().map(|v| v.truthy()).unwrap_or(false);
     if !ok {
         let err = r.get(1).cloned().unwrap_or(Value::Nil);
-        return Err(error_value(i, err));
+        // The coroutine already raised this object with its own position; a
+        // wrapped rethrow must not add the wrapper's call site a second time.
+        let mut error = make_error(i, err);
+        error.keep_raised_value();
+        return Err(Flow::Error(error));
     }
     r.remove(0);
     Ok(r)
@@ -5594,18 +5690,59 @@ fn d_upvaluejoin(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(Vec::new())
 }
 
+/// Raw `source` and printable `short_src` for a closure. A root chunk
+/// without a configured name keeps the sandbox's historical placeholder, so an
+/// unpositioned run still reports a distinguishable identity.
+fn function_sources(i: &Interp<'_>, f: &Rc<LuaFunction>) -> (Value, Value) {
+    match i.function_chunk_identity(f) {
+        (Some(name), Some(display), _) => (
+            Value::string((*name).clone()),
+            Value::string(display.to_string()),
+        ),
+        _ => (
+            Value::string(format!("@script:{}", f.id)),
+            Value::string(format!("script:{}", f.id)),
+        ),
+    }
+}
+
+/// Raw `source` and printable `short_src` for a live call frame.
+fn frame_sources(frame: &CallInfo) -> (Value, Value) {
+    match (frame.source(), frame.display()) {
+        (Some(name), Some(display)) => (
+            Value::string((**name).clone()),
+            Value::string(display.to_string()),
+        ),
+        _ => (Value::from_str("@script"), Value::from_str("script")),
+    }
+}
+
 fn d_getinfo(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let first = arg(&args, 0);
     let mut t = Table::new();
     match &first {
         Value::Function(f) => {
-            let func = i.module.function(f.func);
-            let line = i.line_of(func.span.start);
-            t.set_str("what", Value::from_str("Lua"));
-            t.set_str("source", Value::string(format!("@script:{}", f.id)));
-            t.set_str("short_src", Value::string(format!("script:{}", f.id)));
-            t.set_str("linedefined", Value::Int(line as i64));
-            t.set_str("lastlinedefined", Value::Int(line as i64));
+            let module = i.function_module(f);
+            let func = module.function(f.func);
+            let main = func.id == module.main;
+            let (source, short) = function_sources(i, f);
+            let (line, last) = if main {
+                (0, 0)
+            } else {
+                (
+                    i.function_line_of(f, func.span.start),
+                    i.function_line_of(f, func.span.end),
+                )
+            };
+            let root = i.function_chunk_identity(f).2;
+            t.set_str("what", Value::from_str(if main { "main" } else { "Lua" }));
+            t.set_str("source", source);
+            t.set_str("short_src", short);
+            t.set_str("linedefined", Value::Int(i.displayed_line(line, root) as i64));
+            t.set_str(
+                "lastlinedefined",
+                Value::Int(i.displayed_line(last, root) as i64),
+            );
             t.set_str("currentline", Value::Int(-1));
             t.set_str("nparams", Value::Int(func.params.len() as i64));
             t.set_str("isvararg", Value::Bool(func.vararg));
@@ -5632,10 +5769,56 @@ fn d_getinfo(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             t.set_str("func", first.clone());
         }
         Value::Int(_) | Value::Num(_) => {
-            t.set_str("what", Value::from_str("Lua"));
-            t.set_str("source", Value::from_str("@script"));
-            t.set_str("short_src", Value::from_str("script"));
-            t.set_str("currentline", Value::Int(0));
+            let level = i.check_int(&first, "getinfo", 1)?;
+            // A negative or too-deep level names no active function; the
+            // reference returns nil rather than raising.
+            let Ok(level) = usize::try_from(level) else {
+                return one(Value::Nil);
+            };
+            let Some(frame) = i.frame_level(level) else {
+                return one(Value::Nil);
+            };
+            if !frame.is_lua() {
+                t.set_str("what", Value::from_str("C"));
+                t.set_str("source", Value::from_str("=[C]"));
+                t.set_str("short_src", Value::from_str("[C]"));
+                t.set_str("currentline", Value::Int(-1));
+                t.set_str("linedefined", Value::Int(-1));
+                if let Some(function) = frame.function() {
+                    t.set_str("func", function.clone());
+                }
+            } else {
+                let (source, short) = frame_sources(frame);
+                let root = frame.is_root();
+                let main = frame.defined() == Some(0);
+                t.set_str("what", Value::from_str(if main { "main" } else { "Lua" }));
+                t.set_str("source", source);
+                t.set_str("short_src", short);
+                t.set_str(
+                    "currentline",
+                    Value::Int(i.displayed_line(frame.line(), root) as i64),
+                );
+                t.set_str(
+                    "linedefined",
+                    Value::Int(i.displayed_line(frame.defined().unwrap_or(0), root) as i64),
+                );
+                t.set_str(
+                    "lastlinedefined",
+                    Value::Int(
+                        i.displayed_line(frame.last_defined().unwrap_or(0), root) as i64,
+                    ),
+                );
+                if let Some(function) = frame.function() {
+                    t.set_str("func", function.clone());
+                    if let Value::Function(f) = function {
+                        let module = i.function_module(f);
+                        let body = module.function(f.func);
+                        t.set_str("nparams", Value::Int(body.params.len() as i64));
+                        t.set_str("isvararg", Value::Bool(body.vararg));
+                        t.set_str("nups", Value::Int(body.upvalues.len() as i64));
+                    }
+                }
+            }
         }
         _ => return one(Value::Nil),
     }
@@ -5657,45 +5840,80 @@ fn d_info(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         return Err(lua_err("invalid argument #2 to 'info' (invalid option)"));
     }
 
+    // `lua_isnumber` accepts a numeric string, and `lua_tointeger` truncates
+    // toward zero before the range check; a NaN or an out-of-range double
+    // becomes the indefinite value and is therefore negative.
+    let level = match &args[0] {
+        Value::Int(level) => Some(*level),
+        Value::Num(level) => Some(luau_number_to_int(*level)),
+        Value::Str(s) => parse_number_bytes_luau(s).map(|n| luau_number_to_int(n.as_f64())),
+        _ => None,
+    };
     let (source, line, name, func, nparams, isvararg) = match &args[0] {
-        Value::Int(level) if *level >= 0 => {
-            let frames = i.frames_innermost_first();
-            let Some((frame_name, frame_line)) = frames.get(*level as usize) else {
+        _ if level.is_some() => {
+            let level = level.unwrap_or_default();
+            // The range check runs after the truncation, and a level that is
+            // merely too deep names no active function: the reference then
+            // returns no values rather than raising.
+            if level < 0 {
+                return Err(lua_err("invalid argument #1 to 'info' (level can't be negative)"));
+            }
+            let Some(frame) = i.frame_level(level as usize) else {
                 return Ok(Vec::new());
             };
-            (
-                Value::from_str("@script"),
-                Value::Int(*frame_line as i64),
-                Value::string(frame_name.clone()),
-                Value::Nil,
-                Value::Int(0),
-                Value::Bool(false),
-            )
-        }
-        Value::Num(level) if *level >= 0.0 && level.fract() == 0.0 => {
-            let frames = i.frames_innermost_first();
-            let Some((frame_name, frame_line)) = frames.get(*level as usize) else {
-                return Ok(Vec::new());
+            let source = if frame.is_lua() {
+                frame_sources(frame).1
+            } else {
+                Value::from_str("[C]")
+            };
+            let root = frame.is_root();
+            let (nparams, isvararg) = match frame.function() {
+                Some(Value::Function(f)) => {
+                    let module = i.function_module(f);
+                    let body = module.function(f.func);
+                    (body.params.len() as i64, body.vararg)
+                }
+                _ => (0, false),
             };
             (
-                Value::from_str("@script"),
-                Value::Int(*frame_line as i64),
-                Value::string(frame_name.clone()),
-                Value::Nil,
-                Value::Int(0),
-                Value::Bool(false),
+                source,
+                Value::Int(if frame.is_lua() {
+                    i.displayed_line(frame.line(), root) as i64
+                } else {
+                    -1
+                }),
+                Value::string(frame.name().to_string()),
+                frame.function().cloned().unwrap_or(Value::Nil),
+                Value::Int(nparams),
+                Value::Bool(isvararg),
             )
         }
         Value::Function(f) => {
             let f = f.clone();
-            let body = i.module.function(f.func);
+            let module = i.function_module(&f);
+            let body = module.function(f.func);
+            let main = body.id == module.main;
+            let root = i.function_chunk_identity(&f).2;
+            // Luau reports the main function's definition as line one, not
+            // zero like PUC Lua's debug.getinfo.
+            let line = if main {
+                1
+            } else {
+                i.function_line_of(&f, body.span.start)
+            };
+            // Read everything out of the borrowed body before the function
+            // value moves into the result.
+            let name = body.name.clone().map(Value::string).unwrap_or(Value::Nil);
+            let nparams = body.params.len() as i64;
+            let vararg = body.vararg;
+            let source = function_sources(i, &f).1;
             (
-                Value::string(format!("@script:{}", f.id)),
-                Value::Int(i.line_of(body.span.start) as i64),
-                body.name.clone().map(Value::string).unwrap_or(Value::Nil),
+                source,
+                Value::Int(i.displayed_line(line, root) as i64),
+                name,
                 Value::Function(f),
-                Value::Int(body.params.len() as i64),
-                Value::Bool(body.vararg),
+                Value::Int(nparams),
+                Value::Bool(vararg),
             )
         }
         Value::Native(n) => (
@@ -5714,7 +5932,7 @@ fn d_info(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             Value::Int(0),
             Value::Bool(false),
         ),
-        _ => return Err(lua_err("invalid argument #1 to 'info' (number or function expected)")),
+        _ => return Err(lua_err("invalid argument #1 to 'info' (function or level expected)")),
     };
 
     let mut out = Vec::new();

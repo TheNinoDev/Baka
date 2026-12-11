@@ -270,6 +270,23 @@ struct EngineArgs {
     game_id: Option<i64>,
 }
 
+/// The raw chunk name a reference host would attach to this input. A file is
+/// named with its path, piped input as `=stdin`, inline text as `=(text)` and a
+/// fetched document by its URL; the sandbox renders each through
+/// `luaO_chunkid` exactly like the reference.
+fn source_chunk_name(args: &SourceArgs) -> String {
+    if args.text.is_some() {
+        return "=(text)".into();
+    }
+    if let Some(url) = &args.url {
+        return format!("@{url}");
+    }
+    match &args.file {
+        Some(path) if path.as_os_str() != "-" => format!("@{}", path.display()),
+        _ => "=stdin".into(),
+    }
+}
+
 impl EngineArgs {
     fn to_engine(&self) -> EngineOptions {
         let mut options = EngineOptions {
@@ -815,7 +832,8 @@ fn run_deobfuscate(args: SourceArgs) -> u8 {
             return EXIT_USAGE;
         }
     };
-    let options = args.engine.to_engine();
+    let mut options = args.engine.to_engine();
+    options.chunk_name = Some(source_chunk_name(&args));
     let report = baka_core::deobfuscate(&source, &options);
     let destination = output_destination(&args);
 
@@ -923,7 +941,8 @@ fn run_analyze(args: SourceArgs) -> u8 {
             return EXIT_USAGE;
         }
     };
-    let options = args.engine.to_engine();
+    let mut options = args.engine.to_engine();
+    options.chunk_name = Some(source_chunk_name(&args));
     let outcome = baka_core::analyze_source(&source, &options);
 
     if args.engine.json {
@@ -1139,6 +1158,7 @@ fn run_script(args: RunArgs) -> u8 {
         }
     };
     let mut options = args.source.engine.to_engine();
+    options.chunk_name = Some(source_chunk_name(&args.source));
     if let Some(level) = args.trace {
         options.trace = level.into();
         options.trace_cap = args.trace_cap.clamp(64, 2_000_000);

@@ -615,3 +615,19 @@ fn a_chunk_using_io_write_verifies_with_exact_stdout() {
     assert_eq!(run.stdout, b"x3y\n");
     assert_eq!(run.output, vec!["x3y"]);
 }
+
+#[test]
+fn a_named_sandbox_run_reports_program_error_positions() {
+    // The chunk name reaches the runtime and a string raised by `error`
+    // carries the reference's `short_src:line: ` prefix.
+    let options = EngineOptions {
+        chunk_name: Some("=(probe)".into()),
+        verify: false,
+        ..opts()
+    };
+    let src = "local ok, e = pcall(function() error('boom') end)\nreturn ok, e";
+    let report = run_sandboxed(src, &options).expect("sandbox run");
+    assert!(report.error.is_none(), "{:?}", report.error);
+    assert_eq!(report.returns[0], "false");
+    assert_eq!(report.returns[1], "(probe):1: boom");
+}

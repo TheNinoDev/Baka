@@ -567,7 +567,10 @@ interpreter's tables after the run; an explicit environment table is a strong
 reference, exactly as Lua keeps its `_ENV`.
 
 Limit: a custom environment must be a table; an explicit nil environment is
-modelled as a nil `_ENV`, so a global access raises. Binary chunks are refused
+modelled as a nil `_ENV`, so a global access raises. A root-chunk position is
+reported only when the host supplied a chunk name (the CLI and verification
+do); a library caller that leaves it unset keeps the historical unprefixed
+value. Binary chunks are refused
 after the mode check, and `loadfile` and `dofile` are refused. At most 64
 distinct chunks are compiled per run; loaded-call nesting is bounded by that
 budget and the sandbox stack depth.
@@ -1305,6 +1308,31 @@ cells through `debug.getupvalue`, `debug.setupvalue`, `debug.upvalueid` and
 `debug.upvaluejoin`: a handle compares equal for the same cell, works as a
 table key, and joining two closures shares subsequent writes. The four entry
 points are part of the Lua surface only, as in the reference.
+
+Error values carry the reference position. A string raised by `error`,
+`assert` or a failing operation is `short_src:line: text`; nil, false, a PUC
+Lua number and a table keep their identity, exactly as `lua_error` only
+prefixes a string. The `error` level counts C frames like `luaL_where`: level
+one is the immediate caller, so `pcall(error, "x")` is unprefixed while level
+two names the frame above `pcall`, and a level that lands on a C frame adds
+nothing. Luau converts a positive-level number to text and words a non-string
+`assert` message as an invalid argument. A runtime operation is positioned at
+its failing line and a library argument error at the Lua caller of the native
+function. Chunk identities follow `luaO_chunkid` in both dialects: a `@file`
+name loses the marker and keeps its tail when long, a `=literal` keeps its
+text, and plain source is bracketed as `[string "..."]`; the limit is 59 bytes
+for Lua and 255 for Luau. A `load` or `loadstring` chunk carries its own name
+and a syntax or lowering failure is reported with that name and line.
+`debug.getinfo` and `debug.info` resolve a function against its own chunk and
+source map and report the raw `source` beside the printable `short_src`;
+a function value uses its definition line and a live frame its current line.
+Differential verification pins only root-chunk lines to zero, because a rewrite
+may move a statement, and keeps a loaded chunk's real line.
+
+Limit: the root main chunk executes from its lowered body rather than a
+closure value, so `debug.getinfo(1, "f")` and `debug.info(1, "f")` at the top
+level report no function handle; every Lua frame entered through a call
+carries one.
 
 The library tables are shaped to the detected dialect. A Lua chunk receives the
 Lua 5.1-5.4 union without any Luau-only member (`math.round`, `table.freeze`,
