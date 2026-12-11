@@ -283,9 +283,10 @@ pub fn run(module: &mut Module) -> HandlerStats {
         return HandlerStats::default();
     }
     let library_aliases = crate::library::resolve_aliases(&defs);
-    let root_env = crate::root_env::root_env_ok_with(module, &library_aliases);
-    let env_tampered = env_introspection(module, root_env);
-    let setmetatable_written = global_written(module, "setmetatable");
+    let dead = crate::reach::dead_functions(module);
+    let root_env = crate::root_env::root_env_ok_with_dead(module, &library_aliases, &dead);
+    let env_tampered = env_introspection(module, root_env, &dead);
+    let setmetatable_written = global_written(module, "setmetatable", &dead);
     let reachable = crate::reachable_functions(module);
     let captured: BTreeSet<VarId> = module
         .functions
@@ -305,7 +306,7 @@ pub fn run(module: &mut Module) -> HandlerStats {
     // A field read through the global table can reach the same introspection
     // as a direct name: `_G.debug`, `_G.getfenv` and `_G.setfenv` are real
     // aliases, and `_G[key]` may select one at run time.
-    let allow_captured = !env_tampered && !global_table_indexed(module, root_env);
+    let allow_captured = !env_tampered && !global_table_indexed(module, root_env, &dead);
     collect_local_tables(
         module,
         &defs,
@@ -828,11 +829,18 @@ fn entry_is_closure(entry: &TableEntry, aliases: &BTreeMap<VarId, FuncId>) -> bo
 /// computed key, `_G.debug`, `_G.setfenv` and any escape), so indexing the
 /// global table there is an ordinary library read and does not hide a cell
 /// rebind.
-pub(crate) fn global_table_indexed(module: &Module, root_env: bool) -> bool {
+pub(crate) fn global_table_indexed(
+    module: &Module,
+    root_env: bool,
+    dead: &BTreeSet<FuncId>,
+) -> bool {
     if root_env {
         return false;
     }
     module.functions.iter().any(|function| {
+        if dead.contains(&function.id) {
+            return false;
+        }
         let mut found = false;
         walk::each_block_expr(&function.body, &mut |e| {
             if let Expr::Index(obj, _) = e {
@@ -845,7 +853,7 @@ pub(crate) fn global_table_indexed(module: &Module, root_env: bool) -> bool {
     })
 }
 
-fn global_written(module: &Module, name: &str) -> bool {
+fn global_written(module: &Module, name: &str, dead: &BTreeSet<FuncId>) -> bool {
     fn block(b: &Block, name: &str) -> bool {
         b.stmts.iter().any(|st| match &st.kind {
             StmtKind::Assign { targets, .. } => targets.iter().any(|target| match target {
@@ -871,7 +879,10 @@ fn global_written(module: &Module, name: &str) -> bool {
             _ => false,
         })
     }
-    module.functions.iter().any(|f| block(&f.body, name))
+    module
+        .functions
+        .iter()
+        .any(|f| !dead.contains(&f.id) && block(&f.body, name))
 }
 
 /// True when the module can change a function environment or alias the global
@@ -882,7 +893,11 @@ fn global_written(module: &Module, name: &str) -> bool {
 /// A certified module may name `_G` or `getfenv` for a zero-argument read,
 /// because the certificate proves the environment cannot be replaced or
 /// mutated; every other mention keeps the conservative refusal.
-pub(crate) fn env_introspection(module: &Module, root_env: bool) -> bool {
+pub(crate) fn env_introspection(
+    module: &Module,
+    root_env: bool,
+    dead: &BTreeSet<FuncId>,
+) -> bool {
     if module.env.is_some() {
         return true;
     }
@@ -993,7 +1008,7 @@ pub(crate) fn env_introspection(module: &Module, root_env: bool) -> bool {
     module
         .functions
         .iter()
-        .any(|function| block(&function.body, root_env))
+        .any(|function| !dead.contains(&function.id) && block(&function.body, root_env))
 }
 
 fn collect_global_names(module: &Module, out: &mut BTreeSet<String>) {

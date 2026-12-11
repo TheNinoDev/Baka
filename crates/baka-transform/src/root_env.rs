@@ -26,10 +26,11 @@
 //! 8. no assignment target rooted at the environment, an alias or a
 //!    `getfenv()` result, and no write to a standard-library root (those
 //!    tables are fields of the global table);
-//! 9. the environment is not returned from a function that can run. A function
-//!    that is only bound to a local the module never reads is dead and its
-//!    return is unobservable; any other function may hand the table to code
-//!    this certificate does not follow, so its environment return refuses.
+//! 9. the environment is not returned from a function that can run. The
+//!    reachability proof in `reach` marks a closure bound to an unread local
+//!    or an unread table field dead, and a dead body's return is unobservable;
+//!    any other function may hand the table to code this certificate does not
+//!    follow, so its environment return refuses.
 //!
 //! Soundness: if the module cannot replace the environment or a library root,
 //! cannot install or read a metatable through it, cannot change `setfenv`, and
@@ -49,8 +50,7 @@
 use crate::library::path_with;
 use baka_ir::*;
 use baka_parser::BinOp;
-use std::collections::BTreeMap;
-
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Prove the root-environment certificate from the module alone.
 ///
@@ -69,6 +69,17 @@ pub(crate) fn root_env_ok_with(
     module: &Module,
     aliases: &BTreeMap<VarId, Vec<String>>,
 ) -> bool {
+    let dead = crate::reach::dead_functions(module);
+    root_env_ok_with_dead(module, aliases, &dead)
+}
+
+/// The certificate with the reachability proof already computed, so one
+/// analysis can share it with the other gates.
+pub(crate) fn root_env_ok_with_dead(
+    module: &Module,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+    dead: &BTreeSet<FuncId>,
+) -> bool {
     if module.env.is_some() {
         return false;
     }
@@ -80,99 +91,22 @@ pub(crate) fn root_env_ok_with(
     }
     // A function that can run must not hand the environment to its caller:
     // the caller could write through the result, and the certificate follows
-    // bindings, not values that flow back through call results. A closure
-    // bound to a local the module never reads cannot run, so its return is
-    // unobservable and stays allowed.
-    for fid in callable_functions(module) {
-        if fid == module.main {
+    // bindings, not values that flow back through call results. A body the
+    // reachability proof marks dead cannot run, so its return is unobservable.
+    for function in &module.functions {
+        if function.id == module.main || dead.contains(&function.id) {
             // The chunk's return value belongs to the host, and nothing in
             // this module runs after the statement that produced it.
             continue;
         }
-        if block_returns_env(&module.functions[fid as usize].body, aliases) {
+        if block_returns_env(&function.body, aliases) {
             return false;
         }
     }
-    module.functions.iter().all(|function| block_ok(&function.body, aliases))
-}
-
-/// The functions this module can actually run.
-///
-/// Main is the entry point. A closure created by a local declaration is
-/// callable only when the binding is read somewhere; a closure that appears in
-/// any other position (a call argument, a table constructor, a return value or
-/// a direct call) can be run by code the certificate does not follow and is
-/// treated as callable as well. This is conservative in the safe direction: a
-/// closure the module cannot prove dead is assumed to run.
-fn callable_functions(module: &Module) -> std::collections::BTreeSet<FuncId> {
-    use std::collections::{BTreeMap as Map, BTreeSet as Set};
-
-    let mut referenced: Set<VarId> = Set::new();
-    let mut occurrences: Map<FuncId, usize> = Map::new();
-    for function in &module.functions {
-        baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
-            match e {
-                Expr::Var(var) => {
-                    referenced.insert(*var);
-                }
-                Expr::Closure(fid) => {
-                    *occurrences.entry(*fid).or_default() += 1;
-                }
-                _ => {}
-            }
-        });
-    }
-
-    // A closure bound directly to a local that is never referenced has no
-    // reader, so the module cannot call it. Every other occurrence is
-    // callable. Counting occurrences instead of trusting a single binding
-    // keeps a duplicate closure expression from being written off as dead.
-    let mut dead: Map<FuncId, usize> = Map::new();
-    fn count_dead(block: &Block, referenced: &Set<VarId>, dead: &mut Map<FuncId, usize>) {
-        for st in &block.stmts {
-            if let StmtKind::Local { vars, values } = &st.kind {
-                for (index, var) in vars.iter().enumerate() {
-                    if referenced.contains(var) {
-                        continue;
-                    }
-                    if let Some(Expr::Closure(fid)) = values.get(index) {
-                        *dead.entry(*fid).or_default() += 1;
-                    }
-                }
-            }
-            match &st.kind {
-                StmtKind::Do(inner) => count_dead(inner, referenced, dead),
-                StmtKind::If { branches, else_block } => {
-                    for (_, body) in branches {
-                        count_dead(body, referenced, dead);
-                    }
-                    if let Some(body) = else_block {
-                        count_dead(body, referenced, dead);
-                    }
-                }
-                StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => {
-                    count_dead(body, referenced, dead)
-                }
-                StmtKind::NumericFor { body, .. } | StmtKind::GenericFor { body, .. } => {
-                    count_dead(body, referenced, dead)
-                }
-                _ => {}
-            }
-        }
-    }
-    for function in &module.functions {
-        count_dead(&function.body, &referenced, &mut dead);
-    }
-
-    let mut callable = Set::new();
-    callable.insert(module.main);
-    for (fid, total) in occurrences {
-        let dead_here = dead.get(&fid).copied().unwrap_or(0);
-        if total > dead_here {
-            callable.insert(fid);
-        }
-    }
-    callable
+    module
+        .functions
+        .iter()
+        .all(|function| dead.contains(&function.id) || block_ok(&function.body, aliases))
 }
 
 /// Whether any return statement in the block may produce the environment.

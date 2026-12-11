@@ -734,9 +734,9 @@ pub fn run(module: &mut Module) -> VmLiftStats {
     // hide a rebind. Every other introspection name is still refused, and the
     // path-aware scan resolves aliases before matching.
     let libs = LibraryKnowledge::analyze(module);
-    if crate::vm_handler::env_introspection(module, libs.root_env)
-        || crate::vm_handler::global_table_indexed(module, libs.root_env)
-        || mentions_dynamic_environment(module, &libs.aliases)
+    if crate::vm_handler::env_introspection(module, libs.root_env, &libs.dead)
+        || crate::vm_handler::global_table_indexed(module, libs.root_env, &libs.dead)
+        || mentions_dynamic_environment(module, &libs.aliases, &libs.dead)
     {
         return stats;
     }
@@ -786,9 +786,13 @@ pub fn run(module: &mut Module) -> VmLiftStats {
 fn mentions_dynamic_environment(
     module: &Module,
     aliases: &std::collections::BTreeMap<VarId, Vec<String>>,
+    dead: &std::collections::BTreeSet<FuncId>,
 ) -> bool {
     let mut found = false;
     for function in &module.functions {
+        if dead.contains(&function.id) {
+            continue;
+        }
         baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
             let Some(path) = crate::library::path_with(aliases, e) else {
                 return;

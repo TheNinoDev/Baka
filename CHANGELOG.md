@@ -7,6 +7,20 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A body nothing can call no longer blocks a fold proof**: reachability is
+  decided per closure occurrence. A closure bound to a local that no expression
+  reads, or stored directly in a field that no expression reads of a local
+  table whose constructor and literal-key stores form a confined prefix, cannot
+  run, so every library and environment certificate skips its body. A decoy
+  handler that only mentions `_G` therefore no longer stops a dispatch table
+  from folding, and a decoy local no longer blocks whole-program purity. A bare
+  or dynamic-key use of the table, a store after the construction prefix, a
+  `goto` in the function, a live mention of `debug` (a mention inside a body
+  proven dead is unobservable) and any read, rebind or load of the environment
+  in a body that can run keep every body live, because a dynamically indexed
+  environment can select `debug`; verification still compares the rewritten
+  program with the input.
+
 - **A decoder captures only the fields of an immutable module table it reads**:
   a local table built by a constructor plus consecutive literal-key stores is
   frozen when every other use in the module is a literal-key read, a length
