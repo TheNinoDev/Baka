@@ -209,20 +209,22 @@ pub fn run(module: &mut Module) -> EvalStats {
     // program that writes a library table or member.
     let libs = LibraryKnowledge::analyze(module);
     // A method call resolves to `string.gsub` only when the receiver is a
-    // string and nothing could have replaced the shared string metatable. The
-    // global environment and `debug` can both reach it, so any use of them
-    // rules out method-form callback folding.
-    let metatables_reachable = module.functions.iter().any(|function| {
-        let mut found = false;
-        baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
-            if let Expr::Global(name) = e {
-                if matches!(name.as_str(), "getmetatable" | "debug" | "_G") {
-                    found = true;
-                }
-            }
+    // string and nothing could have replaced the shared string metatable.
+    // `getmetatable` and `debug` can both reach it; without the root
+    // environment certificate, the global table is treated the same way as a
+    // conservative path to those names. The scan resolves aliases and literal
+    // indexes, so `_G.getmetatable` is caught while a certified `_G.string`
+    // read is not.
+    let metatables_reachable = module
+        .functions
+        .iter()
+        .any(|function| {
+            crate::root_env::body_reaches_metatable(
+                &function.body,
+                &libs.aliases,
+                libs.root_env,
+            )
         });
-        found
-    });
     // A literal table is usable as a compile-time value when nothing in the
     // program writes it. Passing it to a read-only library call is a read.
     let tables = constant_tables(module, &libs);

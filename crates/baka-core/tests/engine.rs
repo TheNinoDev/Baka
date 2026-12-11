@@ -382,6 +382,67 @@ fn a_getfenv_alias_of_the_environment_folds_a_library_call() {
     );
     assert!(report.code.contains("\"bc\""), "{}", report.code);
 }
+
+#[test]
+fn the_root_environment_certificate_lets_whole_program_evaluate_the_read() {
+    // The comparison is a table identity test and cannot be constant
+    // propagated, so only executing the chunk can produce 42.
+    // `closed_region` is disabled to prove the whole-program gate itself now
+    // accepts the certified `_G`/`getfenv` reads it used to refuse.
+    let src = "local G = _G\nlocal f = getfenv\nlocal x = (G == _G) and 20 or 0\nreturn x + 22\n";
+    let options = EngineOptions {
+        transform: baka_transform::TransformConfig {
+            closed_region: false,
+            ..Default::default()
+        },
+        ..opts()
+    };
+    let report = deobfuscate(src, &options);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert_eq!(
+        report.transform.evaluated_programs, 1,
+        "the certified read did not reach whole-program evaluation: {:#?}",
+        report.diagnostics
+    );
+    assert!(report.code.contains("42"), "{}", report.code);
+    assert!(!report.code.contains("_G"), "{}", report.code);
+}
+
+#[test]
+fn a_certified_environment_field_read_is_not_replayed() {
+    // The certificate proves `_G` is the stock environment table; it does not
+    // prove what an arbitrary field holds. `_G.flag` is the same host read as
+    // the free name `flag`, so whole-program evaluation must decline it and
+    // keep the read instead of replaying the sandbox's stock value.
+    let options = EngineOptions {
+        transform: baka_transform::TransformConfig {
+            closed_region: false,
+            ..Default::default()
+        },
+        ..opts()
+    };
+    let report = deobfuscate("return _G.flag\n", &options);
+    assert_eq!(
+        report.status,
+        Status::Verified,
+        "{:#?}\n{}",
+        report.diagnostics,
+        report.code
+    );
+    assert_eq!(
+        report.transform.evaluated_programs, 0,
+        "an unknown global read was replayed: {:#?}",
+        report.diagnostics
+    );
+    assert!(report.code.contains("_G"), "{}", report.code);
+}
+
 #[test]
 fn a_reader_built_chunk_verifies() {
     // Obfuscators split the payload into pieces and hand `load` a reader

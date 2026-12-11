@@ -728,13 +728,18 @@ pub fn run(module: &mut Module) -> VmLiftStats {
     // metatable of a string or number exposes a table a later arm can rewrite,
     // so those names also disqualify the module. An indexed global table can
     // reach the same introspection through `_G.debug` or `_G.load`.
-    if crate::vm_handler::env_introspection(module)
-        || crate::vm_handler::global_table_indexed(module)
-        || mentions_dynamic_environment(module)
+    //
+    // The root-environment certificate proves that `_G` and a zero-argument
+    // `getfenv()` only read the stock table, so those two spellings no longer
+    // hide a rebind. Every other introspection name is still refused, and the
+    // path-aware scan resolves aliases before matching.
+    let libs = LibraryKnowledge::analyze(module);
+    if crate::vm_handler::env_introspection(module, libs.root_env)
+        || crate::vm_handler::global_table_indexed(module, libs.root_env)
+        || mentions_dynamic_environment(module, &libs.aliases)
     {
         return stats;
     }
-    let libs = LibraryKnowledge::analyze(module);
     let captured: BTreeSet<VarId> = module
         .functions
         .iter()
@@ -773,13 +778,24 @@ pub fn run(module: &mut Module) -> VmLiftStats {
 /// Whether the module names a global that can run or reach code this pass
 /// cannot see: a dynamic chunk, a module loader, a primitive metatable, or the
 /// debug library (already covered by `env_introspection` for the last one).
-fn mentions_dynamic_environment(module: &Module) -> bool {
+///
+/// The scan resolves aliases and literal indexes first, so `_G.load`,
+/// `_G["debug"]` and `local l = load` reach the same refusal as the direct
+/// name. A certified `_G` read alone is not enough to make a module unsafe;
+/// only a path that actually names one of these entry points is.
+fn mentions_dynamic_environment(
+    module: &Module,
+    aliases: &std::collections::BTreeMap<VarId, Vec<String>>,
+) -> bool {
     let mut found = false;
     for function in &module.functions {
         baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
-            if let Expr::Global(name) = e {
+            let Some(path) = crate::library::path_with(aliases, e) else {
+                return;
+            };
+            if let Some(first) = path.first() {
                 if matches!(
-                    name.as_str(),
+                    first.as_str(),
                     "load"
                         | "loadstring"
                         | "loadfile"

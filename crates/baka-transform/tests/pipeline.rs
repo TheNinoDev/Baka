@@ -4973,6 +4973,157 @@ fn refuses_whole_program_evaluation_with_an_unknown_global() {
 }
 
 #[test]
+fn a_certified_environment_alias_folds_a_library_call() {
+    // Both spellings of the stock global table appear in the same chunk. The
+    // shared root-environment certificate proves that neither can have been
+    // replaced, so the literal member is folded.
+    let (code, sig) = check(
+        r#"local G = _G
+local f = getfenv
+return G.string.sub("abcdef", 2, 3)"#,
+    );
+    assert!(sig.contains("bc"), "{sig}");
+    assert!(code.contains("\"bc\""), "the library read was not folded:\n{code}");
+}
+
+#[test]
+fn a_certified_dead_gate_does_not_block_a_closed_region_fold() {
+    // The gate is never called, but its `_G` and `getfenv` reads are still in
+    // the module. Without the certificate the structural scan treats them as
+    // an environment escape, so the deterministic chunk after them never
+    // executes. The comparison is a table identity test and cannot be
+    // constant-propagated, so only the closed-region or whole-program probe
+    // can produce 42.
+    let (code, sig) = check(
+        r#"local function gate()
+  local y = _G
+  local Z = getfenv
+  return Z() or y
+end
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+    );
+    assert_eq!(sig, "Completed|[42]|[]");
+    assert!(code.contains("42"), "the closed chunk was not folded:\n{code}");
+}
+
+#[test]
+fn the_root_environment_certificate_refuses_every_escape() {
+    // Every refused source is its control with one offending write or call
+    // inserted. The control must still fold, so the refusal comes from the
+    // escape and not from the shape of the chunk. A deterministic region that
+    // reads `_G` cannot be folded by propagation alone: the comparison is a
+    // table identity test, so a control that prints 42 proves the probe ran.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "a write through a _G alias",
+            r#"local G = _G
+G.string = {}
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a dynamic _G write",
+            r#"local key = "x"
+_G[key] = 1
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local key = "x"
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "setfenv",
+            r#"setfenv(1, {})
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "an aliased setfenv",
+            r#"local f = setfenv
+f(1, {})
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a getfenv level argument",
+            r#"local G = getfenv(2)
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = getfenv()
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a loader with a custom environment",
+            r#"local f = load("return 1", "", "t", {})
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "an _ENV rebinding",
+            r#"_ENV = {}
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "the environment passed to a call",
+            r#"local G = _G
+local ignored = f(G)
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+        (
+            "a metatable installed on the environment",
+            r#"setmetatable(_G, {})
+local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+            r#"local G = _G
+local x = (G == _G) and 20 or 0
+return x + 22"#,
+        ),
+    ];
+    for (name, refused, control) in cases {
+        let (code, _sig) = check(refused);
+        assert!(
+            !code.contains("42"),
+            "{name} was folded despite the escape:\n{code}"
+        );
+        let (code, sig) = check(control);
+        assert!(
+            code.contains("42"),
+            "the control for {name} did not fold:\n{code}\n{sig}"
+        );
+    }
+}
+
+#[test]
 fn a_literal_table_result_survives_its_own_replay() {
     // The result is already the replay, so the pass must be a fixed point and
     // report no rewrite rather than replacing the constructor with itself.
