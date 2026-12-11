@@ -490,6 +490,17 @@ impl<'a> Lexer<'a> {
                 break;
             }
             if c == b'{' {
+                // Luau refuses `{{` outright; it is not a way to escape a
+                // literal brace. The reference asks for `\{`, and accepting
+                // the doubled form parsed the rest as a table constructor and
+                // silently rewrote an invalid chunk.
+                if self.peek(1) == Some(b'{') {
+                    return Err(ParseError::new(
+                        self.src,
+                        Span::new(self.pos, self.pos + 2),
+                        "Double braces are not permitted within interpolated strings; did you mean '\\{'?",
+                    ));
+                }
                 if !literal.is_empty() {
                     parts.push(InterpPart::Str(std::mem::take(&mut literal)));
                 }

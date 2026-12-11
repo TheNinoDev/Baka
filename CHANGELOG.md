@@ -292,6 +292,11 @@ semantic versioning once the engine leaves 0.x.
   state or a negative branch key and kept the loop. The literal reader now
   folds the negation exactly as the constant evaluator does, so
   `while state ~= -1 do` is a normal counted cycle.
+- **A double brace inside an interpolated string is rejected**: Luau refuses
+  `{{` and asks for `\{`; the lexer parsed the remainder as a table
+  constructor and rewrote a chunk the reference does not accept. The parser now
+  reports the reference wording and a test covers the escaped and nested-table
+  forms.
 
 ## [0.17.0] - 2026-12-09
 
