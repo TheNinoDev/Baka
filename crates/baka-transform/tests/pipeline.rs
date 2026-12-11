@@ -1610,7 +1610,7 @@ return go(true, true), go(true, false), go(false, true)"#;
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(!code.contains("while"), "dispatcher survived:\n{code}");
     assert_eq!(
-        code.matches("out = out .. \"x\"").count(),
+        code.matches("out .. \"x\"").count(),
         1,
         "the returning effect was dropped or duplicated:\n{code}"
     );
@@ -1711,7 +1711,7 @@ return go(true, true), go(true, false), go(false, true)"#;
     let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
     assert!(!code.contains("while"), "dispatcher survived:\n{code}");
     assert_eq!(
-        code.matches("out = out .. \"x\"").count(),
+        code.matches("out .. \"x\"").count(),
         1,
         "the returning effect was dropped or duplicated:\n{code}"
     );
