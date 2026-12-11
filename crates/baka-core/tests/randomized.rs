@@ -2510,6 +2510,22 @@ fn build_nested_split_family(rng: &mut Rng) -> Program {
     }
 }
 
+fn build_split_return_family(rng: &mut Rng) -> Program {
+    // The second arm leaves the dispatcher from both sides of a test over a
+    // call's results, so every path of the trailing branch returns. The call
+    // keeps the condition out of constant propagation.
+    let first_word = word(rng);
+    let value_word = word(rng);
+    let refused_word = word(rng);
+    let source = format!(
+        "local pick = function(a, b) return a, b end\nlocal function go(flag)\n  local pc = 1\n  local out = \"\"\n  while pc < 10 do\n    if pc == 1 then\n      out = out .. \"{first_word}\"\n      pc = 2\n    elseif pc == 2 then\n      local q, d = pick(flag, \"{value_word}\")\n      if not q then\n        return out .. \"!{refused_word}\"\n      else\n        return out .. \"|\" .. d\n      end\n    end\n  end\n  return out\nend\nreturn go(true) .. \"/\" .. go(false)\n"
+    );
+    Program {
+        source,
+        expected: format!("{first_word}|{value_word}/{first_word}!{refused_word}"),
+    }
+}
+
 /// Case count for one randomized family.
 ///
 /// The committed defaults keep the suite fast. `BAKA_FUZZ_CASES=N` reuses the
@@ -3346,6 +3362,65 @@ fn randomized_nested_split_families_round_trip() {
         );
         assert!(
             !report.code.contains("pc <") && !report.code.contains("pc =="),
+            "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
+            report.code
+        );
+
+        let after = run(&report.code);
+        assert_eq!(
+            after, program.expected,
+            "seed {seed}: reconstructed output changed behaviour\n--- output ---\n{}",
+            report.code
+        );
+    }
+}
+
+#[test]
+fn randomized_split_return_families_round_trip() {
+    // A leaf that returns from both sides of a trailing test must end the
+    // dispatcher like a bare return: the branch stays where it ran and the
+    // loop disappears on every seed.
+    let mut options = EngineOptions::default();
+    options.transform.whole_program = false;
+    options.transform.closed_region = false;
+    for case in 0..cases(16) {
+        let seed = 0x3C81_D0F5_7A2E_469Bu64
+            .wrapping_mul(case + 1)
+            .rotate_left(23)
+            ^ 0x9B4D_2E71_C05A_68F3u64;
+        trace(case, seed);
+        let mut rng = Rng::new(seed);
+        let program = build_split_return_family(&mut rng);
+
+        let before = run(&program.source);
+        assert_eq!(
+            before, program.expected,
+            "seed {seed}: the generator itself produced the wrong value\n{}",
+            program.source
+        );
+
+        let report = baka_core::deobfuscate(&program.source, &options);
+        assert!(
+            report.ok,
+            "seed {seed}: status {:?}, diagnostics: {}\n--- source ---\n{}",
+            report.status,
+            report.diagnostics.summary(),
+            program.source
+        );
+        assert_eq!(
+            report.status,
+            Status::Verified,
+            "seed {seed}: the rewrite was not verified\n--- source ---\n{}\n--- output ---\n{}",
+            program.source,
+            report.code
+        );
+        assert!(
+            report.transform.unflattened_dispatchers >= 1,
+            "seed {seed}: the unflatten pass recovered nothing\n--- output ---\n{}",
+            report.code
+        );
+        assert!(
+            !report.code.contains("pc ==") && !report.code.contains("while"),
             "seed {seed}: the dispatcher was not reconstructed\n--- output ---\n{}",
             report.code
         );
