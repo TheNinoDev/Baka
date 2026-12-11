@@ -7065,7 +7065,6 @@ fn keeps_a_range_tree_whose_split_return_can_break() {
     );
     assert!(code.contains("while"), "a split break was recovered as a return:\n{code}");
 }
-}
 
 #[test]
 fn keeps_a_large_integral_math_result_an_integer() {
