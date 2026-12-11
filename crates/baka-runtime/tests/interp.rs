@@ -4835,3 +4835,157 @@ fn a_protected_metatable_blocks_freeze_and_clone() {
     assert_eq!(r[5], "locked");
     assert_eq!(r[6], serde_json::Value::Null);
 }
+
+fn hex_float_tonumber_follows_the_reference_conversion() {
+    let r = lua_returns(
+        r#"return tonumber("0x2p-1075"),
+                  tonumber("0x1p-1074"),
+                  tonumber("0x1p-1075"),
+                  tonumber("0x1.0000000000001p-1075"),
+                  tonumber("0x1000000000000080000000000000000001p0")"#,
+    );
+    assert_eq!(r[0], f64::from_bits(1));
+    assert_eq!(r[1], f64::from_bits(1));
+    assert_eq!(r[2], 0.0);
+    // Half a quantum plus the smallest possible bit rounds up.
+    assert_eq!(r[3], f64::from_bits(1));
+    // Lua 5.4 converts at most 30 significant digits and scales once, so the
+    // 34-digit tail is not part of the result: the value is 2^132, while the
+    // correctly rounded literal would be 2^132 + 2^80. The sandbox is the
+    // verifier's oracle and must agree with the reference, not with a
+    // perfect conversion.
+    assert_eq!(r[4], f64::from_bits(0x4830_0000_0000_0000));
+}
+
+#[test]
+fn lua_math_log_base_two_matches_the_reference_expression() {
+    // `luaconf.h` defines LUA_USE_C89 on Windows, so Lua 5.4 computes a
+    // base-2 logarithm as log(x)/log(2); that is one ulp below `log2(10)` and
+    // the difference is observable.
+    let r = lua_returns(
+        r#"return math.log(10, 2),
+                  math.log(3, 2),
+                  math.log(10, 2) == math.log(10) / math.log(2)"#,
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(r[0], f64::from_bits(0x400a_934f_0979_a372));
+        assert_eq!(r[1], f64::from_bits(0x3ff9_5c01_a39f_bd69));
+    }
+    #[cfg(not(windows))]
+    {
+        // The non-Windows reference keeps Lua's log2 shortcut.
+        assert_eq!(r[0], 10f64.log2());
+        assert_eq!(r[1], 3f64.log2());
+    }
+    assert_eq!(r[2], true);
+}
+
+#[test]
+fn luau_math_log_keeps_the_log2_shortcut() {
+    // Luau does not inherit PUC Lua's Windows C89 configuration, so it keeps
+    // the `log2` shortcut for base two on every platform. The oracle prints
+    // log2(10) where the Lua-dialect sandbox prints log(10)/log(2).
+    let r = luau_returns(
+        r#"return math.log(10, 2),
+                  math.log(3, 2),
+                  math.log(1000, 10),
+                  math.log(10, 2) == math.log(10) / math.log(2)"#,
+    );
+    assert_eq!(r[0], 10f64.log2());
+    assert_eq!(r[1], 3f64.log2());
+    // Both references take the `log10` shortcut for base ten.
+    assert_eq!(r[2], 1000f64.log10());
+    assert_eq!(r[3], false);
+}
+
+#[test]
+fn lua_nan_text_and_formatting_match_the_host_c_library() {
+    let r = lua_returns(
+        r#"local neg = 0/0
+           local pos = string.unpack("d", string.pack("I8", 0x7FF8000000000000))
+           local snan = string.unpack("d", string.pack("I8", 0x7FF0000000000001))
+           return tostring(neg), tostring(pos), tostring(snan),
+                  string.format("%f", neg), string.format("%+ f", pos),
+                  string.format("%E", neg), string.format("%G", snan),
+                  string.format("%A", neg), string.format("%A", math.huge)"#,
+    );
+    #[cfg(windows)]
+    {
+        // The UCRT names the indefinite NaN and a signaling NaN; the sign bit
+        // is the one the division produced.
+        assert_eq!(r[0], "-nan(ind)");
+        assert_eq!(r[1], "nan");
+        assert_eq!(r[2], "nan(snan)");
+        assert_eq!(r[3], "-nan(ind)");
+        assert_eq!(r[4], "+nan");
+        assert_eq!(r[5], "-NAN(IND)");
+        assert_eq!(r[6], "NAN(SNAN)");
+        assert_eq!(r[7], "-NAN(IND)");
+        assert_eq!(r[8], "INF");
+    }
+    #[cfg(not(windows))]
+    {
+        // A C99 library prints only the sign and `nan`.
+        assert_eq!(r[1], "nan");
+        assert_eq!(r[3], "-nan");
+        assert_eq!(r[4], "+nan");
+        assert_eq!(r[5], "-NAN");
+        assert_eq!(r[6], "NAN");
+        let neg = r[0].as_str().expect("text");
+        assert!(neg == "-nan" || neg == "nan", "{neg}");
+        let snan = r[2].as_str().expect("text");
+        assert!(snan == "-nan" || snan == "nan", "{snan}");
+        let neg_upper = r[7].as_str().expect("text");
+        assert!(neg_upper == "-NAN" || neg_upper == "NAN", "{neg_upper}");
+        assert_eq!(r[8], "INF");
+    }
+}
+
+#[test]
+fn string_format_pads_non_finite_values_with_spaces() {
+    let r = lua_returns(
+        r#"return string.format("%010f", math.huge),
+                  string.format("%+010f", -math.huge),
+                  string.format("%010g", math.huge),
+                  string.format("%010e", -math.huge),
+                  string.format("%010f", 0/0)"#,
+    );
+    assert_eq!(r[0], "       inf");
+    assert_eq!(r[1], "      -inf");
+    assert_eq!(r[2], "       inf");
+    assert_eq!(r[3], "      -inf");
+    // C ignores the zero flag for infinity and NaN, so the NaN is space padded
+    // too; its spelling only changes the text.
+    let nan = r[4].as_str().expect("text");
+    assert_eq!(nan.len(), 10);
+    assert!(nan.starts_with(' '), "{nan}");
+}
+
+#[test]
+fn luau_tonumber_rounds_a_hexadecimal_float_once() {
+    let r = luau_returns(
+        r#"return tonumber("0x1000000000000080000000000000000001p0"),
+                  tonumber("0x2p-1075"),
+                  tonumber("0x1p-1075")"#,
+    );
+    // The correctly rounded value keeps the bit Lua's `lua_strx2number`
+    // drops; the two dialects deliberately differ here.
+    assert_eq!(r[0], f64::from_bits(0x4830_0000_0000_0001));
+    assert_eq!(r[1], f64::from_bits(1));
+    assert_eq!(r[2], 0.0);
+}
+
+#[test]
+fn luau_format_pads_non_finite_values_with_spaces() {
+    let r = luau_returns(
+        r#"return tostring(0/0), string.format("%010f", 0/0),
+                  string.format("%f", math.huge), string.format("%010f", math.huge)"#,
+    );
+    assert_eq!(r[0], "nan");
+    let nan = r[1].as_str().expect("text");
+    assert_eq!(nan.len(), 10);
+    assert!(nan.starts_with(' '), "{nan}");
+    assert_eq!(r[2], "inf");
+    assert_eq!(r[3], "       inf");
+}

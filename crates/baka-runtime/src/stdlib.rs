@@ -1812,7 +1812,7 @@ pub fn format_values(
         // For the integer conversions C ignores '0' padding whenever a
         // precision is given; the precision itself supplies leading zeros.
         let integer_conversion = matches!(spec, b'd' | b'i' | b'u' | b'o' | b'x' | b'X');
-        let zero = flags.contains(&b'0') && !left && !(integer_conversion && precision.is_some());
+        let mut zero = flags.contains(&b'0') && !left && !(integer_conversion && precision.is_some());
         let v = arg(&args, argi);
         argi += 1;
         // Lua's stack index of this value (the format string is argument 1).
@@ -1929,6 +1929,10 @@ pub fn format_values(
             }
             b'f' => {
                 let n = format_number_arg(&v, argno)?;
+                if !n.is_finite() {
+                    // C pads infinity and NaN with spaces even under `0`.
+                    zero = false;
+                }
                 check_format_spec(form, b"-+#0 ", true)?;
                 if n.is_nan() {
                     notes.push("text of a NaN value".to_string());
@@ -1948,6 +1952,10 @@ pub fn format_values(
             }
             b'e' | b'E' => {
                 let n = format_number_arg(&v, argno)?;
+                if !n.is_finite() {
+                    // C pads infinity and NaN with spaces even under `0`.
+                    zero = false;
+                }
                 check_format_spec(form, b"-+#0 ", true)?;
                 if n.is_nan() {
                     notes.push("text of a NaN value".to_string());
@@ -1971,6 +1979,10 @@ pub fn format_values(
             }
             b'g' | b'G' => {
                 let n = format_number_arg(&v, argno)?;
+                if !n.is_finite() {
+                    // C pads infinity and NaN with spaces even under `0`.
+                    zero = false;
+                }
                 check_format_spec(form, b"-+#0 ", true)?;
                 if n.is_nan() {
                     notes.push("text of a NaN value".to_string());
@@ -2000,10 +2012,11 @@ pub fn format_values(
                 let n = format_number_arg(&v, argno)?;
                 if n.is_nan() {
                     notes.push("text of a NaN value".to_string());
-                    hex_float(n)
-                } else if spec == b'A' {
-                    // C's %A uppercases the whole conversion, including the
-                    // 0X prefix, the hex digits and the P exponent.
+                }
+                // C's %A uppercases the whole conversion, including the 0X
+                // prefix, the hex digits, the P exponent and the spelling of
+                // a non-finite value (`INF`, `-NAN(IND)`).
+                if spec == b'A' {
                     hex_float(n).to_ascii_uppercase()
                 } else {
                     hex_float(n)
@@ -2229,7 +2242,7 @@ fn format_values_luau(
         // C ignores the zero flag for the integer conversions when a precision
         // is present; the precision already supplies leading zeros.
         let integer_conversion = matches!(spec, b'd' | b'i' | b'u' | b'o' | b'x' | b'X');
-        let zero = flags.contains(&b'0') && !left && !(integer_conversion && precision.is_some());
+        let mut zero = flags.contains(&b'0') && !left && !(integer_conversion && precision.is_some());
         let plus = flags.contains(&b'+');
         let space = flags.contains(&b' ');
         let alt = flags.contains(&b'#');
@@ -2340,6 +2353,11 @@ fn format_values_luau(
             }
             b'f' => {
                 let n = luau_format_number_arg(&v, argno)?;
+                if !n.is_finite() {
+                    // The host C library pads infinity and NaN with spaces
+                    // even when the format asks for zero padding.
+                    zero = false;
+                }
                 if n.is_nan() {
                     notes.push("text of a NaN value".to_string());
                 }
@@ -2358,6 +2376,11 @@ fn format_values_luau(
             }
             b'e' | b'E' => {
                 let n = luau_format_number_arg(&v, argno)?;
+                if !n.is_finite() {
+                    // The host C library pads infinity and NaN with spaces
+                    // even when the format asks for zero padding.
+                    zero = false;
+                }
                 if n.is_nan() {
                     notes.push("text of a NaN value".to_string());
                 }
@@ -2378,6 +2401,11 @@ fn format_values_luau(
             }
             b'g' | b'G' => {
                 let n = luau_format_number_arg(&v, argno)?;
+                if !n.is_finite() {
+                    // The host C library pads infinity and NaN with spaces
+                    // even when the format asks for zero padding.
+                    zero = false;
+                }
                 if n.is_nan() {
                     notes.push("text of a NaN value".to_string());
                 }
@@ -2641,7 +2669,7 @@ fn format_number_arg(v: &Value, argno: usize) -> LuaResult<f64> {
 
 fn hex_float(n: f64) -> String {
     if n.is_nan() {
-        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+        return nan_text(n, false);
     }
     if n.is_infinite() {
         return if n < 0.0 { "-inf".into() } else { "inf".into() };
@@ -2764,7 +2792,7 @@ fn quote_lua(v: &Value, out: &mut Vec<u8>, _luau: bool, argno: usize) -> LuaResu
 
 fn format_fixed(n: f64, precision: usize) -> String {
     if n.is_nan() {
-        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+        return nan_text(n, false);
     }
     if n.is_infinite() {
         return if n < 0.0 { "-inf".into() } else { "inf".into() };
@@ -2774,7 +2802,7 @@ fn format_fixed(n: f64, precision: usize) -> String {
 
 fn format_exp(n: f64, precision: usize, upper: bool) -> String {
     if n.is_nan() {
-        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+        return nan_text(n, upper);
     }
     if n.is_infinite() {
         return if n < 0.0 { "-inf".into() } else { "inf".into() };
@@ -3763,20 +3791,45 @@ fn m_atan2(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     one(Value::Num(y.atan2(x)))
 }
 
-fn m_log(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn m_log(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let x = arg_num(&args, 0, "log")?;
     match args.get(1) {
         None | Some(Value::Nil) => one(Value::Num(x.ln())),
         Some(b) => {
             let base = expect_number(b, "log", 2)?;
-            if base == 2.0 {
-                one(Value::Num(x.log2()))
-            } else if base == 10.0 {
-                one(Value::Num(x.log10()))
-            } else {
-                one(Value::Num(x.ln() / base.ln()))
+            one(Value::Num(log_with_base(x, base, i.luau)))
+        }
+    }
+}
+
+/// `math.log(x, base)` exactly as the reference computes it.
+///
+/// On Windows PUC Lua's `luaconf.h` defines `LUA_USE_C89` ("broadly, Windows
+/// is C89"), which compiles out the `log2` shortcut, so a base-2 logarithm is
+/// the expression `log(x)/log(2)`. That expression differs by one ulp from the
+/// C `log2` for inputs such as 10, and the difference is observable through
+/// equality and `string.format("%a")`. Every other platform keeps the
+/// shortcut, and Luau keeps it on Windows too because it does not inherit the
+/// PUC Lua configuration. Reproduce the reference expression for the dialect
+/// and platform instead of picking one "more accurate" form everywhere.
+fn log_with_base(x: f64, base: f64, luau: bool) -> f64 {
+    if base == 2.0 {
+        if luau {
+            x.log2()
+        } else {
+            #[cfg(windows)]
+            {
+                x.ln() / 2f64.ln()
+            }
+            #[cfg(not(windows))]
+            {
+                x.log2()
             }
         }
+    } else if base == 10.0 {
+        x.log10()
+    } else {
+        x.ln() / base.ln()
     }
 }
 

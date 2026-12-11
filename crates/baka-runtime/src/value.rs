@@ -1002,7 +1002,9 @@ pub fn parse_number_bytes_luau(s: &[u8]) -> Option<Number> {
         return Some(Number::Num(if neg { -value } else { value }));
     }
     if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        let value = parse_hex_float(hex)?;
+        // Luau's `tonumber` is correctly rounded, unlike Lua's
+        // `lua_strx2number`; the reference was checked on random literals.
+        let value = baka_parser::number::exact_hex_float(hex)?;
         return Some(Number::Num(if neg { -value } else { value }));
     }
     if !valid_decimal_float(body) {
@@ -1093,28 +1095,50 @@ fn valid_decimal_float(body: &str) -> bool {
     i == b.len()
 }
 
+/// A hexadecimal float as Lua 5.4 converts it.
+///
+/// The reference keeps at most 30 significant digits in a `double` and
+/// scales once with `ldexp`, which is not always the correctly rounded
+/// value; `baka_parser::number::lua_hex_float` reproduces that conversion
+/// digit for digit, so `tonumber` and a literal agree with the oracle even
+/// where a perfect conversion would differ. Luau uses `exact_hex_float`
+/// instead.
 fn parse_hex_float(hex: &str) -> Option<f64> {
-    let (mantissa, exp) = match hex.find(['p', 'P']) {
-        Some(i) => (&hex[..i], hex[i + 1..].parse::<i32>().ok()?),
-        None => (hex, 0),
+    baka_parser::number::lua_hex_float(hex)
+}
+
+/// The text C's `printf` produces for a NaN on this host.
+///
+/// Every C library spells a NaN differently, and Lua forwards the conversion
+/// to it, so the spelling is part of the observable output. The Windows UCRT
+/// prints the indefinite quiet NaN that `0.0/0.0` produces as `-nan(ind)`,
+/// a signaling NaN as `nan(snan)`, and every other NaN as `nan` behind its
+/// sign bit. A C99 platform prints `nan` or `-nan`. Luau has its own
+/// formatter (`format_number`) and always prints `nan`.
+pub fn nan_text(n: f64, upper: bool) -> String {
+    debug_assert!(n.is_nan());
+    let bits = n.to_bits();
+    let sign = bits >> 63 == 1;
+    let mut text = if cfg!(windows) {
+        // The 64-bit indefinite value is the one UCRT labels "(ind)"; the
+        // quiet bit distinguishes a quiet NaN from a signaling one.
+        let suffix = if bits == 0xfff8_0000_0000_0000 {
+            "(ind)"
+        } else if bits & (1u64 << 51) == 0 {
+            "(snan)"
+        } else {
+            ""
+        };
+        format!("{}nan{suffix}", if sign { "-" } else { "" })
+    } else if sign {
+        "-nan".into()
+    } else {
+        "nan".into()
     };
-    let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((a, b)) => (a, b),
-        None => (mantissa, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return None;
+    if upper {
+        text.make_ascii_uppercase();
     }
-    let mut value = 0f64;
-    for c in int_part.chars() {
-        value = value * 16.0 + c.to_digit(16)? as f64;
-    }
-    let mut scale = 1.0 / 16.0;
-    for c in frac_part.chars() {
-        value += c.to_digit(16)? as f64 * scale;
-        scale /= 16.0;
-    }
-    Some(value * 2f64.powf(exp as f64))
+    text
 }
 
 /// C `printf("%.*g", precision, n)` formatting, which is what Lua and Luau
@@ -1123,7 +1147,7 @@ fn parse_hex_float(hex: &str) -> Option<f64> {
 /// and printed output.
 pub fn format_g(n: f64, precision: usize, alt: bool, upper: bool) -> String {
     if n.is_nan() {
-        return if n.is_sign_negative() { "-nan".into() } else { "nan".into() };
+        return nan_text(n, upper);
     }
     if n.is_infinite() {
         return if n < 0.0 { "-inf".into() } else { "inf".into() };

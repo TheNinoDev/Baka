@@ -235,3 +235,40 @@ fn a_literal_cannot_be_suffixed_without_parentheses() {
     parse("local x = 1 :: number\nlocal y = {} :: any\nlocal z = function() end :: any")
         .expect("assertion on a literal, table and closure");
 }
+
+#[test]
+fn hex_float_literals_follow_the_reference_conversion() {
+    use baka_parser::ast::{ExprKind, StmtKind};
+
+    let number_of = |src: &str| -> f64 {
+        let chunk = parse(src).expect("parse");
+        let stmt = chunk.block.stmts.first().expect("statement");
+        let StmtKind::Local { values, .. } = &stmt.kind else { panic!("local expected") };
+        match &values.first().expect("value").kind {
+            ExprKind::Number { value, .. } => *value,
+            other => panic!("number expected, got {other:?}"),
+        }
+    };
+
+    // The minimum subnormal itself survives.
+    assert_eq!(number_of("local x = 0x1p-1074"), f64::from_bits(1));
+    // Scaling by 2^-1075 first would flush this to zero.
+    assert_eq!(number_of("local x = 0x2p-1075"), f64::from_bits(1));
+    assert_eq!(number_of("local x = 0x1.8p-1075"), f64::from_bits(1));
+    // Exactly half a quantum rounds to even zero; just above rounds up.
+    assert_eq!(number_of("local x = 0x1p-1075"), 0.0);
+    assert_eq!(number_of("local x = 0x1.0000000000001p-1075"), f64::from_bits(1));
+    // Lua 5.4 keeps at most 30 significant digits and folds the rest into
+    // the exponent, so this 34-digit literal is 2^132, not the correctly
+    // rounded 2^132 + 2^80. The sandbox has to reproduce the reference.
+    assert_eq!(
+        number_of("local x = 0x1000000000000080000000000000000001p0"),
+        f64::from_bits(0x4830_0000_0000_0000)
+    );
+    assert_eq!(number_of("local x = 0x1.ffffffffffffffffffffffffffffp0"), 2.0);
+    // Digit separators are accepted and do not reach the converter.
+    assert_eq!(number_of("local x = 0x1_0.8p0"), 16.5);
+    // Ordinary hexadecimal floats are unchanged.
+    assert_eq!(number_of("local x = 0x1p4"), 16.0);
+    assert_eq!(number_of("local x = 0xA.8p0"), 10.5);
+}

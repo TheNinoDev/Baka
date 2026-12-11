@@ -164,6 +164,36 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A hexadecimal subnormal literal was flushed to zero**: the lexer scaled the
+  significand by `2^exp` with `f64::powi`, which is already zero for
+  `exp <= -1075`, so `0x2p-1075` printed `0.0` and
+  `0x2p-1075 == 0x1p-1074` became false where the reference says true. The
+  lexer and the Lua `tonumber` now convert a hexadecimal float exactly as Lua
+  5.4's `lua_strx2number` does: at most 30 significant digits are accumulated,
+  every further digit and the fraction fold into the binary exponent, and the
+  value is scaled once. That is not always the correctly rounded value — the
+  reference's own conversion is not — but it matches the oracle, so a 34-digit
+  literal is `2^132` even though the perfect conversion would add another bit.
+  Luau is a separate grammar whose source rejects a hexadecimal float; its
+  `tonumber` keeps the reference's correctly rounded conversion, checked
+  against Luau 0.749 on random literals.
+- **A NaN and an infinity printed and padded differently from the reference**:
+  the sandbox spelled every NaN `-nan`/`nan`, while the C library behind `%f`,
+  `%e`, `%g` and `tostring` prints the indefinite NaN `0/0` produces as
+  `-nan(ind)`, a signaling NaN as `nan(snan)`, and every other quiet NaN as
+  `nan`; `%E` and `%G` uppercase the whole token. `%010f`, `%010g` and
+  `%010e` also zero-padded infinity and NaN (`0000000inf`), where C ignores
+  the zero flag for a non-finite conversion and pads with spaces. The sandbox
+  now reproduces the host library's spelling and padding for both dialects,
+  including Luau's `string.format`, and a test covers the Windows spellings,
+  the C99 spelling and the padding.
+- **`math.log(x, 2)` was folded one ulp away from the reference**: Windows Lua
+  defines `LUA_USE_C89`, so its base-2 logarithm is `log(x)/log(2)` rather
+  than the C `log2`; the sandbox used `log2`, which made
+  `math.log(10, 2) == math.log(10) / math.log(2)` fold to false while the
+  reference prints true, and shifted `string.format("%a")` by one in the last
+  place. The sandbox now reproduces the platform's expression, including the
+  `log2` shortcut the reference keeps on other platforms.
 - **A Luau `_ENV` name became the Lua environment**: a chunk detected as Luau
   that declared `_ENV` or wrote a global of that spelling was converted to Lua
   with the load-bearing name, so an ordinary local turned into the environment

@@ -550,3 +550,21 @@ fn a_lua_to_be_closed_local_is_still_a_faithful_refusal() {
     assert_eq!(report.code, src);
     assert_eq!(report.language, "lua");
 }
+
+#[test]
+fn a_hex_subnormal_literal_folds_without_underflow() {
+    // Scaling the mantissa by 2^-1075 first flushed this comparison to
+    // `false`, because the power of two itself underflows to zero.
+    let src = "print(0x2p-1075 == 0x1p-1074)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
+    assert!(report.code.contains("true"), "{}", report.code);
+}
+
+#[test]
+fn a_hex_subnormal_value_reprints_as_the_reference_text() {
+    let src = "print(0x1p-1074)\n";
+    let report = deobfuscate(src, &opts());
+    assert_eq!(report.status, Status::Verified, "{:#?}", report.diagnostics);
+    assert!(report.code.contains("4.9406564584125e-324"), "{}", report.code);
+}
