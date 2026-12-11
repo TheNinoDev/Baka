@@ -184,6 +184,23 @@ fn interpolated_strings_decode_full_escapes() {
 }
 
 #[test]
+fn a_double_brace_inside_an_interpolated_string_is_rejected() {
+    // Luau reports this before parsing the contents; `{{` is not an escaped
+    // literal brace. Accepting it turned the remainder into a table
+    // constructor and rewrote a chunk the reference refuses.
+    let error = parse("local s = `a {{b}} c`").expect_err("double brace must be rejected");
+    assert!(
+        error.message.contains("Double braces are not permitted"),
+        "{}",
+        error.message
+    );
+    // The documented escape parses and keeps the literal braces.
+    parse("local s = `a \\{b\\} c`").expect("escaped braces");
+    // A table constructor as an interpolation value is still legal.
+    parse("local s = `a { {1, 2} } c`").expect("nested table");
+}
+
+#[test]
 fn luau_generic_type_packs_parse() {
     parse("local function f<T...>(...: T...) return ... end print(f(1))")
         .expect("variadic type pack parameter");
