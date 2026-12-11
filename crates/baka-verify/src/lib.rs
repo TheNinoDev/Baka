@@ -9,6 +9,8 @@
 //! 3. the input and the re-parsed output must produce the same observable
 //!    results (returns, exact stdout bytes, error class) under deterministic sandboxed
 //!    execution, across several vararg profiles when the chunk accepts them.
+//!    Addresses are process-specific, so a printed table, function or thread is
+//!    compared by the per-run ordinal of the object instead of its raw pointer.
 //!
 //! The original is executed twice on every profile so nondeterminism in the
 //! program itself is detected instead of being blamed on the transformation.
@@ -17,6 +19,7 @@ use baka_ir::{lower_chunk_as, Block, Expr, Module};
 use baka_parser::parse;
 use baka_runtime::{execute_module_with_inputs, RunInputs, RunStatus, Value};
 use serde::{Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -369,6 +372,27 @@ fn run_sandbox(module: &Module, source: &str, inputs: &RunInputs, config: &Verif
 }
 
 fn summarize(r: &baka_runtime::ExecResult, luau: bool) -> CaseOutcome {
+    // Addresses differ between two executions of the same program, so the raw
+    // text of a printed table, function or thread cannot be compared. Every
+    // identity token is replaced by the ordinal of the first time the run
+    // rendered that object; a repeated object keeps its number while two
+    // distinct objects stay distinct. The substitution is per run, so the
+    // determinism rerun and the transformed run each build their own ordinals.
+    let mut identity = IdentityText::default();
+    let output = r
+        .output
+        .iter()
+        .map(|line| identity.text(line.as_bytes()))
+        .collect();
+    let stdout = identity.bytes(&r.stdout);
+    let error = r.error.as_ref().map(|e| {
+        let normalized = normalize_error(&e.message);
+        format!(
+            "{:?}: {}",
+            e.kind,
+            String::from_utf8_lossy(&identity.bytes(normalized.as_bytes()))
+        )
+    });
     CaseOutcome {
         status: match r.status {
             RunStatus::Completed => "completed",
@@ -380,12 +404,75 @@ fn summarize(r: &baka_runtime::ExecResult, luau: bool) -> CaseOutcome {
         }
         .into(),
         returns: r.returns.iter().map(|value| value_text(value, luau)).collect(),
-        output: r.output.clone(),
-        stdout: r.stdout.clone(),
-        error: r.error.as_ref().map(|e| format!("{:?}: {}", e.kind, normalize_error(&e.message))),
+        output,
+        stdout,
+        error,
         steps: r.steps,
         simulated: r.simulated.iter().cloned().collect(),
         unsupported: r.unsupported.iter().cloned().collect(),
+    }
+}
+
+/// Replaces pointer-bearing identity text with a per-run ordinal.
+///
+/// Two executions of the same program cannot share an address, so comparing
+/// the raw characters is a guaranteed false mismatch (and used to make every
+/// program that printed a table look nondeterministic). The ordinal keeps the
+/// relationships the program can actually observe: the same object printed
+/// twice keeps one number and two distinct objects keep different numbers.
+/// Addresses themselves are arbitrary, so a swapped pair is observationally
+/// equivalent up to renaming and is accepted like the reference would be.
+#[derive(Default)]
+struct IdentityText {
+    ordinals: BTreeMap<Vec<u8>, usize>,
+}
+
+impl IdentityText {
+    fn bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                let mut name_end = i + 1;
+                while name_end < bytes.len()
+                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
+                {
+                    name_end += 1;
+                }
+                // The sandbox spells an identity as `<type>: 0x<address>`,
+                // where the type is the value's type name or its `__name`.
+                if bytes[name_end..].starts_with(b": 0x") {
+                    let digits = name_end + 4;
+                    let mut end = digits;
+                    while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                        end += 1;
+                    }
+                    let width = end - digits;
+                    // A pointer is at least eight hex digits wide and never
+                    // wider than sixty-four bits; a shorter or longer run is a
+                    // plain number the program printed, not an address.
+                    if (8..=16).contains(&width) {
+                        let next = self.ordinals.len() + 1;
+                        let ordinal = *self
+                            .ordinals
+                            .entry(bytes[start..end].to_vec())
+                            .or_insert(next);
+                        out.extend_from_slice(&bytes[start..digits]);
+                        out.extend_from_slice(format!("{ordinal:08x}").as_bytes());
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn text(&mut self, bytes: &[u8]) -> String {
+        String::from_utf8_lossy(&self.bytes(bytes)).into_owned()
     }
 }
 

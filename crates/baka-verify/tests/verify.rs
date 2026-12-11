@@ -173,6 +173,54 @@ fn plain_lua_output_still_verifies_as_lua() {
 }
 
 #[test]
+fn printed_identity_text_is_compared_by_relationship() {
+    // A printed table used to look nondeterministic because its address
+    // changes on every run. The verifier now compares the per-run ordinal:
+    // one object keeps one number, two distinct objects keep different ones,
+    // and the address itself is not part of the evidence.
+    let src = "local a = {}\nlocal b = {}\nprint(a)\nprint(a)\nprint(b)\n"\
+              "print(coroutine.running())\nreturn \"done\"";
+    let report = run(src);
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    assert_eq!(report.mismatched_cases, 0, "{report:#?}");
+    let case = report.cases.first().expect("one case");
+    let lines = &case.original.output;
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[0], lines[1], "one object must keep one ordinal");
+    assert_ne!(lines[0], lines[2], "distinct objects must differ");
+    assert!(
+        lines.iter().all(|line| !line.contains("0x7")),
+        "an address leaked into the comparison: {lines:?}"
+    );
+    assert_eq!(
+        case.transformed.output, case.original.output,
+        "the reprint must observe the same relationships"
+    );
+}
+
+#[test]
+fn reusing_one_identity_where_two_were_printed_is_a_mismatch() {
+    // Two distinct tables printed on two lines must stay distinct after
+    // normalization; printing the same table twice is not equivalent.
+    let original = "local a = {}\nlocal b = {}\nprint(a)\nprint(b)";
+    let changed = "local a = {}\nlocal b = {}\nprint(a)\nprint(a)";
+    let module = lower(original);
+    let report = verify(&module, original, changed, &quick(VerifyConfig::default()));
+    assert_eq!(report.status, VerifyStatus::Mismatch, "{report:#?}");
+    assert!(report.mismatched_cases >= 1, "{report:#?}");
+}
+
+#[test]
+fn a_table_error_object_is_comparable() {
+    // An error value that is a table is rendered through tostring when it is
+    // printed, so the same identity normalization has to cover the message.
+    let src = "local ok, err = pcall(function() error({ code = 7 }) end)\n"\
+              "print(ok, err)";
+    let report = run(src);
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
+    assert_eq!(report.mismatched_cases, 0, "{report:#?}");
+}
+#[test]
 fn structural_counts_are_positive() {
     let module = lower("local a = 1 if a then return a else return 0 end");
     let (stmts, exprs) = structural_counts(&module);
