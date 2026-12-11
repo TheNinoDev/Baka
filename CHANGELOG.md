@@ -35,16 +35,23 @@ semantic versioning once the engine leaves 0.x.
   can observe are compared exactly. `%p` output keeps its runtime simulation
   note and `tostring` still shows a real address in the program's own output.
 
-- **The coroutine identity around an eager body matches the reference**:
-  `coroutine.running` returns the main thread object (the `ismain` flag in
-  Lua 5.4, the thread alone in Luau) instead of `nil, true`, so identity
-  comparisons and `coroutine.status` work. `status` reports the executing
-  body as `running` and every resumer, including the main thread, as
-  `normal`; `isyieldable` is false on the Lua main thread and true inside a
-  body; `coroutine.close` validates its argument, refuses a running or
-  normal thread with the dialect wording, runs a registered finalizer and
-  reports a failed body's stored error once instead of silently succeeding.
-  Suspension itself remains the documented M4 limitation.
+- **Coroutines really suspend and resume on a stackful fiber**:
+  `coroutine.yield` parks the running body and returns its arguments through
+  `resume`; the next `resume` hands its arguments back as the result of
+  `yield`, and a body that returns or raises leaves the thread `dead`. Every
+  coroutine shares the sandbox with its resumer: globals, captured upvalue
+  cells, the step/deadline/cancel budget, captured output, the Roblox world
+  and the random stream are the same objects. `status` reports `running`,
+  `normal`, `suspended` or `dead`, `running` returns the innermost executing
+  thread (with the Lua `ismain` flag, the thread alone in Luau),
+  `isyieldable` follows the dialect, `resume` returns `true, ...` or
+  `false, error`, `wrap` re-raises the body error, and `close` discards a
+  suspended body without running the rest, runs a registered finalizer once
+  and reports a failed body's stored error once. A suspended body is dropped
+  at the end of the run, never completed, and a yield from the main thread
+  raises `attempt to yield from outside a coroutine`. A yield inside a
+  native library callback parks that callback instead of raising the
+  reference C-boundary error; the barrier is the remaining follow-up.
 
 - **A cycle through an earlier state becomes a loop**: a fork side that stores
   a state the trace already visited closes a loop over the visits in between.

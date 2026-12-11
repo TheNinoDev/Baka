@@ -447,7 +447,8 @@ What BAKA does **not** claim:
 
 - A VM whose counter, bound or opcode read depends on runtime input is executed
   and folded, not lifted back to readable instructions.
-- Coroutines are eager; `yield` records a simulation note.
+- A yield inside a native library callback is not refused with the reference's
+  C-boundary error; the callback parks and continues after the next resume.
 - Roblox geometry (raycasts, terrain, physics) returns documented empty results.
 - Verification is path-based evidence on deterministic inputs, not a formal proof.
 

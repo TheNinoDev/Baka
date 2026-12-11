@@ -49,7 +49,7 @@ fixed.
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
 | VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, a literal table stream whose one constructor holds literal keys and values with no repeat and no escape, a numeric `for` header with literal start, limit and step, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
-| Coroutine suspension | PARTIAL | eager execution, simulation note |
+| Coroutine suspension | DONE | stackful fibers: yield parks the body, resume continues it, status is running/normal/suspended/dead |
 | Native desktop window | DONE | Rune window drawn on the GPU with the engine in process; no webview or loopback server on the Windows desktop |
 | Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
 
@@ -213,7 +213,9 @@ catchable argument error instead of panicking the worker.
 
 Next:
 
-- PLANNED - Suspend and resume coroutines instead of eager execution.
+- PLANNED - Refuse a yield across a native library callback with the
+  reference C-boundary error; the body currently parks the native frame and
+  continues it after the next resume.
 - Userdata environments remain unsupported; ordinary closure upvalues are
   exposed through the four `debug` entry points.
 - Remaining Roblox surface: animation and physics beyond their documented
@@ -709,7 +711,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-005 | `repeat/until` dispatchers | fixed: traced like while dispatchers |
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
-| F-008 | `yield` does not suspend | open (planned: M4): `yield` returns its arguments, the first `resume` runs the body to completion, `status` is then `dead` and a second `resume` answers `cannot resume dead coroutine`; the run is marked simulated. The identity around the body is reference-shaped: `running` returns the main thread object (plus the Lua `ismain` flag, the thread alone in Luau) so identity comparisons and `status` work, `status` reports the executing body as `running` and every resumer, including the main thread, as `normal`, `isyieldable` is false on the Lua main thread and true inside a body, and `close` refuses a running or normal thread with the dialect wording, runs a registered finalizer and reports a failed body's stored error once |
+| F-008 | `yield` does not suspend | fixed: a stackful fiber parks the body and passes values both ways; `status` tracks `running`, `normal`, `suspended` and `dead`, `running` returns the innermost thread, `close` discards a suspended body and reports a stored failure once, and every context shares globals, upvalue cells and the sandbox budget. A yield from the main thread raises, while a yield across a native library callback parks the callback instead of raising the reference C-boundary error (planned) |
 | F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms, with a local counter or one literal cell of a confined table, including a dispatch through a proven literal handler table; runtime-dependent opcode reads remain planned |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |

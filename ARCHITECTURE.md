@@ -238,7 +238,8 @@ outcomes and values rather than message text.
   queue budget. Exceeding one yields `BudgetExceeded` or `Timeout`.
 - Standard library covers base, string (including patterns and pack/unpack),
   table, math, os (deterministic subset), io (no host access), coroutine
-  (eager), utf8, bit32, the Luau buffer library and a limited debug library.
+  (stackful fibers), utf8, bit32, the Luau buffer library and a limited debug
+  library.
 - Buffers are a first-class `Value::Buffer(Rc<RefCell<Vec<u8>>>)` with
   Luau-compatible zero-based offsets, bounds errors, truncating integer writes,
   IEEE-754 floats and native byte order. Allocation is capped by the sandbox

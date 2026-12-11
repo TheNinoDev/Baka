@@ -1530,7 +1530,7 @@ The sandbox implements the following as real behaviour, not stubs:
 - `os` with deterministic clock/date/time and no host process access;
 - `io` with exact captured standard-output bytes (`io.write`, `io.stdout:write`,
   `:flush` and `:close`) and no host filesystem access;
-- `coroutine` (see limitation), `utf8` (plus `graphemes`, `nfcnormalize` and
+- `coroutine` (stackful fibers), `utf8` (plus `graphemes`, `nfcnormalize` and
   `nfdnormalize` for Roblox, computed with real UAX #29 grapheme clusters and
   canonical normalization), `bit32`, and `debug` with `info`/`getinfo`,
   `traceback` and the raw `getmetatable`/`setmetatable` accessors. `bit32`
@@ -1611,22 +1611,30 @@ iterator triple.
 
 Documented limitations inside the runtime:
 
-- Coroutines are eager: `coroutine.yield` does not suspend. It returns its own
-  arguments to the running body, records a simulation note, and the first
-  `coroutine.resume` runs the body to completion, so `coroutine.status` reports
-  `dead` when that resume returns and a second resume answers
-  `cannot resume dead coroutine`. The identity around the body is
-  reference-shaped: `coroutine.running` returns the main thread object (with
-  the `ismain` flag in Lua 5.4 and the thread alone in Luau), `status` reports
-  the executing body as `running` and every resumer, including the main
-  thread, as `normal`, `isyieldable` is false on the Lua main thread and true
-  inside a body, and `coroutine.close` validates its argument, refuses a
-  running or normal thread with the dialect wording, runs a registered
-  finalizer and reports a failed body's stored error once. Code whose
-  observable result depends on suspension (a producer driven by repeated
-  resume, or a state machine that continues after a yield) is marked
-  simulated instead of being replayed. Suspension and resumption are planned
-  in [ROADMAP.md](ROADMAP.md) (M4).
+- Coroutines suspend and resume on a stackful fiber. `coroutine.yield` parks
+  the executing body and returns its arguments through `coroutine.resume`; the
+  next resume hands its arguments back as the result of that `yield`, and a
+  body that returns or raises leaves the thread `dead`. A coroutine shares the
+  sandbox with its resumer: globals, captured upvalue cells, the
+  step/deadline/cancel budget, captured output, the Roblox world and the
+  random stream are the same objects. `resume` reports `true, ...` on a yield
+  or return and `false, error` for a refused resume or a catchable body
+  error; a dead thread answers `cannot resume dead coroutine`, a running or
+  normal one uses the dialect wording, `status` distinguishes `running`,
+  `normal`, `suspended` and `dead`, `running` returns the innermost executing
+  thread (the `ismain` flag in Lua 5.4, the thread alone in Luau),
+  `isyieldable` follows the dialect, `wrap` re-raises the body error, and
+  `close` discards a suspended body without executing the rest, runs a
+  registered finalizer once and reports a failed body's stored error once. A
+  suspended body is dropped at the end of the run instead of being completed.
+  Limits: a yield from the main thread raises `attempt to yield from outside
+  a coroutine`, and a yield inside a native library callback (a sort
+  comparator, a `gsub` replacement, a metamethod reached from a host routine)
+  is not refused with the reference's C-boundary error: the native frame
+  parks with the body and continues after the next resume. A
+  `task.spawn`/`task.delay` callback is executed by the task scheduler and is
+  not itself a resumable coroutine. See [ROADMAP.md](ROADMAP.md) (M4) for the
+  remaining barrier.
 - `os.time` without a date table and `os.clock` return deterministic sandbox
   values.
 - `io` and `require` of host modules do not touch the filesystem or network.
