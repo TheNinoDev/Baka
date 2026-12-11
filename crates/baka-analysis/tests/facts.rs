@@ -162,3 +162,30 @@ return M[k](41)"#,
     );
     assert!(facts.table_fields.is_empty());
 }
+
+#[test]
+fn many_functions_stay_linear_in_the_table_alias_scan() {
+    // Every function owns one stable table, so the scan has as many
+    // candidates as functions. Checking each candidate against every function
+    // body instead of only the one that declares it is superlinear and took
+    // 1.2 s / 6.0 s / 60.1 s for 2,000 / 4,000 / 8,000 functions on the
+    // release binary.
+    let mut src = String::new();
+    for i in 0..4_000 {
+        src.push_str(&format!(
+            "local function f{i}()\n  local t = {{ a = {i}, b = function() return {i} + 1 end }}\n  return t.b() + t.a\nend\n"
+        ));
+    }
+    src.push_str("return f0\n");
+
+    let started = std::time::Instant::now();
+    let (module, facts) = collect(&src);
+    let elapsed = started.elapsed();
+
+    assert_eq!(module.functions.len(), 8_001, "the main chunk, 4,000 named functions and 4,000 closures");
+    assert!(!facts.table_fields.is_empty(), "every stable table is still recorded");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the table alias scan is superlinear again: {elapsed:?}"
+    );
+}
