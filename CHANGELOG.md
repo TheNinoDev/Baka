@@ -172,6 +172,35 @@ semantic versioning once the engine leaves 0.x.
   was refused at lowering. A Lua target now renames the Luau binding and
   addresses a Luau global of that name through the environment upvalue
   (`_ENV._ENV`), while a Lua source keeps its spelling.
+- **Luau number text was read with Lua's grammar**: a Luau `tonumber` refused
+  `"nan"`, `"inf"` and `"infinity"`, which the reference reads through the C
+  `strtod`, returned nil for `"10.5"` or `"0x10"` with an explicit base ten,
+  and accumulated bases other than ten into a Lua integer, so
+  `tonumber("-10", 2)` was `-2` where the reference yields the double
+  `1.8446744073709552e19`; a numeric first argument was refused instead of
+  being stringified. Runtime and folder now share a Luau parser for the C
+  numeral grammar and a wrapping digit accumulator that accepts the `0x`
+  prefix for base sixteen and produces a double, while the Lua path keeps its
+  own grammar and its wrapping integer result.
+- **A Luau library table was writable**: `string.byte = 1`, `rawset(string, …)`
+  and `setmetatable(string, …)` succeeded, `table.freeze` accepted a frozen
+  table, `table.clone` of one stayed frozen, and `table.isfrozen` reported
+  false, while the reference freezes every library table and the shared string
+  metatable. A Luau run now freezes them, raises on a second freeze, returns a
+  writable clone, refuses every write through a frozen table, and reports
+  `table has a protected metatable` from `freeze` and `clone`. `_G` stays
+  writable, because Roblox documents it as a shared table and the same runtime
+  serves both environments.
+- **Luau argument checks used Lua wording and the wrong order**: `type`,
+  `getmetatable`, `assert` and `typeof` accepted a missing argument,
+  `tonumber` reported `bad` instead of `invalid` and read the base range as an
+  absent value, `select` accepted a missing index and worded an out-of-range
+  index as `bad`, `rawlen` appended the observed type, `setfenv` omitted it,
+  `rawset` checked the key before a frozen table and ignored missing key or
+  value slots, `setmetatable` checked the frozen table before an invalid second
+  argument, and the fixed-width buffer accessors named `b_readu8` and turned an
+  absent offset into an explicit nil. Each check now reports the reference
+  text, with the buffer function named by its library entry (`readu8`).
 - **`tonumber` folded with Rust's numeral grammar**: the folder accepted
   `"nan"` and `"inf"`, which are Rust spellings and not Lua numerals, and a
   hexadecimal float such as `"0x1p4"` was round-tripped through an integer

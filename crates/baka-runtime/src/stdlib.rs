@@ -537,6 +537,38 @@ fn global_table(interp: &Interp, name: &str) -> Option<TableRef> {
     interp.globals.borrow().get_str(name).as_table()
 }
 
+/// Freeze the standard library tables of a Luau sandbox.
+///
+/// Luau's sandbox makes every library table read-only; a script observes this
+/// through `table.isfrozen`, through `rawset`/`setmetatable` and through a
+/// plain store, all of which raise `attempt to modify a readonly table`. A
+/// plain Lua interpreter leaves its libraries writable, so this runs only for
+/// a chunk proven to be Luau. `_G` stays writable: it is the shared globals
+/// table a Roblox script is allowed to extend.
+pub(crate) fn freeze_sandbox(interp: &Interp) {
+    for name in [
+        "string",
+        "table",
+        "math",
+        "os",
+        "coroutine",
+        "utf8",
+        "debug",
+        "bit32",
+        "buffer",
+        "vector",
+    ] {
+        if let Some(table) = global_table(interp, name) {
+            table.borrow_mut().readonly = true;
+        }
+    }
+    // The shared string metatable is frozen too; `getmetatable("")` exposes
+    // it, and the reference refuses a write through it.
+    for metatable in interp.type_metatables.borrow().values() {
+        metatable.borrow_mut().readonly = true;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Base library
 // ---------------------------------------------------------------------------
@@ -570,7 +602,14 @@ fn l_warn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(vec![])
 }
 
-fn l_type(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn l_type(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        return Err(lua_err(if i.luau {
+            "missing argument #1"
+        } else {
+            "bad argument #1 to 'type' (value expected)"
+        }));
+    }
     let v = arg(&args, 0);
     let name = match &v {
         // A Luau vector is a first-class value type, not a generic userdata.
@@ -586,7 +625,8 @@ fn l_type(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 /// `Vector3` from any other userdata.
 fn l_typeof(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if args.is_empty() {
-        return Err(lua_err("typeof: value expected"));
+        // The reference reports a bare missing argument, exactly like `type`.
+        return Err(lua_err("missing argument #1"));
     }
     let name = i.typeof_value(&args[0]);
     one(Value::string(name))
@@ -631,56 +671,51 @@ fn l_tonumber(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         None => match &v {
             Value::Int(n) => one(Value::Int(*n)),
             Value::Num(n) => one(Value::Num(*n)),
-            Value::Str(s) => match parse_number_bytes(s) {
-                Some(n) => one(n.to_value()),
-                None => one(Value::Nil),
-            },
+            Value::Str(s) => {
+                let parsed = if i.luau {
+                    parse_number_bytes_luau(s)
+                } else {
+                    parse_number_bytes(s)
+                };
+                one(parsed.map(|n| n.to_value()).unwrap_or(Value::Nil))
+            }
             _ => one(Value::Nil),
         },
         Some(base) => {
             if !(2..=36).contains(&base) {
-                return Err(lua_err("bad argument #2 to 'tonumber' (base out of range)"));
+                return Err(lua_err(if i.luau {
+                    "invalid argument #2 to 'tonumber' (base out of range)"
+                } else {
+                    "bad argument #2 to 'tonumber' (base out of range)"
+                }));
             }
             // Lua checks the type, not merely convertibility; a number is
             // not accepted as the first argument when a base is supplied.
+            // Luau converts a number to its text first, so `tonumber(10, 2)`
+            // reads the binary digits and returns 2.
             let s = match &v {
                 Value::Str(s) => s.clone(),
+                Value::Int(_) | Value::Num(_) if i.luau => {
+                    Rc::from(tostring(&v, true).into_bytes().into_boxed_slice())
+                }
                 other => {
                     return Err(lua_err(format!(
-                        "bad argument #1 to 'tonumber' (string expected, got {})",
+                        "{} argument #1 to 'tonumber' (string expected, got {})",
+                        if i.luau { "invalid" } else { "bad" },
                         other.type_name()
                     )))
                 }
             };
-            let text = String::from_utf8_lossy(&s);
-            let text = text.trim();
-            let (neg, digits) = match text.strip_prefix('-') {
-                Some(d) => (true, d),
-                None => match text.strip_prefix('+') {
-                    Some(d) => (false, d),
-                    None => (false, text),
-                },
+            // With base ten Luau parses through the C numeral grammar, so
+            // `tonumber("10.5", 10)` is a float and `tonumber("nan", 10)` is
+            // NaN. Any other base accumulates digits, and a leading `0x` is
+            // accepted for base sixteen.
+            let parsed = if i.luau && base == 10 {
+                parse_number_bytes_luau(&s)
+            } else {
+                parse_digits_bytes(&s, base as u32, i.luau)
             };
-            if digits.is_empty() {
-                return one(Value::Nil);
-            }
-            // Lua's b_str2int accumulates into lua_Unsigned and wraps, and
-            // refuses any character that is not a digit in the base.
-            let mut value: u64 = 0;
-            for b in digits.bytes() {
-                let digit = match b {
-                    b'0'..=b'9' => (b - b'0') as u32,
-                    b'a'..=b'z' => (b - b'a') as u32 + 10,
-                    b'A'..=b'Z' => (b - b'A') as u32 + 10,
-                    _ => return one(Value::Nil),
-                };
-                if digit >= base as u32 {
-                    return one(Value::Nil);
-                }
-                value = value.wrapping_mul(base as u64).wrapping_add(digit as u64);
-            }
-            let value = if neg { 0u64.wrapping_sub(value) } else { value };
-            one(Value::Int(value as i64))
+            one(parsed.map(|n| n.to_value()).unwrap_or(Value::Nil))
         }
     }
 }
@@ -757,7 +792,9 @@ fn l_next(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn l_select(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let first = arg(&args, 0);
+    let Some(first) = args.first().cloned() else {
+        return Err(number_argument_error(i.luau, "select", 1));
+    };
     if let Value::Str(s) = &first {
         if s.as_ref() == b"#" {
             return one(Value::Int((args.len() - 1) as i64));
@@ -767,7 +804,11 @@ fn l_select(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let count = (args.len() - 1) as i64;
     let start = if n < 0 { count + n + 1 } else { n };
     if start < 1 {
-        return Err(lua_err("bad argument #1 to 'select' (index out of range)"));
+        return Err(lua_err(if i.luau {
+            "invalid argument #1 to 'select' (index out of range)"
+        } else {
+            "bad argument #1 to 'select' (index out of range)"
+        }));
     }
     if start > count {
         return Ok(vec![]);
@@ -786,12 +827,31 @@ fn l_rawget(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 
 fn l_rawset(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = arg_table(&args, 0, "rawset")?;
-    let key = arg(&args, 1);
-    let value = arg(&args, 2);
-    let k = LuaKey::from_value(&key).ok_or_else(|| lua_err("table index is nil"))?;
+    // Both the key and the value are required; an explicit nil is a valid
+    // value but an absent one is not. Luau reports a bare missing argument,
+    // Lua names the `value expected` check.
+    if args.len() < 2 {
+        return Err(lua_err(if i.luau {
+            "missing argument #2"
+        } else {
+            "bad argument #2 to 'rawset' (value expected)"
+        }));
+    }
+    if args.len() < 3 {
+        return Err(lua_err(if i.luau {
+            "missing argument #3"
+        } else {
+            "bad argument #3 to 'rawset' (value expected)"
+        }));
+    }
+    // A frozen table is refused before the key is inspected: the reference
+    // reports the readonly table even when the key itself would be invalid.
     if t.borrow().readonly {
         return Err(lua_err("attempt to modify a readonly table"));
     }
+    let key = arg(&args, 1);
+    let value = arg(&args, 2);
+    let k = LuaKey::from_value(&key).ok_or_else(|| lua_err("table index is nil"))?;
     if t.borrow().len_hint() >= i.config.max_table_entries && value.is_nil() == false {
         return Err(LuaError::fatal(ErrorKind::Budget, "table entry budget exceeded").into());
     }
@@ -812,11 +872,19 @@ fn l_rawlen(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             }
             one(Value::Int(t.borrow().length()))
         }
-        other => Err(lua_err(format!("rawlen: table or string expected, got {}", other.type_name()))),
+        // Luau's check names only the accepted types; Lua appends the value it
+        // actually observed.
+        _ if i.luau => Err(lua_err("bad argument #1 to 'rawlen' (table or string expected)")),
+        other => {
+            Err(lua_err(format!(
+                "bad argument #1 to 'rawlen' (table or string expected, got {})",
+                other.type_name()
+            )))
+        }
     }
 }
 
-fn l_setmetatable(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+fn l_setmetatable(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = arg_table(&args, 0, "setmetatable")?;
     // Lua and Luau both require the second argument to be present; only an
     // explicit nil clears the metatable.
@@ -829,25 +897,44 @@ fn l_setmetatable(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             )))
         }
     };
+    // The second argument is checked before the table: a frozen table with an
+    // invalid second argument reports the argument error first.
+    let mt = match mt {
+        Value::Nil => None,
+        Value::Table(mt) => Some(mt),
+        other => {
+            return Err(lua_err(format!(
+                "{} argument #2 to 'setmetatable' (nil or table expected, got {})",
+                if i.luau { "invalid" } else { "bad" },
+                other.type_name()
+            )))
+        }
+    };
+    // The protection check precedes the frozen check: the reference refuses to
+    // expose a protected metatable before it even looks at whether the table
+    // can be modified.
     if let Some(existing) = t.borrow().metatable.clone() {
         if !existing.borrow().get_str("__metatable").is_nil() {
             return Err(lua_err("cannot change a protected metatable"));
         }
     }
-    match mt {
-        Value::Nil => t.borrow_mut().metatable = None,
-        Value::Table(mt) => t.borrow_mut().metatable = Some(mt),
-        other => {
-            return Err(lua_err(format!(
-                "bad argument #2 to 'setmetatable' (nil or table expected, got {})",
-                other.type_name()
-            )))
-        }
+    // Replacing the metatable of a frozen table is a table modification, so
+    // the reference refuses it whether the new metatable is a table or nil.
+    if t.borrow().readonly {
+        return Err(lua_err("attempt to modify a readonly table"));
     }
+    t.borrow_mut().metatable = mt;
     one(Value::Table(t))
 }
 
 fn l_getmetatable(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        return Err(lua_err(if i.luau {
+            "missing argument #1"
+        } else {
+            "bad argument #1 to 'getmetatable' (value expected)"
+        }));
+    }
     let v = arg(&args, 0);
     match i.raw_metatable(&v) {
         Some(mt) => {
@@ -863,6 +950,13 @@ fn l_getmetatable(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 fn l_assert(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    if args.is_empty() {
+        return Err(lua_err(if i.luau {
+            "missing argument #1"
+        } else {
+            "bad argument #1 to 'assert' (value expected)"
+        }));
+    }
     if arg(&args, 0).truthy() {
         return Ok(args);
     }
@@ -1049,7 +1143,13 @@ fn l_setfenv(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         ));
     };
     let Some(table) = args.get(1).and_then(|value| value.as_table()) else {
-        return Err(lua_err("invalid argument #2 to 'setfenv' (table expected)"));
+        // The Lua form is rewritten for Luau at the native boundary, which is
+        // where a missing slot becomes `missing argument` and a present one an
+        // `invalid argument`.
+        return Err(lua_err(format!(
+            "bad argument #2 to 'setfenv' (table expected, got {})",
+            arg_description(&args, 1)
+        )));
     };
     match &target {
         Value::Function(f) => {
@@ -3528,8 +3628,31 @@ fn t_clear(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     Ok(vec![])
 }
 
+/// Whether a table's metatable hides itself behind `__metatable`.
+///
+/// `table.freeze` and `table.clone` refuse such a table in the reference,
+/// because either operation would make the protected metatable observable.
+fn protected_metatable(t: &TableRef) -> bool {
+    match t.borrow().metatable.clone() {
+        Some(mt) => !mt.borrow().get_str("__metatable").is_nil(),
+        None => false,
+    }
+}
+
 fn t_freeze(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = arg_table(&args, 0, "freeze")?;
+    // The reference refuses a second freeze instead of quietly succeeding, so
+    // a script that guards with `if not table.isfrozen(t)` observes the same
+    // control flow here.
+    if t.borrow().readonly {
+        return Err(lua_err("invalid argument #1 to 'freeze' (table is already frozen)"));
+    }
+    // A protected metatable is not exposed through freezing either.
+    if protected_metatable(&t) {
+        return Err(lua_err(
+            "invalid argument #1 to 'freeze' (table has a protected metatable)",
+        ));
+    }
     t.borrow_mut().readonly = true;
     one(Value::Table(t))
 }
@@ -3542,7 +3665,18 @@ fn t_isfrozen(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 
 fn t_clone(_i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = arg_table(&args, 0, "clone")?;
-    let snap = t.borrow().clone();
+    // A protected metatable is never copied out, so the reference refuses the
+    // clone instead of exposing it.
+    if protected_metatable(&t) {
+        return Err(lua_err(
+            "invalid argument #1 to 'clone' (table has a protected metatable)",
+        ));
+    }
+    // A clone is always mutable, even when the source is frozen: the Luau
+    // manual states that `table.clone` produces a writable shallow copy with
+    // the same metatable.
+    let mut snap = t.borrow().clone();
+    snap.readonly = false;
     one(Value::Table(Rc::new(RefCell::new(snap))))
 }
 

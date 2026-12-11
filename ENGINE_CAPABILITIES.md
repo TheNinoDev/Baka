@@ -808,9 +808,15 @@ passes the same capture and purity proof as a decoder; its literal captures and
 pristine library aliases are bound in a fresh root frame, and it may call the
 sandbox's own standard library.
 
-`tonumber` reads its text with the sandbox's Lua numeral grammar: a hexadecimal
-float stays a float, text that is not a numeral folds to `nil`, and Rust-only
-spellings (`"nan"`, `"inf"`) are not numerals. `math.fmod` keeps the reference's
+`tonumber` reads its text with the sandbox's grammar for the detected dialect.
+A Lua chunk uses Lua's numeral grammar: a hexadecimal float stays a float, text
+that is not a numeral folds to `nil`, and Rust-only spellings (`"nan"`,
+`"inf"`) are not numerals. A Luau chunk uses the C grammar the reference
+delegates to: `inf`, `infinity` and `nan` (with an optional parenthesised
+payload) are numbers in any case, hexadecimal floats are accepted, and an
+explicit base ten reads through that grammar while any other base accumulates
+unsigned digits into a double, accepting the `0x` prefix for base sixteen and
+stringifying a numeric first argument first. `math.fmod` keeps the reference's
 two overloads: two integer operands produce an integer (with an error on an
 integer zero divisor and the `-1` overflow special case), while a float operand
 takes the double form. A fold whose result is NaN keeps the original call:
@@ -1288,6 +1294,18 @@ dialect: Lua rejects a fractional position and a `table.remove` outside
 `[0, size+1]`, while Luau truncates the position, stores an out-of-range
 `table.insert` directly and returns no values from an out-of-range
 `table.remove`.
+
+A Luau chunk's library tables are frozen, as in the reference sandbox:
+`table.isfrozen(string)` is true for every library and for the shared string
+metatable, a plain store, `rawset` or `setmetatable` through one raises
+`attempt to modify a readonly table`, a second `table.freeze` raises
+`invalid argument #1 to 'freeze' (table is already frozen)`, and `table.clone`
+returns a writable shallow copy with the same metatable even when the source is
+frozen. A protected metatable is never exposed: `table.freeze` and `table.clone`
+raise `invalid argument #1 to 'freeze'` or `'clone'` with
+`(table has a protected metatable)`, and `setmetatable` checks the protection
+before the frozen flag. Limit: `_G` stays writable because Roblox documents it
+as a shared table; a standalone reference sandbox also freezes it.
 
 A table constructor assigns its fields in the reference order. Luau stores every
 field in source order, while PUC Lua buffers the list fields and flushes a batch

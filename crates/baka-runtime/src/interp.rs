@@ -527,6 +527,11 @@ impl<'a> Interp<'a> {
         // chunk does not see Luau-only globals (`typeof`, `buffer`, ...) and a
         // Luau chunk does not see the Lua-only ones.
         crate::stdlib::shape_surface(&mut interp);
+        if interp.root_module.language == Language::Luau {
+            // A Luau sandbox freezes its library tables; Lua keeps them
+            // writable.
+            crate::stdlib::freeze_sandbox(&interp);
+        }
         interp
     }
 

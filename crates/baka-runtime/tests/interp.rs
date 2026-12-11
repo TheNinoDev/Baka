@@ -4615,3 +4615,223 @@ fn a_nil_constructor_field_removes_the_key_it_names() {
     assert_eq!(lua_returns(source)[0].as_str(), Some("nil"));
     assert_eq!(luau_returns(source)[0].as_str(), Some("nil"));
 }
+
+#[test]
+fn luau_arg_checks_report_a_missing_argument() {
+    let r = luau_returns(
+        r#"return select(2, pcall(type)),
+                  select(2, pcall(select)),
+                  select(2, pcall(rawlen, 1)),
+                  select(2, pcall(getmetatable)),
+                  select(2, pcall(assert))"#,
+    );
+    assert_eq!(r[0], "missing argument #1");
+    assert_eq!(r[1], "missing argument #1 to 'select' (number expected)");
+    assert_eq!(r[2], "invalid argument #1 to 'rawlen' (table or string expected)");
+    assert_eq!(r[3], "missing argument #1");
+    assert_eq!(r[4], "missing argument #1");
+}
+
+#[test]
+fn luau_buffer_checks_name_the_library_function() {
+    let r = luau_returns(
+        r#"local b = buffer.create(4)
+           return select(2, pcall(buffer.readu8, b)),
+                  select(2, pcall(buffer.readu8, b, nil)),
+                  select(2, pcall(buffer.fill, b, 0)),
+                  select(2, pcall(buffer.writestring, b, 0)),
+                  select(2, pcall(buffer.create, -1))"#,
+    );
+    assert_eq!(r[0], "missing argument #2 to 'readu8' (number expected)");
+    assert_eq!(r[1], "invalid argument #2 to 'readu8' (number expected, got nil)");
+    assert_eq!(r[2], "missing argument #3 to 'fill' (number expected)");
+    assert_eq!(r[3], "missing argument #3 to 'writestring' (string expected)");
+    assert_eq!(r[4], "invalid argument #1 to 'create' (size)");
+}
+
+#[test]
+fn a_frozen_table_refuses_every_write_path() {
+    let r = luau_returns(
+        r#"local t = table.freeze({ 1 })
+           local again = select(1, pcall(table.freeze, t))
+           local meta = select(1, pcall(setmetatable, t, {}))
+           local cleared = select(1, pcall(setmetatable, t, nil))
+           local raw = select(1, pcall(rawset, t, 1, 2))
+           return again, meta, cleared, raw, table.isfrozen(t), t[1]"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], false);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], 1.0);
+}
+
+#[test]
+fn a_clone_of_a_frozen_table_is_writable() {
+    let r = luau_returns(
+        r#"local frozen = table.freeze({ 1, 2 })
+           local clone = table.clone(frozen)
+           clone[3] = 3
+           return table.isfrozen(frozen), table.isfrozen(clone), #clone, clone[3]"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], false);
+    assert_eq!(r[2], 3.0);
+    assert_eq!(r[3], 3.0);
+}
+
+#[test]
+fn a_luau_sandbox_freezes_its_library_tables() {
+    let source = r#"local names = {
+             "string", "table", "math", "os", "coroutine",
+             "utf8", "debug", "bit32", "buffer", "vector",
+           }
+           local open = {}
+           for _, name in ipairs(names) do
+             if not table.isfrozen(_G[name]) then open[#open + 1] = name end
+           end
+           return table.concat(open, ","), table.isfrozen(getmetatable(""))"#;
+    let result = execute_as(source, Language::Luau, &RuntimeConfig::default()).expect("parse");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let r = result.returned_json();
+    assert_eq!(r[0], "");
+    assert_eq!(r[1], true);
+}
+
+#[test]
+fn a_lua_library_table_stays_writable() {
+    let result = execute_as(
+        r#"string.custom = 1
+           return string.custom, type(string.custom)"#,
+        Language::Lua,
+        &RuntimeConfig::default(),
+    )
+    .expect("parse");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let r = result.returned_json();
+    assert_eq!(r[0], 1);
+    assert_eq!(r[1], "number");
+}
+
+#[test]
+fn luau_number_text_uses_the_c_grammar() {
+    let r = luau_returns(
+        r#"return tonumber("nan") ~= tonumber("nan"),
+                  tonumber("inf") == math.huge,
+                  tonumber("infinity") == math.huge,
+                  tonumber("-0", 10) == 0 and 1 / tonumber("-0", 10) == -math.huge,
+                  tonumber("0x1p4") == 16,
+                  tonumber("0x10", 10) == 16,
+                  tonumber("10.5", 10) == 10.5,
+                  tonumber("1e3") == 1000,
+                  tonumber(10, 2) == 2,
+                  tonumber(-10, 2) > 1e19,
+                  tonumber("FFFFFFFFFFFFFFFF", 16) > 1e19,
+                  tonumber("0x10", 16) == 16,
+                  tonumber("0x", 10) == nil,
+                  tonumber("1_0") == nil,
+                  tonumber(" 10 ", 10) == 10,
+                  tonumber("nan(1)") ~= tonumber("nan(1)")"#,
+    );
+    for (index, value) in r.iter().enumerate() {
+        assert_eq!(*value, true, "case {index}");
+    }
+}
+
+#[test]
+fn lua_number_text_keeps_the_lua_grammar() {
+    let r = lua_returns(
+        r#"return tonumber("nan"), tonumber("inf"), tonumber("1e3"),
+                  tonumber("0xFFFFFFFFFFFFFFFF"), tonumber("10", 2),
+                  pcall(tonumber, {}, 2)"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Null);
+    assert_eq!(r[1], serde_json::Value::Null);
+    assert_eq!(r[2], 1000.0);
+    assert_eq!(r[3], -1i64);
+    assert_eq!(r[4], 2i64);
+    assert_eq!(r[5], false);
+    assert_eq!(r[6], "bad argument #1 to 'tonumber' (string expected, got table)");
+}
+
+#[test]
+fn luau_argument_errors_use_the_reference_wording() {
+    let r = luau_returns(
+        r#"return select(2, pcall(tonumber, {}, 2)),
+                  select(2, pcall(tonumber, "10", 99)),
+                  select(2, pcall(select, 0, "x")),
+                  select(2, pcall(rawlen, nil)),
+                  select(2, pcall(setfenv, print, 1)),
+                  select(2, pcall(table.freeze, table.freeze({}))),
+                  select(1, pcall(rawset, table.freeze({}), nil, 1))"#,
+    );
+    assert_eq!(r[0], "invalid argument #1 to 'tonumber' (string expected, got table)");
+    assert_eq!(r[1], "invalid argument #2 to 'tonumber' (base out of range)");
+    assert_eq!(r[2], "invalid argument #1 to 'select' (index out of range)");
+    assert_eq!(r[3], "invalid argument #1 to 'rawlen' (table or string expected)");
+    assert_eq!(r[4], "invalid argument #2 to 'setfenv' (table expected, got number)");
+    assert_eq!(r[5], "invalid argument #1 to 'freeze' (table is already frozen)");
+    assert_eq!(r[6], false);
+}
+
+#[test]
+fn luau_rawset_and_rawlen_report_the_reference_wording() {
+    let r = luau_returns(
+        r#"return select(2, pcall(rawset)),
+                  select(2, pcall(rawset, {})),
+                  select(2, pcall(rawset, {}, "x")),
+                  select(2, pcall(setmetatable)),
+                  select(2, pcall(setmetatable, {})),
+                  select(2, pcall(rawlen))"#,
+    );
+    assert_eq!(r[0], "missing argument #1 to 'rawset' (table expected)");
+    assert_eq!(r[1], "missing argument #2");
+    assert_eq!(r[2], "missing argument #3");
+    assert_eq!(r[3], "missing argument #1 to 'setmetatable' (table expected)");
+    assert_eq!(r[4], "missing argument #2 to 'setmetatable' (nil or table expected)");
+    assert_eq!(r[5], "invalid argument #1 to 'rawlen' (table or string expected)");
+}
+
+#[test]
+fn lua_argument_errors_keep_the_lua_wording() {
+    let r = lua_returns(
+        r#"return select(2, pcall(rawset, {})),
+                  select(2, pcall(rawset, {}, "x")),
+                  select(2, pcall(rawlen)),
+                  select(2, pcall(setmetatable)),
+                  select(2, pcall(select)),
+                  select(2, pcall(type))"#,
+    );
+    assert_eq!(r[0], "bad argument #2 to 'rawset' (value expected)");
+    assert_eq!(r[1], "bad argument #3 to 'rawset' (value expected)");
+    assert_eq!(r[2], "bad argument #1 to 'rawlen' (table or string expected, got no value)");
+    assert_eq!(r[3], "bad argument #1 to 'setmetatable' (table expected, got no value)");
+    assert_eq!(r[4], "bad argument #1 to 'select' (number expected, got no value)");
+    assert_eq!(r[5], "bad argument #1 to 'type' (value expected)");
+}
+
+#[test]
+fn a_protected_metatable_blocks_freeze_and_clone() {
+    let r = luau_returns(
+        r#"local t = setmetatable({}, { __metatable = "locked" })
+           return select(2, pcall(table.freeze, t)),
+                  select(2, pcall(table.clone, t)),
+                  select(2, pcall(setmetatable, t, nil)),
+                  select(2, pcall(setmetatable, t, {})),
+                  table.isfrozen(t), getmetatable(t), t.__metatable"#,
+    );
+    assert_eq!(
+        r[0],
+        "invalid argument #1 to 'freeze' (table has a protected metatable)"
+    );
+    assert_eq!(
+        r[1],
+        "invalid argument #1 to 'clone' (table has a protected metatable)"
+    );
+    assert_eq!(r[2], "cannot change a protected metatable");
+    assert_eq!(r[3], "cannot change a protected metatable");
+    assert_eq!(r[4], false);
+    assert_eq!(r[5], "locked");
+    assert_eq!(r[6], serde_json::Value::Null);
+}
