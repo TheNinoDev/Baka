@@ -207,6 +207,15 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A large Luau type alias was skipped in quadratic time**: a `type Name =`
+  body is consumed token by token, and the skip asked a line lookup that walks
+  from the start of the file for every token, so a schema with tens of
+  thousands of fields took seconds to parse. The skip now scans only the bytes
+  between two consecutive tokens and asks whether that gap contains a newline,
+  which is the only line fact it needs, so the whole alias is consumed in one
+  linear pass. A parser test parses a 20,000-field alias within a generous
+  bound and keeps the assignment and return that follow it.
+
 - **A long returned string could panic the `run` report**: the report caps a
   returned string at 4096 bytes with a byte slice, which panics when the offset
   falls inside a multi-byte character. The cap now walks back to the nearest

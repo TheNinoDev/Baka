@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::error::ParseError;
 use crate::lexer::Lexer;
-use crate::span::{line_col, Span};
+use crate::span::Span;
 use crate::token::{InterpPart, Keyword, Sym, Token, TokenKind};
 
 const MAX_DEPTH: u32 = 120;
@@ -329,8 +329,11 @@ impl<'a> Parser<'a> {
     /// after it instead of swallowing them into the alias text.
     fn skip_type_alias_body(&mut self) -> Result<(), ParseError> {
         let mut depth = 0i32;
-        let start_line = line_col(self.src, self.peek().span.start).0;
-        let mut last_line = start_line;
+        // Only the transition to a later source line matters, so the bytes
+        // between two consecutive tokens answer the question directly. Asking
+        // `line_col` instead walks from the start of the file for every token,
+        // which is quadratic in a type-heavy module with one large alias.
+        let mut previous_start = self.peek().span.start;
         loop {
             let tok = self.peek().clone();
             if matches!(tok.kind, TokenKind::Eof) {
@@ -339,8 +342,9 @@ impl<'a> Parser<'a> {
             if depth == 0 && matches!(tok.kind, TokenKind::Sym(Sym::Semicolon)) {
                 break;
             }
-            let line = line_col(self.src, tok.span.start).0;
-            if depth == 0 && line > last_line && self.starts_statement() {
+            let starts_line = tok.span.start > previous_start
+                && self.src[previous_start as usize..tok.span.start as usize].contains('\n');
+            if depth == 0 && starts_line && self.starts_statement() {
                 break;
             }
             match tok.kind {
@@ -356,7 +360,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => {}
             }
-            last_line = line;
+            previous_start = tok.span.start;
             self.advance();
             if depth == 0 && matches!(self.peek().kind, TokenKind::Sym(Sym::Comma)) {
                 // A trailing comma cannot continue a type alias.
