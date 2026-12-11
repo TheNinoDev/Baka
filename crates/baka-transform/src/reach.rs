@@ -427,8 +427,8 @@ fn write_counts(module: &Module) -> BTreeMap<VarId, usize> {
     fn note(out: &mut BTreeMap<VarId, usize>, var: VarId) {
         *out.entry(var).or_default() += 1;
     }
-    fn block(block: &Block, out: &mut BTreeMap<VarId, usize>) {
-        for st in &block.stmts {
+    fn walk(b: &Block, out: &mut BTreeMap<VarId, usize>) {
+        for st in &b.stmts {
             match &st.kind {
                 StmtKind::Local { vars, .. } => {
                     for var in vars {
@@ -442,25 +442,25 @@ fn write_counts(module: &Module) -> BTreeMap<VarId, usize> {
                         }
                     }
                 }
-                StmtKind::Do(inner) => block(inner, out),
+                StmtKind::Do(inner) => walk(inner, out),
                 StmtKind::If { branches, else_block } => {
                     for (_, body) in branches {
-                        block(body, out);
+                        walk(body, out);
                     }
                     if let Some(body) = else_block {
-                        block(body, out);
+                        walk(body, out);
                     }
                 }
-                StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => block(body, out),
+                StmtKind::While { body, .. } | StmtKind::Repeat { body, .. } => walk(body, out),
                 StmtKind::NumericFor { var, body, .. } => {
                     note(out, *var);
-                    block(body, out);
+                    walk(body, out);
                 }
                 StmtKind::GenericFor { vars, body, .. } => {
                     for var in vars {
                         note(out, *var);
                     }
-                    block(body, out);
+                    walk(body, out);
                 }
                 _ => {}
             }
@@ -471,7 +471,7 @@ fn write_counts(module: &Module) -> BTreeMap<VarId, usize> {
         for param in &function.params {
             note(&mut out, *param);
         }
-        block(&function.body, &mut out);
+        walk(&function.body, &mut out);
     }
     out
 }
