@@ -3463,6 +3463,9 @@ fn randomized_path_return_families_round_trip() {
     let mut options = EngineOptions::default();
     options.transform.whole_program = false;
     options.transform.closed_region = false;
+    // Keep the pure call so the recovered lap stays visible: with call
+    // evaluation on, the whole call folds to one literal string.
+    options.transform.evaluate_calls = false;
     for case in 0..cases(16) {
         let seed = 0x64A3_1C29_F8D5_7B0Eu64
             .wrapping_mul(case + 1)
