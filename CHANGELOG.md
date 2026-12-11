@@ -62,8 +62,14 @@ semantic versioning once the engine leaves 0.x.
   and reports a failed body's stored error once. A suspended body is dropped
   at the end of the run, never completed, and a yield from the main thread
   raises `attempt to yield from outside a coroutine`. A yield inside a
-  native library callback parks that callback instead of raising the
-  reference C-boundary error; the barrier is the remaining follow-up.
+  native library callback (a `table.sort` comparator, a `gsub` replacement,
+  a metamethod reached from a host routine) raises the reference C-boundary
+  error and leaves the thread dead instead of parking the callback, while
+  `pcall` and `xpcall` stay yieldable and the `xpcall` message handler
+  does not. In Luau a yield inside any VM-invoked metamethod (`__index`,
+  `__newindex`, arithmetic, comparison, `__concat`, `__len`, `__unm`,
+  bitwise, `__iter`) is refused with Luau's metamethod/C-call wording;
+  `__call` and every metamethod in the Lua dialect stay yieldable.
 
 - **A coroutine can no longer overflow its sandbox stack**: every resume runs
   its body in a fresh execution context, so the call-depth gate could not see

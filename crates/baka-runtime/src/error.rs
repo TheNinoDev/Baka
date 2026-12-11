@@ -103,6 +103,16 @@ impl LuaError {
         }
     }
 
+    /// A runtime error raised by a native function whose frame adds no source
+    /// information, like `luaG_runerror` while the current frame is C. The
+    /// reference reports it without a `short_src:line:` prefix, so no later
+    /// boundary may attach one.
+    pub(crate) fn raw_runtime(message: impl Into<String>) -> Self {
+        let mut error = Self::new(message);
+        error.settled = true;
+        error
+    }
+
     /// Attach the position a boundary chose, once. The program-visible value
     /// is a string for a reference error; a table, number or nil error keeps
     /// its identity and receives no prefix, exactly like `lua_error`.

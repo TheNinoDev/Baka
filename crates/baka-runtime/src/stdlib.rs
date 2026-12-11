@@ -1118,7 +1118,12 @@ fn l_xpcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
                 }
             }
             i.note_simulated("captured error message");
-            match i.call_value(&handler, vec![e.value]) {
+            // The reference calls the message handler with luaD_callnoyield:
+            // it runs inside the yieldable xpcall frame but may not suspend.
+            i.yield_barrier += 1;
+            let handled = i.call_value(&handler, vec![e.value]);
+            i.yield_barrier -= 1;
+            match handled {
                 Ok(mut vals) => {
                     let mut out = vec![Value::Bool(false)];
                     out.append(&mut vals);
@@ -5008,6 +5013,17 @@ fn c_yield(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         // yield from the main thread with this message.
         return Err(lua_err("attempt to yield from outside a coroutine"));
     };
+    // A native function without a continuation cannot pass a yield to its
+    // caller, so the reference refuses a yield across one. The message is
+    // raised at the C frame and therefore carries no source position.
+    if i.yield_barrier > 0 || i.yield_across_native_boundary() {
+        let message = if i.luau {
+            "attempt to yield across metamethod/C-call boundary"
+        } else {
+            "attempt to yield across a C-call boundary"
+        };
+        return Err(Flow::Error(LuaError::raw_runtime(message)));
+    }
     // The pointer is valid while this body runs on its own fiber stack; a
     // suspension never returns through this frame until the next resume.
     let incoming = unsafe { (*fiber.yielder).suspend(args) };

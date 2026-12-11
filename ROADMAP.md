@@ -203,6 +203,13 @@ in that run, so identity relationships are checked without a guaranteed
 mismatch, and the determinism rerun of a program that prints an object no
 longer reports the address churn as nondeterminism.
 
+A yield across a native library callback now raises the reference C-boundary
+error and leaves the coroutine dead instead of parking the callback, while
+`pcall` and `xpcall` stay yieldable and the `xpcall` message handler does not.
+A yield inside a Luau VM-invoked metamethod is refused the same way (`__call`
+is dispatched like an ordinary call and stays yieldable), and the Lua dialect
+keeps Lua's ability to yield through its own metamethods.
+
 The table library and `ipairs` in Lua mode now follow `__len`/`__index`/
 `__newindex`; Lua's `pairs` honours `__pairs` on every value type, reads it
 through `luaL_getmetafield` and pushes the builtin `next` instead of the
@@ -213,9 +220,6 @@ catchable argument error instead of panicking the worker.
 
 Next:
 
-- PLANNED - Refuse a yield across a native library callback with the
-  reference C-boundary error; the body currently parks the native frame and
-  continues it after the next resume.
 - Userdata environments remain unsupported; ordinary closure upvalues are
   exposed through the four `debug` entry points.
 - Remaining Roblox surface: animation and physics beyond their documented
@@ -711,7 +715,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-005 | `repeat/until` dispatchers | fixed: traced like while dispatchers |
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
-| F-008 | `yield` does not suspend | fixed: a stackful fiber parks the body and passes values both ways; `status` tracks `running`, `normal`, `suspended` and `dead`, `running` returns the innermost thread, `close` discards a suspended body and reports a stored failure once, and every context shares globals, upvalue cells and the sandbox budget. A yield from the main thread raises, while a yield across a native library callback parks the callback instead of raising the reference C-boundary error (planned) |
+| F-008 | `yield` does not suspend | fixed: a stackful fiber parks the body and passes values both ways; `status` tracks `running`, `normal`, `suspended` and `dead`, `running` returns the innermost thread, `close` discards a suspended body and reports a stored failure once, and every context shares globals, upvalue cells and the sandbox budget. A yield from the main thread raises, and a yield across a native library callback raises the reference C-boundary error and leaves the thread dead; pcall and xpcall stay yieldable and the xpcall message handler does not |
 | F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms, with a local counter or one literal cell of a confined table, including a dispatch through a proven literal handler table; runtime-dependent opcode reads remain planned |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |

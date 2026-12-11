@@ -286,9 +286,10 @@ A new pass must:
   referenced elsewhere, or runtime-dependent state is preserved. See
   `ROADMAP.md`.
 - Coroutines suspend on a stackful fiber. `yield` parks the body and the next
-  `resume` continues it; a yield from the main thread raises, while a yield
-  inside a native library callback parks the native frame instead of raising
-  the reference C-boundary error.
+  `resume` continues it; a yield from the main thread raises, a yield inside
+  a native library callback raises the reference C-boundary error, and in Luau
+  so does a yield inside a VM-invoked metamethod (except `__call`).
+  `pcall`/`xpcall` stay yieldable; the `xpcall` message handler is not.
 - `load`/`loadstring` accept UTF-8 text only. `load` also accepts a reader
   function (pieces are concatenated until nil or an empty string) and the
   `mode` argument; a table environment is applied, `load` without one uses the

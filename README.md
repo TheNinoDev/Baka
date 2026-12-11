@@ -447,8 +447,10 @@ What BAKA does **not** claim:
 
 - A VM whose counter, bound or opcode read depends on runtime input is executed
   and folded, not lifted back to readable instructions.
-- A yield inside a native library callback is not refused with the reference's
-  C-boundary error; the callback parks and continues after the next resume.
+- A yield inside a native library callback raises the reference C-boundary
+  error; `pcall` and `xpcall` stay yieldable, the `xpcall` handler does not.
+  In Luau, a yield inside a VM-invoked metamethod is refused the same way
+  (except `__call`); the Lua dialect allows it.
 - Roblox geometry (raycasts, terrain, physics) returns documented empty results.
 - Verification is path-based evidence on deterministic inputs, not a formal proof.
 

@@ -1665,15 +1665,20 @@ Documented limitations inside the runtime:
   Suspended resumer frames are counted in the shared stack budget, so a body
   that resumes itself stops at the depth limit instead of allocating a fiber
   per level, and each fiber reserves native stack for the permitted call depth
-  so a deep body reports the same budget error as the main chunk. Limits: a
-  yield from the main thread raises `attempt to yield from outside
-  a coroutine`, and a yield inside a native library callback (a sort
-  comparator, a `gsub` replacement, a metamethod reached from a host routine)
-  is not refused with the reference's C-boundary error: the native frame
-  parks with the body and continues after the next resume. A
+  so a deep body reports the same budget error as the main chunk. A yield
+  from the main thread raises `attempt to yield from outside a coroutine`,
+  and a yield inside a native library callback (a `table.sort` comparator, a
+  `gsub` replacement, a metamethod reached from a host routine) raises the
+  reference's C-boundary error (`attempt to yield across a C-call boundary`,
+  or Luau's `attempt to yield across metamethod/C-call boundary`) and leaves
+  the thread dead instead of parking the native frame. In Luau a yield inside
+  a VM-invoked metamethod is refused with the same metamethod/C-call wording,
+  because Luau's VM calls them as C functions (only `__call` is dispatched
+  as an ordinary call); the Lua dialect allows a yield through its own
+  metamethods. `pcall` and `xpcall` remain yieldable, and the `xpcall`
+  message handler does not. A
   `task.spawn`/`task.delay` callback is executed by the task scheduler and is
-  not itself a resumable coroutine. See [ROADMAP.md](ROADMAP.md) (M4) for the
-  remaining barrier.
+  not itself a resumable coroutine.
 - `os.time` without a date table and `os.clock` return deterministic sandbox
   values.
 - `io` and `require` of host modules do not touch the filesystem or network.
