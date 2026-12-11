@@ -19,3 +19,4 @@ ryu = "1"
 # crates provide the data instead of a hand-rolled approximation.
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
+corosensei = "0.3.4"

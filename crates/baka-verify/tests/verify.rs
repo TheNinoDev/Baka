@@ -256,27 +256,23 @@ fn structural_counts_are_positive() {
 }
 
 #[test]
-fn a_different_simulation_is_not_reported_as_a_match() {
-    // The original relies on the eager-coroutine approximation; the candidate
-    // does not. Identical return values are not enough evidence that the
-    // programs are equivalent, so the case must stay inconclusive instead of
-    // becoming a "verified" claim.
+fn a_real_coroutine_suspension_is_verified() {
+    // Suspension is real: the original parks the body at yield and resumes it,
+    // and the candidate returns the same value. A coroutine run no longer
+    // records a simulation note, so the case is evidence instead of an
+    // inconclusive approximation mismatch.
     let src = "local co = coroutine.create(function() coroutine.yield(1) end)\n\
                local ok = coroutine.resume(co)\n\
                if not ok then return -1 end\n\
                return 1\n";
     let module = lower(src);
     let report = verify(&module, src, "return 1", &quick(VerifyConfig::default()));
-    assert_eq!(report.status, VerifyStatus::Unverified, "{report:#?}");
+    assert_eq!(report.status, VerifyStatus::Verified, "{report:#?}");
     assert_eq!(report.mismatched_cases, 0, "{report:#?}");
-    assert!(
-        report.cases.iter().all(|case| case.verdict == CaseVerdict::Inconclusive),
-        "{report:#?}"
-    );
     let case = report.cases.first().expect("one case");
     assert_eq!(case.original.returns, vec!["int:1".to_string()]);
     assert_eq!(case.transformed.returns, vec!["int:1".to_string()]);
-    assert!(!case.original.simulated.is_empty(), "{case:#?}");
+    assert!(case.original.simulated.is_empty(), "{case:#?}");
     assert!(case.transformed.simulated.is_empty(), "{case:#?}");
 }
 

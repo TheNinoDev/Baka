@@ -762,48 +762,196 @@ fn pcall_and_error() {
 }
 
 #[test]
-fn coroutines_are_eager_and_the_status_reflects_a_finished_body() {
-    // `yield` is a scheduling hint, not a suspension point: the body runs to
-    // completion during the first resume, so the thread is already dead when
-    // resume returns. This test pins the documented approximation so a future
-    // change to the runtime cannot alter it silently.
+fn coroutine_yield_suspends_until_the_next_resume() {
+    // A real suspension: the first resume reports the yielded values and
+    // leaves the thread suspended, the second resume sends its arguments back
+    // as the result of `yield`, and only the third call sees a dead thread.
     let r = returns(
         r#"local co = coroutine.create(function(a)
-             local b = coroutine.yield(a + 1, a + 2)
-             return b
+             local b, c = coroutine.yield(a + 1, a + 2)
+             return b + c
            end)
            local ok1, y1, y2 = coroutine.resume(co, 10)
-           local st = coroutine.status(co)
-           local ok2, err2 = coroutine.resume(co, 99)
+           local st1 = coroutine.status(co)
+           local ok2, sum = coroutine.resume(co, 20, 30)
+           local st2 = coroutine.status(co)
+           local ok3, err3 = coroutine.resume(co)
            local w = coroutine.wrap(function(a)
              local b = coroutine.yield(a * 2)
              return b
            end)
            local w1 = w(4)
+           local w2 = w(7)
            local wok, werr = pcall(w, 99)
            local running, main = coroutine.running()
-           return ok1, y1, y2, st, ok2, err2, w1, wok, werr,
-                  coroutine.isyieldable(), running, main"#,
+           return ok1, y1, y2, st1, ok2, sum, st2, ok3, err3,
+                  w1, w2, wok, werr, coroutine.isyieldable(), running, main"#,
     );
     assert_eq!(r[0], true);
-    // The yield arguments return to the body (`b` is 11), so the body's own
-    // return value is what the first resume reports. A real interpreter would
-    // report the yielded 11 and 12 instead and leave the thread suspended.
     assert_eq!(r[1], 11);
-    assert!(r[2].is_null());
-    assert_eq!(r[3], "dead");
-    assert_eq!(r[4], false);
-    assert_eq!(r[5], "cannot resume dead coroutine");
-    assert_eq!(r[6], 8);
+    assert_eq!(r[2], 12);
+    assert_eq!(r[3], "suspended");
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], 50);
+    assert_eq!(r[6], "dead");
     assert_eq!(r[7], false);
-    let werr = r[8].as_str().unwrap_or_default();
+    assert_eq!(r[8], "cannot resume dead coroutine");
+    assert_eq!(r[9], 8);
+    assert_eq!(r[10], 7);
+    assert_eq!(r[11], false);
+    let werr = r[12].as_str().unwrap_or_default();
     assert!(
         werr.contains("cannot resume dead coroutine"),
         "unexpected wrap error: {werr:?}"
     );
-    assert_eq!(r[9], false, "the main thread is not yieldable in Lua 5.4");
-    assert_eq!(r[10], "thread", "running reports the main thread object");
-    assert_eq!(r[11], true, "the main thread reports itself as main");
+    assert_eq!(r[13], false, "the main thread is not yieldable in Lua 5.4");
+    assert_eq!(r[14], "thread", "running reports the main thread object");
+    assert_eq!(r[15], true, "the main thread reports itself as main");
+}
+
+#[test]
+fn coroutine_status_tracks_suspension_and_the_normal_resumer() {
+    let r = returns(
+        r#"local main = coroutine.running()
+           local seen = {}
+           local outer
+           local inner
+           inner = coroutine.create(function()
+             seen[1] = coroutine.status(coroutine.running())
+             seen[2] = coroutine.status(outer)
+             seen[3] = coroutine.status(main)
+             seen[4] = coroutine.isyieldable()
+             coroutine.yield()
+             seen[7] = coroutine.status(main)
+           end)
+           outer = coroutine.create(function()
+             coroutine.resume(inner)
+             seen[5] = coroutine.status(inner)
+             seen[6] = coroutine.status(outer)
+             coroutine.resume(inner)
+           end)
+           coroutine.resume(outer)
+           seen[8] = coroutine.status(outer)
+           seen[9] = coroutine.status(main)
+           return seen[1], seen[2], seen[3], seen[4], seen[5], seen[6],
+                  seen[7], seen[8], seen[9]"#,
+    );
+    assert_eq!(r[0], "running");
+    assert_eq!(r[1], "normal");
+    assert_eq!(r[2], "normal");
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], "suspended");
+    assert_eq!(r[5], "running");
+    assert_eq!(r[6], "normal");
+    assert_eq!(r[7], "dead");
+    assert_eq!(r[8], "running");
+}
+
+#[test]
+fn coroutine_running_inside_a_body_reports_that_thread() {
+    let r = returns(
+        r#"local co
+           co = coroutine.create(function()
+             local running, main = coroutine.running()
+             return running == co, main, coroutine.isyieldable()
+           end)
+           local ok, same, ismain, yieldable = coroutine.resume(co)
+           return ok, same, ismain, yieldable"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], false);
+    assert_eq!(r[3], true);
+}
+
+#[test]
+fn coroutine_yield_is_allowed_inside_pcall() {
+    // pcall and xpcall are yieldable in both references: the suspension may
+    // cross their native frame.
+    let r = returns(
+        r#"local co = coroutine.create(function()
+             local ok, a, b = pcall(function()
+               return coroutine.yield(1, 2)
+             end)
+             return ok, a, b
+           end)
+           local ok1, y1, y2 = coroutine.resume(co)
+           local ok2, pok, a, b = coroutine.resume(co, 7, 8)
+           return ok1, y1, y2, ok2, pok, a, b"#,
+    );
+    assert_eq!(r[0], true);
+    assert_eq!(r[1], 1);
+    assert_eq!(r[2], 2);
+    assert_eq!(r[3], true);
+    assert_eq!(r[4], true);
+    assert_eq!(r[5], 7);
+    assert_eq!(r[6], 8);
+}
+
+#[test]
+fn coroutine_wrap_propagates_the_body_error() {
+    let r = returns(
+        r#"local w = coroutine.wrap(function() error("kaput") end)
+           local ok, err = pcall(w)
+           return ok, string.find(err, "kaput", 1, true) ~= nil"#,
+    );
+    assert_eq!(r[0], false);
+    assert_eq!(r[1], true);
+}
+
+#[test]
+fn coroutine_close_discards_a_suspended_body() {
+    let r = returns(
+        r#"local ran = false
+           local co = coroutine.create(function()
+             coroutine.yield()
+             ran = true
+           end)
+           coroutine.resume(co)
+           local before = coroutine.status(co)
+           local ok = coroutine.close(co)
+           return before, ok, coroutine.status(co), ran"#,
+    );
+    assert_eq!(r[0], "suspended");
+    assert_eq!(r[1], true);
+    assert_eq!(r[2], "dead");
+    assert_eq!(r[3], false);
+}
+
+#[test]
+fn suspended_coroutine_body_is_not_executed_at_end_of_run() {
+    let result = run(
+        r#"local co = coroutine.create(function()
+             print("before")
+             coroutine.yield()
+             print("after")
+           end)
+           coroutine.resume(co)
+           print("main")"#,
+    );
+    assert!(result.error.is_none(), "unexpected error: {:?}", result.error);
+    assert_eq!(result.stdout, b"before\nmain\n");
+    assert_eq!(result.status, RunStatus::Completed);
+}
+
+#[test]
+fn coroutine_step_budget_is_shared_with_the_run() {
+    let config = RuntimeConfig::default().with_step_limit(10_000);
+    let result = execute(
+        r#"local co = coroutine.create(function() while true do end end)
+           coroutine.resume(co)
+           return "unreachable""#,
+        &config,
+    )
+    .expect("parse")
+    .clone();
+    assert_eq!(
+        result.status,
+        RunStatus::BudgetExceeded,
+        "unexpected result: {:?}",
+        result.error
+    );
+    assert!(result.steps >= 10_000);
 }
 
 

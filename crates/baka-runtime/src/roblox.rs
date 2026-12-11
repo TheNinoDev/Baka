@@ -106,37 +106,37 @@ const SERVICE_NAMES: &[&str] = &[
 pub fn install(i: &mut Interp) {
     crate::roblox_data::install(i);
 
-    let game = i.world.new_instance("DataModel", "Game");
-    let workspace = i.world.new_instance("Workspace", "Workspace");
+    let game = i.world.borrow_mut().new_instance("DataModel", "Game");
+    let workspace = i.world.borrow_mut().new_instance("Workspace", "Workspace");
     Instance::set_parent(&workspace, Some(&game));
-    let script = i.world.new_instance("Script", "Script");
+    let script = i.world.borrow_mut().new_instance("Script", "Script");
     Instance::set_parent(&script, Some(&workspace));
-    i.world.game = Some(game.clone());
-    i.world.workspace = Some(workspace.clone());
-    i.world.script = Some(script.clone());
-    i.world.services.insert("Workspace".into(), workspace.clone());
+    i.world.borrow_mut().game = Some(game.clone());
+    i.world.borrow_mut().workspace = Some(workspace.clone());
+    i.world.borrow_mut().script = Some(script.clone());
+    i.world.borrow_mut().services.insert("Workspace".into(), workspace.clone());
 
     for name in SERVICE_NAMES {
-        let inst = i.world.new_instance(name, name);
+        let inst = i.world.borrow_mut().new_instance(name, name);
         Instance::set_parent(&inst, Some(&game));
-        i.world.services.insert(name.to_string(), inst);
+        i.world.borrow_mut().services.insert(name.to_string(), inst);
     }
 
     let mt = i.table_ref(vec![]);
     i.register_in(&mt, "__tostring", instance_tostring);
-    i.world.mts.insert("Instance".into(), mt);
+    i.world.borrow_mut().mts.insert("Instance".into(), mt);
 
     let enum_mt = i.table_ref(vec![]);
     i.register_in(&enum_mt, "__tostring", enum_tostring);
-    i.world.mts.insert("EnumItem".into(), enum_mt);
+    i.world.borrow_mut().mts.insert("EnumItem".into(), enum_mt);
 
     let sig_mt = i.table_ref(vec![]);
     i.register_in(&sig_mt, "__tostring", signal_tostring);
-    i.world.mts.insert("RBXScriptSignal".into(), sig_mt);
+    i.world.borrow_mut().mts.insert("RBXScriptSignal".into(), sig_mt);
 
     let conn_mt = i.table_ref(vec![]);
     i.register_in(&conn_mt, "__tostring", connection_tostring);
-    i.world.mts.insert("RBXScriptConnection".into(), conn_mt);
+    i.world.borrow_mut().mts.insert("RBXScriptConnection".into(), conn_mt);
 
     let game_value = instance_value(i, &game);
     let workspace_value = instance_value(i, &workspace);
@@ -195,15 +195,15 @@ pub fn install(i: &mut Interp) {
 
 pub(crate) fn instance_value(i: &mut Interp, inst: &InstanceRef) -> Value {
     let id = inst.borrow().id;
-    if let Some(v) = i.world.instance_values.get(&id) {
+    if let Some(v) = i.world.borrow_mut().instance_values.get(&id) {
         return v.clone();
     }
-    let mt = i.world.mts.get("Instance").cloned();
+    let mt = i.world.borrow_mut().mts.get("Instance").cloned();
     let value = Value::UserData(Rc::new(UserData {
         kind: UserDataKind::Instance(inst.clone()),
         metatable: RefCell::new(mt),
     }));
-    i.world.instance_values.insert(id, value.clone());
+    i.world.borrow_mut().instance_values.insert(id, value.clone());
     value
 }
 
@@ -389,7 +389,8 @@ fn read_prop(i: &mut Interp, inst: &InstanceRef, name: &str) -> Option<Value> {
             }
             let class = inst.borrow().class.clone();
             if class == "DataModel" {
-                if let Some(svc) = i.world.services.get(name).cloned() {
+                let svc = i.world.borrow_mut().services.get(name).cloned();
+                if let Some(svc) = svc {
                     return Some(instance_value(i, &svc));
                 }
             }
@@ -686,15 +687,15 @@ fn fire_signal_by_name(i: &mut Interp, inst: &InstanceRef, name: &str, args: Vec
 
 fn signal_value(i: &mut Interp, sig: &Rc<Signal>) -> Value {
     let key = Rc::as_ptr(sig) as *const u8 as usize;
-    if let Some(v) = i.world.signal_values.get(&key) {
+    if let Some(v) = i.world.borrow_mut().signal_values.get(&key) {
         return v.clone();
     }
-    let mt = i.world.mts.get("RBXScriptSignal").cloned();
+    let mt = i.world.borrow_mut().mts.get("RBXScriptSignal").cloned();
     let value = Value::UserData(Rc::new(UserData {
         kind: UserDataKind::Signal(sig.clone()),
         metatable: RefCell::new(mt),
     }));
-    i.world.signal_values.insert(key, value.clone());
+    i.world.borrow_mut().signal_values.insert(key, value.clone());
     value
 }
 
@@ -738,7 +739,8 @@ pub(crate) fn index_userdata(i: &mut Interp, u: &UserData, key: &Value) -> LuaRe
             }
             let class = inst.borrow().class.clone();
             if class == "DataModel" {
-                if let Some(svc) = i.world.services.get(&name).cloned() {
+                let svc = i.world.borrow_mut().services.get(&name).cloned();
+                if let Some(svc) = svc {
                     return Ok(Some(instance_value(i, &svc)));
                 }
             }
@@ -933,14 +935,14 @@ fn is_instance_signal(class: &str, name: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn ensure_camera(i: &mut Interp) -> InstanceRef {
-    if let Some(cam) = i.world.camera.clone() {
+    if let Some(cam) = i.world.borrow_mut().camera.clone() {
         return cam;
     }
-    let cam = i.world.new_instance("Camera", "Camera");
-    if let Some(ws) = i.world.workspace.clone() {
+    let cam = i.world.borrow_mut().new_instance("Camera", "Camera");
+    if let Some(ws) = i.world.borrow_mut().workspace.clone() {
         Instance::set_parent(&cam, Some(&ws));
     }
-    i.world.camera = Some(cam.clone());
+    i.world.borrow_mut().camera = Some(cam.clone());
     cam
 }
 
@@ -1039,7 +1041,7 @@ fn clone_tree(i: &mut Interp, inst: &InstanceRef) -> InstanceRef {
         let b = inst.borrow();
         (b.class.clone(), b.name.clone(), b.props.clone(), b.attributes.clone())
     };
-    let copy = i.world.new_instance(&class, &name);
+    let copy = i.world.borrow_mut().new_instance(&class, &name);
     {
         let mut c = copy.borrow_mut();
         c.props = props;
@@ -1054,17 +1056,17 @@ fn clone_tree(i: &mut Interp, inst: &InstanceRef) -> InstanceRef {
 }
 
 fn get_or_create_service(i: &mut Interp, name: &str) -> LuaResult<InstanceRef> {
-    if let Some(svc) = i.world.services.get(name).cloned() {
+    if let Some(svc) = i.world.borrow_mut().services.get(name).cloned() {
         return Ok(svc);
     }
     if !SERVICE_NAMES.contains(&name) {
         i.note_simulated(&format!("Game:GetService({name}) service is not modeled"));
     }
-    let svc = i.world.new_instance(name, name);
-    if let Some(game) = i.world.game.clone() {
+    let svc = i.world.borrow_mut().new_instance(name, name);
+    if let Some(game) = i.world.borrow_mut().game.clone() {
         Instance::set_parent(&svc, Some(&game));
     }
-    i.world.services.insert(name.to_string(), svc.clone());
+    i.world.borrow_mut().services.insert(name.to_string(), svc.clone());
     Ok(svc)
 }
 
@@ -1081,20 +1083,20 @@ fn instance_tags(inst: &InstanceRef) -> Vec<String> {
 }
 
 fn get_data_store(i: &mut Interp, key: &str) -> Value {
-    if let Some(v) = i.world.data_stores.get(key).cloned() {
+    if let Some(v) = i.world.borrow_mut().data_stores.get(key).cloned() {
         return v;
     }
     let mut fields = BTreeMap::new();
     fields.insert("Data".to_string(), Value::table());
     fields.insert("Key".to_string(), Value::from_str(key));
     let v = opaque_value(i, "DataStore", fields);
-    i.world.data_stores.insert(key.to_string(), v.clone());
+    i.world.borrow_mut().data_stores.insert(key.to_string(), v.clone());
     v
 }
 
 fn thread_value(i: &mut Interp, func: Value) -> Value {
-    let id = i.thread_seq;
-    i.thread_seq += 1;
+    let id = i.thread_seq.get();
+    i.thread_seq.set(id + 1);
     Value::Thread(Rc::new(RefCell::new(Thread::new(id, func))))
 }
 
@@ -1334,20 +1336,20 @@ fn stable_hash_pair(a: &str, b: &str) -> i64 {
 
 fn enum_category(i: &mut Interp, cat: &str) -> Value {
     let key = format!("cat:{cat}");
-    if let Some(v) = i.world.enum_values.get(&key).cloned() {
+    if let Some(v) = i.world.borrow_mut().enum_values.get(&key).cloned() {
         return v;
     }
     let value = Value::UserData(Rc::new(UserData {
         kind: UserDataKind::EnumCategory(cat.to_string()),
-        metatable: RefCell::new(i.world.mts.get("Enum").cloned()),
+        metatable: RefCell::new(i.world.borrow_mut().mts.get("Enum").cloned()),
     }));
-    i.world.enum_values.insert(key, value.clone());
+    i.world.borrow_mut().enum_values.insert(key, value.clone());
     value
 }
 
 fn enum_item(i: &mut Interp, cat: &str, item: &str) -> Value {
     let key = format!("item:{cat}:{item}");
-    if let Some(v) = i.world.enum_values.get(&key).cloned() {
+    if let Some(v) = i.world.borrow_mut().enum_values.get(&key).cloned() {
         return v;
     }
     let found = enum_items(cat).and_then(|items| {
@@ -1366,9 +1368,9 @@ fn enum_item(i: &mut Interp, cat: &str, item: &str) -> Value {
             item: item.to_string(),
             value,
         },
-        metatable: RefCell::new(i.world.mts.get("EnumItem").cloned()),
+        metatable: RefCell::new(i.world.borrow_mut().mts.get("EnumItem").cloned()),
     }));
-    i.world.enum_values.insert(key, u.clone());
+    i.world.borrow_mut().enum_values.insert(key, u.clone());
     u
 }
 
@@ -1382,14 +1384,14 @@ pub(crate) fn enum_from_int(i: &mut Interp, cat: &str, value: i64) -> Value {
 }
 
 fn enum_root(i: &mut Interp) -> Value {
-    if let Some(v) = i.world.enum_values.get("root").cloned() {
+    if let Some(v) = i.world.borrow_mut().enum_values.get("root").cloned() {
         return v;
     }
     let value = Value::UserData(Rc::new(UserData {
         kind: UserDataKind::Opaque { kind: "Enum".to_string(), fields: RefCell::new(BTreeMap::new()) },
         metatable: RefCell::new(None),
     }));
-    i.world.enum_values.insert("root".to_string(), value.clone());
+    i.world.borrow_mut().enum_values.insert("root".to_string(), value.clone());
     value
 }
 
@@ -1566,8 +1568,8 @@ fn default_prop(i: &mut Interp, class: &str, name: &str) -> Option<Value> {
             "StreamingEnabled" => return Some(Value::Bool(false)),
             "FallenPartsDestroyHeight" => return Some(Value::Num(-500.0)),
             "Terrain" => {
-                let terrain = i.world.new_instance("Terrain", "Terrain");
-                if let Some(ws) = i.world.workspace.clone() {
+                let terrain = i.world.borrow_mut().new_instance("Terrain", "Terrain");
+                if let Some(ws) = i.world.borrow_mut().workspace.clone() {
                     Instance::set_parent(&terrain, Some(&ws));
                 }
                 return Some(instance_value(i, &terrain));
@@ -1835,7 +1837,7 @@ fn rb_instance_new(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if !known_class(&class) {
         i.note_simulated(&format!("Instance.new({class}) class is not modeled"));
     }
-    let inst = i.world.new_instance(&class, &class);
+    let inst = i.world.borrow_mut().new_instance(&class, &class);
     if let Some(parent) = args.get(1).and_then(as_instance) {
         set_parent_with_events(i, &inst, Some(parent));
     }
@@ -1848,7 +1850,7 @@ fn rb_instance_from_existing(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<
         let b = source.borrow();
         (b.class.clone(), b.name.clone(), b.props.clone(), b.attributes.clone())
     };
-    let inst = i.world.new_instance(&class, &name);
+    let inst = i.world.borrow_mut().new_instance(&class, &name);
     {
         let mut c = inst.borrow_mut();
         c.props = props;
@@ -1905,15 +1907,15 @@ fn connection_tostring(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Valu
 // ---------------------------------------------------------------------------
 
 fn advance_clock(i: &mut Interp, dt: f64) -> LuaResult<()> {
-    i.world.clock += dt.max(0.0);
+    i.world.borrow_mut().clock += dt.max(0.0);
     let mut ran = 0usize;
     loop {
-        let task = match i.world.pop_task() {
+        let task = match i.world.borrow_mut().pop_task() {
             Some(t) => t,
             None => break,
         };
-        if task.delay > i.world.clock {
-            i.world.tasks.push(task);
+        if task.delay > i.world.borrow_mut().clock {
+            i.world.borrow_mut().tasks.push(task);
             break;
         }
         if ran >= 100_000 {
@@ -1936,7 +1938,7 @@ fn rb_task_spawn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if func.as_function().is_none() {
         return Err(lua_err("task.spawn: function expected"));
     }
-    i.world.schedule(0.0, func.clone(), args.iter().skip(1).cloned().collect());
+    i.world.borrow_mut().schedule(0.0, func.clone(), args.iter().skip(1).cloned().collect());
     Ok(vec![thread_value(i, func)])
 }
 
@@ -1950,7 +1952,7 @@ fn rb_task_delay(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if func.as_function().is_none() {
         return Err(lua_err("task.delay: function expected"));
     }
-    i.world.schedule(delay, func, args.iter().skip(2).cloned().collect());
+    i.world.borrow_mut().schedule(delay, func, args.iter().skip(2).cloned().collect());
     Ok(Vec::new())
 }
 
@@ -1966,7 +1968,7 @@ fn rb_task_cancel(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         _ => return Err(lua_err("task.cancel: thread expected")),
     };
     let id = func.identity();
-    i.world.tasks.retain(|t| t.func.identity() != id);
+    i.world.borrow_mut().tasks.retain(|t| t.func.identity() != id);
     i.note_simulated("task.cancel affects only tasks that have not started");
     Ok(Vec::new())
 }
@@ -1984,7 +1986,7 @@ fn rb_spawn(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if func.as_function().is_none() {
         return Err(lua_err("spawn: function expected"));
     }
-    i.world.schedule(0.0, func, args.iter().skip(1).cloned().collect());
+    i.world.borrow_mut().schedule(0.0, func, args.iter().skip(1).cloned().collect());
     Ok(Vec::new())
 }
 
@@ -1994,16 +1996,16 @@ fn rb_delay(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     if func.as_function().is_none() {
         return Err(lua_err("delay: function expected"));
     }
-    i.world.schedule(delay, func, args.iter().skip(2).cloned().collect());
+    i.world.borrow_mut().schedule(delay, func, args.iter().skip(2).cloned().collect());
     Ok(Vec::new())
 }
 
 fn rb_tick(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    Ok(vec![Value::Num(1_700_000_000.0 + i.world.clock)])
+    Ok(vec![Value::Num(1_700_000_000.0 + i.world.borrow_mut().clock)])
 }
 
 fn rb_time(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    Ok(vec![Value::Num(i.world.clock)])
+    Ok(vec![Value::Num(i.world.borrow_mut().clock)])
 }
 
 fn rb_typeof(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -2067,6 +2069,7 @@ fn rb_empty_table(_i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
 fn rb_getinstances(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let mut values: Vec<(u64, Value)> = i
         .world
+        .borrow_mut()
         .instance_values
         .iter()
         .map(|(id, v)| (*id, v.clone()))
@@ -2131,10 +2134,10 @@ fn signal_method(i: &mut Interp, sig: Rc<Signal>, name: &str, args: &[Value]) ->
             if func.as_function().is_none() {
                 return Err(lua_err(format!("{name}: function expected")));
             }
-            let id = i.world.conn_seq;
-            i.world.conn_seq += 1;
+            let id = i.world.borrow_mut().conn_seq;
+            i.world.borrow_mut().conn_seq += 1;
             sig.handlers.borrow_mut().push(SignalHandler { func, once: name == "Once", id });
-            let mt = i.world.mts.get("RBXScriptConnection").cloned();
+            let mt = i.world.borrow_mut().mts.get("RBXScriptConnection").cloned();
             Ok(vec![Value::UserData(Rc::new(UserData {
                 kind: UserDataKind::Connection { signal: sig, id },
                 metatable: RefCell::new(mt),
@@ -2304,7 +2307,7 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
             }
             let target = str_arg(args, 0, name)?;
             if name == "FindService" {
-                let found = i.world.services.get(&target).cloned();
+                let found = i.world.borrow_mut().services.get(&target).cloned();
                 return Ok(vec![found.map(|s| instance_value(i, &s)).unwrap_or(Value::Nil)]);
             }
             let svc = get_or_create_service(i, &target)?;
@@ -2347,7 +2350,7 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
         }
         "FireServer" | "FireClient" | "FireAllClients" | "InvokeServer" | "InvokeClient" => {
             i.note_simulated(&format!("{class}:{name} is recorded but not delivered"));
-            i.trace.push(TraceKind::Signal, i.line, format!("{class}:{name}"), None);
+            i.trace.borrow_mut().push(TraceKind::Signal, i.line, format!("{class}:{name}"), None);
             Ok(vec![])
         }
         "Fire" => {
@@ -2422,7 +2425,7 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
             let mut table = Table::new();
             let mut n = 0i64;
             let mut values: Vec<(u64, Value)> =
-                i.world.instance_values.iter().map(|(id, v)| (*id, v.clone())).collect();
+                i.world.borrow_mut().instance_values.iter().map(|(id, v)| (*id, v.clone())).collect();
             values.sort_by_key(|(id, _)| *id);
             for (_, v) in values {
                 if let Value::UserData(u) = &v {
@@ -2470,7 +2473,7 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
             }
             let delay = arg(args, 1).as_f64().unwrap_or(0.0);
             let callback = builtin("Debris:AddItem", vec![target], debris_callback);
-            i.world.schedule(delay, callback, vec![]);
+            i.world.borrow_mut().schedule(delay, callback, vec![]);
             Ok(vec![])
         }
         "Create" => {
@@ -2540,7 +2543,7 @@ fn instance_method(i: &mut Interp, inst: InstanceRef, name: &str, args: &[Value]
         }
         "Raycast" | "FindPartOnRay" | "FindPartOnRayWithIgnoreList" | "FindPartOnRayWithWhitelist" => {
             i.note_simulated("Workspace geometry queries return no hits in the analysis runtime");
-            i.trace.push(TraceKind::Call, i.line, format!("{class}:{name}"), None);
+            i.trace.borrow_mut().push(TraceKind::Call, i.line, format!("{class}:{name}"), None);
             if name == "FindPartOnRay" {
                 Ok(vec![Value::Nil, Value::Nil, Value::Nil])
             } else {
@@ -2743,7 +2746,7 @@ fn opaque_method(
                             }
                         }
                     }
-                    i.trace.push(TraceKind::Signal, i.line, format!("Tween applied {} properties", applied.len()), None);
+                    i.trace.borrow_mut().push(TraceKind::Signal, i.line, format!("Tween applied {} properties", applied.len()), None);
                 }
                 let completed_state = enum_item(i, "PlaybackState", "Completed");
                 fields
@@ -2888,7 +2891,7 @@ fn data_table(fields: &RefCell<BTreeMap<String, Value>>) -> TableRef {
 }
 
 fn opaque_value(i: &Interp, kind: &str, fields: BTreeMap<String, Value>) -> Value {
-    let mt = i.world.mts.get(kind).cloned();
+    let mt = i.world.borrow_mut().mts.get(kind).cloned();
     Value::UserData(Rc::new(UserData {
         kind: UserDataKind::Opaque { kind: kind.to_string(), fields: RefCell::new(fields) },
         metatable: RefCell::new(mt),

@@ -11,7 +11,7 @@ use crate::pattern;
 use crate::rng::Rng;
 use crate::trace::TraceKind;
 use crate::value::*;
-use crate::interp::{CallInfo, Interp};
+use crate::interp::{CallInfo, CoroExit, Interp};
 use baka_parser::Language;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -601,7 +601,7 @@ fn l_print(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         line.push_str(&i.tostring_value(v)?);
     }
     line.push('\n');
-    i.trace.push(TraceKind::Stdlib, i.line, "print", None);
+    i.trace.borrow_mut().push(TraceKind::Stdlib, i.line, "print", None);
     i.write_stdout(line.as_bytes())?;
     Ok(vec![])
 }
@@ -1059,7 +1059,7 @@ fn l_pcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     }
     let f = arg(&args, 0);
     let call_args: Vec<Value> = args.iter().skip(1).cloned().collect();
-    let epoch = i.native_epoch + 1;
+    let epoch = i.native_epoch.get() + 1;
     let argc = call_args.len();
     match i.call_value(&f, call_args) {
         Ok(mut vals) => {
@@ -1100,7 +1100,7 @@ fn l_xpcall(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         )));
     }
     let call_args: Vec<Value> = args.iter().skip(2).cloned().collect();
-    let epoch = i.native_epoch + 1;
+    let epoch = i.native_epoch.get() + 1;
     let argc = call_args.len();
     match i.call_value(&f, call_args) {
         Ok(mut vals) => {
@@ -1489,7 +1489,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     let parsed = match baka_parser::parse(text) {
         Ok(c) => c,
         Err(e) => {
-            i.trace.capture_chunk(text, which == "load", false);
+            i.trace.borrow_mut().capture_chunk(text, which == "load", false);
             return Ok(vec![
                 Value::Nil,
                 Value::string(format!("{}:{}: {}", display, e.line, e.message)),
@@ -1499,7 +1499,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     let module = match baka_ir::lower_chunk(&parsed) {
         Ok(m) => m,
         Err(e) => {
-            i.trace.capture_chunk(text, which == "load", false);
+            i.trace.borrow_mut().capture_chunk(text, which == "load", false);
             let line = map.line_col(e.span.start).0;
             return Ok(vec![
                 Value::Nil,
@@ -1507,7 +1507,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
             ]);
         }
     };
-    i.trace.capture_chunk(text, which == "load", true);
+    i.trace.borrow_mut().capture_chunk(text, which == "load", true);
     // The environment is applied only after a successful load, as in Lua. An
     // explicit nil installs nil as the chunk environment, so the chunk runs
     // until it touches a global and then raises; a non-table value cannot be
@@ -1531,7 +1531,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
     } else {
         default_load_env(i, true)
     };
-    if i.loaded_chunks >= i.config().max_loaded_chunks {
+    if i.loaded_chunks.get() >= i.config().max_loaded_chunks {
         return Ok(vec![
             Value::Nil,
             Value::from_str("loaded chunk limit reached in the analysis runtime"),
@@ -1558,7 +1558,7 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         map,
         env,
     });
-    i.loaded_chunks += 1;
+    i.loaded_chunks.set(i.loaded_chunks.get() + 1);
     // The main function is a real closure over the loaded module. Closures and
     // global functions created inside it keep the module alive through Rc.
     Ok(vec![Value::Function(Rc::new(LuaFunction {
@@ -1621,7 +1621,7 @@ fn file_flush(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 fn file_close(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     stdout_handle(&args, "close")?;
     require_open_stdout(i)?;
-    i.stdout_closed = true;
+    i.stdout_closed.set(true);
     Ok(vec![Value::Bool(true)])
 }
 
@@ -1643,7 +1643,7 @@ fn stdout_handle(args: &[Value], method: &str) -> LuaResult<()> {
 }
 
 fn require_open_stdout(i: &Interp<'_>) -> LuaResult<()> {
-    if i.stdout_closed {
+    if i.stdout_closed.get() {
         Err(lua_err("attempt to use a closed file"))
     } else {
         Ok(())
@@ -1690,7 +1690,7 @@ fn io_read(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     // Count the reads; the result carries the total in its simulation set. The
     // verifier compares that set between the original and the output, so a
     // rewrite that adds or drops a read cannot pass as the same approximation.
-    i.io_reads += 1;
+    i.io_reads.set(i.io_reads.get() + 1);
     // The modelled stream holds no bytes, so it is at end of file from the
     // start. Every format fails with nil except "a"/"*a", which returns an
     // empty string, and processing stops at the first failure exactly like
@@ -3124,7 +3124,7 @@ fn gmatch_iter(i: &mut Interp, state: &mut Vec<Value>, _args: Vec<Value>) -> Lua
             state[2] = Value::Int(if m.end == m.start { m.end as i64 + 1 } else { m.end as i64 });
             state[3] = Value::Int(m.end as i64);
             if m.captures.is_empty() {
-                i.trace.counters.stdlib_calls += 1;
+                i.trace.borrow_mut().counters.stdlib_calls += 1;
                 one(Value::str(m.whole(&s).to_vec()))
             } else {
                 pattern::capture_values(&m)
@@ -4413,7 +4413,7 @@ fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             if n < 1 {
                 return Err(lua_err("bad argument #1 to 'random' (interval is empty)"));
             }
-            one(Value::Int(i.rng.lua_int_from(ran, 1, n)))
+            one(Value::Int(i.rng.borrow_mut().lua_int_from(ran, 1, n)))
         }
         2 => {
             let lo = arg_int(i, &args, 0, "random")?;
@@ -4423,7 +4423,7 @@ fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
                     "bad argument #1 to 'random' (interval is empty)",
                 ));
             }
-            one(Value::Int(i.rng.lua_int_from(ran, lo, hi)))
+            one(Value::Int(i.rng.borrow_mut().lua_int_from(ran, lo, hi)))
         }
         _ => Err(lua_err("wrong number of arguments")),
     }
@@ -4431,13 +4431,13 @@ fn m_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 
 fn luau_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     match args.len() {
-        0 => one(Value::Num(i.rng.luau_float())),
+        0 => one(Value::Num(i.rng.borrow_mut().luau_float())),
         1 => {
             let n = arg_int(i, &args, 0, "random")?;
             if n < 1 {
                 return Err(lua_err("bad argument #1 to 'random' (interval is empty)"));
             }
-            one(Value::Int(i.rng.luau_int(1, n)))
+            one(Value::Int(i.rng.borrow_mut().luau_int(1, n)))
         }
         2 => {
             let lo = arg_int(i, &args, 0, "random")?;
@@ -4454,7 +4454,7 @@ fn luau_random(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
                     "bad argument #2 to 'random' (interval is too large)",
                 ));
             }
-            one(Value::Int(i.rng.luau_int(lo, hi)))
+            one(Value::Int(i.rng.borrow_mut().luau_int(lo, hi)))
         }
         _ => Err(lua_err("wrong number of arguments")),
     }
@@ -4465,7 +4465,7 @@ fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         // Luau's `math.randomseed` takes one integer, seeds PCG32 and returns
         // nothing.
         let seed = arg_int(i, &args, 0, "randomseed")?;
-        i.rng = Rng::luau(seed);
+        *i.rng.borrow_mut() = Rng::luau(seed);
         return Ok(vec![]);
     }
     // Lua 5.4's `math.randomseed([x [, y]])` returns the two seed halves it
@@ -4473,15 +4473,15 @@ fn m_randomseed(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     // seed; the sandbox substitutes deterministic values and records that.
     let (n1, n2) = if args.is_empty() {
         i.note_simulated("deterministic math.randomseed seed");
-        let n1 = EPOCH_BASE + i.world.clock as i64;
-        let n2 = (i.steps as i64 & i64::MAX).wrapping_add(1);
+        let n1 = EPOCH_BASE + i.world.borrow().clock as i64;
+        let n2 = (i.steps.get() as i64 & i64::MAX).wrapping_add(1);
         (n1, n2)
     } else {
         let n1 = arg_int(i, &args, 0, "math.randomseed")?;
         let n2 = opt_int(i, &args, 1, "math.randomseed", 0)?;
         (n1, n2)
     };
-    i.rng = Rng::lua(n1, n2);
+    *i.rng.borrow_mut() = Rng::lua(n1, n2);
     Ok(vec![Value::Int(n1), Value::Int(n2)])
 }
 
@@ -4494,7 +4494,7 @@ pub(crate) const EPOCH_BASE: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z, deter
 fn o_time(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let t = match args.first() {
         None | Some(Value::Nil) => {
-            let stamp = EPOCH_BASE + i.world.clock as i64;
+            let stamp = EPOCH_BASE + i.world.borrow().clock as i64;
             return one(Value::Int(stamp));
         }
         Some(Value::Table(t)) => t.clone(),
@@ -4671,7 +4671,7 @@ fn normalized_timestamp(year: i64, month: i64, day: i64, hour: i64, min: i64, se
 }
 
 fn o_clock(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    one(Value::Num(i.steps as f64 / 10_000_000.0 + i.world.clock))
+    one(Value::Num(i.steps.get() as f64 / 10_000_000.0 + i.world.borrow().clock))
 }
 
 fn o_date(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -4680,7 +4680,7 @@ fn o_date(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         Some(v) => String::from_utf8_lossy(&expect_string(v, "date", 1)?).into_owned(),
     };
     let stamp = match args.get(1) {
-        None | Some(Value::Nil) => EPOCH_BASE + i.world.clock as i64,
+        None | Some(Value::Nil) => EPOCH_BASE + i.world.borrow().clock as i64,
         Some(v) => i.check_int(v, "date", 2)?,
     };
     let (format, _utc) = match fmt.strip_prefix('!') {
@@ -4841,14 +4841,19 @@ pub(crate) fn civil_from_unix(stamp: i64) -> (i64, u32, u32, u32, u32, u32, u32,
 }
 
 // ---------------------------------------------------------------------------
-// Coroutines (eager execution; yields are scheduling hints)
+// Coroutines (stackful fibers; yield really suspends)
 // ---------------------------------------------------------------------------
 
 fn c_create(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    create_thread(i, args, "coroutine.create")
+    let co = create_thread(i, args, "coroutine.create")?;
+    one(Value::Thread(co))
 }
 
-fn create_thread(i: &mut Interp, args: Vec<Value>, who: &str) -> LuaResult<Vec<Value>> {
+fn create_thread(
+    i: &mut Interp,
+    args: Vec<Value>,
+    who: &str,
+) -> LuaResult<Rc<RefCell<Thread>>> {
     let f = arg(&args, 0);
     if f.as_function().is_none() {
         return Err(lua_err(format!(
@@ -4856,9 +4861,120 @@ fn create_thread(i: &mut Interp, args: Vec<Value>, who: &str) -> LuaResult<Vec<V
             arg_description(&args, 0)
         )));
     }
-    let id = i.thread_seq;
-    i.thread_seq += 1;
-    one(Value::Thread(Rc::new(RefCell::new(Thread::new(id, f)))))
+    Ok(i.create_thread(f))
+}
+
+/// Resume a coroutine thread and translate its fiber result into the
+/// reference return protocol: `true, ...` on yield or return, `false, error`
+/// for a refused resume or a catchable body error.
+fn resume_thread(
+    i: &mut Interp,
+    co: &Rc<RefCell<Thread>>,
+    args: Vec<Value>,
+) -> LuaResult<Vec<Value>> {
+    match co.borrow().status {
+        ThreadStatus::Suspended => {}
+        ThreadStatus::Dead => {
+            return Ok(vec![
+                Value::Bool(false),
+                Value::from_str("cannot resume dead coroutine"),
+            ]);
+        }
+        ThreadStatus::Running => {
+            let message = if i.luau {
+                "cannot resume running coroutine"
+            } else {
+                "cannot resume non-suspended coroutine"
+            };
+            return Ok(vec![Value::Bool(false), Value::from_str(message)]);
+        }
+        ThreadStatus::Normal => {
+            let message = if i.luau {
+                "cannot resume normal coroutine"
+            } else {
+                "cannot resume non-suspended coroutine"
+            };
+            return Ok(vec![Value::Bool(false), Value::from_str(message)]);
+        }
+    }
+    // Take the suspended fiber out of the thread. The thread cell stays
+    // unborrowed for the whole switch, so the body can read its own status and
+    // the resumer can touch the same thread when control comes back.
+    let mut coro = match co.borrow_mut().coro.take() {
+        Some(coro) => coro,
+        None => {
+            return Ok(vec![
+                Value::Bool(false),
+                Value::from_str("cannot resume dead coroutine"),
+            ]);
+        }
+    };
+    let resumer = i.current_thread.borrow().clone();
+    {
+        let mut thread = resumer.borrow_mut();
+        if thread.status == ThreadStatus::Running {
+            thread.status = ThreadStatus::Normal;
+        }
+    }
+    {
+        let mut thread = co.borrow_mut();
+        thread.status = ThreadStatus::Running;
+        thread.started = true;
+        thread.resumed = true;
+    }
+    *i.current_thread.borrow_mut() = co.clone();
+    let result = coro.fiber.resume(args);
+    *i.current_thread.borrow_mut() = resumer.clone();
+    {
+        let mut thread = resumer.borrow_mut();
+        if thread.status == ThreadStatus::Normal {
+            thread.status = ThreadStatus::Running;
+        }
+    }
+    match result {
+        corosensei::CoroutineResult::Yield(values) => {
+            {
+                let mut thread = co.borrow_mut();
+                thread.status = ThreadStatus::Suspended;
+                thread.coro = Some(coro);
+            }
+            let mut out = vec![Value::Bool(true)];
+            out.extend(values);
+            Ok(out)
+        }
+        corosensei::CoroutineResult::Return(exit) => finish_thread(i, co, exit),
+    }
+}
+
+/// Record that a coroutine body ended and run its registered finalizer once.
+fn finish_thread(
+    i: &mut Interp,
+    co: &Rc<RefCell<Thread>>,
+    exit: CoroExit,
+) -> LuaResult<Vec<Value>> {
+    {
+        let mut thread = co.borrow_mut();
+        thread.status = ThreadStatus::Dead;
+        thread.dead = true;
+        thread.coro = None;
+    }
+    let finisher = co.borrow_mut().finally.take();
+    if let Some(finisher) = finisher {
+        i.call_value(&finisher, Vec::new())?;
+    }
+    match exit {
+        CoroExit::Return(mut values) => {
+            let mut out = vec![Value::Bool(true)];
+            out.append(&mut values);
+            Ok(out)
+        }
+        CoroExit::Error(e) if !e.fatal => {
+            // A failed thread keeps its error for coroutine.close.
+            co.borrow_mut().error = Some(e.value.clone());
+            Ok(vec![Value::Bool(false), e.value])
+        }
+        CoroExit::Error(e) => Err(Flow::Error(e)),
+    }
 }
 
 fn c_resume(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -4871,67 +4987,21 @@ fn c_resume(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             )))
         }
     };
-    if co.borrow().dead || co.borrow().status == ThreadStatus::Dead {
-        return Ok(vec![Value::Bool(false), Value::from_str("cannot resume dead coroutine")]);
-    }
-    // A thread is resumable only while it is suspended. The main thread is
-    // always running; a thread already on the resume chain is running (its own
-    // resume) or normal (a resumer below it). The dialect wording differs.
-    if i.thread_is_current(&co) {
-        let message = if i.luau {
-            "cannot resume running coroutine"
-        } else {
-            "cannot resume non-suspended coroutine"
-        };
-        return Ok(vec![Value::Bool(false), Value::from_str(message)]);
-    }
-    if i.thread_is_active(&co) {
-        let message = if i.luau {
-            "cannot resume normal coroutine"
-        } else {
-            "cannot resume non-suspended coroutine"
-        };
-        return Ok(vec![Value::Bool(false), Value::from_str(message)]);
-    }
-    if co.borrow().status == ThreadStatus::Running {
-        return Ok(vec![Value::Bool(false), Value::from_str("cannot resume non-suspended coroutine")]);
-    }
-    let func = co.borrow().func.clone();
-    co.borrow_mut().status = ThreadStatus::Running;
-    co.borrow_mut().started = true;
     let call_args = args.iter().skip(1).cloned().collect();
-    // The callee body runs synchronously. The chain still records who is
-    // running and who is waiting, so a body that asks for its own identity,
-    // its resumer status or its own closeability sees the reference answer.
-    i.running_threads.push(co.clone());
-    let result = i.call_value(&func, call_args);
-    i.running_threads.pop();
-    co.borrow_mut().status = ThreadStatus::Dead;
-    co.borrow_mut().dead = true;
-    let finisher = co.borrow_mut().finally.take();
-    if let Some(finisher) = finisher {
-        i.call_value(&finisher, Vec::new())?;
-    }
-    match result {
-        Ok(mut vals) => {
-            let mut out = vec![Value::Bool(true)];
-            out.append(&mut vals);
-            Ok(out)
-        }
-        Err(Flow::Error(e)) if !e.fatal => {
-            // A failed thread keeps its error for coroutine.close.
-            co.borrow_mut().error = Some(e.value.clone());
-            Ok(vec![Value::Bool(false), e.value])
-        }
-        Err(other) => Err(other),
-    }
+    resume_thread(i, &co, call_args)
 }
 
 fn c_yield(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    i.trace.push(TraceKind::Yield, i.line, "yield", None);
-    i.note_simulated("coroutine.yield does not suspend (eager coroutine simulation)");
-    // Eager simulation: resume the caller immediately with the yielded values.
-    Ok(args)
+    i.trace.borrow_mut().push(TraceKind::Yield, i.line, "yield", None);
+    let Some(fiber) = i.fiber else {
+        // Only a coroutine body owns a yielder. Both references refuse a
+        // yield from the main thread with this message.
+        return Err(lua_err("attempt to yield from outside a coroutine"));
+    };
+    // The pointer is valid while this body runs on its own fiber stack; a
+    // suspension never returns through this frame until the next resume.
+    let incoming = unsafe { (*fiber.yielder).suspend(args) };
+    Ok(incoming)
 }
 
 fn c_status(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -4944,29 +5014,22 @@ fn c_status(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             )))
         }
     };
-    // The running thread and its resumers are not stored statuses: a body is
-    // running while its own resume executes, and every thread below it in the
-    // chain (including the main thread) is normal until it resumes again.
-    let status = if i.thread_is_current(&co) {
-        "running"
-    } else if i.thread_is_active(&co) {
-        "normal"
-    } else {
-        match co.borrow().status {
-            ThreadStatus::Suspended if co.borrow().dead => "dead",
-            ThreadStatus::Suspended => "suspended",
-            ThreadStatus::Running => "running",
-            ThreadStatus::Normal => "normal",
-            ThreadStatus::Dead => "dead",
-        }
+    let status = match co.borrow().status {
+        ThreadStatus::Suspended => "suspended",
+        ThreadStatus::Running => "running",
+        ThreadStatus::Normal => "normal",
+        ThreadStatus::Dead => "dead",
     };
     one(Value::from_str(status))
 }
 
 fn c_wrap(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let create = create_thread(i, args, "coroutine.wrap")?;
-    let co = create.into_iter().next().unwrap_or(Value::Nil);
-    one(builtin("coroutine.wrap", vec![co], wrap_body))
+    let co = create_thread(i, args, "coroutine.wrap")?;
+    one(builtin(
+        "coroutine.wrap",
+        vec![Value::Thread(co)],
+        wrap_body,
+    ))
 }
 
 fn wrap_body(i: &mut Interp, state: &mut Vec<Value>, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -4991,21 +5054,19 @@ fn c_running(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
     // Lua reports the thread plus whether it is the main one; Luau returns the
     // thread alone. Both use the same object for every call in one state, so
     // identity comparisons work.
-    let co = match i.running_threads.last() {
-        Some(t) => Value::Thread(t.clone()),
-        None => Value::Thread(i.main_thread.clone()),
-    };
+    let co = i.current_thread.borrow().clone();
+    let is_main = Rc::ptr_eq(&co, &i.main_thread);
     if i.luau {
-        one(co)
+        one(Value::Thread(co))
     } else {
-        Ok(vec![co, Value::Bool(i.running_threads.is_empty())])
+        Ok(vec![Value::Thread(co), Value::Bool(is_main)])
     }
 }
 
 fn c_isyieldable(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
     // Luau reports the main thread as yieldable; Lua 5.4 does not, because the
     // main thread is permanently inside the non-yieldable base level.
-    one(Value::Bool(i.luau || !i.running_threads.is_empty()))
+    one(Value::Bool(i.luau || i.fiber.is_some()))
 }
 
 fn c_close(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
@@ -5018,22 +5079,31 @@ fn c_close(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
             )))
         }
     };
-    if i.thread_is_current(&co) {
-        let message = if i.luau {
-            "cannot close running coroutine"
-        } else {
-            "cannot close a running coroutine"
-        };
-        return Err(lua_err(message));
+    let status = co.borrow().status;
+    match status {
+        ThreadStatus::Running => {
+            let message = if i.luau {
+                "cannot close running coroutine"
+            } else {
+                "cannot close a running coroutine"
+            };
+            return Err(lua_err(message));
+        }
+        ThreadStatus::Normal => {
+            let message = if i.luau {
+                "cannot close normal coroutine"
+            } else {
+                "cannot close a normal coroutine"
+            };
+            return Err(lua_err(message));
+        }
+        ThreadStatus::Suspended | ThreadStatus::Dead => {}
     }
-    if i.thread_is_active(&co) {
-        let message = if i.luau {
-            "cannot close normal coroutine"
-        } else {
-            "cannot close a normal coroutine"
-        };
-        return Err(lua_err(message));
-    }
+    // Dropping a suspended fiber force-unwinds its stack: the parked body is
+    // discarded without executing another instruction, exactly like the
+    // reference closing a thread.
+    let coro = co.borrow_mut().coro.take();
+    drop(coro);
     // Closing a failed thread reports its stored error once; closing an
     // ordinary or already closed one succeeds. A registered finalizer runs at
     // the close, like the reference does when a suspended thread is discarded.
@@ -5059,8 +5129,8 @@ fn c_close(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
 }
 
 /// Luau's `coroutine.finally`: register a handler that runs once when the
-/// thread finishes. The eager sandbox has no suspension point, so a handler
-/// registered on a dead thread runs immediately.
+/// thread finishes. A handler registered on an already dead thread runs
+/// immediately, as the reference does for a discarded coroutine.
 fn c_finally(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     let co = match arg(&args, 0) {
         Value::Thread(t) => t,
@@ -5072,7 +5142,9 @@ fn c_finally(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
         }
     };
     let handler = arg(&args, 1);
-    if handler.as_function().is_none() && !matches!(handler, Value::Native(_) | Value::Builtin(_)) {
+    if handler.as_function().is_none()
+        && !matches!(handler, Value::Native(_) | Value::Builtin(_))
+    {
         return Err(lua_err(format!(
             "bad argument #2 to 'finally' (function expected, got {})",
             arg_description(&args, 1)
@@ -5085,7 +5157,6 @@ fn c_finally(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     }
     Ok(Vec::new())
 }
-
 // ---------------------------------------------------------------------------
 // UTF-8 library
 // ---------------------------------------------------------------------------
