@@ -1549,6 +1549,10 @@ pub struct Thread {
     /// The error value that ended the body, kept so `coroutine.close` can
     /// report it once, exactly as the reference does for a failed thread.
     pub error: Option<Value>,
+    /// The suspended native stack of this coroutine. It is taken out of the
+    /// thread while the body runs and put back when the body yields, so no
+    /// borrow of the thread survives a context switch.
+    pub(crate) coro: Option<crate::interp::Coro>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1570,6 +1574,7 @@ impl Thread {
             resumed: false,
             finally: None,
             error: None,
+            coro: None,
         }
     }
 }

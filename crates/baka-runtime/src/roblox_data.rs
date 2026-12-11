@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 fn mt(i: &Interp, name: &str) -> Option<TableRef> {
-    i.world.mts.get(name).cloned()
+    i.world.borrow_mut().mts.get(name).cloned()
 }
 
 fn udv(i: &Interp, kind: UserDataKind, mt_name: &str) -> Value {
@@ -490,7 +490,7 @@ fn install_metatables(i: &mut Interp) {
     i.register_in(&v3, "__unm", v3_unm);
     i.register_in(&v3, "__eq", v3_eq);
     i.register_in(&v3, "__tostring", v3_tostring);
-    i.world.mts.insert("Vector3".into(), v3);
+    i.world.borrow_mut().mts.insert("Vector3".into(), v3);
 
     let v2 = i.table_ref(vec![]);
     i.register_in(&v2, "__add", v2_add);
@@ -500,7 +500,7 @@ fn install_metatables(i: &mut Interp) {
     i.register_in(&v2, "__unm", v2_unm);
     i.register_in(&v2, "__eq", v2_eq);
     i.register_in(&v2, "__tostring", v2_tostring);
-    i.world.mts.insert("Vector2".into(), v2);
+    i.world.borrow_mut().mts.insert("Vector2".into(), v2);
 
     let v3i = i.table_ref(vec![]);
     i.register_in(&v3i, "__add", v3i_add);
@@ -510,7 +510,7 @@ fn install_metatables(i: &mut Interp) {
     i.register_in(&v3i, "__unm", v3i_unm);
     i.register_in(&v3i, "__eq", v3i_eq);
     i.register_in(&v3i, "__tostring", v3i_tostring);
-    i.world.mts.insert("Vector3int16".into(), v3i);
+    i.world.borrow_mut().mts.insert("Vector3int16".into(), v3i);
 
     let v2i = i.table_ref(vec![]);
     i.register_in(&v2i, "__add", v2i_add);
@@ -520,7 +520,7 @@ fn install_metatables(i: &mut Interp) {
     i.register_in(&v2i, "__unm", v2i_unm);
     i.register_in(&v2i, "__eq", v2i_eq);
     i.register_in(&v2i, "__tostring", v2i_tostring);
-    i.world.mts.insert("Vector2int16".into(), v2i);
+    i.world.borrow_mut().mts.insert("Vector2int16".into(), v2i);
 
     for name in [
         "Region3",
@@ -533,7 +533,7 @@ fn install_metatables(i: &mut Interp) {
         let mt = i.table_ref(vec![]);
         i.register_in(&mt, "__eq", ud_eq);
         i.register_in(&mt, "__tostring", ud_tostring);
-        i.world.mts.insert(name.into(), mt);
+        i.world.borrow_mut().mts.insert(name.into(), mt);
     }
 
     let cf = i.table_ref(vec![]);
@@ -542,27 +542,27 @@ fn install_metatables(i: &mut Interp) {
     i.register_in(&cf, "__sub", cf_sub);
     i.register_in(&cf, "__eq", cf_eq);
     i.register_in(&cf, "__tostring", cf_tostring);
-    i.world.mts.insert("CFrame".into(), cf);
+    i.world.borrow_mut().mts.insert("CFrame".into(), cf);
 
     let c3 = i.table_ref(vec![]);
     i.register_in(&c3, "__eq", c3_eq);
     i.register_in(&c3, "__tostring", c3_tostring);
-    i.world.mts.insert("Color3".into(), c3);
+    i.world.borrow_mut().mts.insert("Color3".into(), c3);
 
     let u1 = i.table_ref(vec![]);
     i.register_in(&u1, "__eq", udim_eq);
     i.register_in(&u1, "__tostring", udim_tostring);
-    i.world.mts.insert("UDim".into(), u1);
+    i.world.borrow_mut().mts.insert("UDim".into(), u1);
 
     let u2 = i.table_ref(vec![]);
     i.register_in(&u2, "__eq", udim2_eq);
     i.register_in(&u2, "__tostring", udim2_tostring);
-    i.world.mts.insert("UDim2".into(), u2);
+    i.world.borrow_mut().mts.insert("UDim2".into(), u2);
 
     let nr = i.table_ref(vec![]);
     i.register_in(&nr, "__eq", nr_eq);
     i.register_in(&nr, "__tostring", nr_tostring);
-    i.world.mts.insert("NumberRange".into(), nr);
+    i.world.borrow_mut().mts.insert("NumberRange".into(), nr);
 
     for name in [
         "NumberSequenceKeypoint",
@@ -578,17 +578,17 @@ fn install_metatables(i: &mut Interp) {
         let mt = i.table_ref(vec![]);
         i.register_in(&mt, "__eq", ud_eq);
         i.register_in(&mt, "__tostring", ud_tostring);
-        i.world.mts.insert(name.into(), mt);
+        i.world.borrow_mut().mts.insert(name.into(), mt);
     }
 
     let rand = i.table_ref(vec![]);
     i.register_in(&rand, "__tostring", random_tostring);
-    i.world.mts.insert("Random".into(), rand);
+    i.world.borrow_mut().mts.insert("Random".into(), rand);
 
     let bc = i.table_ref(vec![]);
     i.register_in(&bc, "__eq", brick_eq);
     i.register_in(&bc, "__tostring", brick_tostring);
-    i.world.mts.insert("BrickColor".into(), bc);
+    i.world.borrow_mut().mts.insert("BrickColor".into(), bc);
 }
 
 // ---------------------------------------------------------------------------
@@ -744,7 +744,7 @@ fn check_datetime_year(unix: i64) -> LuaResult<()> {
 }
 
 fn rb_datetime_now(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    let unix = crate::stdlib::EPOCH_BASE + i.world.clock as i64;
+    let unix = crate::stdlib::EPOCH_BASE + i.world.borrow_mut().clock as i64;
     one(mk_datetime(i, unix, 0))
 }
 

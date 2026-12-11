@@ -310,7 +310,7 @@ pub fn call_library_function(path: &[String], args: Vec<Value>, luau: bool) -> O
     // A simulation note means the result depends on the host (a pointer, a NaN
     // spelling, ...). Such a value is not a portable literal, so compile-time
     // folding must refuse it instead of embedding host text in the output.
-    if !interp.simulated.is_empty() {
+    if !interp.simulated.borrow().is_empty() {
         return None;
     }
     Some(values)
@@ -429,7 +429,7 @@ pub fn call_library_function_with_callbacks(
     }
     let function = interp.global_path(path)?;
     let values = interp.call_value(&function, args).ok()?;
-    if !interp.simulated.is_empty() {
+    if !interp.simulated.borrow().is_empty() {
         return None;
     }
     Some(values)

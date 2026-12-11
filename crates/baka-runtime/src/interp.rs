@@ -5,9 +5,9 @@ use crate::value::*;
 use baka_ir::{Block, Expr, FastPowKind, FuncId, InterpPartIr, Literal, Module, Place, Statement, StmtKind, TableEntry, VarId};
 use baka_parser::{BinOp, Language, SourceMap, Span, UnOp};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, BTreeMap, HashMap, HashSet};
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -533,7 +533,210 @@ enum CallSite<'a> {
     Method(&'a [u8]),
 }
 
+/// Exact captured standard output, shared by the main chunk and every
+/// coroutine of one sandbox run. `print_limit` and `max_output_bytes` are
+/// enforced here so a suspended body cannot grow the stream separately.
+#[derive(Default)]
+pub(crate) struct Output {
+    pub(crate) bytes: Vec<u8>,
+    /// Newline count in `bytes`, kept in step with every append so the
+    /// `print_limit` line budget stays O(1) per write.
+    pub(crate) lines: usize,
+    /// Set when a write would exceed `RuntimeConfig::max_output_bytes`.
+    /// `conclude` turns the run into a budget failure even when a protected
+    /// call swallowed the fatal error.
+    pub(crate) overflowed: bool,
+}
+
+/// The suspension primitive of a running coroutine body.
+///
+/// The yielder is owned by the fiber frame that calls the body, and it stays
+/// valid for every resume of that fiber, including while the body is parked.
+/// It is stored as a raw pointer because `Interp` must not carry the
+/// `Yielder` lifetime into the thread value; the pointer is only read by
+/// `coroutine.yield` while the body is executing on its own stack.
+#[derive(Clone, Copy)]
+pub(crate) struct FiberHandle {
+    pub(crate) yielder: *const corosensei::Yielder<Vec<Value>, Vec<Value>>,
+}
+
+/// How a coroutine body leaves its fiber.
+pub(crate) enum CoroExit {
+    /// The body returned normally.
+    Return(Vec<Value>),
+    /// The body raised a catchable error.
+    Error(LuaError),
+}
+
+/// One stackful coroutine execution: the dormant or running body state.
+///
+/// The interpreter that runs the body lives inside the fiber closure, so a
+/// suspended coroutine owns its per-execution frame while every context shares
+/// the sandbox state through `Rc`.
+pub(crate) struct Coro {
+    pub(crate) fiber: corosensei::Coroutine<Vec<Value>, Vec<Value>, CoroExit>,
+}
+
+impl Coro {
+    pub(crate) fn new(fork: Fork, func: Value) -> Coro {
+        Coro {
+            fiber: corosensei::Coroutine::new(move |yielder, args| fork.run(yielder, func, args)),
+        }
+    }
+}
+
+impl std::fmt::Debug for Coro {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Coro").field("done", &self.fiber.done()).finish()
+    }
+}
+
+/// Everything a coroutine interpreter needs from its creator.
+///
+/// The fiber closure captures this value and builds the body interpreter on
+/// its own stack, so the root module is owned here instead of borrowed from
+/// the caller. All retained state is `'static`, which is what `Coroutine::new`
+/// requires; the borrowed `Interp<'a>` only exists inside the closure body.
+pub(crate) struct Fork {
+    pub(crate) config: RuntimeConfig,
+    pub(crate) module: Rc<Module>,
+    pub(crate) source: Rc<String>,
+    pub(crate) map: SourceMap,
+    pub(crate) root_name: Option<Rc<String>>,
+    pub(crate) root_display: Option<Rc<str>>,
+    pub(crate) globals: TableRef,
+    pub(crate) thread_env: TableRef,
+    pub(crate) shared: SharedHandles,
+}
+
+impl Fork {
+    fn run(
+        self,
+        yielder: &corosensei::Yielder<Vec<Value>, Vec<Value>>,
+        func: Value,
+        args: Vec<Value>,
+    ) -> CoroExit {
+        let Fork {
+            config,
+            module,
+            source,
+            map,
+            root_name,
+            root_display,
+            globals,
+            thread_env,
+            shared,
+        } = self;
+        // The body may belong to a loaded chunk of the other dialect, which
+        // enter_module selects when the function call starts. Until then the
+        // root module's dialect is the one this execution context runs in.
+        let luau = module.language == Language::Luau;
+        let module_ref: &Module = &module;
+        let mut interp = Interp {
+            module: module_ref,
+            config,
+            globals,
+            root_globals: shared.root_globals.clone(),
+            nil_env: false,
+            frame: Frame::root(),
+            frame_envs: Vec::new(),
+            active_funcs: Vec::new(),
+            thread_env,
+            main_func: None,
+            compiled: HashMap::new(),
+            source: source.clone(),
+            map: map.clone(),
+            line: 0,
+            depth: 0,
+            call_stack: Vec::new(),
+            chunk: None,
+            root_module: module_ref,
+            root_source: source,
+            root_map: map,
+            root_name,
+            root_display,
+            luau,
+            observed: BTreeMap::new(),
+            watch_last: BTreeMap::new(),
+            watch_broken: BTreeSet::new(),
+            fiber: Some(FiberHandle { yielder: yielder as *const _ }),
+            owns_sandbox: false,
+            string_lib: shared.string_lib.clone(),
+            type_metatables: shared.type_metatables.clone(),
+            steps: shared.steps.clone(),
+            native_epoch: Cell::new(0),
+            trace: shared.trace.clone(),
+            stdout: shared.stdout.clone(),
+            stdout_file: shared.stdout_file.clone(),
+            stdout_closed: shared.stdout_closed.clone(),
+            unsupported: shared.unsupported.clone(),
+            simulated: shared.simulated.clone(),
+            io_reads: shared.io_reads.clone(),
+            func_seq: shared.func_seq.clone(),
+            thread_seq: shared.thread_seq.clone(),
+            main_thread: shared.main_thread.clone(),
+            current_thread: shared.current_thread.clone(),
+            threads: shared.threads.clone(),
+            world: shared.world.clone(),
+            rng: shared.rng.clone(),
+            loaded_chunks: shared.loaded_chunks.clone(),
+            shared_root: shared.shared_root.clone(),
+        };
+        match interp.call_value(&func, args) {
+            Ok(vals) => CoroExit::Return(vals),
+            Err(Flow::Error(e)) => CoroExit::Error(e),
+            Err(flow) => CoroExit::Error(LuaError::new(format!(
+                "unexpected control flow in coroutine body: {flow:?}"
+            ))),
+        }
+    }
+}
+
+/// The handles every execution context of one run shares.
+///
+/// A coroutine fork clones this bundle; the contained `Rc`s point at the same
+/// objects as the creator, so globals, the step budget, captured output and
+/// the Roblox world are observed and mutated by both.
+#[derive(Clone)]
+pub(crate) struct SharedHandles {
+    pub(crate) root_globals: TableRef,
+    pub(crate) string_lib: TableRef,
+    pub(crate) type_metatables: Rc<RefCell<BTreeMap<&'static str, TableRef>>>,
+    pub(crate) steps: Rc<Cell<u64>>,
+    pub(crate) trace: Rc<RefCell<Trace>>,
+    pub(crate) stdout: Rc<RefCell<Output>>,
+    pub(crate) stdout_file: Value,
+    pub(crate) stdout_closed: Rc<Cell<bool>>,
+    pub(crate) unsupported: Rc<RefCell<BTreeSet<String>>>,
+    pub(crate) simulated: Rc<RefCell<BTreeSet<String>>>,
+    pub(crate) io_reads: Rc<Cell<u64>>,
+    pub(crate) func_seq: Rc<Cell<u64>>,
+    pub(crate) thread_seq: Rc<Cell<u64>>,
+    pub(crate) main_thread: Rc<RefCell<Thread>>,
+    pub(crate) current_thread: Rc<RefCell<Rc<RefCell<Thread>>>>,
+    pub(crate) threads: Rc<RefCell<Vec<Weak<RefCell<Thread>>>>>,
+    pub(crate) world: Rc<RefCell<crate::roblox::World>>,
+    pub(crate) rng: Rc<Cell<u64>>,
+    pub(crate) loaded_chunks: Rc<Cell<u32>>,
+    pub(crate) shared_root: Rc<RefCell<Option<Rc<Module>>>>,
+}
+
+/// The interpreter.
+///
+/// State is split into two groups. Everything under "shared sandbox state" is
+/// reached through an `Rc` and is the same object in the main execution and in
+/// every coroutine: globals, the string and type metatables, the step budget,
+/// captured output, notes, the sequence counters and the Roblox world. A
+/// coroutine suspension never copies those, so a body observes and mutates
+/// exactly what its resumer does.
+///
+/// Everything else belongs to one execution context. A coroutine gets a fresh
+/// frame, call stack and module cursor from `Fork::run`, and its body is
+/// interpreted on its own native stack, so no `&mut Interp` reborrow survives
+/// a suspension.
 pub struct Interp<'a> {
+    // -- per-execution state -------------------------------------------------
+
     pub(crate) module: &'a Module,
     pub(crate) config: RuntimeConfig,
     pub(crate) globals: TableRef,
@@ -544,14 +747,6 @@ pub struct Interp<'a> {
     /// global read or write raises until a lexical _ENV rebinding replaces it.
     /// The globals field still points at the root table for internal setup code.
     pub(crate) nil_env: bool,
-    pub(crate) string_lib: TableRef,
-    /// The metatables shared by every value of a primitive type. Lua keeps one
-    /// metatable per type for numbers, booleans, functions, threads and nil,
-    /// and one for every string. The string metatable is installed when the
-    /// string library opens, so `getmetatable("")` reaches exactly the same
-    /// live table that method lookup uses; user code may replace it through
-    /// `debug.setmetatable`.
-    pub(crate) type_metatables: std::cell::RefCell<std::collections::BTreeMap<&'static str, TableRef>>,
     pub(crate) frame: Rc<Frame>,
     /// The global environment table of every active frame, innermost last.
     /// The main chunk and each function invocation push one entry, so
@@ -572,50 +767,11 @@ pub struct Interp<'a> {
     pub(crate) compiled: HashMap<FuncId, Rc<Vec<Op<'a>>>>,
     pub(crate) source: Rc<String>,
     pub(crate) map: SourceMap,
-    pub(crate) steps: u64,
     /// Source line of the operation that is currently executing, used for
     /// environment-log events so every entry carries the line the script is on.
     pub(crate) line: u32,
     pub(crate) depth: u32,
-    /// Monotone counter of native invocations. A library error records the
-    /// frame that raised it, so the call site can rename the diagnostic only
-    /// when its own callee produced it, not a callback deeper inside.
-    pub(crate) native_epoch: u64,
     pub(crate) call_stack: Vec<CallInfo>,
-    pub(crate) trace: Trace,
-    /// Exact bytes written to the captured standard output.
-    pub(crate) stdout: Vec<u8>,
-    /// Newline count in `stdout`, kept in step with every append so the
-    /// `print_limit` line budget stays O(1) per write.
-    stdout_lines: usize,
-    /// Set when a write would exceed `RuntimeConfig::max_output_bytes`.
-    /// `conclude` turns the run into a budget failure even when a protected
-    /// call swallowed the fatal error.
-    stdout_overflowed: bool,
-    /// The `io.stdout` file value, shared by every access so identity
-    /// comparisons (`io.write("") == io.stdout`) hold.
-    pub(crate) stdout_file: Value,
-    /// Whether `io.stdout` was closed by the script.
-    pub(crate) stdout_closed: bool,
-    pub(crate) unsupported: BTreeSet<String>,
-    pub(crate) simulated: BTreeSet<String>,
-    /// Simulated `io.read` calls in this run. The result reports the total in
-    /// its simulation set, so a rewrite that adds or removes a read cannot
-    /// look identical to the verifier.
-    pub(crate) io_reads: u64,
-    pub(crate) func_seq: u64,
-    pub(crate) thread_seq: u64,
-    /// The main thread. The reference creates one for every state, so
-    /// `coroutine.running` reports it and `coroutine.status` calls it
-    /// running; nothing ever schedules it.
-    pub(crate) main_thread: Rc<RefCell<Thread>>,
-    /// Eager resume chain, innermost last. A thread in the chain that is not
-    /// at the end is normal, the last one is running. Real suspension would
-    /// save native stacks here, but the observable status is the same.
-    pub(crate) running_threads: Vec<Rc<RefCell<Thread>>>,
-    pub(crate) luau: bool,
-    pub(crate) world: crate::roblox::World,
-    pub(crate) rng: u64,
     /// The loaded chunk whose code this interpreter is currently running.
     pub(crate) chunk: Option<Rc<LoadedChunk>>,
     /// The chunk the interpreter was created for, used to re-enter it from a
@@ -627,14 +783,73 @@ pub struct Interp<'a> {
     pub(crate) root_name: Option<Rc<String>>,
     /// Printable identity of the root chunk for `short_src:line:` prefixes.
     pub(crate) root_display: Option<Rc<str>>,
-    /// Distinct chunks compiled by load/loadstring in this run.
-    pub(crate) loaded_chunks: u32,
+    pub(crate) luau: bool,
     /// Snapshot of watched main-chunk locals, taken when the main chunk ends.
-    pub(crate) observed: std::collections::BTreeMap<VarId, Value>,
+    pub(crate) observed: BTreeMap<VarId, Value>,
     /// Last exact non-negative integer written to each watched local, and the
     /// watched locals whose history already failed the monotone-exact test.
-    watch_last: std::collections::BTreeMap<VarId, i64>,
-    watch_broken: std::collections::BTreeSet<VarId>,
+    watch_last: BTreeMap<VarId, i64>,
+    watch_broken: BTreeSet<VarId>,
+    /// The body this execution is running, when it is a coroutine.
+    pub(crate) fiber: Option<FiberHandle>,
+    /// True only for the interpreter that owns the run and breaks the `_G`
+    /// cycle when it is dropped. A coroutine fork must not do that while the
+    /// resumer is still alive.
+    pub(crate) owns_sandbox: bool,
+
+    // -- shared sandbox state ------------------------------------------------
+
+    pub(crate) string_lib: TableRef,
+    /// The metatables shared by every value of a primitive type. Lua keeps one
+    /// metatable per type for numbers, booleans, functions, threads and nil,
+    /// and one for every string. The string metatable is installed when the
+    /// string library opens, so `getmetatable("")` reaches exactly the same
+    /// live table that method lookup uses; user code may replace it through
+    /// `debug.setmetatable`.
+    pub(crate) type_metatables: Rc<RefCell<BTreeMap<&'static str, TableRef>>>,
+    /// Operations executed by every context of the run. Counting is shared so a
+    /// coroutine cannot get a fresh budget from its resumer.
+    pub(crate) steps: Rc<Cell<u64>>,
+    /// Monotone counter of native invocations in this execution context. A
+    /// library error records the frame that raised it, so the call site can
+    /// rename the diagnostic only when its own callee produced it, not a
+    /// callback deeper inside. Every coroutine starts its own counter; a
+    /// suspension never retargets an error across contexts.
+    pub(crate) native_epoch: Cell<u64>,
+    pub(crate) trace: Rc<RefCell<Trace>>,
+    /// Exact bytes written to the captured standard output.
+    pub(crate) stdout: Rc<RefCell<Output>>,
+    /// The `io.stdout` file value, shared by every access so identity
+    /// comparisons (`io.write("") == io.stdout`) hold.
+    pub(crate) stdout_file: Value,
+    /// Whether `io.stdout` was closed by the script.
+    pub(crate) stdout_closed: Rc<Cell<bool>>,
+    pub(crate) unsupported: Rc<RefCell<BTreeSet<String>>>,
+    pub(crate) simulated: Rc<RefCell<BTreeSet<String>>>,
+    /// Simulated `io.read` calls in this run. The result reports the total in
+    /// its simulation set, so a rewrite that adds or removes a read cannot
+    /// look identical to the verifier.
+    pub(crate) io_reads: Rc<Cell<u64>>,
+    pub(crate) func_seq: Rc<Cell<u64>>,
+    pub(crate) thread_seq: Rc<Cell<u64>>,
+    /// The main thread. The reference creates one for every state, so
+    /// `coroutine.running` reports it and `coroutine.status` calls it
+    /// running; nothing ever schedules it.
+    pub(crate) main_thread: Rc<RefCell<Thread>>,
+    /// The thread whose body is executing right now. It is the main thread
+    /// while no resume is in progress, and the innermost resumed coroutine
+    /// otherwise. The resumer is normal until control comes back.
+    pub(crate) current_thread: Rc<RefCell<Rc<RefCell<Thread>>>>,
+    /// Every coroutine thread created in this run, weakly. End-of-run cleanup
+    /// drops suspended fibers without executing their remaining bodies.
+    pub(crate) threads: Rc<RefCell<Vec<Weak<RefCell<Thread>>>>>,
+    pub(crate) world: Rc<RefCell<crate::roblox::World>>,
+    pub(crate) rng: Rc<Cell<u64>>,
+    /// Distinct chunks compiled by load/loadstring in this run.
+    pub(crate) loaded_chunks: Rc<Cell<u32>>,
+    /// The root module owned by the sandbox, filled lazily when the first
+    /// coroutine needs to outlive the interpreter that was built from a borrow.
+    pub(crate) shared_root: Rc<RefCell<Option<Rc<Module>>>>,
 }
 
 impl<'a> Interp<'a> {
@@ -663,20 +878,21 @@ impl<'a> Interp<'a> {
     /// the caller's global table, so rebuilding the library per call would be
     /// wasted work.
     fn base(module: &'a Module, source: &str, config: RuntimeConfig) -> Self {
-        let trace = Trace::new(config.trace, config.trace_cap);
+        let trace = Rc::new(RefCell::new(Trace::new(config.trace, config.trace_cap)));
         let globals: TableRef = Rc::new(RefCell::new(Table::new()));
         let string_lib: TableRef = Rc::new(RefCell::new(Table::new()));
         let string_metatable: TableRef = Rc::new(RefCell::new(Table::new()));
         string_metatable
             .borrow_mut()
             .set_str("__index", Value::Table(string_lib.clone()));
-        let mut type_metatables = std::collections::BTreeMap::new();
+        let mut type_metatables = BTreeMap::new();
         type_metatables.insert("string", string_metatable);
         let world = crate::roblox::World::new();
         let source_rc = Rc::new(source.to_string());
         let map = SourceMap::new(source);
         let main_thread = Rc::new(RefCell::new(Thread::new(0, Value::Nil)));
         main_thread.borrow_mut().status = ThreadStatus::Running;
+        let current_thread = Rc::new(RefCell::new(main_thread.clone()));
         let luau = module.language == Language::Luau;
         let root_name = config.chunk_name.as_ref().map(|name| Rc::new(name.clone()));
         let root_display = root_name
@@ -689,8 +905,6 @@ impl<'a> Interp<'a> {
             root_globals: globals.clone(),
             nil_env: false,
             thread_env: globals,
-            string_lib,
-            type_metatables: std::cell::RefCell::new(type_metatables),
             frame: Frame::root(),
             frame_envs: Vec::new(),
             active_funcs: Vec::new(),
@@ -698,37 +912,124 @@ impl<'a> Interp<'a> {
             compiled: HashMap::new(),
             source: source_rc.clone(),
             map: map.clone(),
+            line: 0,
+            depth: 0,
+            call_stack: Vec::new(),
+            chunk: None,
             root_module: module,
             root_source: source_rc,
             root_map: map,
             root_name,
             root_display,
-            steps: 0,
-            line: 0,
-            depth: 0,
-            native_epoch: 0,
-            call_stack: Vec::new(),
-            trace,
-            stdout: Vec::new(),
-            stdout_lines: 0,
-            stdout_overflowed: false,
-            stdout_file: Value::Nil,
-            stdout_closed: false,
-            unsupported: BTreeSet::new(),
-            simulated: BTreeSet::new(),
-            io_reads: 0,
-            func_seq: 1,
-            thread_seq: 1,
-            main_thread,
-            running_threads: Vec::new(),
             luau,
-            world,
-            rng: 0x2545F4914F6CDD1D,
-            chunk: None,
-            loaded_chunks: 0,
-            observed: std::collections::BTreeMap::new(),
-            watch_last: std::collections::BTreeMap::new(),
-            watch_broken: std::collections::BTreeSet::new(),
+            observed: BTreeMap::new(),
+            watch_last: BTreeMap::new(),
+            watch_broken: BTreeSet::new(),
+            fiber: None,
+            owns_sandbox: true,
+            string_lib,
+            type_metatables: Rc::new(RefCell::new(type_metatables)),
+            steps: Rc::new(Cell::new(0)),
+            native_epoch: Cell::new(0),
+            trace,
+            stdout: Rc::new(RefCell::new(Output::default())),
+            stdout_file: Value::Nil,
+            stdout_closed: Rc::new(Cell::new(false)),
+            unsupported: Rc::new(RefCell::new(BTreeSet::new())),
+            simulated: Rc::new(RefCell::new(BTreeSet::new())),
+            io_reads: Rc::new(Cell::new(0)),
+            func_seq: Rc::new(Cell::new(1)),
+            thread_seq: Rc::new(Cell::new(1)),
+            main_thread,
+            current_thread,
+            threads: Rc::new(RefCell::new(Vec::new())),
+            world: Rc::new(RefCell::new(world)),
+            rng: Rc::new(Cell::new(0x2545F4914F6CDD1D)),
+            loaded_chunks: Rc::new(Cell::new(0)),
+            shared_root: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// The shared handles a coroutine fork receives.
+    fn shared_handles(&self) -> SharedHandles {
+        SharedHandles {
+            root_globals: self.root_globals.clone(),
+            string_lib: self.string_lib.clone(),
+            type_metatables: self.type_metatables.clone(),
+            steps: self.steps.clone(),
+            trace: self.trace.clone(),
+            stdout: self.stdout.clone(),
+            stdout_file: self.stdout_file.clone(),
+            stdout_closed: self.stdout_closed.clone(),
+            unsupported: self.unsupported.clone(),
+            simulated: self.simulated.clone(),
+            io_reads: self.io_reads.clone(),
+            func_seq: self.func_seq.clone(),
+            thread_seq: self.thread_seq.clone(),
+            main_thread: self.main_thread.clone(),
+            current_thread: self.current_thread.clone(),
+            threads: self.threads.clone(),
+            world: self.world.clone(),
+            rng: self.rng.clone(),
+            loaded_chunks: self.loaded_chunks.clone(),
+            shared_root: self.shared_root.clone(),
+        }
+    }
+
+    /// The root module as an owned value, cloned once per run and shared by
+    /// every coroutine created from this sandbox.
+    fn root_module_owned(&self) -> Rc<Module> {
+        if let Some(root) = self.shared_root.borrow().clone() {
+            return root;
+        }
+        let root = Rc::new(self.root_module.clone());
+        self.shared_root.borrow_mut().replace(root.clone());
+        root
+    }
+
+    /// Create a stackful coroutine thread with the same shared sandbox state
+    /// and root module as this interpreter.
+    ///
+    /// The body is not executed here. `coroutine.resume` switches to the fiber
+    /// and the body interpreter is built inside it on the first resume.
+    pub(crate) fn create_thread(&mut self, func: Value) -> Rc<RefCell<Thread>> {
+        let id = self.thread_seq.get();
+        self.thread_seq.set(id + 1);
+        let fork = Fork {
+            config: self.config.clone(),
+            module: self.root_module_owned(),
+            source: self.root_source.clone(),
+            map: self.root_map.clone(),
+            root_name: self.root_name.clone(),
+            root_display: self.root_display.clone(),
+            globals: self.root_globals.clone(),
+            thread_env: self.thread_env.clone(),
+            shared: self.shared_handles(),
+        };
+        let thread = Rc::new(RefCell::new(Thread::new(id, func.clone())));
+        thread.borrow_mut().coro = Some(Coro::new(fork, func));
+        self.threads.borrow_mut().push(Rc::downgrade(&thread));
+        thread
+    }
+
+    /// Drop every suspended coroutine without running its remaining body.
+    ///
+    /// A suspended fiber holds an interpreter that owns `Rc` handles back into
+    /// this sandbox, so a thread reachable from the globals would form a cycle
+    /// that outlives the run. Breaking it at the end of the run keeps the
+    /// documented rule: a suspended body is stored, never completed.
+    fn close_threads(&mut self) {
+        let threads = std::mem::take(&mut *self.threads.borrow_mut());
+        for weak in threads {
+            if let Some(thread) = weak.upgrade() {
+                let coro = thread.borrow_mut().coro.take();
+                drop(coro);
+                let mut thread = thread.borrow_mut();
+                if thread.status != ThreadStatus::Dead {
+                    thread.status = ThreadStatus::Dead;
+                    thread.dead = true;
+                }
+            }
         }
     }
 
@@ -740,23 +1041,6 @@ impl<'a> Interp<'a> {
 
     pub fn module(&self) -> &'a Module {
         self.module
-    }
-
-    /// True when `co` is the innermost executing thread, or the main thread
-    /// while no resume is in progress. A nested resume runs the callee body
-    /// synchronously, so the resumer is only normal in between.
-    pub(crate) fn thread_is_current(&self, co: &Rc<RefCell<Thread>>) -> bool {
-        match self.running_threads.last() {
-            Some(last) => Rc::ptr_eq(last, co),
-            None => Rc::ptr_eq(&self.main_thread, co),
-        }
-    }
-
-    /// True when `co` is active anywhere in the resume chain. The main thread
-    /// is the implicit bottom while a resume is running, so it is normal then.
-    pub(crate) fn thread_is_active(&self, co: &Rc<RefCell<Thread>>) -> bool {
-        self.running_threads.iter().any(|t| Rc::ptr_eq(t, co))
-            || (!self.running_threads.is_empty() && Rc::ptr_eq(&self.main_thread, co))
     }
 
     pub fn globals(&self) -> TableRef {
@@ -1157,20 +1441,20 @@ impl<'a> Interp<'a> {
     }
 
     pub fn unsupported_api(&mut self, api: &str) -> Flow {
-        self.unsupported.insert(api.to_string());
-        self.trace.note_unsupported(api);
+        self.unsupported.borrow_mut().insert(api.to_string());
+        self.trace.borrow_mut().note_unsupported(api);
         Flow::Error(LuaError::unsupported(api))
     }
 
     pub fn note_unsupported(&mut self, api: &str) {
-        self.unsupported.insert(api.to_string());
-        self.trace.note_unsupported(api);
+        self.unsupported.borrow_mut().insert(api.to_string());
+        self.trace.borrow_mut().note_unsupported(api);
     }
 
     /// Record a semantic approximation that is deliberate and documented, as
     /// opposed to an API that cannot be executed at all.
     pub fn note_simulated(&mut self, what: &str) {
-        self.simulated.insert(what.to_string());
+        self.simulated.borrow_mut().insert(what.to_string());
     }
 
     /// Append bytes to the captured standard output.
@@ -1179,13 +1463,14 @@ impl<'a> Interp<'a> {
     /// once the newline count reaches `print_limit`, preserving the old
     /// line-count capture limit, and a write that would push the stream past
     /// `RuntimeConfig::max_output_bytes` raises a fatal budget error and
-    /// latches `stdout_overflowed` so the run can never be verification
+    /// latches `Output::overflowed` so the run can never be verification
     /// evidence even if a protected call caught the error.
     pub(crate) fn write_stdout(&mut self, bytes: &[u8]) -> LuaResult<()> {
         if !self.config.capture_output || bytes.is_empty() {
             return Ok(());
         }
-        let remaining = self.config.print_limit.saturating_sub(self.stdout_lines);
+        let mut out = self.stdout.borrow_mut();
+        let remaining = self.config.print_limit.saturating_sub(out.lines);
         if remaining == 0 {
             return Ok(());
         }
@@ -1203,25 +1488,25 @@ impl<'a> Interp<'a> {
             }
         }
         let accepted = &bytes[..take];
-        if self.stdout.len().saturating_add(accepted.len()) > self.config.max_output_bytes {
-            self.stdout_overflowed = true;
+        if out.bytes.len().saturating_add(accepted.len()) > self.config.max_output_bytes {
+            out.overflowed = true;
             return Err(Flow::Error(LuaError::fatal(
                 ErrorKind::Budget,
                 "output byte budget exceeded",
             )));
         }
-        self.stdout.extend_from_slice(accepted);
-        self.stdout_lines += accepted.iter().filter(|byte| **byte == b'\n').count();
+        out.bytes.extend_from_slice(accepted);
+        out.lines += accepted.iter().filter(|byte| **byte == b'\n').count();
         Ok(())
     }
 
     pub fn rng_next(&mut self) -> u64 {
         // xorshift64*
-        let mut x = self.rng;
+        let mut x = self.rng.get();
         x ^= x >> 12;
         x ^= x << 25;
         x ^= x >> 27;
-        self.rng = x;
+        self.rng.set(x);
         x.wrapping_mul(0x2545F4914F6CDD1D)
     }
 
@@ -1230,8 +1515,8 @@ impl<'a> Interp<'a> {
     }
 
     pub fn next_func_id(&mut self) -> u64 {
-        let id = self.func_seq;
-        self.func_seq += 1;
+        let id = self.func_seq.get();
+        self.func_seq.set(id + 1);
         id
     }
 
@@ -1387,11 +1672,20 @@ impl<'a> Interp<'a> {
 
     fn conclude(&mut self, started: Instant, result: LuaResult<Vec<Value>>) -> ExecResult {
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // A suspended coroutine is never completed at end of run: dropping its
+        // fiber releases the shared state without executing the rest of the
+        // body, and breaks the globals -> thread -> fiber -> shared cycle.
+        self.close_threads();
         let (status, returns, error) = match result {
             Ok(vals) => (RunStatus::Completed, vals, None),
             Err(Flow::Error(e)) => {
-                if self.trace.level == TraceLevel::Full {
-                    self.trace.push(TraceKind::Error, self.line, e.message.clone(), None);
+                if self.trace.borrow().level == TraceLevel::Full {
+                    self.trace.borrow_mut().push(
+                        TraceKind::Error,
+                        self.line,
+                        e.message.clone(),
+                        None,
+                    );
                 }
                 let status = match e.kind {
                     ErrorKind::Budget | ErrorKind::Timeout => RunStatus::BudgetExceeded,
@@ -1404,23 +1698,35 @@ impl<'a> Interp<'a> {
             Err(Flow::Return(vals)) => (RunStatus::Completed, vals, None),
             Err(flow) => {
                 let err = LuaError::new(format!("unexpected control flow in main chunk: {flow:?}"));
-                if self.trace.level == TraceLevel::Full {
-                    self.trace.push(TraceKind::Error, self.line, err.message.clone(), None);
+                if self.trace.borrow().level == TraceLevel::Full {
+                    self.trace.borrow_mut().push(
+                        TraceKind::Error,
+                        self.line,
+                        err.message.clone(),
+                        None,
+                    );
                 }
                 (RunStatus::Error, Vec::new(), Some(RuntimeError::from(err)))
             }
         };
-        let mut simulated = self.simulated.clone();
-        if self.io_reads > 0 {
+        let mut simulated = self.simulated.borrow().clone();
+        let io_reads = self.io_reads.get();
+        if io_reads > 0 {
             simulated.insert(format!(
-                "io.read called {} time(s) with empty hosted input",
-                self.io_reads
+                "io.read called {io_reads} time(s) with empty hosted input"
             ));
         }
-        let stdout = std::mem::take(&mut self.stdout);
+        let stdout = {
+            let mut out = self.stdout.borrow_mut();
+            let bytes = std::mem::take(&mut out.bytes);
+            out.lines = 0;
+            bytes
+        };
         let output = display_lines(&stdout);
-        self.stdout_lines = 0;
-        let overflowed = std::mem::take(&mut self.stdout_overflowed);
+        let overflowed = {
+            let mut out = self.stdout.borrow_mut();
+            std::mem::take(&mut out.overflowed)
+        };
         // A swallowed fatal budget error still disqualifies the run: a
         // truncated stream must never look like a successful comparison.
         let (status, error) = if overflowed {
@@ -1440,10 +1746,10 @@ impl<'a> Interp<'a> {
             stdout,
             output,
             error,
-            trace: self.trace.clone(),
-            steps: self.steps,
+            trace: self.trace.borrow().clone(),
+            steps: self.steps.get(),
             elapsed_ms,
-            unsupported: self.unsupported.clone(),
+            unsupported: self.unsupported.borrow().clone(),
             simulated,
             watched: std::mem::take(&mut self.observed),
             watched_monotone: self
@@ -1457,8 +1763,11 @@ impl<'a> Interp<'a> {
 
     fn drain_tasks(&mut self) -> LuaResult<()> {
         let mut ran = 0usize;
-        while let Some(task) = self.world.pop_task() {
-            self.world.clock = self.world.clock.max(task.delay);
+        loop {
+            let task = self.world.borrow_mut().pop_task();
+            let Some(task) = task else { break };
+            let clock = self.world.borrow().clock.max(task.delay);
+            self.world.borrow_mut().clock = clock;
             if ran >= 100_000 {
                 return Err(LuaError::fatal(ErrorKind::Budget, "task queue budget exhausted").into());
             }
@@ -1614,11 +1923,12 @@ impl<'a> Interp<'a> {
     }
 
     pub(crate) fn step(&mut self) -> LuaResult<()> {
-        self.steps += 1;
-        if self.steps >= self.config.max_steps {
+        let steps = self.steps.get() + 1;
+        self.steps.set(steps);
+        if steps >= self.config.max_steps {
             return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "execution step budget exhausted")));
         }
-        if self.steps & 0x3FF == 0 {
+        if steps & 0x3FF == 0 {
             if let Some(d) = self.config.deadline {
                 if Instant::now() >= d {
                     return Err(Flow::Error(LuaError::fatal(ErrorKind::Timeout, "execution deadline exceeded")));
@@ -1960,8 +2270,8 @@ impl<'a> Interp<'a> {
                 }
             }
             Expr::Global(name) => {
-                if self.trace.level == TraceLevel::Full {
-                    self.trace.push(TraceKind::GlobalRead, self.line, name.clone(), None);
+                if self.trace.borrow().level == TraceLevel::Full {
+                    self.trace.borrow_mut().push(TraceKind::GlobalRead, self.line, name.clone(), None);
                 }
                 self.get_global(name)
             }
@@ -1975,7 +2285,8 @@ impl<'a> Interp<'a> {
                 // classes through a copied environment table, so this event is
                 // the only place that names which entry was absent.
                 if value.is_nil() {
-                    match self.trace.level {
+                    let level = self.trace.borrow().level;
+                    match level {
                         TraceLevel::Full => {
                             let key = match &k {
                                 Value::Str(s) => format!("'{}'", String::from_utf8_lossy(s)),
@@ -1983,14 +2294,14 @@ impl<'a> Interp<'a> {
                                 Value::Num(n) => n.to_string(),
                                 other => other.type_name().to_string(),
                             };
-                            self.trace.push(
+                            self.trace.borrow_mut().push(
                                 TraceKind::TableRead,
                                 self.line,
                                 format!("{key} -> nil"),
                                 None,
                             );
                         }
-                        TraceLevel::Summary => self.trace.counters.table_reads += 1,
+                        TraceLevel::Summary => self.trace.borrow_mut().counters.table_reads += 1,
                         TraceLevel::Off => {}
                     }
                 }
@@ -2002,7 +2313,7 @@ impl<'a> Interp<'a> {
             }
             Expr::Closure(fid) => {
                 let name = self.module.function(*fid).name.clone();
-                self.trace.counters.closures += 1;
+                self.trace.borrow_mut().counters.closures += 1;
                 // Snapshot the visible cells now. A loop iteration declares a
                 // fresh cell for its control/local variables, so resolving
                 // them through `env` at call time would see the last
@@ -2100,7 +2411,7 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
-                self.trace.counters.strings += 1;
+                self.trace.borrow_mut().counters.strings += 1;
                 Ok(Value::str(out))
             }
             Expr::TypeAssert(inner, _) => self.eval(inner),
@@ -2198,7 +2509,7 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        self.trace.counters.tables += 1;
+        self.trace.borrow_mut().counters.tables += 1;
         if array_index as usize > self.config.max_table_entries {
             return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "table entry budget exceeded")));
         }
@@ -2251,8 +2562,8 @@ impl<'a> Interp<'a> {
         match f {
             Value::Function(lf) => self.call_lua(lf, args),
             Value::Native(nf) => {
-                self.native_epoch += 1;
-                let epoch = self.native_epoch;
+                let epoch = self.native_epoch.get() + 1;
+                self.native_epoch.set(epoch);
                 let argc = args.len();
                 if self.depth >= self.config.max_depth {
                     return Err(Flow::Error(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded")));
@@ -2269,7 +2580,7 @@ impl<'a> Interp<'a> {
                     defined: None,
                     last_defined: None,
                 });
-                self.trace.push(TraceKind::Call, self.line, nf.name.to_string(), Some(self.depth));
+                self.trace.borrow_mut().push(TraceKind::Call, self.line, nf.name.to_string(), Some(self.depth));
                 self.frame_envs.push(self.thread_env.clone());
                 self.active_funcs.push(None);
                 let position = self.where_position(1);
@@ -2280,7 +2591,7 @@ impl<'a> Interp<'a> {
                 self.depth -= 1;
                 match result {
                     Ok(v) => {
-                        self.trace.push(TraceKind::Return, self.line, nf.name.to_string(), None);
+                        self.trace.borrow_mut().push(TraceKind::Return, self.line, nf.name.to_string(), None);
                         Ok(v)
                     }
                     Err(Flow::Error(mut e)) => {
@@ -2306,8 +2617,8 @@ impl<'a> Interp<'a> {
                 }
             }
             Value::Builtin(bf) => {
-                self.native_epoch += 1;
-                let epoch = self.native_epoch;
+                let epoch = self.native_epoch.get() + 1;
+                self.native_epoch.set(epoch);
                 let argc = args.len();
                 if self.depth >= self.config.max_depth {
                     return Err(LuaError::fatal(ErrorKind::Budget, "stack depth limit exceeded").into());
@@ -2324,7 +2635,7 @@ impl<'a> Interp<'a> {
                     defined: None,
                     last_defined: None,
                 });
-                self.trace.counters.stdlib_calls += 1;
+                self.trace.borrow_mut().counters.stdlib_calls += 1;
                 self.frame_envs.push(self.thread_env.clone());
                 self.active_funcs.push(None);
                 let position = self.where_position(1);
@@ -2393,7 +2704,7 @@ impl<'a> Interp<'a> {
         args: Vec<Value>,
         site: CallSite<'a>,
     ) -> LuaResult<Vec<Value>> {
-        let epoch = self.native_epoch + 1;
+        let epoch = self.native_epoch.get() + 1;
         let argc = args.len();
         match self.call_value(f, args) {
             Ok(values) => Ok(values),
@@ -2630,7 +2941,7 @@ impl<'a> Interp<'a> {
             defined: Some(defined),
             last_defined: Some(last_defined),
         });
-        self.trace.push(TraceKind::Call, self.line, name, Some(self.depth));
+        self.trace.borrow_mut().push(TraceKind::Call, self.line, name, Some(self.depth));
         let frame_env = self.function_env(lf);
         self.frame_envs.push(frame_env);
         self.active_funcs.push(Some(lf.clone()));
@@ -2643,7 +2954,7 @@ impl<'a> Interp<'a> {
         self.depth -= 1;
         match result {
             Ok(v) => {
-                self.trace.push(TraceKind::Return, self.line, "return", None);
+                self.trace.borrow_mut().push(TraceKind::Return, self.line, "return", None);
                 Ok(v)
             }
             Err(Flow::Error(mut e)) => {
@@ -2759,10 +3070,10 @@ impl<'a> Interp<'a> {
                     // globals. Recording the key names the global that a later
                     // failure was reached through, which direct `Expr::Global`
                     // tracing cannot see.
-                    if self.trace.level == TraceLevel::Full && self.is_environment_table(t) {
+                    if self.trace.borrow().level == TraceLevel::Full && self.is_environment_table(t) {
                         if let Value::Str(s) = &k {
                             if let Ok(name) = std::str::from_utf8(s) {
-                                self.trace.push(
+                                self.trace.borrow_mut().push(
                                     TraceKind::GlobalRead,
                                     self.line,
                                     name.to_string(),
@@ -2888,7 +3199,7 @@ impl<'a> Interp<'a> {
                                     "table entry budget exceeded",
                                 )));
                             }
-                            self.trace.push(TraceKind::TableWrite, self.line, key.type_name().to_string(), None);
+                            self.trace.borrow_mut().push(TraceKind::TableWrite, self.line, key.type_name().to_string(), None);
                             t.borrow_mut().set(key_n, value);
                             return Ok(());
                         }
@@ -3193,7 +3504,7 @@ impl<'a> Interp<'a> {
                 let mut out = Vec::with_capacity(x.len() + y.len());
                 out.extend_from_slice(&x);
                 out.extend_from_slice(&y);
-                self.trace.counters.strings += 1;
+                self.trace.borrow_mut().counters.strings += 1;
                 Ok(Value::str(out))
             }
             _ => {
@@ -3393,6 +3704,12 @@ fn arith_numbers(op: BinOp, a: Number, b: Number, luau: bool) -> Number {
 /// table inspected after the run simply no longer lists itself under `_G`.
 impl Drop for Interp<'_> {
     fn drop(&mut self) {
+        // Only the interpreter that owns the sandbox tears down the cycle; a
+        // coroutine fork shares the same tables and must leave them alive for
+        // its resumer.
+        if !self.owns_sandbox {
+            return;
+        }
         for table in [&self.globals, &self.root_globals] {
             let is_self = matches!(
                 table.borrow().get_str("_G"),
