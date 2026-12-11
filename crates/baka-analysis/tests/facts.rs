@@ -182,7 +182,7 @@ fn many_functions_stay_linear_in_the_table_alias_scan() {
     let (module, facts) = collect(&src);
     let elapsed = started.elapsed();
 
-    assert_eq!(module.functions.len(), 4_001, "the main chunk and every function");
+    assert_eq!(module.functions.len(), 8_001, "the main chunk, 4,000 named functions and 4,000 closures");
     assert!(!facts.table_fields.is_empty(), "every stable table is still recorded");
     assert!(
         elapsed < std::time::Duration::from_secs(10),
