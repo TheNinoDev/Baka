@@ -827,7 +827,11 @@ state the fork was met in re-enters that same arm, so the arm and its test are
 rebuilt as a loop in the position the path reached it. With no effects on
 either side the loop is a `repeat ... until`; otherwise each effect stays on
 its own path inside a `while true`, and the other side's target arm continues
-after the loop. A fork side may also store a state the trace visited earlier:
+after the loop. A side that instead jumps through a fixed chain of other arms
+until it returns to the fork's state rebuilds the chain as the lap and prints
+the visit at the end of the body; the leaving side's effects, its chain and its
+return run after the loop. A chain that meets another fork keeps the dispatcher.
+A fork side may also store a state the trace visited earlier:
 the visits between that state and the fork then form the lap of a recovered
 loop. The region is moved, not reprinted, so a declaration in it is still made
 once per lap; a lap that declares a captured or nested local keeps the binding
@@ -866,10 +870,11 @@ helper that captures the dispatcher state, an effect helper argument that would
 read the dispatcher state or the state cell after the loop is removed, an
 update that does not fold for the state the trace reaches, a resolved guard
 whose update reads a local it declares, and a handler closure that is also
-called outside the dispatcher. A fork is preserved when a path cycles through a
-state other than the one the fork was met in or closes that cycle after a branch
-or another cycle was already emitted, when the loop already exits at the stored
-state, when the arm that would become the loop declares a captured, nested or
+called outside the dispatcher. A fork is preserved when a path closes a cycle
+that never returns to the state the fork was met in, when the chain back to that
+state meets another fork, when the cycle closes after a branch or another cycle
+was already emitted, when the loop already exits at the stored state, when the
+arm that would become the loop declares a captured, nested or
 `_ENV` local, when a hoisted arm's path merges into the enclosing trace, or when
 a returning side writes the state, jumps out of the recovered region or contains
 another return. A fork path is also preserved when it reaches a returning fork

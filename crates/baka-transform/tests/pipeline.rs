@@ -1366,6 +1366,129 @@ return x, r"#;
 }
 
 #[test]
+fn unflattens_a_nested_fork_that_cycles_back_through_another_arm() {
+    // Following the outer fork's true path reaches a second fork. Its
+    // repeating side jumps to an arm whose work returns to the fork's own
+    // state, so the second fork is a loop header and the visit is its lap
+    // body. The other side stops the dispatcher; the code after the loop runs.
+    let src = r#"local function go(a)
+  local st = 1
+  local x = 0
+  local y = 0
+  while st ~= 0 do
+    if st == 1 then
+      if a then st = 2 else st = 3 end
+    elseif st == 2 then
+      st = 4
+    elseif st == 3 then
+      st = 0
+    elseif st == 4 then
+      x = x + 1
+      if x < 4 then st = 5 else st = 6 end
+    elseif st == 5 then
+      y = y + 10
+      st = 4
+    elseif st == 6 then
+      st = 0
+    end
+  end
+  return x, y
+end
+local a, b = go(true)
+local c, d = go(false)
+return a, b, c, d"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[4, 30, 0, 0]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("st ~= 0"), "the dispatcher survived:\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 1,
+        "the dispatcher was not recovered:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("while x < 4"),
+        "the nested cycle was not rebuilt:\n{unflattened}"
+    );
+}
+
+#[test]
+fn unflattens_a_nested_cycle_whose_leaving_side_returns() {
+    // The same cycle as the Mercury state machine: the side that leaves the
+    // fork's test returns from the enclosing function instead of stopping the
+    // loop, so the rebuilt loop is followed by that return and the trace ends.
+    let src = r#"local function go(a)
+  local st = 1
+  local x = 0
+  local y = 0
+  while st ~= 0 do
+    if st == 1 then
+      if a then st = 2 else st = 3 end
+    elseif st == 2 then
+      st = 4
+    elseif st == 3 then
+      st = 0
+    elseif st == 4 then
+      x = x + 1
+      if x < 4 then st = 5 else st = 6 end
+    elseif st == 5 then
+      y = y + 10
+      st = 4
+    elseif st == 6 then
+      return x, y + 100
+    end
+  end
+  return x, y
+end
+local a, b = go(true)
+local c, d = go(false)
+return a, b, c, d"#;
+    let (code, sig) = check_passes(src);
+    assert_eq!(sig, "Completed|[4, 130, 0, 0]|[]", "wrong result: {sig}\n{code}");
+    assert!(!code.contains("st ~= 0"), "the dispatcher survived:\n{code}");
+    let (unflattened, dispatchers) = unflatten_only(src);
+    assert_eq!(
+        dispatchers, 1,
+        "the dispatcher was not recovered:\n{unflattened}"
+    );
+    assert!(
+        unflattened.contains("return x, y + 100"),
+        "the leaving side's return was not rebuilt:\n{unflattened}"
+    );
+}
+
+#[test]
+fn keeps_a_nested_cycle_whose_back_path_meets_another_fork() {
+    // The chain from the fork's repeating side meets a second two-way choice
+    // before it can return to the fork, so a lap is not a fixed sequence of
+    // arms and the flattened dispatcher stays.
+    let src = r#"local st = 1
+local x = 0
+while st ~= 0 do
+  if st == 1 then
+    x = x + 1
+    if x < 5 then st = 2 else st = 9 end
+  elseif st == 2 then
+    st = 3
+  elseif st == 3 then
+    if x < 2 then st = 4 else st = 8 end
+  elseif st == 4 then
+    x = x + 1
+    if x == 2 then st = 3 else st = 5 end
+  elseif st == 5 then
+    st = 2
+  elseif st == 8 then
+    st = 0
+  elseif st == 9 then
+    st = 0
+  end
+end
+return x"#;
+    let (code, dispatchers) = unflatten_only(src);
+    assert_eq!(dispatchers, 0, "the dispatcher was recovered:\n{code}");
+    assert!(code.contains("while st ~= 0"), "the loop was removed:\n{code}");
+}
+
+#[test]
 fn unflattens_a_cell_nested_self_cycle() {
     // The same cycle with the state held in a fresh table cell: every read of
     // the cell inside the rebuilt loop is the literal the visit carried, and
