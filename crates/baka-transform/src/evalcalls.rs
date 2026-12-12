@@ -2182,6 +2182,120 @@ fn reusable_capture(
     }
 }
 
+/// Prove that a local closure can run in the sandbox for a concrete literal
+/// argument list and yield a value that is a function of its arguments and its
+/// proven-literal captures alone.
+///
+/// This is the decoder form of [`reusable_closure`] without the candidate model:
+/// the caller has already proven that every captured cell holds one literal at
+/// every call, so the body only has to be pure and stateless. A body with a
+/// loop, a store or a branch qualifies; a nested closure, a banned or mutating
+/// library call, an unknown global, a write to an outer binding or a global, and
+/// an index store through a table the body did not build do not.
+pub(crate) fn reusable_body_ok(
+    module: &Module,
+    function: &Function,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    libs: &crate::library::LibraryKnowledge,
+) -> bool {
+    // The sandbox installs pristine stock globals, so the module must not have
+    // changed a library table or the environment by any path this analysis
+    // models.
+    if !libs.pristine || !libs.environment_plain {
+        return false;
+    }
+    let aliases = &libs.aliases;
+    let alias_vars: BTreeSet<VarId> = aliases.keys().copied().collect();
+    let mut ok = true;
+    baka_analysis::walk::each_block_expr(&function.body, &mut |e| {
+        match e {
+            // A closure can retain a local table or run later, outside the
+            // sandbox; the decoder proof never needs one.
+            Expr::Closure(_) => ok = false,
+            Expr::Global(name) => {
+                if !ALLOWED_GLOBALS.contains(&name.as_str())
+                    && !ABORT_GLOBALS.contains(&name.as_str())
+                {
+                    ok = false;
+                }
+                // A metatable read exposes the library table behind a
+                // primitive's `__index`, which a later store could replace.
+                if name == "getmetatable" {
+                    ok = false;
+                }
+            }
+            _ => {}
+        }
+    });
+    if !ok
+        || has_banned_call(&function.body, aliases)
+        || reusable_call_is_unsafe(&function.body, aliases)
+        || has_unsafe_write(&function.body, &alias_vars)
+    {
+        return false;
+    }
+    // A write that would survive the call in the real program is discarded by
+    // the sandbox. Only a local of this function and a table this function
+    // builds from constructors may be mutated; anything else is state the
+    // proof cannot reproduce.
+    let mut writes_state = false;
+    baka_analysis::walk::each_block(&function.body, &mut |block| {
+        for stmt in &block.stmts {
+            let StmtKind::Assign { targets, values } = &stmt.kind else {
+                continue;
+            };
+            for target in targets {
+                match target {
+                    Place::Var(var) if module.var(*var).func != function.id => {
+                        writes_state = true;
+                    }
+                    Place::Index { obj, .. } => match obj.as_ref() {
+                        Expr::Var(root) if local_table_binding(module, defs, *root, 0) => {}
+                        _ => writes_state = true,
+                    },
+                    _ => {}
+                }
+            }
+            // A fresh table must never receive a library table: a later read
+            // through that field would alias the shared library.
+            if values
+                .iter()
+                .any(|value| crate::library::value_names_library(aliases, value))
+            {
+                writes_state = true;
+            }
+        }
+    });
+    !writes_state
+}
+
+/// Whether every write of a binding is a table constructor or another such
+/// binding. An index store through it therefore reaches only a table the
+/// function itself built, never a captured or library table.
+fn local_table_binding(
+    module: &Module,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    var: VarId,
+    depth: u32,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Some(writes) = defs.get(&var) else {
+        return false;
+    };
+    !writes.is_empty()
+        && writes.iter().all(|write| match write {
+            Some(Expr::Table(_)) => true,
+            Some(Expr::Var(source)) => {
+                *source != var
+                    && module.var(*source).func == module.var(var).func
+                    && local_table_binding(module, defs, *source, depth + 1)
+            }
+            _ => false,
+        })
+}
+
 /// Evaluate a proven-pure loaded chunk with literal call arguments.
 ///
 /// The chunk runs as a main chunk with the arguments as varargs, which is what
@@ -2238,7 +2352,7 @@ fn all_literals(result: &baka_runtime::ExecResult) -> Option<Vec<Literal>> {
     Some(out)
 }
 
-fn primitive_literal(value: &baka_runtime::Value) -> Option<Literal> {
+pub(crate) fn primitive_literal(value: &baka_runtime::Value) -> Option<Literal> {
     match value {
         Value::Nil => Some(Literal::Nil),
         Value::Bool(b) => Some(Literal::Bool(*b)),
@@ -2259,7 +2373,7 @@ fn primitive_literal(value: &baka_runtime::Value) -> Option<Literal> {
     }
 }
 
-fn literal_value(l: &Literal) -> Value {
+pub(crate) fn literal_value(l: &Literal) -> Value {
     match l {
         Literal::Nil => Value::Nil,
         Literal::Bool(b) => Value::Bool(*b),

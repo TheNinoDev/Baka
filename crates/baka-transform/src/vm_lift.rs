@@ -70,17 +70,18 @@
 //! The opcode may also be produced by one pure local decoder of the element: a
 //! direct call (`local function dec(x) return (x * 7 + 3) % 4 end; local op =
 //! dec(code[pc])`) whose callee is the only write of a local declaration, a
-//! closure that captures only proven literal locals, is not vararg and whose
-//! body is a straight line of `local` declarations followed by one return of
-//! one expression, with no nested closure. A captured literal is substituted
-//! for its cell, which is exact because the module proves the cell has one
-//! write and that write is a literal. Every argument and every declared value
-//! must fold to a literal and the substituted body must then fold through the
-//! closed constant domain, so an unknown global, a declared value outside the
-//! closed domain or a captured cell whose value is not proven leaves the loop.
-//! A decoder call is evaluated away wherever the simulation computes a value (the
-//! opcode read, a dispatch condition and the counter advance), while a decoder
-//! call inside a copied arm stays a call.
+//! closure that captures only proven literal locals, is not vararg and creates
+//! no nested closure. A straight line of `local` declarations followed by one
+//! return of one expression folds through the closed constant domain; a body
+//! with a loop, a store or a branch folds in the MIR sandbox when a purity proof
+//! shows it reads and writes nothing outside its literal arguments and the
+//! tables it builds. A captured literal is substituted for its cell, which is
+//! exact because the module proves the cell has one write and that write is a
+//! literal. An argument that does not fold, a body both proofs refuse, and a
+//! sandbox run that does not complete with one primitive return all leave the
+//! loop. A decoder call is evaluated away wherever the simulation computes a
+//! value (the opcode read, a dispatch condition and the counter advance), while
+//! a decoder call inside a copied arm stays a call.
 //!
 //! Every iteration is then known: the opcode is a literal, the selected arm is
 //! fixed, and the next counter value is a literal. The pass emits one copy of
@@ -101,7 +102,9 @@
 //!
 //! Rejection is always safe: the loop stays exactly as written.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use baka_ir::*;
 use baka_parser::{BinOp, Span, UnOp};
@@ -965,7 +968,7 @@ pub fn run(module: &mut Module) -> VmLiftStats {
         .collect();
     let defs = crate::library::collect_definitions(module);
     let literals = literal_locals(module, &defs, &libs);
-    let decoders = DecoderFacts::collect(module, &defs, &literals);
+    let decoders = DecoderFacts::collect(module, &defs, &literals, &libs);
     let cells = CellFacts::collect(module);
     let handlers = HandlerFacts::collect(module);
     let streams = StreamFacts::collect(module);
@@ -1155,34 +1158,60 @@ fn collect_local_candidates(
 /// Pure local functions that fold a stream element into an opcode.
 ///
 /// A decoder is accepted only when its name is a `local` declaration whose
-/// single write is the closure and its body is a straight line of `local`
-/// declarations followed by one return of one expression, with no nested
-/// closure. Every declared value must fold with the parameters, the captures
-/// and the previous declarations bound. The closure may capture outer locals
-/// only when the whole module proves each captured cell has one write and that
-/// write is a literal, so substituting the literal is exact; any other capture,
-/// a vararg parameter or another statement refuses. The returned expression is
-/// then in the constant evaluator's closed domain or it is not folded at all.
+/// single write is the closure, it is not vararg and creates no nested closure.
+/// The closure may capture outer locals only when the whole module proves each
+/// captured cell has one write and that write is a literal, so binding that
+/// literal is exact. A straight-line body of declarations and one return folds
+/// through the closed constant domain; any other body is accepted only when the
+/// sandbox purity proof shows it cannot observe or change state outside its
+/// arguments and the tables it builds, and it must complete with one primitive
+/// return.
 #[derive(Default)]
 struct DecoderFacts {
     decoders: BTreeMap<VarId, Decoder>,
 }
 
+/// One pure local closure the lift may call for a concrete literal argument
+/// list.
 struct Decoder {
+    fid: FuncId,
     params: Vec<VarId>,
     upvalues: Vec<VarId>,
-    /// Straight-line `local` declarations that run before the return.
-    setup: Vec<(Vec<VarId>, Vec<Expr>)>,
-    body: Expr,
+    /// The straight-line shape the closed constant evaluator folds directly.
+    fast: Option<StaticBody>,
+    /// The body passed the sandbox purity proof.
+    sandboxed: bool,
+    /// Interpreter steps every sandboxed decoder call of this pass may still
+    /// consume, shared by all decoder closures.
+    steps: Rc<Cell<u64>>,
+    /// One sandboxed result per concrete argument list.
+    cache: RefCell<BTreeMap<String, Option<Literal>>>,
 }
+
+/// Straight-line declarations followed by the one returned expression.
+struct StaticBody {
+    setup: Vec<(Vec<VarId>, Vec<Expr>)>,
+    value: Expr,
+}
+
+/// Steps one sandboxed decoder call may consume before it gives up.
+const DECODER_STEPS_PER_CALL: u64 = 1_000_000;
+/// Total interpreter steps every sandboxed decoder call of one pass may
+/// consume. The budget is shared, so a module with many decoder closures cannot
+/// multiply the work of a single lift.
+const MAX_DECODER_STEPS: u64 = 16_000_000;
+/// Largest number of cached results per decoder closure.
+const MAX_DECODER_CACHE: usize = 512;
 
 impl DecoderFacts {
     fn collect(
         module: &Module,
         defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
         literals: &BTreeMap<VarId, Literal>,
+        libs: &LibraryKnowledge,
     ) -> Self {
         let mut facts = DecoderFacts::default();
+        let steps = Rc::new(Cell::new(MAX_DECODER_STEPS));
         for function in &module.functions {
             baka_analysis::walk::each_block(&function.body, &mut |block| {
                 for stmt in &block.stmts {
@@ -1201,9 +1230,14 @@ impl DecoderFacts {
                         if !single {
                             continue;
                         }
-                        let Some(decoder) =
-                            decoder_body(&module.functions[*gid as usize], literals)
-                        else {
+                        let Some(decoder) = decoder_body(
+                            module,
+                            &module.functions[*gid as usize],
+                            literals,
+                            defs,
+                            libs,
+                            Rc::clone(&steps),
+                        ) else {
                             continue;
                         };
                         facts.decoders.insert(*var, decoder);
@@ -1219,8 +1253,22 @@ impl DecoderFacts {
     }
 }
 
-/// The one-return body of a closure that can be evaluated without running it.
-fn decoder_body(function: &Function, literals: &BTreeMap<VarId, Literal>) -> Option<Decoder> {
+/// The body of a closure that can be folded for a concrete literal call.
+///
+/// A body that keeps the straight-line shape folds through the closed constant
+/// evaluator directly. A body with a loop, a store or a branch is accepted for
+/// the sandbox when [`crate::evalcalls::reusable_body_ok`] proves it cannot read
+/// or write anything outside its literal arguments and the tables it builds.
+/// Either way the closure must not be vararg, every captured cell must be a
+/// proven literal and no nested closure may appear.
+fn decoder_body(
+    module: &Module,
+    function: &Function,
+    literals: &BTreeMap<VarId, Literal>,
+    defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+    libs: &LibraryKnowledge,
+    steps: Rc<Cell<u64>>,
+) -> Option<Decoder> {
     if function.vararg {
         return None;
     }
@@ -1234,13 +1282,50 @@ fn decoder_body(function: &Function, literals: &BTreeMap<VarId, Literal>) -> Opt
     {
         return None;
     }
+    let mut nested = false;
+    baka_analysis::walk::each_block_expr(&function.body, &mut |expr| {
+        if matches!(expr, Expr::Closure(_)) {
+            nested = true;
+        }
+    });
+    if nested {
+        return None;
+    }
+    let fast = static_body(function);
+    let sandboxed = crate::evalcalls::reusable_body_ok(module, function, defs, libs);
+    if fast.is_none() && !sandboxed {
+        return None;
+    }
+    Some(Decoder {
+        fid: function.id,
+        params: function.params.clone(),
+        upvalues: function.upvalues.clone(),
+        fast,
+        sandboxed,
+        steps,
+        cache: RefCell::new(BTreeMap::new()),
+    })
+}
+
+/// A straight line of `local` declarations followed by one `return`.
+fn static_body(function: &Function) -> Option<StaticBody> {
     let (last, setup) = function.body.stmts.split_last()?;
     let StmtKind::Return { values } = &last.kind else {
         return None;
     };
-    let [body] = values.as_slice() else {
+    let [value] = values.as_slice() else {
         return None;
     };
+    // A call in return position expands to all of its values, and the decoder
+    // call is substituted as one expression without its call-site context. A
+    // body that returns a call therefore folds only through the sandbox, which
+    // observes the actual return count and accepts exactly one value.
+    if matches!(
+        value,
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg
+    ) {
+        return None;
+    }
     let mut declarations = Vec::with_capacity(setup.len());
     for stmt in setup {
         let StmtKind::Local { vars, values } = &stmt.kind else {
@@ -1259,40 +1344,46 @@ fn decoder_body(function: &Function, literals: &BTreeMap<VarId, Literal>) -> Opt
         }
         declarations.push((vars.clone(), values.clone()));
     }
-    let mut nested = false;
-    let mut scan = |expr: &Expr| {
-        if matches!(expr, Expr::Closure(_)) {
-            nested = true;
-        }
-    };
-    baka_analysis::walk::each_expr(body, &mut scan);
-    for (_, values) in &declarations {
-        for value in values {
-            baka_analysis::walk::each_expr(value, &mut scan);
-        }
-    }
-    if nested {
-        return None;
-    }
-    Some(Decoder {
-        params: function.params.clone(),
-        upvalues: function.upvalues.clone(),
+    Some(StaticBody {
         setup: declarations,
-        body: body.clone(),
+        value: value.clone(),
     })
 }
 
 impl Decoder {
-    /// The value the call yields for these concrete arguments. Every argument
-    /// and every captured cell is already a literal, so substituting them is
-    /// exact.
+    /// The value the call yields for these concrete arguments.
+    ///
+    /// The closed constant evaluator is tried first because it is exact and
+    /// cheap. When it refuses and the body passed the sandbox proof, the call
+    /// runs in the MIR interpreter with its captured literals bound, so a body
+    /// with a loop, a store or a branch folds too. Only a completed run with one
+    /// primitive return is a value.
     fn eval(
         &self,
         args: &[Literal],
         literals: &BTreeMap<VarId, Literal>,
         libs: &LibraryKnowledge,
+        module: &Module,
     ) -> Option<Literal> {
-        let mut body = self.body.clone();
+        if let Some(fast) = &self.fast {
+            if let Some(value) = self.eval_static(fast, args, literals, libs) {
+                return Some(value);
+            }
+        }
+        if !self.sandboxed {
+            return None;
+        }
+        self.eval_sandboxed(args, literals, module)
+    }
+
+    fn eval_static(
+        &self,
+        fast: &StaticBody,
+        args: &[Literal],
+        literals: &BTreeMap<VarId, Literal>,
+        libs: &LibraryKnowledge,
+    ) -> Option<Literal> {
+        let mut body = fast.value.clone();
         let mut bindings: BTreeMap<VarId, Literal> = self
             .params
             .iter()
@@ -1305,7 +1396,7 @@ impl Decoder {
         // A declaration's value folds with everything bound before it. Lowering
         // gives every name a fresh VarId, so no value can read the name it
         // declares, and the statement's order therefore does not matter.
-        for (vars, values) in &self.setup {
+        for (vars, values) in &fast.setup {
             for (index, var) in vars.iter().enumerate() {
                 let value = match values.get(index) {
                     Some(value) => {
@@ -1321,6 +1412,74 @@ impl Decoder {
         substitute_literals(&mut body, &bindings);
         crate::const_eval::eval_with(&body, libs)
     }
+
+    /// Run the call in the MIR interpreter with its literal captures bound.
+    ///
+    /// [`crate::evalcalls::reusable_body_ok`] proved the body reads and writes
+    /// nothing outside its arguments and the tables it builds, so a fresh
+    /// sandbox sees the same stock globals the original run does. Only a
+    /// completed run with no simulation note, no unsupported API and one
+    /// primitive return is a value: a multi-value decoder could only be
+    /// substituted in a single-value position, and the call site is not known
+    /// here. The step budget is shared by every decoder call of this pass, so a
+    /// body that loops cannot make the transform unbounded.
+    fn eval_sandboxed(
+        &self,
+        args: &[Literal],
+        literals: &BTreeMap<VarId, Literal>,
+        module: &Module,
+    ) -> Option<Literal> {
+        let key = format!("{args:?}");
+        if let Some(cached) = self.cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let remaining = self.steps.get();
+        if remaining == 0 {
+            return None;
+        }
+        let mut captured = Vec::with_capacity(self.upvalues.len());
+        for upvalue in &self.upvalues {
+            captured.push((
+                *upvalue,
+                crate::evalcalls::literal_value(literals.get(upvalue)?),
+            ));
+        }
+        let values: Vec<baka_runtime::Value> =
+            args.iter().map(crate::evalcalls::literal_value).collect();
+        let config = baka_runtime::RuntimeConfig {
+            max_steps: remaining.min(DECODER_STEPS_PER_CALL),
+            max_depth: 64,
+            max_table_entries: 1_000_000,
+            max_string_len: 4 * 1024 * 1024,
+            trace: baka_runtime::TraceLevel::Off,
+            capture_output: false,
+            roblox: false,
+            stable_strings: true,
+            ..Default::default()
+        };
+        let result = baka_runtime::call_module_function_with_env(
+            module,
+            self.fid,
+            values,
+            &captured,
+            &config,
+        );
+        self.steps.set(remaining.saturating_sub(result.steps));
+        let value = if result.status == baka_runtime::RunStatus::Completed
+            && result.simulated.is_empty()
+            && result.unsupported.is_empty()
+            && result.returns.len() == 1
+        {
+            crate::evalcalls::primitive_literal(&result.returns[0])
+        } else {
+            None
+        };
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() < MAX_DECODER_CACHE {
+            cache.insert(key, value.clone());
+        }
+        value
+    }
 }
 
 /// Evaluate an expression this iteration sees.
@@ -1333,6 +1492,7 @@ impl Decoder {
 fn eval_decoded(
     expr: &Expr,
     decoders: &DecoderFacts,
+    module: &Module,
     counter: &Counter,
     read_var: VarId,
     value: i64,
@@ -1346,7 +1506,7 @@ fn eval_decoded(
     substitute_expr(&mut probe, counter, read_var, value, op, opcode, literals);
     fold_stream_reads(&mut probe, streams, libs);
     fold_decoder_calls(
-        &mut probe, decoders, counter, read_var, value, op, opcode, literals, streams, libs,
+        &mut probe, decoders, module, counter, read_var, value, op, opcode, literals, streams, libs,
     );
     crate::const_eval::eval_with(&probe, libs)
 }
@@ -1359,6 +1519,7 @@ fn eval_decoded(
 fn fold_decoder_calls(
     expr: &mut Expr,
     decoders: &DecoderFacts,
+    module: &Module,
     counter: &Counter,
     read_var: VarId,
     value: i64,
@@ -1394,7 +1555,7 @@ fn fold_decoder_calls(
                 };
                 values.push(literal);
             }
-            let Some(result) = decoder.eval(&values, literals, libs) else {
+            let Some(result) = decoder.eval(&values, literals, libs, module) else {
                 return;
             };
             *e = Expr::Const(result);
@@ -2216,6 +2377,7 @@ fn lift_loop_inner(
             &eval_decoded(
                 &opcode_expr,
                 decoders,
+                module,
                 &counter,
                 read_var,
                 value,
@@ -2235,6 +2397,7 @@ fn lift_loop_inner(
             let test = eval_decoded(
                 branch_cond,
                 decoders,
+                module,
                 &counter,
                 read_var,
                 value,
@@ -2262,6 +2425,7 @@ fn lift_loop_inner(
                 let advance = eval_decoded(
                     values.first()?,
                     decoders,
+                    module,
                     &counter,
                     read_var,
                     value,
@@ -2333,6 +2497,7 @@ fn lift_loop_inner(
 /// One iteration's literal substitutions.
 struct Iteration<'a, 's> {
     decoders: &'a DecoderFacts,
+    module: &'a Module,
     counter: &'a Counter,
     read_var: VarId,
     value: i64,
@@ -2348,6 +2513,7 @@ impl Iteration<'_, '_> {
         eval_decoded(
             expr,
             self.decoders,
+            self.module,
             self.counter,
             self.read_var,
             self.value,
@@ -2811,6 +2977,7 @@ fn lift_tail_loop_inner(
             &eval_decoded(
                 read,
                 decoders,
+                module,
                 &counter,
                 read_var,
                 value,
@@ -2824,6 +2991,7 @@ fn lift_tail_loop_inner(
         )?;
         let iteration = Iteration {
             decoders,
+            module,
             counter: &counter,
             read_var,
             value,
@@ -2843,6 +3011,7 @@ fn lift_tail_loop_inner(
                 &eval_decoded(
                     advance_expr,
                     decoders,
+                    module,
                     &counter,
                     read_var,
                     value,
