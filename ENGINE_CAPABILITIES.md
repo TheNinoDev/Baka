@@ -1127,18 +1127,23 @@ The opcode may also be produced by one pure local decoder of the element
 (`local function dec(x) return (x * 7 + 3) % 4 end; local op = dec(code[pc])`).
 A decoder is accepted only when its name is a `local` declaration whose single
 write is the closure, the closure captures only proven literal locals, is not
-vararg, and its body is a straight line of `local` declarations followed by one
-`return` of one expression, with no nested closure. A captured cell is substituted by its literal only when the whole
-module proves the cell has one write and that write is a literal, so a key
-written by a later statement or by another closure is refused. Every argument
-must fold to a literal for the iteration, every declared value must fold once the
-parameters and captures are bound, and the returned expression must then fold
-through the constant evaluator's closed domain (arithmetic and the deterministic
-library whitelist); an unknown global, an unproven capture or any other open
-expression refuses and leaves the loop. The opcode read, every dispatch
-condition and the counter advance are evaluated away through the decoder, while
-a decoder call in a copied arm is kept, with its arguments folded, because it
-can have effects beyond producing the selected opcode.
+vararg, and creates no nested closure. A captured cell is substituted by its
+literal only when the whole module proves the cell has one write and that write
+is a literal, so a key written by a later statement or by another closure is
+refused. A straight-line body of `local` declarations followed by one `return`
+of one expression folds through the constant evaluator's closed domain
+(arithmetic and the deterministic library whitelist) when every argument and
+every declared value folds. Any other body is accepted only when a purity proof
+shows it cannot read or write anything outside its literal arguments and the
+tables it builds: no unknown global, no mutating or nondeterministic library
+call, no metatable read, no write to an outer binding or a global, and no index
+store through a table the body did not build. Such a body runs in the MIR
+interpreter with its literal arguments and captured literals bound, so a loop,
+a store or a branch folds too; a run that does not complete with one primitive
+return, records a simulation note or exhausts the shared step budget refuses
+and leaves the loop. The opcode read, every dispatch condition and the counter
+advance are evaluated away through the decoder, while a decoder call in a
+copied arm stays a call.
 
 The counter is a Lua integer or, in Luau, an integral number exactly
 representable as one. The dispatch may also be a literal handler table: the

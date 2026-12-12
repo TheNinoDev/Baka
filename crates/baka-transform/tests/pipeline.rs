@@ -17482,6 +17482,290 @@ return acc, pc"#,
 }
 
 #[test]
+fn lifts_a_stream_decoded_by_a_looping_function() {
+    // The decoder body is a loop whose trip count depends on the argument, so
+    // the unroller cannot turn it into straight-line code. The sandbox proof
+    // accepts it because it only reads its argument and writes its own locals,
+    // and every element folds to the opcode it selects.
+    let (code, report) = check_lift(
+        r#"local function dec(x)
+  local y = 0
+  local i = 1
+  while i <= x do
+    y = y + 1
+    i = i + 1
+  end
+  return y
+end
+local enc = {1, 2, 3, 4}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = dec(enc[pc])
+  if op == 1 then
+    acc = acc + 10
+    pc = pc + 1
+  elseif op == 2 then
+    acc = acc + 1
+    pc = pc + 1
+  else
+    acc = acc + 100
+    break
+  end
+end
+return acc, pc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a looping decoder was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 3, "{report:?}");
+    assert!(
+        code.contains("111"),
+        "the folded accumulator was lost:\n{code}"
+    );
+}
+
+#[test]
+fn lifts_a_stream_decoded_by_a_loop_that_builds_a_table() {
+    // The decoder builds a byte list in a local table and concatenates it. The
+    // sandbox proof allows the index store because every write of the root is a
+    // constructor, and the concatenation is a deterministic library call.
+    let (code, report) = check_lift(
+        r#"local function dec(x)
+  local out = {}
+  for i = 1, x do
+    out[#out + 1] = "a"
+  end
+  return #table.concat(out)
+end
+local enc = {1, 2, 3, 4}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = dec(enc[pc])
+  if op == 1 then
+    acc = acc + 10
+    pc = pc + 1
+  elseif op == 2 then
+    acc = acc + 1
+    pc = pc + 1
+  else
+    acc = acc + 100
+    break
+  end
+end
+return acc, pc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a table-building decoder was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 3, "{report:?}");
+    assert!(
+        code.contains("111"),
+        "the folded accumulator was lost:\n{code}"
+    );
+}
+
+#[test]
+fn lifts_a_stream_decoded_by_a_loop_over_a_captured_literal() {
+    // The loop bound is a captured cell whose only write is a literal, so the
+    // sandbox binds it and the call is still a function of its argument.
+    let (code, report) = check_lift(
+        r#"local key = 5
+local function dec(x)
+  local y = x
+  while y < key do
+    y = y + 1
+  end
+  return y
+end
+local enc = {1, 2}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = dec(enc[pc])
+  if op == 5 then
+    acc = acc + 10
+    pc = pc + 1
+  else
+    break
+  end
+end
+return acc, pc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a looping decoder with a literal capture was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(code.contains("20"), "the folded accumulator was lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_decoder_that_mutates_a_local_table_through_a_library() {
+    // table.insert is a mutator, so the sandbox cannot prove the body leaves
+    // only state it built; the loop must stay as written.
+    let (code, report) = check_lift(
+        r#"local function dec(x)
+  local out = {}
+  table.insert(out, x)
+  return #out + x
+end
+local enc = {1, 2}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = dec(enc[pc])
+  if op == 1 then
+    acc = acc + 10
+    pc = pc + 1
+  else
+    break
+  end
+end
+return acc, pc"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a mutating decoder was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the dispatch loop was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_decoder_that_reads_an_unknown_global() {
+    // The sandbox starts with stock globals, so SEED would read nil there while
+    // the real program has 1. The proof must refuse instead of folding.
+    let (code, report) = check_lift(
+        r#"SEED = 1
+local function dec(x)
+  local y = x + SEED
+  return y
+end
+local enc = {1, 2}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = dec(enc[pc])
+  if op == 2 then
+    acc = acc + 10
+    pc = pc + 1
+  else
+    break
+  end
+end
+return acc, pc"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a decoder reading a program global was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the dispatch loop was removed:\n{code}");
+}
+
+#[test]
+fn refuses_a_multi_value_decoder() {
+    // A decoder that returns two values could only be substituted in a
+    // single-value position; the call site is not known, so the fold refuses.
+    let (code, report) = check_lift(
+        r#"local function dec(x)
+  local y = x + 1
+  return x, y
+end
+local enc = {1, 2}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = dec(enc[pc])
+  if op == 1 then
+    acc = acc + 10
+    pc = pc + 1
+  else
+    break
+  end
+end
+return acc, pc"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a multi-value decoder was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the dispatch loop was removed:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_key_decoded_by_a_looping_function() {
+    // Form 1 of the handler dispatch selects the handler through a decoded
+    // key. Both the read and every synthesized `key == opcode` condition must
+    // fold the sandboxed decoder, otherwise no arm is selected.
+    let (code, report) = check_lift(
+        r#"local function dec(x)
+  local i = 0
+  local y = x
+  while i < 2 do
+    i = i + 1
+    y = y + 1
+  end
+  return y
+end
+local code = string.char(0, 1)
+local regs = {}
+local ops = {}
+ops[2] = function(pc)
+  regs[1] = 7
+  return pc + 1
+end
+ops[3] = function(pc)
+  regs[2] = 9
+  return pc + 1
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[dec(string.byte(code, pc))]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[1], regs[2], pc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a decoded handler key was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(
+        code.contains("7") && code.contains("9"),
+        "the copied arms were lost:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_that_returns_several_values() {
+    // The decoder's return expression is a call, so it can yield more than one
+    // value. When the decoder call is the last argument of the probe, its extra
+    // returns change the enclosing expression; substituting only the first
+    // value would compute a different opcode, so the lift must not fold it.
+    let (code, report) = check_lift(
+        r#"local function dec(x)
+  return string.byte("ab", 1, x)
+end
+local enc = {2}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = string.char(dec(enc[pc]))
+  if #op == 2 then
+    acc = acc + 10
+  else
+    acc = acc + 100
+  end
+  pc = pc + 1
+end
+return acc"#,
+    );
+    assert_eq!(
+        report.lifted_vms, 0,
+        "a multi-value decoder was lifted: {report:?}"
+    );
+    assert!(code.contains("while"), "the dispatch loop was removed:\n{code}");
+}
+
+#[test]
 fn lifts_a_handler_table_loop_with_a_cell_counter() {
     // A handler dispatch with the program counter kept in one cell of a
     // confined table: the cell is copied to a loop-local and the one textual

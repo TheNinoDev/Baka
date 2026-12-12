@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A decoder with a loop, a store or a branch is folded in the sandbox**:
+  `local function dec(x) local y = 0 while y < x do y = y + 1 end return y end`
+  now folds per iteration. A body that is not the straight-line form must pass
+  a purity proof (no unknown global, no mutating or nondeterministic library
+  call, no metatable read, no write outside the function's own locals and the
+  tables it builds, no nested closure), then runs in the MIR interpreter with
+  its literal arguments and captured literals bound under a step budget shared
+  by every decoder call of the pass. Only a completed run with one primitive
+  return folds; an infinite loop, a multi-value return, a simulation note or a
+  non-primitive result leaves the call. A handler table keyed by such a decoder
+  (`ops[dec(code[pc])]`) lifts as well.
 - **A decoded read is folded outside the opcode**: a handler table indexed by
   `dec(code[pc])`, a dispatch condition such as `if dec(op) == 1 then` and a
   counter advance such as `pc = inc(pc)` now evaluate through the same pure
@@ -15,9 +26,10 @@ semantic versioning once the engine leaves 0.x.
 - **A decoder body may declare locals first**: `local function dec(x) local y
   = x + 1 return y % 4 end` now folds per iteration, provided every declared
   value folds once the parameters, the captures and the previous declarations
-  are bound. An assignment or a call statement in the body, a declared value
-  outside the closed domain, or a declaration whose trailing names would take
-  further returns of a call still leaves the loop.
+  are bound. An assignment or a call statement in the body takes the sandbox
+  path instead; a declared value outside the closed domain or a declaration
+  whose trailing names would take further returns of a call still leaves the
+  loop.
 - **A decoder may close over a proven literal**: `local key = 3; local
   function dec(x) return (x * 7 + key) % 4 end` now folds per iteration. A
   captured cell is substituted only when the whole module proves it has one
@@ -29,10 +41,11 @@ semantic versioning once the engine leaves 0.x.
   iteration when the helper is a local declaration's only write, captures
   nothing, is not vararg, and returns exactly one expression with no nested
   closure. Every argument must fold to a literal and the body must fold
-  entirely through the closed constant domain; an unknown global, a captured
-  cell or a dynamic argument leaves the loop. The opcode read, the dispatch
+  entirely through the closed constant domain or the sandbox purity proof
+  described above; an unknown global, an unproven capture or a dynamic argument
+  leaves the loop. The opcode read, the dispatch
   conditions and the counter advance are evaluated away, so a decoder call
-  inside a copied arm stays a call with its argument folded.
+  inside a copied arm stays a call.
 - **A nested literal stream is lifted**: an interpreter that keeps its opcode
   vector in a constructor field (`local vm = { code = {...} }; local op =
   vm.code[pc]`) now lifts like a top-level `code[pc]`. The proof walks the

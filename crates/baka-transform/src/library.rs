@@ -466,7 +466,7 @@ fn selected_path(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> Option<Vec
 /// A write through such a value would replace a member of a table the pristine
 /// proof assumes stock, so every binding, escape and index-store position
 /// refuses it.
-fn value_names_library(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> bool {
+pub(crate) fn value_names_library(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> bool {
     let Some(path) = selected_path(aliases, e) else {
         return false;
     };
