@@ -25,6 +25,12 @@
 //! evaluation order, the same visible bindings and the same number of values.
 //! This does not execute anything; it only removes the frame.
 //!
+//! A wrapper that forwards its parameters to a captured function —
+//! `function(a, b) return f(a, b) end` — becomes that inner call at a site
+//! where the callee is in scope and the site passes no argument the wrapper
+//! would drop. The arguments keep their order and positions; the only read the
+//! rewrite moves is the callee, which has one definition and no captured write.
+//!
 //! Call arguments must be non-throwing values whose evaluation can move from
 //! the argument list to the substituted expression: literals, closures, tables
 //! of those, unary operators over those, or a local that no closure writes. A
@@ -105,6 +111,8 @@ struct Candidates {
     /// and the body declares no local, so moving the return expression to the
     /// call site keeps evaluation order and the number of values.
     iife: BTreeMap<FuncId, Expr>,
+    /// Wrappers that forward their parameters to a captured callee.
+    forward: BTreeMap<VarId, Forward>,
 }
 
 impl Candidates {
@@ -117,7 +125,11 @@ impl Candidates {
     }
 
     fn is_empty(&self) -> bool {
-        self.by_var.is_empty()
+        self.by_var.is_empty() && self.iife.is_empty() && self.forward.is_empty()
+    }
+
+    fn forward(&self, v: &VarId) -> Option<&Forward> {
+        self.forward.get(v)
     }
 
     fn len(&self) -> usize {
@@ -142,11 +154,24 @@ pub fn run(module: &mut Module) -> InlineStats {
         .map(|(id, _)| id as VarId)
         .collect();
     let callable_vars: BTreeSet<VarId> = facts.closure_of_var.keys().copied().collect();
+    // A forwarding wrapper is rewritten only where its callee resolves, and a
+    // variable assigned more than once may name a different function at a site.
+    let mut forward: BTreeMap<VarId, Forward> = BTreeMap::new();
+    for (v, gid) in &facts.closure_of_var {
+        let vf = &facts.vars[*v as usize];
+        if vf.defs != 1 || vf.captured_write {
+            continue;
+        }
+        if let Some(fw) = forwarding_body(&facts, &module.functions[*gid as usize], *v) {
+            forward.insert(*v, fw);
+        }
+    }
     let mut candidates = Candidates {
         by_var: BTreeMap::new(),
         stable_vars,
         callable_vars,
         iife: immediately_invoked_bodies(module),
+        forward,
     };
     for (v, gid) in &facts.closure_of_var {
         let g = &module.functions[*gid as usize];
@@ -198,13 +223,17 @@ pub fn run(module: &mut Module) -> InlineStats {
             },
         );
     }
-    if candidates.is_empty() && candidates.iife.is_empty() {
+    if candidates.is_empty() {
         return InlineStats::default();
     }
     let mut stats = InlineStats::default();
     for f in 0..module.functions.len() {
         let mut body = module.functions[f].body.clone();
-        inline_block(&mut body, &candidates, &mut stats);
+        // A body resolves its parameters, its upvalues and the locals declared
+        // in the blocks the walk has entered; nothing else is in scope.
+        let mut scope: BTreeSet<VarId> = module.functions[f].params.iter().copied().collect();
+        scope.extend(module.functions[f].upvalues.iter().copied());
+        inline_block(&mut body, &candidates, &mut stats, &scope);
         module.functions[f].body = body;
     }
     for _ in 0..candidates.len() {
@@ -401,6 +430,19 @@ fn iife_body<'a>(
     Some(value)
 }
 
+/// A wrapper whose whole body is one call forwarding its parameters, in order,
+/// to a captured callee.
+struct Forward {
+    /// The captured callee; a site may only name it where it is in scope.
+    callee: VarId,
+    /// How many leading parameters the inner call forwards. A site that passes
+    /// more arguments would lose their evaluation, so it is not rewritten.
+    forwarded: usize,
+    /// The body stores the call in a local and returns it, so the wrapper
+    /// yields one value even where the call itself would expand.
+    truncates: bool,
+}
+
 fn block_contains_closure(b: &Block) -> bool {
     let mut found = false;
     baka_analysis::walk::each_block_expr(b, &mut |e| {
@@ -409,6 +451,153 @@ fn block_contains_closure(b: &Block) -> bool {
         }
     });
     found
+}
+
+/// Recognise a wrapper that forwards its parameters to a captured callee.
+///
+/// One shape qualifies: a body of exactly `return f(a, b, ...)` where the call
+/// passes every parameter, in declaration order, to an upvalue. A local that
+/// stores the call and returns it is the same wrapper whose result is fixed to
+/// one value.
+///
+/// The callee must have a single definition that no closure writes. Reading it
+/// is then inert and yields the same function before and after the arguments
+/// are evaluated, so the inner call can replace the wrapper.
+fn forwarding_body(
+    facts: &baka_analysis::ModuleFacts,
+    g: &Function,
+    wrapper: VarId,
+) -> Option<Forward> {
+    if g.vararg || g.params.len() > 8 {
+        return None;
+    }
+    let (call, truncates) = match g.body.stmts.as_slice() {
+        [Statement {
+            kind: StmtKind::Return { values },
+            ..
+        }] => {
+            let [value] = values.as_slice() else {
+                return None;
+            };
+            (value, false)
+        }
+        [Statement {
+            kind: StmtKind::Local { vars, values },
+            ..
+        }, Statement {
+            kind: StmtKind::Return { values: returned },
+            ..
+        }] => {
+            let [var] = vars.as_slice() else {
+                return None;
+            };
+            let [value] = values.as_slice() else {
+                return None;
+            };
+            let [Expr::Var(read)] = returned.as_slice() else {
+                return None;
+            };
+            if read != var {
+                return None;
+            }
+            // The call result must be observed only by the return: a captured
+            // cell could be written after the call, and a second read would be
+            // a second observation of the truncated result.
+            let vf = &facts.vars[*var as usize];
+            if vf.captured || vf.captured_write || vf.defs != 1 || vf.reads != 1 {
+                return None;
+            }
+            (value, true)
+        }
+        _ => return None,
+    };
+    // A closure in the body would capture a parameter, so the wrapper is not a
+    // plain forward. Only the two accepted shapes are walked here.
+    if block_contains_closure(&g.body) {
+        return None;
+    }
+    let Expr::Call { func, args } = call else {
+        return None;
+    };
+    let Expr::Var(callee) = func.as_ref() else {
+        return None;
+    };
+    // A recursive wrapper forwards to itself: replacing its call by the same
+    // call would neither remove a frame nor terminate.
+    if *callee == wrapper {
+        return None;
+    }
+    // Every parameter is forwarded, in order. A repeated, reordered, computed
+    // or literal argument would change what the inner call observes; a
+    // parameter the body ignores makes the wrapper a partial application that
+    // a site's arguments cannot express.
+    if !g.upvalues.contains(callee) || args.len() != g.params.len() {
+        return None;
+    }
+    if !args
+        .iter()
+        .zip(&g.params)
+        .all(|(arg, param)| matches!(arg, Expr::Var(v) if v == param))
+    {
+        return None;
+    }
+    let vf = &facts.vars[*callee as usize];
+    if vf.defs != 1 || vf.captured_write {
+        return None;
+    }
+    Some(Forward {
+        callee: *callee,
+        forwarded: args.len(),
+        truncates,
+    })
+}
+
+/// The inner call that replaces a call to a forwarding wrapper.
+///
+/// The site's arguments keep their order and position, so moving the call to
+/// the callee is only the removal of one frame. The callee read happens before
+/// the arguments instead of inside the wrapper, which is unobservable for a
+/// variable with one definition no closure writes. A site passing more
+/// arguments than the wrapper forwards would drop their evaluation and is
+/// refused.
+fn forwarding_call(
+    func: &Expr,
+    args: &[Expr],
+    cands: &Candidates,
+    single: bool,
+    scope: &BTreeSet<VarId>,
+) -> Option<Expr> {
+    let Expr::Var(v) = func else {
+        return None;
+    };
+    let mut forward = cands.forward(v)?;
+    // A wrapper may forward to another wrapper. Follow the chain so the rewrite
+    // removes every frame in one step and a mutual pair terminates instead of
+    // ping-ponging; an argument survives only while every hop forwards it.
+    let mut forwarded = forward.forwarded;
+    let mut truncates = forward.truncates;
+    let mut seen: BTreeSet<VarId> = BTreeSet::new();
+    seen.insert(*v);
+    while let Some(next) = cands.forward(&forward.callee) {
+        if !seen.insert(forward.callee) {
+            return None;
+        }
+        forwarded = forwarded.min(next.forwarded);
+        truncates |= next.truncates;
+        forward = next;
+    }
+    if args.len() > forwarded || !scope.contains(&forward.callee) {
+        return None;
+    }
+    let call = Expr::Call {
+        func: Box::new(Expr::Var(forward.callee)),
+        args: args.to_vec(),
+    };
+    if truncates && !single {
+        Some(Expr::Truncate(Box::new(call)))
+    } else {
+        Some(call)
+    }
 }
 
 fn params_used_at_most_once(e: &Expr, params: &[VarId]) -> bool {
@@ -430,9 +619,30 @@ fn params_used_at_most_once(e: &Expr, params: &[VarId]) -> bool {
     ok
 }
 
-fn inline_block(b: &mut Block, cands: &Candidates, stats: &mut InlineStats) {
+fn inline_block(
+    b: &mut Block,
+    cands: &Candidates,
+    stats: &mut InlineStats,
+    scope: &BTreeSet<VarId>,
+) {
+    // The scope is read only by the forwarding rewrite. Without a candidate the
+    // walk never tracks a local, so the base case costs nothing.
+    let mut inner = if cands.forward.is_empty() {
+        None
+    } else {
+        Some(scope.clone())
+    };
     for st in &mut b.stmts {
-        inline_stmt(st, cands, stats);
+        let visible = match &inner {
+            Some(set) => set,
+            None => scope,
+        };
+        inline_stmt(st, cands, stats, visible);
+        if let Some(set) = &mut inner {
+            if let StmtKind::Local { vars, .. } = &st.kind {
+                set.extend(vars.iter().copied());
+            }
+        }
     }
 }
 
@@ -459,57 +669,74 @@ fn params_used_at_most_once_across(values: &[Expr], params: &[VarId]) -> bool {
     ok
 }
 
-fn inline_stmt(st: &mut Statement, cands: &Candidates, stats: &mut InlineStats) {
+fn inline_stmt(
+    st: &mut Statement,
+    cands: &Candidates,
+    stats: &mut InlineStats,
+    scope: &BTreeSet<VarId>,
+) {
     match &mut st.kind {
         StmtKind::Local { vars, values } => {
             let targets = vars.len();
-            inline_value_list(values, targets, cands, stats);
+            inline_value_list(values, targets, cands, stats, scope);
         }
         StmtKind::Assign { targets, values } => {
             // Target prefixes are evaluated before the values.
             for t in targets.iter_mut() {
                 if let Place::Index { obj, key } = t {
                     // A failing store names its receiver.
-                    inline_expr_at(obj, cands, stats, true, true);
-                    inline_expr(key, cands, stats, true);
+                    inline_expr_at(obj, cands, stats, true, true, scope);
+                    inline_expr(key, cands, stats, true, scope);
                 }
             }
             let slots = targets.len();
-            inline_value_list(values, slots, cands, stats);
+            inline_value_list(values, slots, cands, stats, scope);
         }
-        StmtKind::Expr(e) => inline_statement(e, cands, stats),
-        StmtKind::Do(b) => inline_block(b, cands, stats),
+        StmtKind::Expr(e) => inline_statement(e, cands, stats, scope),
+        StmtKind::Do(b) => inline_block(b, cands, stats, scope),
         StmtKind::If { branches, else_block } => {
             for (c, b) in branches.iter_mut() {
-                inline_expr(c, cands, stats, true);
-                inline_block(b, cands, stats);
+                inline_expr(c, cands, stats, true, scope);
+                inline_block(b, cands, stats, scope);
             }
             if let Some(b) = else_block {
-                inline_block(b, cands, stats);
+                inline_block(b, cands, stats, scope);
             }
         }
         StmtKind::While { cond, body } => {
-            inline_expr(cond, cands, stats, true);
-            inline_block(body, cands, stats);
+            inline_expr(cond, cands, stats, true, scope);
+            inline_block(body, cands, stats, scope);
         }
         StmtKind::Repeat { body, cond } => {
-            inline_block(body, cands, stats);
-            inline_expr(cond, cands, stats, true);
+            inline_block(body, cands, stats, scope);
+            inline_expr(cond, cands, stats, true, scope);
         }
-        StmtKind::NumericFor { start, limit, step, body, .. } => {
-            inline_expr(start, cands, stats, true);
-            inline_expr(limit, cands, stats, true);
+        StmtKind::NumericFor { var, start, limit, step, body } => {
+            inline_expr(start, cands, stats, true, scope);
+            inline_expr(limit, cands, stats, true, scope);
             if let Some(s) = step {
-                inline_expr(s, cands, stats, true);
+                inline_expr(s, cands, stats, true, scope);
             }
-            inline_block(body, cands, stats);
+            if cands.forward.is_empty() {
+                inline_block(body, cands, stats, scope);
+            } else {
+                let mut inner = scope.clone();
+                inner.insert(*var);
+                inline_block(body, cands, stats, &inner);
+            }
         }
-        StmtKind::GenericFor { exprs, body, .. } => {
+        StmtKind::GenericFor { vars, exprs, body } => {
             // The last expression expands into the iterator triple.
-            inline_expanding_list(exprs, cands, stats);
-            inline_block(body, cands, stats);
+            inline_expanding_list(exprs, cands, stats, scope);
+            if cands.forward.is_empty() {
+                inline_block(body, cands, stats, scope);
+            } else {
+                let mut inner = scope.clone();
+                inner.extend(vars.iter().copied());
+                inline_block(body, cands, stats, &inner);
+            }
         }
-        StmtKind::Return { values } => inline_expanding_list(values, cands, stats),
+        StmtKind::Return { values } => inline_expanding_list(values, cands, stats, scope),
         _ => {}
     }
 }
@@ -521,17 +748,18 @@ fn inline_value_list(
     targets: usize,
     cands: &Candidates,
     stats: &mut InlineStats,
+    scope: &BTreeSet<VarId>,
 ) {
     let count = values.len();
     let Some((tail, head)) = values.split_last_mut() else {
         return;
     };
     for e in head {
-        inline_expr(e, cands, stats, true);
+        inline_expr(e, cands, stats, true, scope);
     }
     // Only a last expression with more than one target slot left may expand.
     let single = targets <= count;
-    if let Some(replacement) = inline_tail(tail, cands, stats, single) {
+    if let Some(replacement) = inline_tail(tail, cands, stats, single, scope) {
         values.pop();
         values.extend(replacement);
     }
@@ -543,14 +771,15 @@ fn inline_expanding_list(
     values: &mut Vec<Expr>,
     cands: &Candidates,
     stats: &mut InlineStats,
+    scope: &BTreeSet<VarId>,
 ) {
     let Some((tail, head)) = values.split_last_mut() else {
         return;
     };
     for e in head {
-        inline_expr(e, cands, stats, true);
+        inline_expr(e, cands, stats, true, scope);
     }
-    if let Some(replacement) = inline_tail(tail, cands, stats, false) {
+    if let Some(replacement) = inline_tail(tail, cands, stats, false, scope) {
         values.pop();
         values.extend(replacement);
     }
@@ -564,9 +793,10 @@ fn inline_tail(
     cands: &Candidates,
     stats: &mut InlineStats,
     single: bool,
+    scope: &BTreeSet<VarId>,
 ) -> Option<Vec<Expr>> {
     if let Expr::Call { args, .. } = e {
-        inline_args(args, cands, stats);
+        inline_args(args, cands, stats, scope);
     }
     if !single {
         if let Some(mut replacement) = expanded_call(e, cands) {
@@ -574,26 +804,31 @@ fn inline_tail(
             // every earlier one is truncated to a single value.
             let last = replacement.len().saturating_sub(1);
             for (index, value) in replacement.iter_mut().enumerate() {
-                inline_expr(value, cands, stats, index < last);
+                inline_expr(value, cands, stats, index < last, scope);
             }
             stats.sites += 1;
             return Some(replacement);
         }
     }
-    inline_expr(e, cands, stats, single);
+    inline_expr(e, cands, stats, single, scope);
     None
 }
 
 /// Inline a call argument list. The last argument expands into all of a call's
 /// returns, so a multi-return helper is spliced there too.
-fn inline_args(args: &mut Vec<Expr>, cands: &Candidates, stats: &mut InlineStats) {
+fn inline_args(
+    args: &mut Vec<Expr>,
+    cands: &Candidates,
+    stats: &mut InlineStats,
+    scope: &BTreeSet<VarId>,
+) {
     let Some((tail, head)) = args.split_last_mut() else {
         return;
     };
     for a in head {
-        inline_expr(a, cands, stats, true);
+        inline_expr(a, cands, stats, true, scope);
     }
-    if let Some(replacement) = inline_tail(tail, cands, stats, false) {
+    if let Some(replacement) = inline_tail(tail, cands, stats, false, scope) {
         args.pop();
         args.extend(replacement);
     }
@@ -602,12 +837,18 @@ fn inline_args(args: &mut Vec<Expr>, cands: &Candidates, stats: &mut InlineStats
 /// Inline inside a call statement without replacing the call itself by a bare
 /// value, which is not a valid Lua statement. A statement discards every
 /// result, so only the first returned value would be evaluated.
-fn inline_statement(e: &mut Expr, cands: &Candidates, stats: &mut InlineStats) {
+fn inline_statement(
+    e: &mut Expr,
+    cands: &Candidates,
+    stats: &mut InlineStats,
+    scope: &BTreeSet<VarId>,
+) {
     match e {
         Expr::Call { func, args } => {
-            inline_args(args, cands, stats);
-            inline_expr(func, cands, stats, true);
+            inline_args(args, cands, stats, scope);
+            inline_expr(func, cands, stats, true, scope);
             let replacement = candidate_call(func, args, cands, true, false)
+                .or_else(|| forwarding_call(func, args, cands, true, scope))
                 .or_else(|| iife_body(func, args, cands, false).cloned());
             let Some(mut replaced) = replacement else {
                 return;
@@ -616,17 +857,17 @@ fn inline_statement(e: &mut Expr, cands: &Candidates, stats: &mut InlineStats) {
             // it into a bare value, so trial changes are committed only when
             // the result still parses as a statement.
             let mut trial = InlineStats::default();
-            inline_expr(&mut replaced, cands, &mut trial, true);
+            inline_expr(&mut replaced, cands, &mut trial, true, scope);
             if matches!(replaced, Expr::Call { .. } | Expr::MethodCall { .. }) {
                 *e = replaced;
                 stats.sites += 1 + trial.sites;
             }
         }
         Expr::MethodCall { obj, args, .. } => {
-            inline_expr_at(obj, cands, stats, true, true);
-            inline_args(args, cands, stats);
+            inline_expr_at(obj, cands, stats, true, true, scope);
+            inline_args(args, cands, stats, scope);
         }
-        _ => inline_expr(e, cands, stats, true),
+        _ => inline_expr(e, cands, stats, true, scope),
     }
 }
 
@@ -635,8 +876,9 @@ fn inline_expr(
     cands: &Candidates,
     stats: &mut InlineStats,
     single: bool,
+    scope: &BTreeSet<VarId>,
 ) {
-    inline_expr_at(e, cands, stats, single, false);
+    inline_expr_at(e, cands, stats, single, false, scope);
 }
 
 /// `origin` marks a position whose sandbox failure message names the expression
@@ -649,43 +891,51 @@ fn inline_expr_at(
     stats: &mut InlineStats,
     single: bool,
     origin: bool,
+    scope: &BTreeSet<VarId>,
 ) {
     match e {
         Expr::Call { func, args } => {
-            inline_args(args, cands, stats);
+            inline_args(args, cands, stats, scope);
             if let Some(replacement) = candidate_call(func, args, cands, single, origin) {
                 *e = replacement;
                 stats.sites += 1;
                 // The substituted expression may itself contain calls.
-                inline_expr_at(e, cands, stats, single, origin);
+                inline_expr_at(e, cands, stats, single, origin, scope);
                 return;
             }
             if let Some(body) = iife_body(func, args, cands, origin) {
                 *e = body.clone();
                 stats.sites += 1;
                 // The moved expression may itself hold an in-place call.
-                inline_expr_at(e, cands, stats, single, origin);
+                inline_expr_at(e, cands, stats, single, origin, scope);
                 return;
             }
-            inline_expr_at(func, cands, stats, true, true);
+            if let Some(inner) = forwarding_call(func, args, cands, single, scope) {
+                *e = inner;
+                stats.sites += 1;
+                // The inner call may itself be a candidate.
+                inline_expr_at(e, cands, stats, single, origin, scope);
+                return;
+            }
+            inline_expr_at(func, cands, stats, true, true, scope);
         }
         Expr::MethodCall { obj, args, .. } => {
-            inline_expr_at(obj, cands, stats, true, true);
-            inline_args(args, cands, stats);
+            inline_expr_at(obj, cands, stats, true, true, scope);
+            inline_args(args, cands, stats, scope);
         }
         Expr::Index(a, b) => {
-            inline_expr_at(a, cands, stats, true, true);
-            inline_expr_at(b, cands, stats, true, false);
+            inline_expr_at(a, cands, stats, true, true, scope);
+            inline_expr_at(b, cands, stats, true, false, scope);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            inline_expr_at(lhs, cands, stats, true, false);
-            inline_expr_at(rhs, cands, stats, true, false);
+            inline_expr_at(lhs, cands, stats, true, false, scope);
+            inline_expr_at(rhs, cands, stats, true, false, scope);
         }
         Expr::Unary { operand, .. } => {
-            inline_expr_at(operand, cands, stats, true, false);
+            inline_expr_at(operand, cands, stats, true, false, scope);
         }
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => {
-            inline_expr_at(inner, cands, stats, true, origin);
+            inline_expr_at(inner, cands, stats, true, origin, scope);
         }
         Expr::Table(entries) => {
             let Some((tail, head)) = entries.split_last_mut() else {
@@ -693,42 +943,42 @@ fn inline_expr_at(
             };
             for entry in head {
                 match entry {
-                    TableEntry::Value(v) => inline_expr_at(v, cands, stats, true, false),
+                    TableEntry::Value(v) => inline_expr_at(v, cands, stats, true, false, scope),
                     TableEntry::Named { value, .. } => {
-                        inline_expr_at(value, cands, stats, true, false)
+                        inline_expr_at(value, cands, stats, true, false, scope)
                     }
                     TableEntry::Indexed { key, value } => {
-                        inline_expr_at(key, cands, stats, true, false);
-                        inline_expr_at(value, cands, stats, true, false);
+                        inline_expr_at(key, cands, stats, true, false, scope);
+                        inline_expr_at(value, cands, stats, true, false, scope);
                     }
                 }
             }
             match tail {
                 // Only a trailing list field expands to all values.
                 TableEntry::Value(v) => {
-                    if let Some(replacement) = inline_tail(v, cands, stats, false) {
+                    if let Some(replacement) = inline_tail(v, cands, stats, false, scope) {
                         entries.pop();
                         entries.extend(replacement.into_iter().map(TableEntry::Value));
                     }
                 }
                 TableEntry::Named { value, .. } => {
-                    inline_expr_at(value, cands, stats, true, false)
+                    inline_expr_at(value, cands, stats, true, false, scope)
                 }
                 TableEntry::Indexed { key, value } => {
-                    inline_expr_at(key, cands, stats, true, false);
-                    inline_expr_at(value, cands, stats, true, false);
+                    inline_expr_at(key, cands, stats, true, false, scope);
+                    inline_expr_at(value, cands, stats, true, false, scope);
                 }
             }
         }
         Expr::IfExpr { cond, then_body, else_body } => {
-            inline_expr_at(cond, cands, stats, true, false);
-            inline_expr_at(then_body, cands, stats, true, origin);
-            inline_expr_at(else_body, cands, stats, true, origin);
+            inline_expr_at(cond, cands, stats, true, false, scope);
+            inline_expr_at(then_body, cands, stats, true, origin, scope);
+            inline_expr_at(else_body, cands, stats, true, origin, scope);
         }
         Expr::Interp(parts) => {
             for p in parts.iter_mut() {
                 if let InterpPartIr::Expr(x) = p {
-                    inline_expr_at(x, cands, stats, true, false);
+                    inline_expr_at(x, cands, stats, true, false, scope);
                 }
             }
         }
