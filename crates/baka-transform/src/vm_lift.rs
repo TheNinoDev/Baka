@@ -78,8 +78,9 @@
 //! must fold to a literal and the substituted body must then fold through the
 //! closed constant domain, so an unknown global, a declared value outside the
 //! closed domain or a captured cell whose value is not proven leaves the loop.
-//! Only the opcode read is evaluated away; a decoder call inside a copied arm
-//! stays a call.
+//! A decoder call is evaluated away wherever the simulation computes a value (the
+//! opcode read, a dispatch condition and the counter advance), while a decoder
+//! call inside a copied arm stays a call.
 //!
 //! Every iteration is then known: the opcode is a literal, the selected arm is
 //! fixed, and the next counter value is a literal. The pass emits one copy of
@@ -1322,13 +1323,14 @@ impl Decoder {
     }
 }
 
-/// Evaluate the expression that selects a dispatch arm.
+/// Evaluate an expression this iteration sees.
 ///
-/// A direct call to a proven decoder is evaluated from the decoder's body and
-/// the argument values this iteration produces, so `dec(code[pc])` folds to
-/// the same opcode as `code[pc]`. Any other expression goes through the
-/// ordinary iteration evaluator, which refuses a call it cannot see through.
-fn eval_opcode(
+/// The per-iteration substitutions are applied first and every direct call to a
+/// proven decoder is then replaced by the value its body computes for the
+/// literal arguments. A decoded element therefore folds in the opcode read, in
+/// a dispatch condition and in the counter advance, while a call the decoder
+/// proof did not accept stays a call and the evaluation refuses.
+fn eval_decoded(
     expr: &Expr,
     decoders: &DecoderFacts,
     counter: &Counter,
@@ -1340,25 +1342,68 @@ fn eval_opcode(
     streams: &StreamScope<'_>,
     libs: &LibraryKnowledge,
 ) -> Option<Literal> {
-    if let Expr::Call { func, args } = expr {
-        if let Expr::Var(var) = func.as_ref() {
-            if let Some(decoder) = decoders.get(*var) {
-                if decoder.params.len() != args.len() {
-                    return None;
-                }
-                let mut values = Vec::with_capacity(args.len());
-                for arg in args {
-                    values.push(eval_iteration(
-                        arg, counter, read_var, value, op, opcode, literals, streams, libs,
-                    )?);
-                }
-                return decoder.eval(&values, literals, libs);
+    let mut probe = expr.clone();
+    substitute_expr(&mut probe, counter, read_var, value, op, opcode, literals);
+    fold_stream_reads(&mut probe, streams, libs);
+    fold_decoder_calls(
+        &mut probe, decoders, counter, read_var, value, op, opcode, literals, streams, libs,
+    );
+    crate::const_eval::eval_with(&probe, libs)
+}
+
+/// Replace every direct call to a proven decoder whose arguments fold.
+///
+/// A decoder may appear inside a larger comparison or arithmetic expression, so
+/// the whole probe is rewritten bottom-up. A call whose arguments or body do not
+/// fold is left in place; the outer evaluation then refuses.
+fn fold_decoder_calls(
+    expr: &mut Expr,
+    decoders: &DecoderFacts,
+    counter: &Counter,
+    read_var: VarId,
+    value: i64,
+    op: VarId,
+    opcode: i64,
+    literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
+    libs: &LibraryKnowledge,
+) {
+    // A call whose argument contains another decoder call only folds after the
+    // inner one, so a bounded fixpoint handles the nesting.
+    for _ in 0..4 {
+        let mut changed = false;
+        baka_analysis::walk::each_expr_mut(expr, &mut |e| {
+            let Expr::Call { func, args } = e else {
+                return;
+            };
+            let Expr::Var(var) = func.as_ref() else {
+                return;
+            };
+            let Some(decoder) = decoders.get(*var) else {
+                return;
+            };
+            if decoder.params.len() != args.len() {
+                return;
             }
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args.iter() {
+                let Some(literal) = eval_iteration(
+                    arg, counter, read_var, value, op, opcode, literals, streams, libs,
+                ) else {
+                    return;
+                };
+                values.push(literal);
+            }
+            let Some(result) = decoder.eval(&values, literals, libs) else {
+                return;
+            };
+            *e = Expr::Const(result);
+            changed = true;
+        });
+        if !changed {
+            break;
         }
     }
-    eval_iteration(
-        expr, counter, read_var, value, op, opcode, literals, streams, libs,
-    )
 }
 
 /// Evaluate an expression after replacing every proven literal local by its
@@ -2168,7 +2213,7 @@ fn lift_loop_inner(
             return None;
         }
         let opcode = counter_int(
-            &eval_opcode(
+            &eval_decoded(
                 &opcode_expr,
                 decoders,
                 &counter,
@@ -2187,8 +2232,9 @@ fn lift_loop_inner(
         // branch is the arm the interpreter enters.
         let mut selected = None;
         for (branch_cond, arm, terminal) in &arms {
-            let test = eval_iteration(
+            let test = eval_decoded(
                 branch_cond,
+                decoders,
                 &counter,
                 read_var,
                 value,
@@ -2213,18 +2259,19 @@ fn lift_loop_inner(
                 let StmtKind::Assign { values, .. } = &arm.stmts.last()?.kind else {
                     return None;
                 };
-                let mut advance = values.first()?.clone();
-                substitute_expr(
-                    &mut advance,
+                let advance = eval_decoded(
+                    values.first()?,
+                    decoders,
                     &counter,
                     read_var,
                     value,
                     *op,
                     opcode,
                     literals,
-                );
-                fold_stream_reads(&mut advance, streams, libs);
-                let next = counter_int(&crate::const_eval::eval_with(&advance, libs)?, libs.luau)?;
+                    streams,
+                    libs,
+                )?;
+                let next = counter_int(&advance, libs.luau)?;
                 arm.stmts.pop();
                 next
             }
@@ -2285,6 +2332,7 @@ fn lift_loop_inner(
 
 /// One iteration's literal substitutions.
 struct Iteration<'a, 's> {
+    decoders: &'a DecoderFacts,
     counter: &'a Counter,
     read_var: VarId,
     value: i64,
@@ -2297,8 +2345,9 @@ struct Iteration<'a, 's> {
 
 impl Iteration<'_, '_> {
     fn eval(&self, expr: &Expr) -> Option<Literal> {
-        eval_iteration(
+        eval_decoded(
             expr,
+            self.decoders,
             self.counter,
             self.read_var,
             self.value,
@@ -2759,7 +2808,7 @@ fn lift_tail_loop_inner(
             return None;
         }
         let opcode = counter_int(
-            &eval_opcode(
+            &eval_decoded(
                 read,
                 decoders,
                 &counter,
@@ -2774,6 +2823,7 @@ fn lift_tail_loop_inner(
             libs.luau,
         )?;
         let iteration = Iteration {
+            decoders,
             counter: &counter,
             read_var,
             value,
@@ -2790,8 +2840,9 @@ fn lift_tail_loop_inner(
         };
         if matches!(end, LeafEnd::Fall) {
             let next = counter_int(
-                &eval_iteration(
+                &eval_decoded(
                     advance_expr,
+                    decoders,
                     &counter,
                     read_var,
                     value,

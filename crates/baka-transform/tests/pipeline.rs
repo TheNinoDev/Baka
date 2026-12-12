@@ -17453,6 +17453,35 @@ return regs[3], pc"#,
 }
 
 #[test]
+fn lifts_a_counter_advance_through_a_decoder() {
+    // The advance is decoded: every arm ends in the same call, so the next
+    // counter is the literal the decoder computes for this iteration.
+    let (code, report) = check_lift(
+        r#"local function inc(x) return x + 1 end
+local enc = {1, 2}
+local pc, acc = 1, 0
+while pc <= #enc do
+  local op = enc[pc]
+  if op == 1 then
+    acc = acc + 10
+    pc = inc(pc)
+  elseif op == 2 then
+    acc = acc + 1
+    pc = inc(pc)
+  else
+    break
+  end
+end
+return acc, pc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a decoded counter advance was not lifted: {report:?}"
+    );
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
 fn lifts_a_handler_table_loop_with_a_cell_counter() {
     // A handler dispatch with the program counter kept in one cell of a
     // confined table: the cell is copied to a loop-local and the one textual
@@ -17627,6 +17656,40 @@ end
 return regs[7], regs[9], pc"#,
     );
     assert!(report.lifted_vms > 0, "the form-two handler loop was not lifted: {report:?}");
+    assert_eq!(report.lifted_instructions, 2, "{report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_handler_table_loop_through_a_decoded_key() {
+    // The handler lookup itself is decoded: the synthesized condition compares
+    // dec(element) with the literal key, so the condition must fold the call.
+    let (code, report) = check_lift(
+        r#"local code = string.char(2, 7, 3, 9)
+local regs = {}
+local function dec(x) return x - 1 end
+local ops = {}
+ops[1] = function(pc)
+  regs[string.byte(code, pc + 1)] = 7
+  return pc + 2
+end
+ops[2] = function(pc)
+  regs[string.byte(code, pc + 1)] = 9
+  return pc + 2
+end
+local pc = 1
+while pc <= #code do
+  local handler = ops[dec(string.byte(code, pc))]
+  if not handler then error("bad opcode") end
+  pc = handler(pc)
+end
+return regs[7], regs[9], pc"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a decoded handler key was not lifted: {report:?}"
+    );
     assert_eq!(report.lifted_instructions, 2, "{report:?}");
     assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
     assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
@@ -18015,6 +18078,34 @@ end"#,
         code.contains("return"),
         "the returning leaf was lost:\n{code}"
     );
+}
+
+#[test]
+fn lifts_a_dispatch_condition_through_a_decoder() {
+    // The dispatch tree tests a decoded element instead of the raw opcode.
+    let (code, report) = check_lift(
+        r#"local code = string.char(1, 2, 3)
+local function dec(x) return x * 10 end
+local acc = 0
+local pc = 1
+while true do
+  local op = string.byte(code, pc)
+  if dec(op) == 30 then
+    return acc, pc
+  elseif dec(op) == 10 then
+    acc = acc + 5
+  else
+    acc = acc + 7
+  end
+  pc = pc + 1
+end"#,
+    );
+    assert!(
+        report.lifted_vms > 0,
+        "a decoded dispatch condition was not lifted: {report:?}"
+    );
+    assert_eq!(report.lifted_instructions, 3, "{report:?}");
+    assert!(!code.contains("while"), "the loop survived:\n{code}");
 }
 
 #[test]
