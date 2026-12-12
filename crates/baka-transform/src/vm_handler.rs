@@ -69,6 +69,15 @@
 //!   * a handler that calls `error` with a non-literal level other than 0 or 1
 //!     is not copied, because the copied call would report a different stack
 //!     position;
+//!   * a dispatch call may itself be the callee of an outer call
+//!     (`vm:step()(...)`, or `(vm:step())()` when the source parenthesised
+//!     it): a callee is evaluated before the argument list, so the handler
+//!     body is expanded into a local declared before the statement and the
+//!     outer call invokes that local. Only a statement that evaluates exactly
+//!     one value of the form `f(...)` is rewritten this way; a dispatch call
+//!     in an argument, operand or table-field position keeps its dispatch,
+//!     because moving the handler's effects before values the original
+//!     evaluated first would change the order.
 //!   * a dispatch call may be a method call, a plain call that reads a literal
 //!     handler key and passes the same stable table as its explicit first
 //!     argument, or a plain `table[key](...)` call that passes only its own
@@ -2283,6 +2292,20 @@ fn match_site(
         }
         _ => return None,
     };
+    site_from_dispatch(ctx, dispatch, st.span, sink, self_binding, depth, scope)
+}
+
+/// Resolve a recognised dispatch call against the proven handler tables and
+/// build the site that replaces it.
+fn site_from_dispatch(
+    ctx: &Ctx,
+    dispatch: Dispatch<'_>,
+    span: Span,
+    sink: Sink,
+    self_binding: Option<(VarId, TableKey)>,
+    depth: u32,
+    scope: &Scope,
+) -> Option<Site> {
     let Dispatch {
         receiver,
         key: handler_key,
@@ -2334,10 +2357,52 @@ fn match_site(
         handler,
         args: args.to_vec(),
         sink,
-        span: st.span,
+        span,
         truncated,
         self_arg,
     })
+}
+
+/// The dispatch call that produces the callee of the statement's single
+/// value, for `(vm:step(...))(...)` written without an intermediate local.
+///
+/// A callee is evaluated before the argument list, so replacing it with a
+/// local bound before the statement preserves the original order. A plain
+/// variable target has no prefix expression, so the hoisted handler cannot
+/// move ahead of any target evaluation. The callee is a one-value position,
+/// so the copy truncates the handler's returns exactly as the original call
+/// did.
+fn callee_dispatch(st: &Statement) -> Option<Dispatch<'_>> {
+    let values: &[Expr] = match &st.kind {
+        StmtKind::Local { values, .. } | StmtKind::Return { values } if values.len() == 1 => {
+            values
+        }
+        StmtKind::Assign { targets, values }
+            if values.len() == 1 && targets.iter().all(|t| matches!(t, Place::Var(_))) =>
+        {
+            values
+        }
+        StmtKind::Expr(e) => std::slice::from_ref(e),
+        _ => return None,
+    };
+    let Expr::Call { func, .. } = values.first()? else {
+        return None;
+    };
+    dispatch_call(&**func)
+}
+
+/// Replace the dispatch callee of the statement's one value with the local
+/// that holds its expanded result.
+fn replace_callee(st: &mut Statement, temp: VarId) {
+    let call = match &mut st.kind {
+        StmtKind::Local { values, .. } | StmtKind::Assign { values, .. }
+        | StmtKind::Return { values } => values.first_mut(),
+        StmtKind::Expr(e) => Some(e),
+        _ => None,
+    };
+    if let Some(Expr::Call { func, .. }) = call {
+        *func = Box::new(Expr::Var(temp));
+    }
 }
 
 fn rewrite_block(
@@ -2369,6 +2434,38 @@ fn rewrite_block(
                     scope.declare(module, var);
                 }
                 continue;
+            }
+        }
+        if let Some(dispatch) = callee_dispatch(&st) {
+            // Probe the handler tables before reserving a temporary, so a
+            // statement that does not dispatch leaves the module untouched.
+            if let Some(mut site) = site_from_dispatch(
+                ctx,
+                dispatch,
+                st.span,
+                Sink::Discard,
+                self_binding,
+                depth,
+                &scope,
+            ) {
+                if let Some(temp) = fresh_var(module, names, fid, "callee", st.span) {
+                    // The callee takes exactly one value, so the copy binds
+                    // one result and the outer call keeps its argument list.
+                    site.sink = Sink::Local(vec![temp]);
+                    if let Some((replacement, expanded)) =
+                        inline_site(module, ctx, names, fid, &site, &scope, depth, budget)
+                    {
+                        sites += expanded;
+                        out.extend(replacement);
+                        let mut st = st;
+                        replace_callee(&mut st, temp);
+                        for var in declared {
+                            scope.declare(module, var);
+                        }
+                        out.push(st);
+                        continue;
+                    }
+                }
             }
         }
         let mut st = st;

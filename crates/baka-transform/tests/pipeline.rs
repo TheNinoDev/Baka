@@ -13905,6 +13905,111 @@ return a, b"#;
 }
 
 #[test]
+fn expands_a_dispatch_call_in_callee_position() {
+    // A callee is evaluated before the outer argument list, so the handler
+    // body is expanded into a local and the outer call invokes that local.
+    let src = r#"local vm = {
+  get = function(self) return function(x) return x + 1 end end,
+}
+return (vm:get())(4)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the callee handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":get("),
+        "the dispatch callee survived:\n{code}"
+    );
+}
+
+#[test]
+fn expands_a_callee_dispatch_on_an_anonymous_seed() {
+    // The loader shape: the constructor is the receiver of the call that
+    // produces the function the chunk then invokes.
+    let src = r#"return setmetatable({
+  get = function(self) return function(x) return x * 2 end end,
+}, {}):get()(21)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the anonymous-seed handler was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":get("),
+        "the dispatch callee survived:\n{code}"
+    );
+}
+
+#[test]
+fn truncates_a_multi_return_handler_called_as_a_callee() {
+    // The callee position takes exactly one value, so the handler's extra
+    // return must not reach the call.
+    let src = r#"local vm = {
+  get = function(self) return function(a) return a end, "extra" end,
+}
+return (vm:get())(9)"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the callee was not expanded: {report:?}\n{code}"
+    );
+    assert_eq!(
+        run(&code).returns.len(),
+        1,
+        "a truncated callee expanded:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_the_argument_order_of_a_callee_dispatch() {
+    // The handler runs before the outer arguments, exactly as the original
+    // callee did, so `arg()` observes the handler's write.
+    let src = r#"local state = 0
+local vm = {
+  get = function(self)
+    state = state + 1
+    return function(x) return x end
+  end,
+}
+local function arg()
+  state = state * 10
+  return 2
+end
+local r = (vm:get())(arg())
+return r, state"#;
+    let (code, report) = vm_handler(src);
+    assert!(
+        report.handler_sites > 0,
+        "the callee was not expanded: {report:?}\n{code}"
+    );
+    assert!(
+        !code.contains(":get("),
+        "the dispatch callee survived:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_dispatch_call_in_argument_position() {
+    // Hoisting the handler before `f` would move its effects ahead of the
+    // evaluation of `f`, so the argument position keeps its dispatch.
+    let src = r#"local vm = {
+  get = function(self) return 7 end,
+}
+local function f(x) return x end
+return f(vm:get())"#;
+    let (code, report) = vm_handler(src);
+    assert_eq!(
+        report.handler_sites, 0,
+        "an argument dispatch was expanded: {report:?}\n{code}"
+    );
+    assert!(
+        code.contains(":get("),
+        "the argument dispatch disappeared:\n{code}"
+    );
+}
+
+#[test]
 fn expands_positional_handler_entries() {
     let src = r#"local ops = {
   function(vm)

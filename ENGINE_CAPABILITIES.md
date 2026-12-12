@@ -969,7 +969,19 @@ self proof, because a body rewritten against one table must never be reached
 with another. A plain call that reads the key without passing the table,
 `ops[1](vm)`, binds every parameter from the first explicit argument instead of
 binding the receiver, and copies a direct return site verbatim because the
-self-based arity proof does not apply to that call. A table whose final
+self-based arity proof does not apply to that call.
+
+A dispatch call in callee position, `(vm:step(...))(...)` or the
+unparenthesised `vm:step(...)(...)`, is expanded too when it is the single
+value of a local declaration, a plain variable assignment, an expression
+statement or a return. A callee is evaluated before the argument list, so the
+handler body is emitted before the statement and the statement invokes the local
+that holds its one result; the outer arguments, and any value after the first,
+still see the handler's effects in the original order. The callee consumes
+exactly one value, so a handler that returns several values is truncated there
+exactly as the call truncated it. An assignment target prefix is evaluated
+before the value, so only a plain variable target is accepted; a dispatch call
+in an argument, operand, table-field or multi-value position keeps its call. A table whose final
 positional entry is a call or a vararg is refused, because its expansion can
 overwrite explicit keys after the modelled list position. A local table must have a single definition and is never assigned,
 returned, passed to a call or stored in another table; it may be captured by a
@@ -1050,7 +1062,9 @@ capability. A vararg handler is
 also kept at a call site whose trailing argument expands to a variable number
 of values, and a vararg handler without a named first parameter is never
 copied because the receiver arrives through `...` and the self-safety scan
-cannot follow it.
+cannot follow it. A
+dispatch call in callee position is only expanded when the statement has exactly
+one value and, for an assignment, every target is a plain variable.
 
 ### VM instruction lifting - partial
 
