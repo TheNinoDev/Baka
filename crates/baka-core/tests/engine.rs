@@ -302,8 +302,9 @@ fn a_table_that_escapes_keeps_its_closure_fields_live() {
 fn a_live_debug_mention_refuses_every_dead_closure_proof() {
     // `debug.getlocal` can read a binding no expression reads, so a body that
     // can run and names the library voids the deadness proof for the module.
-    // The decoy stays live and its `_G` use keeps the table call unfolded.
-    let src = "local ops = {\n  [1] = function(v) return v + 1 end,\n  dead = function() return _G end,\n}\nlocal d = debug\nprint(ops[1](3), d)\n";
+    // The decoy must stay live, so `type(ops.dead)` still sees a function
+    // instead of nil; the global-free call beside it still folds.
+    let src = "local ops = {\n  [1] = function(v) return v + 1 end,\n  dead = function() return _G end,\n}\nlocal d = debug\nprint(ops[1](3), d, type(ops.dead))\n";
     let report = deobfuscate(src, &opts());
     assert_eq!(
         report.status,
@@ -313,7 +314,7 @@ fn a_live_debug_mention_refuses_every_dead_closure_proof() {
         report.code
     );
     assert!(
-        report.code.contains("ops[1]"),
+        report.code.contains("type(ops.dead)"),
         "a live debug mention must disable the deadness proof:\n{}",
         report.code
     );

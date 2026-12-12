@@ -3423,6 +3423,64 @@ fn refuses_a_banned_call_reached_through_an_alias() {
 }
 
 #[test]
+fn evaluates_a_global_free_iife_when_the_environment_is_unproven() {
+    // Reading an environment at run time means the program could replace a
+    // library, so no library call may fold. A closure that names no global at
+    // all is still a pure function of its arguments, and folding it cannot
+    // observe the replaced library.
+    let src = r#"local env = getfenv(1)
+    local t = (function()
+        local out = {}
+        for i = 1, 3 do out[i] = i * 11 end
+        return out
+    end)()
+    return t[2] + (env and 1 or 0)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(!code.contains("function"), "pure IIFE survived:\n{code}");
+    assert!(sig.contains("23"), "{sig}: {code}");
+}
+
+#[test]
+fn evaluates_a_global_free_decoder_when_a_library_is_replaced() {
+    // A program that writes a library table disables library folding, but a
+    // decoder that only uses arithmetic is unaffected by the replacement.
+    let src = r#"string.char = nil
+    local function d(x) return x * 3 + 1 end
+    return d(7)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(!code.contains("function d"), "arithmetic decoder survived:\n{code}");
+    assert!(!code.contains("d(7)"), "decoder call survived:\n{code}");
+    assert!(sig.contains("22"), "{sig}: {code}");
+}
+
+#[test]
+fn refuses_a_library_call_inside_a_closure_when_the_environment_is_unproven() {
+    // The library may have been replaced through the obtained environment, so
+    // the sandbox's pristine string.char is not the function the program calls.
+    // The closure stays in place.
+    let src = r#"local env = getfenv(1)
+    local s = (function()
+        local c = string.char
+        return c(65) .. "!"
+    end)()
+    return s .. (env and "" or "x")"#;
+    let (code, _sig) = check_evalcalls(src);
+    assert!(code.contains("string"), "library call was folded away:\n{code}");
+    assert!(code.contains("function"), "impure IIFE was inlined or folded:\n{code}");
+}
+
+#[test]
+fn refuses_a_captured_library_member_when_the_environment_is_unproven() {
+    let src = r#"local env = getfenv(1)
+    local char = string.char
+    local function d() return char(72) end
+    return d() .. (env and "" or "x")"#;
+    let (code, _sig) = check_evalcalls(src);
+    assert!(code.contains("function d"), "captured library member was evaluated:\n{code}");
+    assert!(code.contains("string.char"), "library alias was replaced:\n{code}");
+}
+
+#[test]
 fn evaluates_a_buffer_based_decoder_closure() {
     let src = r#"local function dec(s)
         local b = buffer.create(#s)
