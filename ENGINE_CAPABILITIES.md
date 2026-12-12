@@ -1123,6 +1123,18 @@ it could select, so an alias of one of them keeps the loop; such a dropped
 field stays a table read and never folds to nil. A written, aliased,
 sparse or repeated-key stream stays a table and the loop is left as written.
 
+The opcode may also be produced by one pure local decoder of the element
+(`local function dec(x) return (x * 7 + 3) % 4 end; local op = dec(code[pc])`).
+A decoder is accepted only when its name is a `local` declaration whose single
+write is the closure, the closure captures nothing, is not vararg, and its body
+is exactly one `return` of one expression with no nested closure. Every
+argument must fold to a literal for the iteration and the returned expression
+must then fold through the constant evaluator's closed domain (arithmetic and the
+deterministic library whitelist); an unknown global, a captured cell or any
+other open expression refuses and leaves the loop. Only the opcode read is
+evaluated away: a decoder call in a copied arm is kept, with its arguments
+folded, because it can have effects beyond producing the selected opcode.
+
 The counter is a Lua integer or, in Luau, an integral number exactly
 representable as one. The dispatch may also be a literal handler table: the
 selected local is read from a table whose one constructor (or an empty

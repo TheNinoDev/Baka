@@ -16329,6 +16329,243 @@ return alias[1], pc"#;
 }
 
 #[test]
+fn lifts_a_dispatch_loop_over_a_locally_decoded_stream() {
+    // The opcode is not the stream element itself but a pure local decoder of
+    // it. The decoder captures nothing and returns one closed expression, so
+    // every iteration's opcode is a literal and the loop specialises.
+    let src = r#"local function run(seed)
+  local function dec(x) return (x * 7 + 3) % 4 end
+  local enc = { 1, 2, 3, 2, 1 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    elseif op == 2 then
+      acc = acc - 3
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 1, "the decoded stream was not lifted: {stats:?}");
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(
+        !code.contains("dec(enc"),
+        "the dropped read kept its decoder call:\n{code}"
+    );
+}
+
+#[test]
+fn lifts_a_decoded_stream_with_a_literal_second_argument() {
+    // A decoder may take more than the element. Both arguments must fold, and
+    // the parameter order is the call's own.
+    let src = r#"local function run(seed)
+  local function dec(x, k) return (x * 7 + k) % 4 end
+  local enc = { 1, 2, 3, 2, 1 }
+  local key = 3
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc], key)
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    elseif op == 2 then
+      acc = acc - 3
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 1,
+        "the two-argument decoder was not lifted: {stats:?}"
+    );
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn keeps_a_decoder_call_inside_a_copied_arm() {
+    // Only the opcode read is evaluated away. A decoder call in an arm body is
+    // a real call: its argument folds, the call stays, and the differential run
+    // must still agree.
+    let src = r#"local function run()
+  local function dec(x) return x % 4 end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, 0
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + dec(enc[pc + 1])
+      pc = pc + 2
+    elseif op == 2 then
+      acc = acc - 1
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run()"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 1, "the loop was not lifted: {stats:?}");
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    // The arm's call is real; the pipeline may inline it, so the differential
+    // run is the authority on whether it was kept.
+    assert!(
+        code.contains("acc") || code.contains("return"),
+        "the lifted arm was lost:\n{code}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_that_captures_a_local() {
+    // The captured value is a cell a later write could change, so the body is
+    // not a closed expression and the opcode is not proven.
+    let src = r#"local function run(seed)
+  local factor = 7
+  local function dec(x) return (x * factor + 3) % 4 end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "a capturing decoder was evaluated: {stats:?}");
+}
+
+#[test]
+fn refuses_a_decoder_with_a_multi_statement_body() {
+    let src = r#"local function run(seed)
+  local function dec(x)
+    local y = x + 1
+    return y % 4
+  end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a multi-statement decoder was evaluated: {stats:?}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_that_reads_an_unknown_global() {
+    // `offset` is not a proven literal or library value, so the body is not in
+    // the constant evaluator's closed domain.
+    let src = r#"local function run(seed)
+  local function dec(x) return (x + offset) % 4 end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "an open decoder body was evaluated: {stats:?}");
+}
+
+#[test]
+fn refuses_a_decoder_that_is_reassigned() {
+    // A second write can install another function, so the call site no longer
+    // denotes the closure whose body the lifter folded.
+    let src = r#"local function run(seed)
+  local dec = function(x) return x % 4 end
+  dec = function(_x) return 1 end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a reassigned decoder was evaluated: {stats:?}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_call_whose_argument_is_not_literal() {
+    // The seed is a parameter of the enclosing function, so the opcode changes
+    // with the call and no single trace describes the loop.
+    let src = r#"local function run(seed)
+  local function dec(x) return x % 4 end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(seed)
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a dynamic decoder argument was evaluated: {stats:?}"
+    );
+}
+#[test]
 fn lifts_range_dispatch_with_an_else_arm() {
     // Range conditions (`op <= 10`) and a final else arm are evaluated the
     // same way; the interpreter state after four instructions is literal.

@@ -431,9 +431,12 @@ Recovery highlights:
   be a direct literal table or a field reached through literal keys
   (`local vm = { code = {...} }; local op = vm.code[pc]`), with every table on
   the path a constructor of literals or further such constructors that never
-  escapes as a value. The instruction set is never named: the pass reads the
-  program's own comparisons and copies each selected arm with that iteration's
-  counter and opcode literals. A runtime-dependent read, a cell table that
+  escapes as a value. A stream element read through one pure local decoder
+  (`local function dec(x) ... end; local op = dec(code[pc])`) folds per
+  iteration when the decoder captures nothing and its single-return body lies in
+  the closed constant domain. The instruction set is never named: the pass
+  reads the program's own comparisons and copies each selected arm with that
+  iteration's counter and opcode literals. A runtime-dependent read, a cell table that
   escapes or a store to the cell outside the terminal advances, a function with
   a goto or label, or a module that loads code or indexes `_G` or `_ENV` leaves
   the loop untouched.

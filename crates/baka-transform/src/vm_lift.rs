@@ -67,6 +67,16 @@
 //! to a literal is replaced by the stored value, or by nil when the constructor
 //! does not hold the key.
 //!
+//! The opcode may also be produced by one pure local decoder of the element: a
+//! direct call (`local function dec(x) return (x * 7 + 3) % 4 end; local op =
+//! dec(code[pc])`) whose callee is the only write of a local declaration, a
+//! closure that captures nothing, is not vararg and whose body is exactly one
+//! return of one expression with no nested closure. Every argument must fold to
+//! a literal and the substituted body must then fold through the closed
+//! constant domain, so an unknown global or a captured cell leaves the loop.
+//! Only the opcode read is evaluated away; a decoder call inside a copied arm
+//! stays a call.
+//!
 //! Every iteration is then known: the opcode is a literal, the selected arm is
 //! fixed, and the next counter value is a literal. The pass emits one copy of
 //! each executed arm, leaves the counter at the value the original loop would
@@ -950,6 +960,7 @@ pub fn run(module: &mut Module) -> VmLiftStats {
         .collect();
     let defs = crate::library::collect_definitions(module);
     let literals = literal_locals(module, &defs, &libs);
+    let decoders = DecoderFacts::collect(module, &defs);
     let cells = CellFacts::collect(module);
     let handlers = HandlerFacts::collect(module);
     let streams = StreamFacts::collect(module);
@@ -968,6 +979,7 @@ pub fn run(module: &mut Module) -> VmLiftStats {
             &libs,
             &captured,
             &literals,
+            &decoders,
             &streams,
             &cells,
             &handlers,
@@ -1135,6 +1147,144 @@ fn collect_local_candidates(
     }
 }
 
+/// Pure local functions that fold a stream element into an opcode.
+///
+/// A decoder is accepted only when its name is a `local` declaration whose
+/// single write is the closure, the closure captures nothing (so no cell can
+/// change its result), declares no local, and its body is one return of one
+/// expression with no nested closure. The returned expression is then in the
+/// constant evaluator's closed domain or it is not folded at all.
+#[derive(Default)]
+struct DecoderFacts {
+    decoders: BTreeMap<VarId, Decoder>,
+}
+
+struct Decoder {
+    params: Vec<VarId>,
+    body: Expr,
+}
+
+impl DecoderFacts {
+    fn collect(module: &Module, defs: &BTreeMap<VarId, Vec<Option<Expr>>>) -> Self {
+        let mut facts = DecoderFacts::default();
+        for function in &module.functions {
+            baka_analysis::walk::each_block(&function.body, &mut |block| {
+                for stmt in &block.stmts {
+                    let StmtKind::Local { vars, values } = &stmt.kind else {
+                        continue;
+                    };
+                    for (index, var) in vars.iter().enumerate() {
+                        let Some(Expr::Closure(gid)) = values.get(index) else {
+                            continue;
+                        };
+                        // The declaration must be the binding's only write, so
+                        // the name cannot denote any other function at a call.
+                        let single = defs.get(var).is_some_and(|writes| {
+                            matches!(writes.as_slice(), [Some(Expr::Closure(id))] if id == gid)
+                        });
+                        if !single {
+                            continue;
+                        }
+                        let Some(decoder) = decoder_body(&module.functions[*gid as usize]) else {
+                            continue;
+                        };
+                        facts.decoders.insert(*var, decoder);
+                    }
+                }
+            });
+        }
+        facts
+    }
+
+    fn get(&self, var: VarId) -> Option<&Decoder> {
+        self.decoders.get(&var)
+    }
+}
+
+/// The one-return body of a closure that can be evaluated without running it.
+fn decoder_body(function: &Function) -> Option<Decoder> {
+    if function.vararg || !function.upvalues.is_empty() {
+        return None;
+    }
+    let [stmt] = function.body.stmts.as_slice() else {
+        return None;
+    };
+    let StmtKind::Return { values } = &stmt.kind else {
+        return None;
+    };
+    let [body] = values.as_slice() else {
+        return None;
+    };
+    let mut nested = false;
+    baka_analysis::walk::each_expr(body, &mut |expr| {
+        if matches!(expr, Expr::Closure(_)) {
+            nested = true;
+        }
+    });
+    if nested {
+        return None;
+    }
+    Some(Decoder {
+        params: function.params.clone(),
+        body: body.clone(),
+    })
+}
+
+impl Decoder {
+    /// The value the call yields for these concrete arguments. Every argument
+    /// is already a literal, so substituting the parameters is exact.
+    fn eval(&self, args: &[Literal], libs: &LibraryKnowledge) -> Option<Literal> {
+        let mut body = self.body.clone();
+        let bindings: BTreeMap<VarId, Literal> = self
+            .params
+            .iter()
+            .copied()
+            .zip(args.iter().cloned())
+            .collect();
+        substitute_literals(&mut body, &bindings);
+        crate::const_eval::eval_with(&body, libs)
+    }
+}
+
+/// Evaluate the expression that selects a dispatch arm.
+///
+/// A direct call to a proven decoder is evaluated from the decoder's body and
+/// the argument values this iteration produces, so `dec(code[pc])` folds to
+/// the same opcode as `code[pc]`. Any other expression goes through the
+/// ordinary iteration evaluator, which refuses a call it cannot see through.
+fn eval_opcode(
+    expr: &Expr,
+    decoders: &DecoderFacts,
+    counter: &Counter,
+    read_var: VarId,
+    value: i64,
+    op: VarId,
+    opcode: i64,
+    literals: &BTreeMap<VarId, Literal>,
+    streams: &StreamScope<'_>,
+    libs: &LibraryKnowledge,
+) -> Option<Literal> {
+    if let Expr::Call { func, args } = expr {
+        if let Expr::Var(var) = func.as_ref() {
+            if let Some(decoder) = decoders.get(*var) {
+                if decoder.params.len() != args.len() {
+                    return None;
+                }
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(eval_iteration(
+                        arg, counter, read_var, value, op, opcode, literals, streams, libs,
+                    )?);
+                }
+                return decoder.eval(&values, libs);
+            }
+        }
+    }
+    eval_iteration(
+        expr, counter, read_var, value, op, opcode, literals, streams, libs,
+    )
+}
+
 /// Evaluate an expression after replacing every proven literal local by its
 /// value. `const_eval` supplies the arithmetic and the deterministic library
 /// whitelist; anything else returns `None`.
@@ -1224,6 +1374,7 @@ fn lift_block(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    decoders: &DecoderFacts,
     streams: &StreamFacts,
     cells: &CellFacts,
     handlers: &HandlerFacts,
@@ -1234,17 +1385,17 @@ fn lift_block(
     for stmt in &mut block.stmts {
         match &mut stmt.kind {
             StmtKind::Do(inner) => lift_block(
-                module, fid, inner, libs, captured, literals, streams, cells, handlers, stats,
+                module, fid, inner, libs, captured, literals, decoders, streams, cells, handlers, stats,
             ),
             StmtKind::If { branches, else_block } => {
                 for (_, body) in branches.iter_mut() {
                     lift_block(
-                        module, fid, body, libs, captured, literals, streams, cells, handlers, stats,
+                        module, fid, body, libs, captured, literals, decoders, streams, cells, handlers, stats,
                     );
                 }
                 if let Some(body) = else_block {
                     lift_block(
-                        module, fid, body, libs, captured, literals, streams, cells, handlers, stats,
+                        module, fid, body, libs, captured, literals, decoders, streams, cells, handlers, stats,
                     );
                 }
             }
@@ -1252,7 +1403,7 @@ fn lift_block(
             | StmtKind::Repeat { body, .. }
             | StmtKind::NumericFor { body, .. }
             | StmtKind::GenericFor { body, .. } => lift_block(
-                module, fid, body, libs, captured, literals, streams, cells, handlers, stats,
+                module, fid, body, libs, captured, literals, decoders, streams, cells, handlers, stats,
             ),
             _ => {}
         }
@@ -1276,6 +1427,7 @@ fn lift_block(
                 libs,
                 captured,
                 literals,
+                decoders,
                 &scope,
                 cells,
                 handlers,
@@ -1291,6 +1443,7 @@ fn lift_block(
                 libs,
                 captured,
                 literals,
+                decoders,
                 &scope,
                 cells,
                 handlers,
@@ -1319,6 +1472,7 @@ fn lift_block(
                 libs,
                 captured,
                 literals,
+                decoders,
                 &scope,
                 cells,
             ),
@@ -1398,6 +1552,7 @@ fn lift_dispatch(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    decoders: &DecoderFacts,
     streams: &StreamScope<'_>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
@@ -1414,7 +1569,7 @@ fn lift_dispatch(
     };
     let cond = negated.as_ref().unwrap_or(cond);
     if let Some((statements, instructions, stop)) = lift_loop(
-        module, fid, before, cond, body, span, libs, captured, literals, streams, cells, handlers,
+        module, fid, before, cond, body, span, libs, captured, literals, decoders, streams, cells, handlers,
     ) {
         // A condition-first loop has no exit arm of its own, but one of its
         // arms may still return from the function.
@@ -1434,6 +1589,7 @@ fn lift_dispatch(
             libs,
             captured,
             literals,
+            decoders,
             streams,
             cells,
             handlers,
@@ -1449,6 +1605,7 @@ fn lift_dispatch(
                 libs,
                 captured,
                 literals,
+                decoders,
                 streams,
                 cells,
                 true,
@@ -1470,7 +1627,7 @@ fn lift_dispatch(
         }
     }
     let (statements, instructions, stop) = lift_tail_loop(
-        module, fid, before, cond, body, span, libs, captured, literals, streams, cells, true,
+        module, fid, before, cond, body, span, libs, captured, literals, decoders, streams, cells, true,
     )?;
     Some((statements, instructions, stop == LiftStop::Return))
 }
@@ -1501,6 +1658,7 @@ fn lift_numeric_for(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    decoders: &DecoderFacts,
     streams: &StreamScope<'_>,
     cells: &CellFacts,
 ) -> Option<(Vec<Statement>, u64, bool)> {
@@ -1565,6 +1723,7 @@ fn lift_numeric_for(
         libs,
         captured,
         literals,
+        decoders,
         streams,
         cells,
         false,
@@ -1683,6 +1842,7 @@ fn lift_loop(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    decoders: &DecoderFacts,
     streams: &StreamScope<'_>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
@@ -1692,7 +1852,7 @@ fn lift_loop(
     // so the bookkeeping is rolled back.
     let vars = module.vars.len();
     let lifted = lift_loop_inner(
-        module, fid, before, cond, body, span, libs, captured, literals, streams, cells, handlers,
+        module, fid, before, cond, body, span, libs, captured, literals, decoders, streams, cells, handlers,
     );
     if lifted.is_none() {
         module.vars.truncate(vars);
@@ -1710,6 +1870,7 @@ fn lift_loop_inner(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    decoders: &DecoderFacts,
     streams: &StreamScope<'_>,
     cells: &CellFacts,
     handlers: &HandlerFacts,
@@ -1931,8 +2092,9 @@ fn lift_loop_inner(
             return None;
         }
         let opcode = counter_int(
-            &eval_iteration(
+            &eval_opcode(
                 &opcode_expr,
+                decoders,
                 &counter,
                 read_var,
                 value,
@@ -2291,6 +2453,7 @@ fn lift_tail_loop(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    decoders: &DecoderFacts,
     streams: &StreamScope<'_>,
     cells: &CellFacts,
     emit_advance: bool,
@@ -2306,6 +2469,7 @@ fn lift_tail_loop(
         libs,
         captured,
         literals,
+        decoders,
         streams,
         cells,
         emit_advance,
@@ -2326,6 +2490,7 @@ fn lift_tail_loop_inner(
     libs: &LibraryKnowledge,
     captured: &BTreeSet<VarId>,
     literals: &BTreeMap<VarId, Literal>,
+    decoders: &DecoderFacts,
     streams: &StreamScope<'_>,
     cells: &CellFacts,
     emit_advance: bool,
@@ -2518,8 +2683,9 @@ fn lift_tail_loop_inner(
             return None;
         }
         let opcode = counter_int(
-            &eval_iteration(
+            &eval_opcode(
                 read,
+                decoders,
                 &counter,
                 read_var,
                 value,
