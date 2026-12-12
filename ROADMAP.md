@@ -48,7 +48,7 @@ fixed.
 | Randomized obfuscation regression suite | DONE | eighteen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables, explicit-self handler chains and mixed Lua/Luau syntax), default 531 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
-| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, a literal table stream whose one constructor holds literal keys and values with no repeat and no escape, a numeric `for` header with literal start, limit and step, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, a literal table stream, direct or through a literal-key path of constructors, whose tables hold literal keys and values with no repeat and no escape, a numeric `for` header with literal start, limit and step, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
 | Coroutine suspension | DONE | stackful fibers: yield parks the body, resume continues it, status is running/normal/suspended/dead |
 | Native desktop window | DONE | Rune window drawn on the GPU with the engine in process; no webview or loopback server on the Windows desktop |
 | Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
@@ -100,11 +100,15 @@ loop would produce. The counter may live in one literal cell of a confined table
 the table may not escape, every index through it must name a literal key, and
 every store to the cell must be a terminal advance the lift reproduces. The
 opcode stream may itself be a literal table declared in the same block
-(`local code = {2, 1, 0}; local op = code[pc]`): one constructor with literal
-keys and values and no repeated key, no rebinding and no field write anywhere,
-every reference an index base or a `#` operand, and a dense array whenever a
-`#stream` bound folds. The
-counter may be a Lua integer or an integral Luau number, and the comparison may
+(`local code = {2, 1, 0}; local op = code[pc]`), either directly or through a
+literal-key path of constructors (`local vm = { code = {...} }; local op =
+vm.code[pc]`): one root binding, nested constructors with literal keys and
+values and no repeated key, no rebinding and no write under the root, every
+table on the path an index base or a `#` operand and never a value, and a dense
+array whenever a `#stream` bound folds. A computed-key read drops the nested
+fields it could select, and a dropped field stays opaque instead of reading as
+nil. The counter may be a Lua integer or an integral Luau number, and the
+comparison may
 bound an increasing counter above or a decreasing one below. A `while true`
 body may state the same bound as a leading `if <exit> then break end` guard, as
 a one-test choice between the dispatch and the exit, or as either spelling with
@@ -716,7 +720,7 @@ fix is attempted, and the test must stay in the suite afterwards.
 | F-006 | Dispatcher state updated arithmetically (`pc = pc + 1`) | fixed: arithmetic transitions are evaluated symbolically |
 | F-007 | Table constants are not propagated | fixed: single-assignment literal tables are folded |
 | F-008 | `yield` does not suspend | fixed: a stackful fiber parks the body and passes values both ways; `status` tracks `running`, `normal`, `suspended` and `dead`, `running` returns the innermost thread, `close` discards a suspended body and reports a stored failure once, and every context shares globals, upvalue cells and the sandbox budget. A yield from the main thread raises, and a yield across a native library callback raises the reference C-boundary error and leaves the thread dead; pcall and xpcall stay yieldable and the xpcall message handler does not |
-| F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms, with a local counter or one literal cell of a confined table, including a dispatch through a proven literal handler table; runtime-dependent opcode reads remain planned |
+| F-009 | VM bytecode is not lifted | open (partially fixed: M3, `vm-lifting`): closed deterministic VMs fold to their primitive result, and a bounded loop over a literal byte stream is specialised into its executed arms, with a local counter or one literal cell of a confined table, including a stream reached through nested literal constructor fields (`vm.code[pc]`) and a dispatch through a proven literal handler table; runtime-dependent opcode reads remain planned |
 | F-010 | Loaded chunks cannot use a custom environment | fixed: `load(..., env)` swaps a table environment per chunk |
 | F-014 | `_ENV` is not synthesised as an upvalue | fixed: `local _ENV` redirects free names, an implicit `_ENV = t` rebinds a chunk cell that earlier closures captured, and a loaded chunk keeps its cell across calls; Luau keeps `_ENV` ordinary |
 | F-011 | Direct table iteration refuses whole-program folding | open by design: iteration order is unspecified; an order-independent integer fold over a confined table is certified by its `Int` result in whole-program, prefix and helper-call evaluation, including `pairs`, `next` and Luau generalized iteration, while every other direct-iteration shape stays refused |

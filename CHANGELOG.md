@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A nested literal stream is lifted**: an interpreter that keeps its opcode
+  vector in a constructor field (`local vm = { code = {...} }; local op =
+  vm.code[pc]`) now lifts like a top-level `code[pc]`. The proof walks the
+  literal path and requires every table on it to be a constructor of literals or
+  further such constructors with no repeated key, no write below the root and no
+  value alias of a nested table; a computed-key read drops only the table
+  fields it could select, which stay opaque rather than folding to nil. A
+  vector filled by
+  `vm.code = {...}` is merged into the constructor by the table pass first, so
+  the loop lifts on the next round, and a sibling field such as `vm.tag` stays
+  readable.
 - **A nested dispatcher cycle through another arm is rebuilt**: a flattened
   dispatcher often meets a second fork while following one side of an outer
   fork. When one side of that fork jumps through a fixed chain of arms and
