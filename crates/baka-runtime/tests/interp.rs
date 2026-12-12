@@ -2673,6 +2673,108 @@ fn load_refuses_an_executable_binary_chunk() {
 }
 
 #[test]
+fn string_dump_round_trips_through_load() {
+    // The sandbox has no bytecode compiler, so a dump is a synthetic handle.
+    // It must still look like a binary chunk and load back into a callable
+    // closure with fresh upvalues.
+    let r = returns(
+        r#"local f = function(a) return a * 3 end
+           local dump = string.dump(f)
+           local g = load(dump)
+           return type(dump), #dump >= 12, string.byte(dump, 1), g(14), g == f"#,
+    );
+    assert_eq!(r[0], "string");
+    assert_eq!(r[1], serde_json::Value::Bool(true));
+    assert_eq!(r[2], 27);
+    assert_eq!(r[3], 42);
+    assert_eq!(r[4], serde_json::Value::Bool(false));
+}
+
+#[test]
+fn string_dump_is_stable_for_one_prototype() {
+    let r = returns(
+        r#"local f = function() return 1 end
+           local g = function() return 2 end
+           return string.dump(f) == string.dump(f),
+                  string.dump(f) == string.dump(g),
+                  string.dump(g) == string.dump(g)"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Bool(true));
+    assert_eq!(r[1], serde_json::Value::Bool(false));
+    assert_eq!(r[2], serde_json::Value::Bool(true));
+}
+
+#[test]
+fn string_dump_refuses_c_functions_and_non_functions() {
+    let r = returns(
+        r#"local ok, err = pcall(string.dump, print)
+           local ok2, err2 = pcall(string.dump, 1)
+           return ok, err:find("unable to dump given function") ~= nil,
+                  ok2, err2:find("function expected, got number") ~= nil"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Bool(false));
+    assert_eq!(r[1], serde_json::Value::Bool(true));
+    assert_eq!(r[2], serde_json::Value::Bool(false));
+    assert_eq!(r[3], serde_json::Value::Bool(true));
+}
+
+#[test]
+fn a_restored_dumped_function_has_fresh_upvalues() {
+    // Bytecode does not carry upvalue values: the reference loads the
+    // prototype and leaves every captured local nil.
+    let r = returns(
+        r#"local captured = 41
+           local f = function() return captured end
+           local g = load(string.dump(f))
+           return g()"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Null);
+}
+
+#[test]
+fn load_restores_a_dumped_function_with_a_custom_environment() {
+    // `load` applies its environment argument to a restored prototype, so a
+    // global read resolves through the new table instead of the root one.
+    let r = returns(
+        r#"marker = 41
+           local f = function() return marker end
+           local g = load(string.dump(f), "chunk", "b", {marker = 42})
+           return g(), marker"#,
+    );
+    assert_eq!(r[0], 42);
+    assert_eq!(r[1], 41);
+}
+
+#[test]
+fn load_restores_a_dumped_function_from_a_loaded_chunk() {
+    // The prototype belongs to a chunk that `load` compiled; the chunk must
+    // stay alive through the dump and be re-entered for the restored call.
+    let r = returns(
+        r#"local maker = load("return function(x) return x + 1 end")()
+           local restored = load(string.dump(maker))
+           return restored(41)"#,
+    );
+    assert_eq!(r[0], 42);
+}
+
+#[test]
+fn load_rejects_a_dump_in_text_mode() {
+    let r = returns(
+        r#"local dump = string.dump(function() return 1 end)
+           local f, err = load(dump, nil, "t")
+           return f == nil, err"#,
+    );
+    assert_eq!(r[0], serde_json::Value::Bool(true));
+    assert_eq!(r[1], "attempt to load a binary chunk (mode is 't')");
+}
+
+#[test]
+fn luau_removes_string_dump() {
+    // Luau has no binary chunk dumping, so its library surface omits the field.
+    let r = luau_returns(r#"return string.dump == nil"#);
+    assert_eq!(r[0], serde_json::Value::Bool(true));
+}
+#[test]
 fn load_accepts_an_explicit_nil_environment() {
     // Lua 5.4 accepts nil and installs a nil `_ENV`. A chunk that reads no
     // global runs normally; the first global access raises instead of using

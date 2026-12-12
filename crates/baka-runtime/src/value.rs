@@ -303,6 +303,23 @@ pub struct LuaFunction {
     pub chunk: Option<Rc<LoadedChunk>>,
 }
 
+/// A function prototype serialised by `string.dump`.
+///
+/// The sandbox has no Lua bytecode compiler, so the bytes are a synthetic
+/// chunk: a Lua 5.4 header followed by a prototype id local to this run. The
+/// bytes are deterministic for one prototype within a run, distinct prototypes
+/// serialise differently, and `load` rebuilds a closure from the prototype
+/// with fresh upvalues, exactly as the reference does.
+#[derive(Clone)]
+pub struct DumpedFunction {
+    /// The prototype inside the module that owns it.
+    pub func: baka_ir::FuncId,
+    /// The loaded chunk the prototype came from, or `None` for the root module.
+    pub chunk: Option<Rc<LoadedChunk>>,
+    /// The name the reference would report for the closure.
+    pub name: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct NativeFunction {
     pub name: Rc<str>,

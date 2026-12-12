@@ -7,6 +7,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **`string.dump` round-trips through `load`**: a Lua closure can be
+  serialised and loaded back instead of raising `unsupported`. The sandbox has
+  no bytecode compiler, so the chunk is a synthetic Lua 5.4 header plus a
+  prototype handle local to the run: it starts with the escape byte an
+  integrity check expects, is stable for one prototype within a run, distinct
+  prototypes serialise differently, and `load` restores the prototype with
+  fresh upvalues and the requested environment. Dumping a C function raises
+  the reference `unable to dump given function`, a foreign binary chunk stays
+  refused, and Luau keeps `string.dump` absent.
+
 - **A proper tail call replaces its frame**: `return f(...)`,
   `return obj:m(...)` and `return t(...)` through a `__call` handler now run
   as proper tail calls, exactly as Lua 5.1-5.4 and Luau specify. The callee,
