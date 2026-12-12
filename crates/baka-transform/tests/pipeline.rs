@@ -200,6 +200,177 @@ return b"#;
 }
 
 #[test]
+fn inlines_a_forwarding_wrapper() {
+    // The argument is a table read, which cannot move into a helper body, so
+    // only the position-local rule removes the wrapper: the arguments keep
+    // their order and the inner call replaces the wrapper call.
+    let src = r#"local values = {41, 1}
+local function add(a, b)
+  return a + b
+end
+local w = function(a, b)
+  return add(a, b)
+end
+return w(values[1], values[2])"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the forwarding wrapper was not inlined:\n{code}");
+    assert!(!code.contains("w(values"), "the wrapper call survived:\n{code}");
+    assert!(code.contains("add("), "the forwarded callee was lost:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "the rewrite changed the result:\n{code}"
+    );
+    assert!(signature(&transformed).contains("42"), "{:?}", signature(&transformed));
+}
+
+#[test]
+fn inlines_a_chain_of_forwarding_wrappers() {
+    // Each wrapper forwards to the next; the rewrite follows the chain to the
+    // real callee instead of leaving one indirection behind.
+    let src = r#"local function add(a, b)
+  return a + b
+end
+local w2 = function(a, b)
+  return add(a, b)
+end
+local w1 = function(a, b)
+  return w2(a, b)
+end
+return w1(20, 22)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the forwarding chain was not inlined:\n{code}");
+    assert!(!code.contains("w1(20"), "the outer wrapper survived:\n{code}");
+    assert!(!code.contains("w2(20"), "the inner wrapper survived:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "the chain rewrite changed the result:\n{code}"
+    );
+    assert!(signature(&transformed).contains("42"), "{:?}", signature(&transformed));
+}
+
+#[test]
+fn inlines_a_wrapper_whose_body_truncates_the_result() {
+    // The two-statement body yields one value, so the inner call must keep that
+    // adjustment when it replaces the wrapper in an expanding position.
+    let src = r#"local function pair(x)
+  return x, x + 1
+end
+local w = function(x)
+  local value = pair(x)
+  return value
+end
+return 10, w(41)"#;
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(stats.sites >= 1, "the truncating wrapper was not inlined:\n{code}");
+    assert!(!code.contains("w(41"), "the truncating wrapper was not inlined:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "an expanding site gained a value:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_wrapper_called_with_arguments_it_would_drop() {
+    // The wrapper does not forward its second argument, but the original call
+    // still evaluates it, so the call must stay.
+    let src = r#"local function add(a)
+  return a + 1
+end
+local w = function(a)
+  return add(a)
+end
+return w(41, print("side"))"#;
+    let mut module = lower(src);
+    baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("w(41"), "a dropping wrapper was rewritten:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "an argument evaluation was lost:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_wrapper_that_reorders_its_arguments() {
+    // The inner call does not pass the parameters in order, so replacing the
+    // wrapper would change which value each callee parameter observes.
+    let src = r#"local function sub(a, b)
+  return a - b
+end
+local w = function(a, b)
+  return sub(b, a)
+end
+return w(1, 2)"#;
+    let mut module = lower(src);
+    baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("w(1, 2)"), "a reordering wrapper was rewritten:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "the rewrite changed the result:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_wrapper_whose_callee_is_not_in_scope_at_the_site() {
+    // The wrapper is returned from the function that defines the callee. The
+    // outer site cannot name that local, so the wrapper call must stay.
+    let src = r#"local function make()
+  local function add(a, b)
+    return a + b
+  end
+  local w = function(a, b)
+    return add(a, b)
+  end
+  return w
+end
+local w = make()
+return w(1, 2)"#;
+    let mut module = lower(src);
+    baka_transform::inline::run(&mut module);
+    let code = baka_codegen::generate(&module, &baka_codegen::CodegenConfig::default()).code;
+    assert!(code.contains("w(1, 2)"), "an out-of-scope callee was named:\n{code}");
+    let original = run(src);
+    let transformed = run_module(&module, src);
+    assert_eq!(
+        signature(&original),
+        signature(&transformed),
+        "the rewrite changed the result:\n{code}"
+    );
+}
+
+#[test]
+fn keeps_a_recursive_forwarding_wrapper() {
+    // The body forwards to the function itself: replacing its call by the same
+    // call would remove no frame and never terminate the rewrite.
+    let src = "local function w(a) return w(a) end return w(1)";
+    let mut module = lower(src);
+    let stats = baka_transform::inline::run(&mut module);
+    assert_eq!(stats.sites, 0, "a self-forwarding wrapper was rewritten");
+}
+
+#[test]
 fn inlines_an_invoked_closure_that_returns_a_multi_value_call() {
     // The closure adds no truncation of its own: 'return two()' passes both
     // values through, so replacing the call by 'two()' keeps the same count.
