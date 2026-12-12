@@ -9283,6 +9283,57 @@ return out"#,
 }
 
 #[test]
+fn unflattens_an_affine_state_declared_with_its_counters() {
+    // A flattened helper often declares the state beside the counters it keeps
+    // in the same scope, and the state is not always the first variable. Only
+    // the slot the condition tests may be rebased, so the counters keep their
+    // initial values and the loop linearises.
+    let (code, dispatchers) = unflatten_only(
+        r#"local base = os.time()
+local out = ""
+local steps, state, step = 0, 2 + base, 1
+while state ~= 6 + base do
+  if state == 2 + base then
+    out = out .. "a"
+    state = 3 + base
+  elseif state == 3 + base then
+    out = out .. "b"
+    state = 6 + base
+  end
+end
+return out"#,
+    );
+    assert!(dispatchers > 0, "shared declaration survived: {code}");
+    assert!(!code.contains("while"), "the loop survived: {code}");
+    assert!(!code.contains("+ base"), "the affine form survived: {code}");
+}
+
+#[test]
+fn unflattens_an_affine_state_assigned_with_other_variables() {
+    // The same shape as an assignment: the state is one target of a multiple
+    // assignment whose other targets are unrelated locals.
+    let (code, dispatchers) = unflatten_only(
+        r#"local base = os.time()
+local out = ""
+local state, step = 0, 0
+state, step = 2 + base, 1
+while state ~= 5 + base do
+  if state == 2 + base then
+    out = out .. "a"
+    state = 3 + base
+  elseif state == 3 + base then
+    out = out .. "b"
+    state = 5 + base
+  end
+end
+return out"#,
+    );
+    assert!(dispatchers > 0, "shared assignment survived: {code}");
+    assert!(!code.contains("while"), "the loop survived: {code}");
+    assert!(!code.contains("+ base"), "the affine form survived: {code}");
+}
+
+#[test]
 fn unflattens_an_affine_range_dispatcher() {
     let (code, sig) = check_passes(
         r#"local base = os.time() % 1000
@@ -9418,6 +9469,28 @@ end
 return out"#,
     );
     assert_eq!(dispatchers, 0, "a moved base was rebased: {code}");
+    assert!(code.contains("while"), "the loop was rewritten: {code}");
+}
+
+#[test]
+fn keeps_an_affine_state_whose_assignment_rewrites_the_base() {
+    // The offset is read before the assignment stores the new base, so the
+    // loop tests a base value the initialiser never saw. Rebasing the state
+    // would use the wrong offset and change the branch decisions.
+    let (code, dispatchers) = unflatten_only(
+        r#"local base = os.time()
+local out = ""
+local state, other = 0, 0
+state, base = base - 2, base + 5
+while state ~= base + 1 do
+  if state == base - 2 then
+    out = out .. "a"
+    state = base + 1
+  end
+end
+return out"#,
+    );
+    assert_eq!(dispatchers, 0, "a rewritten base was rebased: {code}");
     assert!(code.contains("while"), "the loop was rewritten: {code}");
 }
 

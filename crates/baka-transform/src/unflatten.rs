@@ -1466,12 +1466,17 @@ pub fn run(module: &mut Module) -> UnflattenStats {
 /// closure, and every use of
 /// the state to be either a comparison with base + k (or k + base, or base - k)
 /// or a whole-variable store of such an expression. The state must also not be
-/// captured and not be read after the loop. Anything else keeps the loop
+/// captured and not be read after the loop. The initialisation may be one slot
+/// of a declaration or assignment that binds several variables, because a
+/// flattened loop usually keeps its counters and temporaries beside the state;
+/// only the slot the condition tests is rebased. Anything else keeps the loop
 /// exactly as written.
 fn rebase_affine_dispatchers(block: &mut Block, captured: &BTreeSet<VarId>) {
     let mut i = 1;
     while i < block.stmts.len() {
-        if let Some((pc, base, init)) = affine_candidate(&block.stmts[i - 1], &block.stmts[i]) {
+        if let Some((pc, base, init, slot)) =
+            affine_candidate(&block.stmts[i - 1], &block.stmts[i])
+        {
             if !captured.contains(&pc)
                 && !captured.contains(&base)
                 && block_declares_var(block, i, pc)
@@ -1479,7 +1484,7 @@ fn rebase_affine_dispatchers(block: &mut Block, captured: &BTreeSet<VarId>) {
             {
                 let mut rewritten = block.stmts[i].clone();
                 if rebase_affine_loop(&mut rewritten, pc, base) {
-                    set_single_value(&mut block.stmts[i - 1], Expr::int(init));
+                    set_value_at(&mut block.stmts[i - 1], slot, Expr::int(init));
                     block.stmts[i] = rewritten;
                 }
             }
@@ -1513,23 +1518,16 @@ fn rebase_affine_dispatchers(block: &mut Block, captured: &BTreeSet<VarId>) {
 
 /// The literal initialisation before a loop and the loop itself, when the loop
 /// tests the state against an affine expression over one base local.
-fn affine_candidate(prev: &Statement, loop_stmt: &Statement) -> Option<(VarId, VarId, i64)> {
-    let (pc, value) = match &prev.kind {
-        StmtKind::Local { vars, values } if vars.len() == 1 && values.len() == 1 => {
-            (vars[0], &values[0])
-        }
-        StmtKind::Assign { targets, values } if targets.len() == 1 && values.len() == 1 => {
-            let Place::Var(v) = &targets[0] else {
-                return None;
-            };
-            (*v, &values[0])
-        }
-        _ => return None,
-    };
-    let (base, init) = affine_base(value)?;
-    if base == pc {
-        return None;
-    }
+///
+/// The initialisation may bind several variables in one declaration or
+/// assignment, which is how a flattened loop keeps its counters and temporaries.
+/// The slot that initialises the tested state is returned with the state, the
+/// base and the offset, so only that slot is rebased and every sibling keeps
+/// its value.
+fn affine_candidate(
+    prev: &Statement,
+    loop_stmt: &Statement,
+) -> Option<(VarId, VarId, i64, usize)> {
     let cond = match &loop_stmt.kind {
         StmtKind::While { cond, .. } | StmtKind::Repeat { cond, .. } => cond,
         _ => return None,
@@ -1540,13 +1538,41 @@ fn affine_candidate(prev: &Statement, loop_stmt: &Statement) -> Option<(VarId, V
     if !is_comparison(*op) {
         return None;
     }
-    let other = match (lhs.as_ref(), rhs.as_ref()) {
-        (Expr::Var(v), other) if *v == pc => other,
-        (other, Expr::Var(v)) if *v == pc => other,
+    let (pc, other) = match (lhs.as_ref(), rhs.as_ref()) {
+        (Expr::Var(v), other) => (*v, other),
+        (other, Expr::Var(v)) => (*v, other),
         _ => return None,
     };
     let (cond_base, _) = affine_base(other)?;
-    (cond_base == base).then_some((pc, base, init))
+    let (slot, value) = match &prev.kind {
+        StmtKind::Local { vars, values } => {
+            let slot = vars.iter().position(|v| *v == pc)?;
+            (slot, values.get(slot)?)
+        }
+        StmtKind::Assign { targets, values } => {
+            let slot = targets
+                .iter()
+                .position(|t| matches!(t, Place::Var(v) if *v == pc))?;
+            (slot, values.get(slot)?)
+        }
+        _ => return None,
+    };
+    let (base, init) = affine_base(value)?;
+    if base == pc || cond_base != base {
+        return None;
+    }
+    // An assignment can store to the base in the same statement that reads it
+    // for the offset. The store happens after the read, so the loop would test
+    // a different base value and the rebased offset would be wrong.
+    if let StmtKind::Assign { targets, .. } = &prev.kind {
+        if targets
+            .iter()
+            .any(|t| matches!(t, Place::Var(v) if *v == base))
+        {
+            return None;
+        }
+    }
+    Some((pc, base, init, slot))
 }
 
 /// base, base + k, k + base or base - k, as the base local and the integer
@@ -1814,12 +1840,14 @@ fn block_reads_var_from(block: &Block, start: usize, var: VarId) -> bool {
     block_reads_var(&Block::new(block.stmts[start..].to_vec()), var)
 }
 
-fn set_single_value(st: &mut Statement, value: Expr) {
+/// Replace one value slot of a local declaration or assignment, leaving its
+/// siblings untouched.
+fn set_value_at(st: &mut Statement, index: usize, value: Expr) {
     match &mut st.kind {
-        StmtKind::Local { values, .. } | StmtKind::Assign { values, .. }
-            if values.len() == 1 =>
-        {
-            values[0] = value;
+        StmtKind::Local { values, .. } | StmtKind::Assign { values, .. } => {
+            if let Some(slot) = values.get_mut(index) {
+                *slot = value;
+            }
         }
         _ => {}
     }
