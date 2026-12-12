@@ -7,6 +7,15 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A nested dispatcher cycle through another arm is rebuilt**: a flattened
+  dispatcher often meets a second fork while following one side of an outer
+  fork. When one side of that fork jumps through a fixed chain of arms and
+  returns to the fork's own state, the second fork is now the loop header: the
+  chain becomes the lap body, the visit closes every lap, and the leaving side's
+  effects, chain and `return` are emitted after the loop. The direct self-store
+  keeps its existing `repeat`/`while true` form. A chain that meets another
+  fork, or a leaving side that never terminates, still keeps the dispatcher.
+
 - **A dispatch call used as a callee is expanded**: `(vm:step(...))(...)`
   and the unparenthesised `vm:step(...)(...)` used to stay a dispatch even
   though the handler was proven, because only a statement-level sink was

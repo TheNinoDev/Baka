@@ -4700,6 +4700,25 @@ fn trace_path(
                     )?;
                     hoisted |= did_hoist;
                     next
+                } else if let Some(end) = nested_cyclic_fork(
+                    &fork,
+                    &current,
+                    arm_at,
+                    &mut stmts,
+                    shape,
+                    module,
+                    captured,
+                    &mut *arm_of,
+                    prepare,
+                    span,
+                ) {
+                    // The loop and the leaving side are emitted here, so the
+                    // path ends where the leaving side ends.
+                    return Some(PathTrace {
+                        stmts,
+                        states,
+                        end,
+                    });
                 } else {
                     let (branch, end) = trace_nested_fork(
                         fork,
@@ -5334,6 +5353,9 @@ enum CycleSide {
     Exit {
         stmts: Vec<Statement>,
         final_state: State,
+        /// Whether the last visited arm returned from the enclosing function
+        /// instead of stopping the dispatcher loop.
+        returned: bool,
     },
 }
 
@@ -5541,6 +5563,7 @@ fn trace_cycle_side(
             return Some(CycleSide::Exit {
                 stmts,
                 final_state: current,
+                returned: false,
             });
         }
         if !seen.insert(current.clone()) {
@@ -5570,16 +5593,156 @@ fn trace_cycle_side(
                 }
                 current = next;
             }
-            PathAction::Stop | PathAction::Return => {
+            PathAction::Stop => {
                 return Some(CycleSide::Exit {
                     stmts,
                     final_state: current,
+                    returned: false,
+                });
+            }
+            PathAction::Return => {
+                return Some(CycleSide::Exit {
+                    stmts,
+                    final_state: current,
+                    returned: true,
                 });
             }
             PathAction::Fork(_) | PathAction::ReturnFork(_) => return None,
         }
     }
     None
+}
+
+/// Recover a fork met while following a path when one side runs a fixed chain
+/// of arms and re-enters the state the fork was met at.
+///
+/// Unlike a self-cycle, the repeating side does not store the fork's own state
+/// directly: it jumps to another arm whose chain closes back at the fork. The
+/// fork condition becomes the loop test, the chain's arms are the body, and the
+/// visit's own statements close the lap. The leaving side runs its effects and
+/// its terminal arm after the loop, so this path ends there: the trace does not
+/// continue from the fork. A chain that meets another fork, or a leaving side
+/// that never terminates, refuses and leaves the dispatcher to the caller.
+///
+/// The visit is printed before the loop and again at the end of every lap, so
+/// its top-level declarations are hoisted into one binding; a declaration that
+/// cannot be shared that way refuses the rewrite.
+#[allow(clippy::too_many_arguments)]
+fn nested_cyclic_fork(
+    fork: &ForkAction,
+    current: &State,
+    arm_at: usize,
+    stmts: &mut Vec<Statement>,
+    shape: &Shape,
+    module: &Module,
+    captured: &BTreeSet<VarId>,
+    arm_of: &mut dyn FnMut(&State) -> Option<(Block, PathAction)>,
+    prepare: &dyn Fn(&mut Block, &State) -> bool,
+    span: Span,
+) -> Option<PathEnd> {
+    // A repeat loop tests after the body, so moving the fork's test into the
+    // emitted loop header would test one lap too early.
+    if shape.is_repeat() {
+        return None;
+    }
+    // An effect block runs once per lap or once after the loop, so a bare local
+    // keeps the scope it was declared in; a captured binding would cross the
+    // lap and is refused, exactly as in the top-level cycle.
+    if fork
+        .then_effects
+        .as_ref()
+        .is_some_and(|b| declares_a_pinned_local(b, module, captured))
+        || fork
+            .else_effects
+            .as_ref()
+            .is_some_and(|b| declares_a_pinned_local(b, module, captured))
+    {
+        return None;
+    }
+    let (prologue, visit_prefix, visit_body) =
+        hoist_visit(&[], &stmts[arm_at..], module, captured)?;
+    if declares_a_local_in(&visit_prefix) || declares_a_local_in(&visit_body) {
+        return None;
+    }
+    let then_side =
+        trace_cycle_side(&fork.then_state, current, shape, &mut *arm_of, module, captured)?;
+    let else_side =
+        trace_cycle_side(&fork.else_state, current, shape, &mut *arm_of, module, captured)?;
+    let (loop_cond, loop_effects, loop_stmts, exit_effects, exit_stmts, final_state, returned) =
+        match (then_side, else_side) {
+            (
+                CycleSide::Back(then_stmts),
+                CycleSide::Exit {
+                    stmts,
+                    final_state,
+                    returned,
+                },
+            ) => (
+                fork.cond.clone(),
+                fork.then_effects.clone(),
+                then_stmts,
+                fork.else_effects.clone(),
+                stmts,
+                final_state,
+                returned,
+            ),
+            (
+                CycleSide::Exit {
+                    stmts,
+                    final_state,
+                    returned,
+                },
+                CycleSide::Back(else_stmts),
+            ) => (
+                Expr::Unary {
+                    op: UnOp::Not,
+                    operand: Box::new(fork.cond.clone()),
+                },
+                fork.else_effects.clone(),
+                else_stmts,
+                fork.then_effects.clone(),
+                stmts,
+                final_state,
+                returned,
+            ),
+            _ => return None,
+        };
+    // The pre-loop visit ran before the fork. Every later visit runs it again
+    // before the condition, so it closes the loop body.
+    let mut body = loop_effects
+        .map(|block| block.stmts)
+        .unwrap_or_default();
+    body.extend(loop_stmts);
+    body.extend(visit_prefix.iter().cloned());
+    body.extend(visit_body.iter().cloned());
+    let mut recovered = vec![Statement::new(
+        StmtKind::While {
+            cond: loop_cond,
+            body: Block::new(body),
+        },
+        span,
+    )];
+    let mut exit = exit_effects
+        .map(|block| block.stmts)
+        .unwrap_or_default();
+    exit.extend(exit_stmts);
+    recovered.extend(exit);
+    let mut probe = Block::new(recovered);
+    if !prepare(&mut probe, current) {
+        return None;
+    }
+    // The visit is emitted before the loop as well, so both copies share the
+    // hoisted binding.
+    stmts.truncate(arm_at);
+    stmts.extend(prologue);
+    stmts.extend(visit_prefix);
+    stmts.extend(visit_body);
+    stmts.extend(probe.stmts);
+    Some(if returned {
+        PathEnd::Return
+    } else {
+        PathEnd::Stop(final_state)
+    })
 }
 
 /// Recover a fork whose one side is a back edge to the fork's own state.
@@ -5637,7 +5800,7 @@ fn cyclic_fork(
         trace_cycle_side(else_state, source, shape, &mut *arm_of, module, captured)?;
     let (loop_cond, loop_effects, loop_stmts, exit_effects, exit_stmts, final_state) =
         match (then_side, else_side) {
-            (CycleSide::Back(then_stmts), CycleSide::Exit { stmts, final_state }) => (
+            (CycleSide::Back(then_stmts), CycleSide::Exit { stmts, final_state, .. }) => (
                 cond.clone(),
                 then_effects.clone(),
                 then_stmts,
@@ -5645,7 +5808,7 @@ fn cyclic_fork(
                 stmts,
                 final_state,
             ),
-            (CycleSide::Exit { stmts, final_state }, CycleSide::Back(else_stmts)) => (
+            (CycleSide::Exit { stmts, final_state, .. }, CycleSide::Back(else_stmts)) => (
                 Expr::Unary {
                     op: UnOp::Not,
                     operand: Box::new(cond.clone()),
