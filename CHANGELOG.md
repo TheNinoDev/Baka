@@ -7,6 +7,16 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A decoded stream element is lifted**: an interpreter often decodes each
+  opcode through a pure local helper (`local function dec(x) return (x * 7 + 3)
+  % 4 end; local op = dec(code[pc])`). The lifter now evaluates that call per
+  iteration when the helper is a local declaration's only write, captures
+  nothing, is not vararg, and returns exactly one expression with no nested
+  closure. Every argument must fold to a literal and the body must fold
+  entirely through the closed constant domain; an unknown global, a captured
+  cell or a dynamic argument leaves the loop. Only the opcode read is evaluated
+  away, so a decoder call inside a copied arm stays a call with its argument
+  folded.
 - **A nested literal stream is lifted**: an interpreter that keeps its opcode
   vector in a constructor field (`local vm = { code = {...} }; local op =
   vm.code[pc]`) now lifts like a top-level `code[pc]`. The proof walks the
