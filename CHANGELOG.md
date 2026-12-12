@@ -530,6 +530,20 @@ semantic versioning once the engine leaves 0.x.
   reports the reference wording and a test covers the escaped and nested-table
   forms.
 
+### Fixed
+
+- **A large payload decoder is no longer starved of sandbox steps**: the
+  automatic differential budget was a fixed five million steps, so a 500 KB
+  encoded chunk exhausted it on both sides of every profile and a correct
+  reconstruction stayed `unverified` with a `budget` verdict. The automatic
+  budget now grants 512 steps per source byte above the five-million floor and
+  below the existing 500-million ceiling, and the per-run wall-clock limit is
+  derived from it at 8,000 steps per millisecond. An explicit `max_steps` or
+  `verify_case_ms` still pins the requested value, the speculative
+  whole-program and closed-region probes keep the fixed default, and the
+  automatic budget is used by verification, `run` and the dynamic loader
+  probe alike.
+
 ## [0.17.0] - 2026-12-09
 
 This release turns the dispatch shapes that survived 0.16.0 into straight-line

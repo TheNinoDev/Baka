@@ -417,11 +417,14 @@ or randomness are left intact.
 
 A main chunk proven closed and pure is executed once in the sandbox and replaced
 by the values it returns and by literal `print` calls for the output it
-produced. The single run is bounded by the request's sandbox step budget: the
-default is 5,000,000 steps and `max_steps` (`--max-steps` on the CLI) raises
-it for a heavier closed program. Verification profiles use the same limit, so a
-deep fold is checked under the same allowance instead of failing as
-inconclusive. Purity covers literal `load` sources, helper closures,
+produced. The closed-program and closed-region probes are bounded by the
+request's `max_steps` (5,000,000 by default); raising it lets a heavier closed
+program fold. Verification and `run` instead use the automatic budget: 512
+steps per source byte above a 5,000,000 floor and below the same 500,000,000
+ceiling, with the wall-clock limit derived from that budget. A large payload
+decoder therefore reaches a verdict instead of exhausting the fixed budget on
+both sides of every differential profile, while speculative fold probes stay
+cheap. Purity covers literal `load` sources, helper closures,
 deterministic library calls and literal-bound inputs. A `_G` read and a
 zero-argument `getfenv()` are covered too when the root-environment certificate
 proves the module cannot replace or leak the table, so the read executes during
@@ -1814,7 +1817,7 @@ BAKA does not:
 | fetched body | 8 MiB |
 | fixpoint rounds | 16 |
 | differential profiles | 5 |
-| sandbox steps per run | 5,000,000 |
+| sandbox steps per run | 5,000,000; verification and `run` use the automatic 512-per-byte budget, capped at 500,000,000 |
 | compile-time evaluation steps | 2,000,000 per call |
 | whole-program evaluation steps | the request budget, 5,000,000 by default |
 | closed-region evaluation steps | the request budget, 5,000,000 by default per probe |

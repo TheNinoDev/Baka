@@ -191,8 +191,8 @@ CLI.
 | `closed_region` | bool | true | fold every deterministic region of an impure chunk into literal locals |
 | `fallback_on_mismatch` | bool | true | return the reprint on mismatch |
 | `compare_profiles` | int | 5 | 1-16 |
-| `max_steps` | int | 5000000 | 1000-500000000; bounds each sandbox run, including the closed-program evaluation and every verification profile |
-| `verify_case_ms` | int | 4000 | 100-60000; wall-clock limit for each differential verification run, because a heavy program can spend the step budget in seconds |
+| `max_steps` | int | 5000000 | 1000-500000000; pins an exact sandbox budget. Left at the default, verification and `/run` grant 512 steps per source byte (5,000,000 floor, 500,000,000 ceiling), while the closed-program and closed-region probes keep the fixed default |
+| `verify_case_ms` | int | 4000 | 100-60000; wall-clock limit for each differential verification run. Left at the default, it is derived from the automatic step budget at 8,000 steps per millisecond (4,000 ms floor, 60,000 ms ceiling) |
 | `dynamic` | bool | true | probe `load`/`loadstring` in the sandbox when a loader survives and return the captured chunks as evidence |
 | `dynamic_depth` | int | 0 | 0-4; reconstruct each captured chunk this many levels below the input. Zero keeps the captured text as evidence only |
 | `place_id` | int | 0 | `game.PlaceId` in the loader probe and differential verification; negative values clamp to 0 |
