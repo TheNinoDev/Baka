@@ -350,7 +350,13 @@ the same purity proof, recursively, so a decoder split over several helpers
 evaluates as one call; a recursive or impure helper chain is refused. Library
 mutation is detected through alias-aware reachability, so a write that cannot
 reach a standard library or the global environment no longer disables
-evaluation.
+evaluation. When a library really is replaced or the program reads its
+environment through a `getfenv` level argument, every library fold stays
+disabled because the sandbox starts from pristine tables, but a closure that
+names no global at all still evaluates: its body reads only its own locals and
+immutable captures, so it cannot observe the replaced library. A captured
+library member, a method call (every method resolves through a shared
+metatable) and a sanctioned iterator helper are refused in that mode.
 
 A captured local whose single definition is a table constructor is bound as an
 immutable table when the whole module only observes it through literal keys, a

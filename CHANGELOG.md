@@ -7,6 +7,17 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A pure closure still evaluates when a library is replaced**: a program that
+  writes a library table or reads its environment through a `getfenv` level
+  argument used to disable every compile-time evaluation. Library folds stay
+  disabled because the sandbox starts from pristine tables, but a closure that
+  names no global at all is a pure function of its literal arguments and
+  immutable captures, so it now evaluates anyway: a global-free IIFE folds to a
+  literal table and an arithmetic decoder folds to its result. A closure that
+  reads a library member directly or through a capture, calls a method (every
+  method resolves through a shared metatable), or reaches an iterator helper
+  stays in place.
+
 - **`string.dump` round-trips through `load`**: a Lua closure can be
   serialised and loaded back instead of raising `unsupported`. The sandbox has
   no bytecode compiler, so the chunk is a synthetic Lua 5.4 header plus a

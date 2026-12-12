@@ -217,16 +217,21 @@ struct Fold<'a> {
 pub fn run(module: &mut Module) -> EvalStats {
     let facts = collect(module);
     let mut stats = EvalStats::default();
-    // A program that mutates a standard library table or its metatable changes
-    // the meaning of every later library call. In that case no library-based
-    // evaluation is valid, because the sandbox starts from pristine libraries.
-    if module_mutates_library(module) {
-        return stats;
-    }
     let bindings = constant_bindings(module);
-    // Library aliases are stable because module_mutates_library refused every
-    // program that writes a library table or member.
-    let libs = LibraryKnowledge::analyze(module);
+    // A program that may replace a standard library table, a folded global or
+    // the global environment changes the meaning of every library call, because
+    // the sandbox starts from pristine libraries. Library-based folding is then
+    // disabled, but a closure that names no global at all is still a pure
+    // function of its literal arguments: its body reads only its own locals and
+    // immutable captures, so it evaluates exactly as it would in place.
+    let mut libs = LibraryKnowledge::analyze(module);
+    let strict = library_mutated(module, &libs);
+    // A mutating call that the pristine proof does not classify (a library
+    // table reached through an alias form the alias map leaves out) still
+    // disables library folding, so both proofs agree for the rest of the pass.
+    if strict {
+        libs.pristine = false;
+    }
     // A method call resolves to `string.gsub` only when the receiver is a
     // string and nothing could have replaced the shared string metatable.
     // `getmetatable` and `debug` can both reach it; without the root
@@ -252,7 +257,14 @@ pub fn run(module: &mut Module) -> EvalStats {
     let defs = crate::library::collect_definitions(module);
     let captured = crate::reduction::captured(module);
     let build = |fid: FuncId| -> Option<Candidate> {
-        let helper = crate::reduction::helper_reduction(module, fid, &defs, &captured);
+        // A reduction helper sanctions an iterator loop, and an iterator is a
+        // global that an unproven environment could replace. Without the
+        // pristine library proof the body is proven exactly as written.
+        let helper = if strict {
+            None
+        } else {
+            crate::reduction::helper_reduction(module, fid, &defs, &captured)
+        };
         let captures = candidate_captures(
             module,
             fid,
@@ -262,6 +274,7 @@ pub fn run(module: &mut Module) -> EvalStats {
             &facts.closure_of_var,
             &libs,
             metatables_reachable,
+            strict,
             helper.as_ref().map(|helper| &helper.sanitized),
         )?;
         let string_params = callback_safety(
@@ -270,6 +283,7 @@ pub fn run(module: &mut Module) -> EvalStats {
             &bindings,
             &libs,
             metatables_reachable,
+            strict,
             0,
             helper.as_ref().map(|helper| &helper.sanitized),
             true,
@@ -286,15 +300,19 @@ pub fn run(module: &mut Module) -> EvalStats {
             candidates.insert(CallKey::Var(*v), candidate);
         }
     }
-    for (v, (source, env)) in load_candidates(module) {
-        candidates.insert(
-            CallKey::Var(v),
-            Candidate {
-                kind: CandidateKind::Chunk { source, env },
-                string_params: BTreeSet::new(),
-                int_certificate: None,
-            },
-        );
+    // `load` and `assert` are globals like any other. Without the pristine
+    // proof the chunk the sandbox compiles is not the chunk the program runs.
+    if libs.pristine {
+        for (v, (source, env)) in load_candidates(module) {
+            candidates.insert(
+                CallKey::Var(v),
+                Candidate {
+                    kind: CandidateKind::Chunk { source, env },
+                    string_params: BTreeSet::new(),
+                    int_certificate: None,
+                },
+            );
+        }
     }
     // Immediately invoked function expressions are calls through a closure
     // expression rather than a variable. The same purity proof applies, and an
@@ -697,6 +715,11 @@ fn fold_pcall(
     cache: &mut FoldCache,
     stats: &mut EvalStats,
 ) -> Option<Folded> {
+    // A rebound `pcall` would run a different function, and the whole module
+    // is only proven when its libraries and folded globals are pristine.
+    if !fold.libs.pristine {
+        return None;
+    }
     let path = fold.libs.path_of(func)?;
     let has_handler = match path.as_slice() {
         [only] if only.as_str() == "pcall" => false,
@@ -2271,6 +2294,7 @@ fn candidate_captures(
     helpers: &BTreeMap<VarId, FuncId>,
     libs: &LibraryKnowledge,
     metatables_reachable: bool,
+    strict: bool,
     sanitized: Option<&Block>,
 ) -> Option<Vec<Capture>> {
     // A captured frozen table is copied field by field. The projection covers
@@ -2291,6 +2315,7 @@ fn candidate_captures(
         helpers,
         libs,
         metatables_reachable,
+        strict,
         sanitized,
         &mut visiting,
     )
@@ -2306,6 +2331,7 @@ fn candidate_captures_inner(
     helpers: &BTreeMap<VarId, FuncId>,
     libs: &LibraryKnowledge,
     metatables_reachable: bool,
+    strict: bool,
     sanitized: Option<&Block>,
     visiting: &mut BTreeSet<FuncId>,
 ) -> Option<Vec<Capture>> {
@@ -2373,6 +2399,11 @@ fn candidate_captures_inner(
                 return None;
             }
         } else if let Some(path) = libraries.get(v) {
+            // Without the pristine proof every library path may name a replaced
+            // function or table, so no captured member may be evaluated.
+            if strict {
+                return None;
+            }
             // The environment table is not a library: a closure that reads a
             // field of it may observe any global, and the sandbox environment
             // is not the host's. Refuse exactly as for a literal `_G` read.
@@ -2399,6 +2430,7 @@ fn candidate_captures_inner(
                 helpers,
                 libs,
                 metatables_reachable,
+                strict,
                 None,
                 visiting,
             );
@@ -2412,6 +2444,7 @@ fn candidate_captures_inner(
                 bindings,
                 libs,
                 metatables_reachable,
+                strict,
                 0,
                 None,
                 false,
@@ -2425,7 +2458,13 @@ fn candidate_captures_inner(
     let mut ok = true;
     let mut scan = |e: &Expr| {
         if let Expr::Global(g) = e {
-            if !ALLOWED_GLOBALS.contains(&g.as_str()) && !ABORT_GLOBALS.contains(&g.as_str()) {
+            // Without the pristine proof every global is a mutable name: the
+            // program could have replaced `type`, `assert` or a library table
+            // through an environment it obtained at run time. Only `error`
+            // stays, because reaching it aborts the evaluation instead of
+            // producing a value the fold could use.
+            let abort = ABORT_GLOBALS.contains(&g.as_str());
+            if !abort && (strict || !ALLOWED_GLOBALS.contains(&g.as_str())) {
                 ok = false;
             }
         }
@@ -2469,6 +2508,7 @@ fn callback_safety(
     bindings: &BTreeMap<VarId, Literal>,
     libs: &LibraryKnowledge,
     metatables_reachable: bool,
+    strict: bool,
     depth: u32,
     sanitized: Option<&Block>,
     allow_returned: bool,
@@ -2502,6 +2542,11 @@ fn callback_safety(
                 }
             }
         }
+        // A method is resolved through a shared metatable. Without the pristine
+        // library proof the string table that backs every string method, or the
+        // metatable itself, may have been replaced by the program, so the
+        // sandbox would call a different function.
+        Expr::MethodCall { .. } if strict => ok = false,
         Expr::MethodCall { obj, method, args } => {
             let method = String::from_utf8_lossy(method);
             for arg in args {
@@ -2543,7 +2588,8 @@ fn callback_safety(
     let mut globals_ok = true;
     baka_analysis::walk::each_block_expr(body, &mut |e| {
         if let Expr::Global(g) = e {
-            if !ALLOWED_GLOBALS.contains(&g.as_str()) && !ABORT_GLOBALS.contains(&g.as_str()) {
+            let abort = ABORT_GLOBALS.contains(&g.as_str());
+            if !abort && (strict || !ALLOWED_GLOBALS.contains(&g.as_str())) {
                 globals_ok = false;
             }
         }
@@ -2562,6 +2608,7 @@ fn callback_safety(
             bindings,
             libs,
             metatables_reachable,
+            strict,
             depth + 1,
             None,
             false,
@@ -4139,10 +4186,17 @@ fn library_root(e: &Expr, aliases: &BTreeSet<VarId>) -> Option<String> {
 }
 
 pub(crate) fn module_mutates_library(module: &Module) -> bool {
-    // Only a write that can reach a standard library table or the global
-    // environment invalidates compile-time library evaluation. An ordinary
-    // user global (`result = 1`) is unrelated and must not disable it.
     let libs = crate::library::LibraryKnowledge::analyze(module);
+    library_mutated(module, &libs)
+}
+
+/// The mutation half of [`module_mutates_library`] over an already computed
+/// library proof.
+///
+/// Only a write that can reach a standard library table or the global
+/// environment invalidates compile-time library evaluation. An ordinary user
+/// global (`result = 1`) is unrelated and must not disable it.
+fn library_mutated(module: &Module, libs: &crate::library::LibraryKnowledge) -> bool {
     if !libs.pristine {
         return true;
     }
