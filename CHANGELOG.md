@@ -7,6 +7,11 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A decoder may close over a proven literal**: `local key = 3; local
+  function dec(x) return (x * 7 + key) % 4 end` now folds per iteration. A
+  captured cell is substituted only when the whole module proves it has one
+  write and that write is a literal; a key written by a later statement or by
+  another closure, or a captured table, still leaves the loop.
 - **A decoded stream element is lifted**: an interpreter often decodes each
   opcode through a pure local helper (`local function dec(x) return (x * 7 + 3)
   % 4 end; local op = dec(code[pc])`). The lifter now evaluates that call per

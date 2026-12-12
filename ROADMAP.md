@@ -48,7 +48,7 @@ fixed.
 | Randomized obfuscation regression suite | DONE | eighteen generated families (dispatchers, state machines, loops, decoders, table-returning decoders, table construction and inverse maps, buffers, payloads, helper-routed and helper-dispatcher transitions, truncated, expanded and nested multi-return helpers, handler upvalues, vararg handlers, function-sugar handler tables, captured handler tables, explicit-self handler chains and mixed Lua/Luau syntax), default 531 cases, stress-verified at 10000 cases per family |
 | Adversarial differential suite | DONE | grammar-directed programs with an ordered event log, four-way source/MIR/reprint/deobfuscation comparison, pass-coverage floor, raising-error hazards |
 | Printer round-trip fuzzing | DONE | 1500 grammar-directed cases per run, 20 000-case stress run, 50 `luac -p` checks on plain-Lua output |
-| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, a literal table stream, direct or through a literal-key path of constructors, whose tables hold literal keys and values with no repeat and no escape, an element read through one pure local single-return decoder, a numeric `for` header with literal start, limit and step, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
+| VM bytecode interpretation recovery | PARTIAL | closed deterministic VMs fold to their primitive result without an opcode table; a bounded `while` over a literal byte stream, including a `while true` body that states its exit as a leading guard or a one-test choice that breaks or returns, is specialised into the arms it executes (`vm-lifting`), with a Lua integer or Luau number counter bound above or below, as a local or in one literal cell of a confined table, a literal table stream, direct or through a literal-key path of constructors, whose tables hold literal keys and values with no repeat and no escape, an element read through one pure local single-return decoder whose captures are proven literals, a numeric `for` header with literal start, limit and step, and a dispatch through a proven literal handler table is copied one handler per opcode, while runtime-dependent state remains planned |
 | Coroutine suspension | DONE | stackful fibers: yield parks the body, resume continues it, status is running/normal/suspended/dead |
 | Native desktop window | DONE | Rune window drawn on the GPU with the engine in process; no webview or loopback server on the Windows desktop |
 | Android package | DONE | Tauri package hosting the same workspace in the system WebView; standard and CPU-model AI APKs, tracked project, emulator smoke test |
@@ -108,11 +108,11 @@ table on the path an index base or a `#` operand and never a value, and a dense
 array whenever a `#stream` bound folds. A computed-key read drops the nested
 fields it could select, and a dropped field stays opaque instead of reading as
 nil. An element read through one pure local decoder (`local op =
-dec(code[pc])`) folds per iteration when the decoder captures nothing and its
-single-return body lies in the closed constant domain; only the opcode read is
-evaluated away, so a decoder call inside a copied arm stays a call. The counter
-may be a Lua integer or an integral Luau number, and the comparison may
-bound an increasing counter above or a decreasing one below. A `while true`
+dec(code[pc])`) folds per iteration when the decoder captures only proven
+literal locals and its single-return body lies in the closed constant domain;
+only the opcode read is evaluated away, so a decoder call inside a copied arm
+stays a call. The counter may be a Lua integer or an integral Luau number, and
+the comparison may bound an increasing counter above or a decreasing one below. A `while true`
 body may state the same bound as a leading `if <exit> then break end` guard, as
 a one-test choice between the dispatch and the exit, or as either spelling with
 a `return` exit; the lift re-emits that `return` after the copied arms because
