@@ -16485,6 +16485,133 @@ return run(7)"#;
 }
 
 #[test]
+fn lifts_a_decoder_with_a_straight_line_local() {
+    // A decoder usually declares an intermediate before returning it. The
+    // declaration folds once the parameter is bound, so the call is exact.
+    let src = r#"local function run(seed)
+  local function dec(x)
+    local y = x * 7 + 3
+    return y % 4
+  end
+  local enc = { 1, 2, 3, 2, 1 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    elseif op == 2 then
+      acc = acc - 3
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 1,
+        "a straight-line decoder was not folded: {stats:?}"
+    );
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn lifts_a_decoder_whose_declared_value_uses_a_library_call() {
+    // The declaration goes through the same closed domain as the return.
+    let src = r#"local function run(seed)
+  local function dec(x)
+    local y = math.floor(x * 7 + 3)
+    return y % 4
+  end
+  local enc = { 1, 2, 3, 2, 1 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    elseif op == 2 then
+      acc = acc - 3
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 1,
+        "a library call in a decoder local was not folded: {stats:?}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_whose_declared_value_does_not_fold() {
+    // The intermediate reads a global, so no single value describes the call.
+    let src = r#"local function run(seed)
+  local function dec(x)
+    local y = offset + x
+    return y % 4
+  end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a decoder local that does not fold was evaluated: {stats:?}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_whose_declaration_yields_multiple_values() {
+    // `string.byte("AB")` returns both bytes, so the trailing name would take
+    // the second return rather than nil.
+    let src = r#"local function run(seed)
+  local function dec(x)
+    local a, b = string.byte("AB")
+    return x % 4
+  end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a multi-valued decoder declaration was evaluated: {stats:?}"
+    );
+}
+
+#[test]
 fn lifts_a_decoded_stream_with_a_literal_second_argument() {
     // A decoder may take more than the element. Both arguments must fold, and
     // the parameter order is the call's own.
@@ -16581,10 +16708,13 @@ return run(7)"#;
 }
 
 #[test]
-fn refuses_a_decoder_with_a_multi_statement_body() {
+fn refuses_a_decoder_with_a_non_local_statement() {
+    // Only declarations are straight-line setup; a store would let the body
+    // depend on state outside the proven bindings.
     let src = r#"local function run(seed)
   local function dec(x)
     local y = x + 1
+    y = y + 1
     return y % 4
   end
   local enc = { 1, 2, 3 }
@@ -16604,7 +16734,7 @@ return run(7)"#;
     let stats = lift_only(src);
     assert_eq!(
         stats.loops, 0,
-        "a multi-statement decoder was evaluated: {stats:?}"
+        "a decoder with a store was evaluated: {stats:?}"
     );
 }
 

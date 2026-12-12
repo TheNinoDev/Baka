@@ -71,12 +71,13 @@
 //! direct call (`local function dec(x) return (x * 7 + 3) % 4 end; local op =
 //! dec(code[pc])`) whose callee is the only write of a local declaration, a
 //! closure that captures only proven literal locals, is not vararg and whose
-//! body is exactly one return of one expression with no nested closure. A
-//! captured literal is substituted for its cell, which is exact because the
-//! module proves the cell has one write and that write is a literal. Every
-//! argument must fold to a literal and the substituted body must then fold
-//! through the closed constant domain, so an unknown global or a captured cell
-//! whose value is not proven leaves the loop.
+//! body is a straight line of `local` declarations followed by one return of
+//! one expression, with no nested closure. A captured literal is substituted
+//! for its cell, which is exact because the module proves the cell has one
+//! write and that write is a literal. Every argument and every declared value
+//! must fold to a literal and the substituted body must then fold through the
+//! closed constant domain, so an unknown global, a declared value outside the
+//! closed domain or a captured cell whose value is not proven leaves the loop.
 //! Only the opcode read is evaluated away; a decoder call inside a copied arm
 //! stays a call.
 //!
@@ -1153,13 +1154,14 @@ fn collect_local_candidates(
 /// Pure local functions that fold a stream element into an opcode.
 ///
 /// A decoder is accepted only when its name is a `local` declaration whose
-/// single write is the closure and its body is one return of one expression
-/// with no nested closure. The closure may capture outer locals only when the
-/// whole module proves each captured cell has one write and that write is a
-/// literal, so substituting the literal is exact; any other capture, a vararg
-/// parameter or a local declared in the body refuses. The returned expression
-/// is then in the constant evaluator's closed domain or it is not folded at
-/// all.
+/// single write is the closure and its body is a straight line of `local`
+/// declarations followed by one return of one expression, with no nested
+/// closure. Every declared value must fold with the parameters, the captures
+/// and the previous declarations bound. The closure may capture outer locals
+/// only when the whole module proves each captured cell has one write and that
+/// write is a literal, so substituting the literal is exact; any other capture,
+/// a vararg parameter or another statement refuses. The returned expression is
+/// then in the constant evaluator's closed domain or it is not folded at all.
 #[derive(Default)]
 struct DecoderFacts {
     decoders: BTreeMap<VarId, Decoder>,
@@ -1168,6 +1170,8 @@ struct DecoderFacts {
 struct Decoder {
     params: Vec<VarId>,
     upvalues: Vec<VarId>,
+    /// Straight-line `local` declarations that run before the return.
+    setup: Vec<(Vec<VarId>, Vec<Expr>)>,
     body: Expr,
 }
 
@@ -1229,27 +1233,50 @@ fn decoder_body(function: &Function, literals: &BTreeMap<VarId, Literal>) -> Opt
     {
         return None;
     }
-    let [stmt] = function.body.stmts.as_slice() else {
-        return None;
-    };
-    let StmtKind::Return { values } = &stmt.kind else {
+    let (last, setup) = function.body.stmts.split_last()?;
+    let StmtKind::Return { values } = &last.kind else {
         return None;
     };
     let [body] = values.as_slice() else {
         return None;
     };
+    let mut declarations = Vec::with_capacity(setup.len());
+    for stmt in setup {
+        let StmtKind::Local { vars, values } = &stmt.kind else {
+            return None;
+        };
+        // A shorter value list fills the trailing names with nil. That is exact
+        // unless the last value could yield more than one value.
+        if values.len() > vars.len()
+            || (values.len() < vars.len()
+                && matches!(
+                    values.last(),
+                    Some(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)
+                ))
+        {
+            return None;
+        }
+        declarations.push((vars.clone(), values.clone()));
+    }
     let mut nested = false;
-    baka_analysis::walk::each_expr(body, &mut |expr| {
+    let mut scan = |expr: &Expr| {
         if matches!(expr, Expr::Closure(_)) {
             nested = true;
         }
-    });
+    };
+    baka_analysis::walk::each_expr(body, &mut scan);
+    for (_, values) in &declarations {
+        for value in values {
+            baka_analysis::walk::each_expr(value, &mut scan);
+        }
+    }
     if nested {
         return None;
     }
     Some(Decoder {
         params: function.params.clone(),
         upvalues: function.upvalues.clone(),
+        setup: declarations,
         body: body.clone(),
     })
 }
@@ -1273,6 +1300,22 @@ impl Decoder {
             .collect();
         for upvalue in &self.upvalues {
             bindings.insert(*upvalue, literals.get(upvalue)?.clone());
+        }
+        // A declaration's value folds with everything bound before it. Lowering
+        // gives every name a fresh VarId, so no value can read the name it
+        // declares, and the statement's order therefore does not matter.
+        for (vars, values) in &self.setup {
+            for (index, var) in vars.iter().enumerate() {
+                let value = match values.get(index) {
+                    Some(value) => {
+                        let mut value = value.clone();
+                        substitute_literals(&mut value, &bindings);
+                        crate::const_eval::eval_with(&value, libs)?
+                    }
+                    None => Literal::Nil,
+                };
+                bindings.insert(*var, value);
+            }
         }
         substitute_literals(&mut body, &bindings);
         crate::const_eval::eval_with(&body, libs)

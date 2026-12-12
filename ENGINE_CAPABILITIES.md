@@ -1127,14 +1127,15 @@ The opcode may also be produced by one pure local decoder of the element
 (`local function dec(x) return (x * 7 + 3) % 4 end; local op = dec(code[pc])`).
 A decoder is accepted only when its name is a `local` declaration whose single
 write is the closure, the closure captures only proven literal locals, is not
-vararg, and its body is exactly one `return` of one expression with no nested
-closure. A captured cell is substituted by its literal only when the whole
+vararg, and its body is a straight line of `local` declarations followed by one
+`return` of one expression, with no nested closure. A captured cell is substituted by its literal only when the whole
 module proves the cell has one write and that write is a literal, so a key
 written by a later statement or by another closure is refused. Every argument
-must fold to a literal for the iteration and the returned expression must then
-fold through the constant evaluator's closed domain (arithmetic and the
-deterministic library whitelist); an unknown global, an unproven capture or any
-other open expression refuses and leaves the loop. Only the opcode read is
+must fold to a literal for the iteration, every declared value must fold once the
+parameters and captures are bound, and the returned expression must then fold
+through the constant evaluator's closed domain (arithmetic and the deterministic
+library whitelist); an unknown global, an unproven capture or any other open
+expression refuses and leaves the loop. Only the opcode read is
 evaluated away: a decoder call in a copied arm is kept, with its arguments
 folded, because it can have effects beyond producing the selected opcode.
 

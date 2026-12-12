@@ -7,6 +7,12 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A decoder body may declare locals first**: `local function dec(x) local y
+  = x + 1 return y % 4 end` now folds per iteration, provided every declared
+  value folds once the parameters, the captures and the previous declarations
+  are bound. An assignment or a call statement in the body, a declared value
+  outside the closed domain, or a declaration whose trailing names would take
+  further returns of a call still leaves the loop.
 - **A decoder may close over a proven literal**: `local key = 3; local
   function dec(x) return (x * 7 + key) % 4 end` now folds per iteration. A
   captured cell is substituted only when the whole module proves it has one
