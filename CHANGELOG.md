@@ -7,6 +7,19 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A dispatch call used as a callee is expanded**: `(vm:step(...))(...)`
+  and the unparenthesised `vm:step(...)(...)` used to stay a dispatch even
+  though the handler was proven, because only a statement-level sink was
+  recognised. A callee is evaluated before the argument list, so the handler
+  body is now copied before the statement and the statement calls the local
+  that holds its single result. The loader shape
+  `(setmetatable({...}, {}):method())(...)` expands without an intermediate
+  local, and the callee consumes one value exactly as the original call did, so
+  a handler that returns several values is truncated there. A computed
+  assignment target (whose prefix runs before the value) and every argument,
+  operand, table-field or multi-value position keep the dispatch, because
+  hoisting the handler there would reorder its effects.
+
 - **A pure closure still evaluates when a library is replaced**: a program that
   writes a library table or reads its environment through a `getfenv` level
   argument used to disable every compile-time evaluation. Library folds stay
