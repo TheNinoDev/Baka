@@ -686,11 +686,15 @@ state lives in another local (`while alive do ... alive = false ... end`): the
 trailing falsy store ends the trace, and the flag is removed with the loop when
 it is read only by the condition. A state may also be stored as an offset from
 an invariant local (`local base = c[22] - 65371; local state = 24 + base;
-while state ~= 26 + base do ... end`): when the base is a single local that is
-neither written inside the loop nor captured, every use of the state is a
-comparison with `base + k` (or `k + base`, `base - k`) or a whole-variable
-store of such an expression, and the state is neither captured nor read after
-the loop, the loop is rebased to absolute states and recovered normally. The
+while state ~= 26 + base do ... end`), including when the initialisation is one
+slot of a declaration or assignment that binds several variables (`local
+state, counter = 24 + base, 0`), as a flattened helper usually keeps its
+counters beside the state: when the base is a single local that is neither
+written inside the loop nor captured, every use of the state is a comparison
+with `base + k` (or `k + base`, `base - k`) or a whole-variable store of such
+an expression, the state is neither captured nor read after the loop, and an
+initialising assignment does not store to the base it reads, the loop is
+rebased to absolute states and recovered normally. The
 state may be an integer, string, boolean
 or nil scalar local (including a truthiness test such as `while state do`), or
 a literal cell of a
@@ -842,9 +846,10 @@ outside the consumed update is refused, as are jumps, a guarded `break`,
 data-dependent dispatch, a control flag that is read by an arm, captured by a
 closure or stored anywhere but as the trailing falsy statement of its block,
 and a binary-search arm test whose state or bound is not an integer. An
-affine state is preserved when its base is written inside the loop, when the
-state is read after the loop or used as a value, or when the loop contains a
-jump that could re-enter it without the initialisation. A pure transition helper with an extra parameter, a non-literal
+affine state is preserved when its base is written inside the loop or by the
+assignment that initialises the state, when the state is read after the loop or
+used as a value, or when the loop contains a jump that could re-enter it
+without the initialisation. A pure transition helper with an extra parameter, a non-literal
 comparison or a conditional or computed return is preserved, as is a helper loop
 that contains a missing branch or map key, a cycle or a non-literal exit test, a
 helper that captures the dispatcher state, an effect helper argument that would

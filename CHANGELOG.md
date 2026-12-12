@@ -324,6 +324,17 @@ semantic versioning once the engine leaves 0.x.
   the alias to a library member keeps the call, and the alias itself is never
   bound as a library capture because the sandbox's `_G` is not the host's.
 
+- **A flattened state declared beside its counters is rebased**: the affine
+  rebase accepted only an initialisation that bound exactly one variable, so a
+  helper loop written as `local B, J, I, b = base - 0x45, 0, 0, 1` kept its
+  dispatcher even though every state use was an offset from the same base. The
+  pass now reads the state from the loop condition, finds the slot that
+  initialises it in a shared declaration or assignment, and rewrites only that
+  slot; the sibling counters keep their values. A base stored by the same
+  assignment is refused, because the offset was read before the store, as are
+  the existing refusals for a captured or outliving state, a written base and a
+  value use.
+
 ### Fixed
 
 - **The call-stack limit is a catchable `stack overflow`**: the sandbox used
@@ -529,9 +540,6 @@ semantic versioning once the engine leaves 0.x.
   constructor and rewrote a chunk the reference does not accept. The parser now
   reports the reference wording and a test covers the escaped and nested-table
   forms.
-
-### Fixed
-
 - **A large payload decoder is no longer starved of sandbox steps**: the
   automatic differential budget was a fixed five million steps, so a 500 KB
   encoded chunk exhausted it on both sides of every profile and a correct
