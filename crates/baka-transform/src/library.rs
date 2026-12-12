@@ -425,10 +425,49 @@ fn check_value_escapes(
         .all(|f| dead.contains(&f.id) || block_confined(&f.body, aliases))
 }
 
-/// Whether an expression evaluates to a library table or the global
-/// environment itself.
-fn names_library_value(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> bool {
-    let Some(path) = path_with(aliases, e) else {
+/// The path a value may name, including a library table or the environment
+/// selected through a logical choice.
+///
+/// [`path_with`] resolves only an unconditional alias. `a or b` and `a and b`
+/// evaluate one or both operands, and a Luau if-expression selects one branch,
+/// so `local e = _G or {}` may hold the environment just as plainly as
+/// `local e = _G` does. The result is deliberately a single may-path: it is a
+/// refusal fact, never a fold fact, so a later call is still resolved only
+/// through an exact alias. Truncation and a Luau type assertion preserve the
+/// value, and an index of a selection (`(_G or {}).string`) names the same
+/// table as `_G.string`.
+fn selected_path(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> Option<Vec<String>> {
+    if let Some(path) = path_with(aliases, e) {
+        return Some(path);
+    }
+    match e {
+        Expr::Binary { op: baka_parser::BinOp::And | baka_parser::BinOp::Or, lhs, rhs } => {
+            selected_path(aliases, lhs).or_else(|| selected_path(aliases, rhs))
+        }
+        Expr::IfExpr { then_body, else_body, .. } => {
+            selected_path(aliases, then_body).or_else(|| selected_path(aliases, else_body))
+        }
+        Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => selected_path(aliases, inner),
+        Expr::Index(obj, key) => {
+            let mut path = selected_path(aliases, obj)?;
+            let Expr::Const(Literal::Str(name)) = key.as_ref() else {
+                return None;
+            };
+            path.push(String::from_utf8_lossy(name).into_owned());
+            normalize(path)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a value expression can produce a standard-library table or the
+/// global environment itself.
+///
+/// A write through such a value would replace a member of a table the pristine
+/// proof assumes stock, so every binding, escape and index-store position
+/// refuses it.
+fn value_names_library(aliases: &BTreeMap<VarId, Vec<String>>, e: &Expr) -> bool {
+    let Some(path) = selected_path(aliases, e) else {
         return false;
     };
     path.len() == 1
@@ -445,7 +484,7 @@ fn block_confined(block: &Block, aliases: &BTreeMap<VarId, Vec<String>>) -> bool
 fn stmt_confined(st: &Statement, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
     match &st.kind {
         StmtKind::Local { vars, values } => values.iter().enumerate().all(|(i, value)| {
-            if names_library_value(aliases, value) {
+            if value_names_library(aliases, value) {
                 let tracked = vars
                     .get(i)
                     .and_then(|v| aliases.get(v))
@@ -459,7 +498,7 @@ fn stmt_confined(st: &Statement, aliases: &BTreeMap<VarId, Vec<String>>) -> bool
         }),
         StmtKind::Assign { targets, values } => {
             values.iter().all(|value| {
-                !names_library_value(aliases, value) && expr_confined(value, aliases)
+                !value_names_library(aliases, value) && expr_confined(value, aliases)
             }) && targets.iter().all(|target| place_confined(target, aliases))
         }
         StmtKind::Expr(e) => expr_confined(e, aliases),
@@ -490,7 +529,7 @@ fn stmt_confined(st: &Statement, aliases: &BTreeMap<VarId, Vec<String>>) -> bool
         }
         StmtKind::Return { values } => values
             .iter()
-            .all(|value| !names_library_value(aliases, value) && expr_confined(value, aliases)),
+            .all(|value| !value_names_library(aliases, value) && expr_confined(value, aliases)),
         StmtKind::Break
         | StmtKind::Continue
         | StmtKind::Goto(_)
@@ -502,7 +541,11 @@ fn stmt_confined(st: &Statement, aliases: &BTreeMap<VarId, Vec<String>>) -> bool
 fn place_confined(place: &Place, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
     match place {
         Place::Var(_) | Place::Global(_) => true,
-        Place::Index { obj, key } => expr_confined(obj, aliases) && expr_confined(key, aliases),
+        Place::Index { obj, key } => {
+            !value_names_library(aliases, obj)
+                && expr_confined(obj, aliases)
+                && expr_confined(key, aliases)
+        }
     }
 }
 
@@ -515,25 +558,25 @@ fn expr_confined(e: &Expr, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
             // arguments must not name the library table or the environment.
             expr_confined(func, aliases)
                 && args.iter().all(|arg| {
-                    !names_library_value(aliases, arg) && expr_confined(arg, aliases)
+                    !value_names_library(aliases, arg) && expr_confined(arg, aliases)
                 })
         }
         Expr::MethodCall { obj, args, .. } => {
             // A method call on a library table passes it as the receiver, which
             // an unknown method could mutate.
-            !names_library_value(aliases, obj)
+            !value_names_library(aliases, obj)
                 && expr_confined(obj, aliases)
                 && args.iter().all(|arg| {
-                    !names_library_value(aliases, arg) && expr_confined(arg, aliases)
+                    !value_names_library(aliases, arg) && expr_confined(arg, aliases)
                 })
         }
         Expr::Table(entries) => entries.iter().all(|entry| match entry {
             TableEntry::Value(value) | TableEntry::Named { value, .. } => {
-                !names_library_value(aliases, value) && expr_confined(value, aliases)
+                !value_names_library(aliases, value) && expr_confined(value, aliases)
             }
             TableEntry::Indexed { key, value } => {
                 expr_confined(key, aliases)
-                    && !names_library_value(aliases, value)
+                    && !value_names_library(aliases, value)
                     && expr_confined(value, aliases)
             }
         }),
@@ -543,15 +586,15 @@ fn expr_confined(e: &Expr, aliases: &BTreeMap<VarId, Vec<String>>) -> bool {
         Expr::Truncate(inner) | Expr::TypeAssert(inner, _) => expr_confined(inner, aliases),
         Expr::IfExpr { cond, then_body, else_body } => {
             expr_confined(cond, aliases)
-                && !names_library_value(aliases, then_body)
+                && !value_names_library(aliases, then_body)
                 && expr_confined(then_body, aliases)
-                && !names_library_value(aliases, else_body)
+                && !value_names_library(aliases, else_body)
                 && expr_confined(else_body, aliases)
         }
         Expr::Interp(parts) => parts.iter().all(|part| match part {
             InterpPartIr::Str(_) => true,
             InterpPartIr::Expr(inner) => {
-                !names_library_value(aliases, inner) && expr_confined(inner, aliases)
+                !value_names_library(aliases, inner) && expr_confined(inner, aliases)
             }
         }),
     }
@@ -578,7 +621,9 @@ fn check_block_pristine(
                             }
                         }
                         Place::Index { obj, .. } => {
-                            if let Some(path) = path_with(aliases, obj) {
+                            if value_names_library(aliases, obj) {
+                                *pristine = false;
+                            } else if let Some(path) = path_with(aliases, obj) {
                                 if is_library_path(&path) || path == ["_G"] {
                                     *pristine = false;
                                 }
@@ -639,10 +684,12 @@ fn check_block_pristine(
                     } else {
                         args.first()
                     };
-                    if let Some(arg) = destination.and_then(|arg| path_with(aliases, arg)) {
-                        if is_library_path(&arg) || arg == ["_G"] {
-                            *pristine = false;
-                        }
+                    if destination.is_some_and(|arg| {
+                        value_names_library(aliases, arg)
+                            || path_with(aliases, arg)
+                                .is_some_and(|p| is_library_path(&p) || p == ["_G"])
+                    }) {
+                        *pristine = false;
                     }
                 }
             }
@@ -678,9 +725,10 @@ fn check_environment(
                         // we do not model; be conservative.
                         if args.is_empty()
                             || args.iter().any(|a| {
-                                path_with(aliases, a)
-                                    .map(|p| p == ["_G"])
-                                    .unwrap_or(false)
+                                value_names_library(aliases, a)
+                                    || path_with(aliases, a)
+                                        .map(|p| p == ["_G"])
+                                        .unwrap_or(false)
                             })
                         {
                             plain = false;
