@@ -490,6 +490,9 @@ fn filter_stream_tree(
                     out.insert(key.clone(), StreamNode::Opaque);
                 }
             }
+            StreamNode::Opaque => {
+                out.insert(key.clone(), StreamNode::Opaque);
+            }
         }
         path.pop();
     }
