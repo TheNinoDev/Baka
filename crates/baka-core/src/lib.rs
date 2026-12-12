@@ -56,6 +56,37 @@ impl Status {
     }
 }
 
+/// The stock step budget for one sandbox run.
+///
+/// A caller that leaves this value in place asks for the automatic budget,
+/// which grows with the input size. Any other value is used exactly as given.
+pub const DEFAULT_MAX_STEPS: u64 = 5_000_000;
+
+/// The stock wall-clock limit for one sandbox run.
+///
+/// A caller that leaves this value in place asks for the automatic limit, which
+/// grows with the input size. Any other value is used exactly as given.
+pub const DEFAULT_MAX_CASE_MS: u64 = 4_000;
+
+/// The largest automatic step budget, matching the CLI and API clamp.
+pub const MAX_SANDBOX_STEPS: u64 = 500_000_000;
+
+/// Steps granted per source byte by the automatic budget.
+///
+/// A program that decodes a payload spends a step for every byte it inspects,
+/// so a byte-wise decoder in a large chunk legitimately needs hundreds of
+/// millions of steps. The stock five-million budget is sized for an ordinary
+/// script and would otherwise report a spurious budget verdict for both sides
+/// of a differential run.
+const STEPS_PER_SOURCE_BYTE: u64 = 512;
+
+/// Steps per millisecond assumed when the automatic wall-clock limit is derived.
+///
+/// The step budget is the real work bound; this keeps the wall-clock limit
+/// proportional so a slow host reports a timeout instead of silently shrinking
+/// the work the budget allows.
+const STEPS_PER_MILLISECOND: u64 = 8_000;
+
 /// Options for a full deobfuscation request.
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
@@ -114,8 +145,8 @@ impl Default for EngineOptions {
             verify: true,
             differential: true,
             compare_profiles: 5,
-            max_steps: 5_000_000,
-            verify_case_ms: 4_000,
+            max_steps: DEFAULT_MAX_STEPS,
+            verify_case_ms: DEFAULT_MAX_CASE_MS,
             max_source_bytes: 32 * 1024 * 1024,
             fallback_on_mismatch: true,
             analysis: true,
@@ -142,16 +173,46 @@ impl EngineOptions {
     }
 
     pub fn verify_config(&self) -> VerifyConfig {
+        self.verify_config_for(0)
+    }
+
+    /// The verification configuration for a source of `source_len` bytes.
+    ///
+    /// A differential run has to execute the original and the output, and a
+    /// large payload decoder can need far more steps than the stock budget.
+    /// Reporting `budget` for both sides would leave a correct reconstruction
+    /// unverified, so the stock limits scale with the input. A caller that set
+    /// either limit explicitly keeps it unchanged.
+    pub fn verify_config_for(&self, source_len: usize) -> VerifyConfig {
         VerifyConfig {
             differential: self.differential,
-            max_steps: self.max_steps,
-            max_case_ms: self.verify_case_ms.clamp(100, 60_000),
+            max_steps: self.steps_for(source_len),
+            max_case_ms: self.case_ms_for(source_len),
             max_profiles: self.compare_profiles.max(1),
             place_id: self.place_id,
             game_id: self.game_id,
             codegen: self.codegen(),
             ..VerifyConfig::default()
         }
+    }
+
+    /// The step budget for one sandbox run over a source of `source_len` bytes.
+    pub fn steps_for(&self, source_len: usize) -> u64 {
+        if self.max_steps != DEFAULT_MAX_STEPS {
+            return self.max_steps;
+        }
+        (source_len as u64)
+            .saturating_mul(STEPS_PER_SOURCE_BYTE)
+            .clamp(DEFAULT_MAX_STEPS, MAX_SANDBOX_STEPS)
+    }
+
+    /// The wall-clock limit for one sandbox run over a source of
+    /// `source_len` bytes, derived from the automatic step budget.
+    pub fn case_ms_for(&self, source_len: usize) -> u64 {
+        if self.verify_case_ms != DEFAULT_MAX_CASE_MS {
+            return self.verify_case_ms.clamp(100, 60_000);
+        }
+        (self.steps_for(source_len) / STEPS_PER_MILLISECOND).clamp(DEFAULT_MAX_CASE_MS, 60_000)
     }
 }
 
@@ -680,7 +741,7 @@ fn dynamic_chunks(
     options: &EngineOptions,
 ) -> Vec<DynamicChunk> {
     let runtime = baka_runtime::RuntimeConfig {
-        max_steps: options.max_steps,
+        max_steps: options.steps_for(text.len()),
         trace: baka_runtime::TraceLevel::Full,
         trace_cap: 2_000,
         place_id: options.place_id,
@@ -973,7 +1034,7 @@ fn deobfuscate_impl(
     let mut status = Status::Unverified;
     if options.verify {
         let t = Instant::now();
-        let vcfg = options.verify_config();
+        let vcfg = options.verify_config_for(text.len());
         let verification = baka_verify::verify(&original, &text, &generated.code, &vcfg);
         timings.verify_ms = t.elapsed().as_secs_f64() * 1000.0;
         status = match verification.status {
@@ -1269,7 +1330,12 @@ pub fn verify_sources(
                 bag.push(Diagnostic::error("lower/failed", e.message.clone()).span(e.span));
                 bag.clone()
             })?;
-            Ok(baka_verify::verify(&module, &orig, generated, &options.verify_config()))
+            Ok(baka_verify::verify(
+                &module,
+                &orig,
+                generated,
+                &options.verify_config_for(orig.len()),
+            ))
         })
     })) {
         Ok(result) => result,
@@ -1358,7 +1424,7 @@ fn run_sandboxed_impl(
         bag
     })?;
     let runtime = baka_runtime::RuntimeConfig {
-        max_steps: options.max_steps,
+        max_steps: options.steps_for(text.len()),
         trace: options.trace,
         trace_cap: options.trace_cap,
         place_id: options.place_id,
@@ -1448,6 +1514,32 @@ fn value_text(v: &baka_runtime::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_automatic_sandbox_budget_scales_with_the_input() {
+        let options = EngineOptions::default();
+        assert_eq!(options.verify_config_for(0).max_steps, 5_000_000);
+        assert_eq!(options.verify_config_for(4 * 1024).max_steps, 5_000_000);
+        assert_eq!(options.verify_config_for(200_000).max_steps, 102_400_000);
+        assert_eq!(options.verify_config_for(200_000).max_case_ms, 12_800);
+        assert_eq!(
+            options.verify_config_for(32 * 1024 * 1024).max_steps,
+            MAX_SANDBOX_STEPS
+        );
+        assert_eq!(options.verify_config_for(32 * 1024 * 1024).max_case_ms, 60_000);
+    }
+
+    #[test]
+    fn an_explicit_sandbox_budget_is_not_scaled() {
+        let options = EngineOptions {
+            max_steps: 7_000_000,
+            verify_case_ms: 9_000,
+            ..EngineOptions::default()
+        };
+        let config = options.verify_config_for(1_000_000);
+        assert_eq!(config.max_steps, 7_000_000);
+        assert_eq!(config.max_case_ms, 9_000);
+    }
 
     #[test]
     fn verify_case_budget_is_clamped_into_the_config() {
