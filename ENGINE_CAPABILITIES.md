@@ -1135,9 +1135,10 @@ must fold to a literal for the iteration, every declared value must fold once th
 parameters and captures are bound, and the returned expression must then fold
 through the constant evaluator's closed domain (arithmetic and the deterministic
 library whitelist); an unknown global, an unproven capture or any other open
-expression refuses and leaves the loop. Only the opcode read is
-evaluated away: a decoder call in a copied arm is kept, with its arguments
-folded, because it can have effects beyond producing the selected opcode.
+expression refuses and leaves the loop. The opcode read, every dispatch
+condition and the counter advance are evaluated away through the decoder, while
+a decoder call in a copied arm is kept, with its arguments folded, because it
+can have effects beyond producing the selected opcode.
 
 The counter is a Lua integer or, in Luau, an integral number exactly
 representable as one. The dispatch may also be a literal handler table: the

@@ -7,6 +7,11 @@ semantic versioning once the engine leaves 0.x.
 
 ### Added
 
+- **A decoded read is folded outside the opcode**: a handler table indexed by
+  `dec(code[pc])`, a dispatch condition such as `if dec(op) == 1 then` and a
+  counter advance such as `pc = inc(pc)` now evaluate through the same pure
+  decoder proof, so the read may appear inside a larger expression. A decoder
+  call in a copied arm is still kept.
 - **A decoder body may declare locals first**: `local function dec(x) local y
   = x + 1 return y % 4 end` now folds per iteration, provided every declared
   value folds once the parameters, the captures and the previous declarations
@@ -25,9 +30,9 @@ semantic versioning once the engine leaves 0.x.
   nothing, is not vararg, and returns exactly one expression with no nested
   closure. Every argument must fold to a literal and the body must fold
   entirely through the closed constant domain; an unknown global, a captured
-  cell or a dynamic argument leaves the loop. Only the opcode read is evaluated
-  away, so a decoder call inside a copied arm stays a call with its argument
-  folded.
+  cell or a dynamic argument leaves the loop. The opcode read, the dispatch
+  conditions and the counter advance are evaluated away, so a decoder call
+  inside a copied arm stays a call with its argument folded.
 - **A nested literal stream is lifted**: an interpreter that keeps its opcode
   vector in a constructor field (`local vm = { code = {...} }; local op =
   vm.code[pc]`) now lifts like a top-level `code[pc]`. The proof walks the

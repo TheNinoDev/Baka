@@ -111,8 +111,8 @@ nil. An element read through one pure local decoder (`local op =
 dec(code[pc])`) folds per iteration when the decoder captures only proven
 literal locals and its body of straight-line locals and one return lies in
 the closed constant domain;
-only the opcode read is evaluated away, so a decoder call inside a copied arm
-stays a call. The counter may be a Lua integer or an integral Luau number, and
+the opcode read, the dispatch conditions and the counter advance are evaluated
+away, so a decoder call inside a copied arm stays a call. The counter may be a Lua integer or an integral Luau number, and
 the comparison may bound an increasing counter above or a decreasing one below. A `while true`
 body may state the same bound as a leading `if <exit> then break end` guard, as
 a one-test choice between the dispatch and the exit, or as either spelling with
