@@ -16364,6 +16364,127 @@ return run(7)"#;
 }
 
 #[test]
+fn lifts_a_decoder_that_captures_a_literal_key() {
+    // A decoder commonly closes over the key. The cell has one write and that
+    // write is a literal, so every call's value is exact.
+    let src = r#"local function run(seed)
+  local key = 3
+  local function dec(x) return (x * 7 + key) % 4 end
+  local enc = { 1, 2, 3, 2, 1 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    elseif op == 2 then
+      acc = acc - 3
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 1,
+        "a literal-capturing decoder was not folded: {stats:?}"
+    );
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_decoder_whose_captured_key_is_reassigned() {
+    // The key changes after the closure is created, so the captured cell is not
+    // a constant and the opcode cannot be simulated.
+    let src = r#"local function run(seed)
+  local key = 3
+  local function dec(x) return (x * 7 + key) % 4 end
+  key = 5
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a reassigned captured key was folded: {stats:?}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_whose_captured_key_is_written_by_a_closure() {
+    // The write lives in another closure, so a local scan of the loop or the
+    // decoder body would miss it; only the module-wide single-write proof sees
+    // that the cell is not constant.
+    let src = r#"local function run(seed)
+  local key = 3
+  local function bump() key = 5 end
+  local function dec(x) return (x * 7 + key) % 4 end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a closure-written captured key was folded: {stats:?}"
+    );
+}
+
+#[test]
+fn refuses_a_decoder_that_captures_a_table() {
+    // A captured constructor is a table value, not a literal the constant
+    // evaluator can substitute.
+    let src = r#"local function run(seed)
+  local key = { 3 }
+  local function dec(x) return (x * 7 + key[1]) % 4 end
+  local enc = { 1, 2, 3 }
+  local pc, acc = 1, seed
+  while pc <= #enc do
+    local op = dec(enc[pc])
+    if op == 1 then
+      acc = acc + 10
+      pc = pc + 1
+    else
+      break
+    end
+  end
+  return acc
+end
+return run(7)"#;
+    let stats = lift_only(src);
+    assert_eq!(
+        stats.loops, 0,
+        "a captured table was folded: {stats:?}"
+    );
+}
+
+#[test]
 fn lifts_a_decoded_stream_with_a_literal_second_argument() {
     // A decoder may take more than the element. Both arguments must fold, and
     // the parameter order is the call's own.
@@ -16435,11 +16556,11 @@ return run()"#;
 }
 
 #[test]
-fn refuses_a_decoder_that_captures_a_local() {
-    // The captured value is a cell a later write could change, so the body is
-    // not a closed expression and the opcode is not proven.
+fn refuses_a_decoder_that_captures_a_dynamic_local() {
+    // A captured cell whose value is not a proven literal could change, so the
+    // body is not a closed expression and the opcode is not proven.
     let src = r#"local function run(seed)
-  local factor = 7
+  local factor = seed + 1
   local function dec(x) return (x * factor + 3) % 4 end
   local enc = { 1, 2, 3 }
   local pc, acc = 1, seed
@@ -16456,7 +16577,7 @@ fn refuses_a_decoder_that_captures_a_local() {
 end
 return run(7)"#;
     let stats = lift_only(src);
-    assert_eq!(stats.loops, 0, "a capturing decoder was evaluated: {stats:?}");
+    assert_eq!(stats.loops, 0, "a dynamic capture was evaluated: {stats:?}");
 }
 
 #[test]

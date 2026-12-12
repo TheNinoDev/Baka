@@ -70,10 +70,13 @@
 //! The opcode may also be produced by one pure local decoder of the element: a
 //! direct call (`local function dec(x) return (x * 7 + 3) % 4 end; local op =
 //! dec(code[pc])`) whose callee is the only write of a local declaration, a
-//! closure that captures nothing, is not vararg and whose body is exactly one
-//! return of one expression with no nested closure. Every argument must fold to
-//! a literal and the substituted body must then fold through the closed
-//! constant domain, so an unknown global or a captured cell leaves the loop.
+//! closure that captures only proven literal locals, is not vararg and whose
+//! body is exactly one return of one expression with no nested closure. A
+//! captured literal is substituted for its cell, which is exact because the
+//! module proves the cell has one write and that write is a literal. Every
+//! argument must fold to a literal and the substituted body must then fold
+//! through the closed constant domain, so an unknown global or a captured cell
+//! whose value is not proven leaves the loop.
 //! Only the opcode read is evaluated away; a decoder call inside a copied arm
 //! stays a call.
 //!
@@ -960,7 +963,7 @@ pub fn run(module: &mut Module) -> VmLiftStats {
         .collect();
     let defs = crate::library::collect_definitions(module);
     let literals = literal_locals(module, &defs, &libs);
-    let decoders = DecoderFacts::collect(module, &defs);
+    let decoders = DecoderFacts::collect(module, &defs, &literals);
     let cells = CellFacts::collect(module);
     let handlers = HandlerFacts::collect(module);
     let streams = StreamFacts::collect(module);
@@ -1150,10 +1153,13 @@ fn collect_local_candidates(
 /// Pure local functions that fold a stream element into an opcode.
 ///
 /// A decoder is accepted only when its name is a `local` declaration whose
-/// single write is the closure, the closure captures nothing (so no cell can
-/// change its result), declares no local, and its body is one return of one
-/// expression with no nested closure. The returned expression is then in the
-/// constant evaluator's closed domain or it is not folded at all.
+/// single write is the closure and its body is one return of one expression
+/// with no nested closure. The closure may capture outer locals only when the
+/// whole module proves each captured cell has one write and that write is a
+/// literal, so substituting the literal is exact; any other capture, a vararg
+/// parameter or a local declared in the body refuses. The returned expression
+/// is then in the constant evaluator's closed domain or it is not folded at
+/// all.
 #[derive(Default)]
 struct DecoderFacts {
     decoders: BTreeMap<VarId, Decoder>,
@@ -1161,11 +1167,16 @@ struct DecoderFacts {
 
 struct Decoder {
     params: Vec<VarId>,
+    upvalues: Vec<VarId>,
     body: Expr,
 }
 
 impl DecoderFacts {
-    fn collect(module: &Module, defs: &BTreeMap<VarId, Vec<Option<Expr>>>) -> Self {
+    fn collect(
+        module: &Module,
+        defs: &BTreeMap<VarId, Vec<Option<Expr>>>,
+        literals: &BTreeMap<VarId, Literal>,
+    ) -> Self {
         let mut facts = DecoderFacts::default();
         for function in &module.functions {
             baka_analysis::walk::each_block(&function.body, &mut |block| {
@@ -1185,7 +1196,9 @@ impl DecoderFacts {
                         if !single {
                             continue;
                         }
-                        let Some(decoder) = decoder_body(&module.functions[*gid as usize]) else {
+                        let Some(decoder) =
+                            decoder_body(&module.functions[*gid as usize], literals)
+                        else {
                             continue;
                         };
                         facts.decoders.insert(*var, decoder);
@@ -1202,8 +1215,18 @@ impl DecoderFacts {
 }
 
 /// The one-return body of a closure that can be evaluated without running it.
-fn decoder_body(function: &Function) -> Option<Decoder> {
-    if function.vararg || !function.upvalues.is_empty() {
+fn decoder_body(function: &Function, literals: &BTreeMap<VarId, Literal>) -> Option<Decoder> {
+    if function.vararg {
+        return None;
+    }
+    // A captured cell is only closed when the module proves it never changes.
+    // `literal_locals` already requires the binding's single write to be a
+    // literal, so binding that literal is exact.
+    if function
+        .upvalues
+        .iter()
+        .any(|upvalue| !literals.contains_key(upvalue))
+    {
         return None;
     }
     let [stmt] = function.body.stmts.as_slice() else {
@@ -1226,21 +1249,31 @@ fn decoder_body(function: &Function) -> Option<Decoder> {
     }
     Some(Decoder {
         params: function.params.clone(),
+        upvalues: function.upvalues.clone(),
         body: body.clone(),
     })
 }
 
 impl Decoder {
     /// The value the call yields for these concrete arguments. Every argument
-    /// is already a literal, so substituting the parameters is exact.
-    fn eval(&self, args: &[Literal], libs: &LibraryKnowledge) -> Option<Literal> {
+    /// and every captured cell is already a literal, so substituting them is
+    /// exact.
+    fn eval(
+        &self,
+        args: &[Literal],
+        literals: &BTreeMap<VarId, Literal>,
+        libs: &LibraryKnowledge,
+    ) -> Option<Literal> {
         let mut body = self.body.clone();
-        let bindings: BTreeMap<VarId, Literal> = self
+        let mut bindings: BTreeMap<VarId, Literal> = self
             .params
             .iter()
             .copied()
             .zip(args.iter().cloned())
             .collect();
+        for upvalue in &self.upvalues {
+            bindings.insert(*upvalue, literals.get(upvalue)?.clone());
+        }
         substitute_literals(&mut body, &bindings);
         crate::const_eval::eval_with(&body, libs)
     }
@@ -1276,7 +1309,7 @@ fn eval_opcode(
                         arg, counter, read_var, value, op, opcode, literals, streams, libs,
                     )?);
                 }
-                return decoder.eval(&values, libs);
+                return decoder.eval(&values, literals, libs);
             }
         }
     }
