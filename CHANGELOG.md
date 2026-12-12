@@ -348,6 +348,19 @@ semantic versioning once the engine leaves 0.x.
 
 ### Fixed
 
+- **A library selected through `or` cannot hide a mutation**: the pristine
+  proof followed only an unconditional alias (`local S = string`,
+  `local E = _G`) and its exact index chains, so `local E = _G or {}`
+  followed by a write through `E`, or a store rooted at
+  `(_G or {}).math`, could replace a library member while a later library
+  call still folded against the sandbox's stock table. A value that may name a
+  library table or the environment through `and`/`or`, a Luau
+  if-expression, a truncation, a type assertion or an index of such a
+  selection is now refused in every binding, escape and store position, and a
+  store through it disables library folding. The selection is a refusal fact
+  only, never a fold path, so a conditional alias is still not resolved as a
+  call target; a global-free closure beside the selection still evaluates.
+
 - **The call-stack limit is a catchable `stack overflow`**: the sandbox used
   to raise a fatal budget error at its 180-frame call-depth limit, so
   `pcall` and `xpcall` could not catch it and a program that overflowed deep

@@ -344,8 +344,12 @@ must also stay a direct member read: a value that names a library table or
 the environment may not be passed to a call, stored in a table, assigned to
 a global or returned, because an unknown callee could replace a member the
 fold then assumes is stock; naming `setfenv` first does not hide it, because
-the alias resolves to the same refusal. A captured
-closure is followed when it is the single definition of that name and passes
+the alias resolves to the same refusal. A value selected through
+`and`/`or` or a Luau if-expression names the same table when one operand
+does, so `local E = _G or {}` and `(_G or {}).math` are refused exactly
+like `local E = _G` and `_G.math`: a store through such a value disables
+library folding instead of replacing a member behind the proof's back. A
+captured closure is followed when it is the single definition of that name and passes
 the same purity proof, recursively, so a decoder split over several helpers
 evaluates as one call; a recursive or impure helper chain is refused. Library
 mutation is detected through alias-aware reachability, so a write that cannot

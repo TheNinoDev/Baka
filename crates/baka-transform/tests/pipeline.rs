@@ -3481,6 +3481,45 @@ fn refuses_a_captured_library_member_when_the_environment_is_unproven() {
 }
 
 #[test]
+fn still_evaluates_a_global_free_closure_beside_a_selected_environment() {
+    // The selection is an escape that disables every library fold, but it does
+    // not make a closure that names no global impure.
+    let src = r#"local env = _G or {}
+    local function d(x) return x * 2 + 1 end
+    return d(4) + (env and 1 or 0)"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(!code.contains("d(4)"), "global-free closure survived:\n{code}");
+    assert!(sig.contains("10"), "{sig}: {code}");
+}
+
+#[test]
+fn refuses_a_library_fold_after_a_selected_environment_binds() {
+    // `_G or {}` evaluates to `_G`, so the local holds the environment even
+    // though the exact alias map cannot name it. A write through the binding
+    // replaces `math.abs`, and the sandbox's stock `math.abs` must not fold.
+    let src = r#"local env = _G or {}
+    env.math.abs = function() return 99 end
+    local function d() return math.abs(-5) end
+    return d()"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(code.contains("math.abs"), "library call was folded:\n{code}");
+    assert!(sig.contains("99"), "{sig}: {code}");
+}
+
+#[test]
+fn refuses_a_library_fold_after_an_inline_selected_write() {
+    // The receiver chain itself selects the environment: `(_G or {}).math`
+    // is the `math` table, so the store replaces `math.abs` without ever
+    // binding a name the exact alias map could follow.
+    let src = r#"local function d() return math.abs(-5) end
+    (_G or {}).math.abs = function() return 99 end
+    return d()"#;
+    let (code, sig) = check_evalcalls(src);
+    assert!(code.contains("math.abs"), "library call was folded:\n{code}");
+    assert!(sig.contains("99"), "{sig}: {code}");
+}
+
+#[test]
 fn evaluates_a_buffer_based_decoder_closure() {
     let src = r#"local function dec(s)
         local b = buffer.create(#s)
