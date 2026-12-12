@@ -54,13 +54,18 @@
 //! constant, stores a global, or names a binding that is not visible at the
 //! loop is refused.
 //! The decoded stream itself may be a literal table read by the counter
-//! (`local code = {2, 1, 0}; local op = code[pc]`). Such a table is accepted
-//! only when its single declaration in the loop's own block is a constructor
-//! whose keys and values are literals and whose keys do not repeat, when a
-//! `#code` bound is the length of a dense array, when the variable is never
-//! rebound and no field is ever written, and when every reference to it in the
-//! module is an index base or a `#` operand. A read at a key that folds to a
-//! literal is replaced by the stored value, or by nil when the key is absent.
+//! (`local code = {2, 1, 0}; local op = code[pc]`), either a local table or a
+//! field reached from one through literal keys (`local vm = { code = {...} };
+//! vm.code[pc]`). A stream is accepted only when the root has a single
+//! declaration in the loop's own block and is never rebound or written, when
+//! every table on the path is a constructor whose keys and values are literals
+//! or further such constructors and whose keys do not repeat, when a `#` bound
+//! is the length of a dense array, and when every table on the path is only
+//! used as an index base or a `#` operand, never as a value. A computed-key
+//! read drops the nested fields it could select, and a dropped field stays
+//! opaque so a read of it is never mistaken for nil. A read at a key that folds
+//! to a literal is replaced by the stored value, or by nil when the constructor
+//! does not hold the key.
 //!
 //! Every iteration is then known: the opcode is a literal, the selected arm is
 //! fixed, and the next counter value is a literal. The pass emits one copy of
@@ -87,7 +92,7 @@ use baka_ir::*;
 use baka_parser::{BinOp, Span, UnOp};
 
 use crate::library::LibraryKnowledge;
-use crate::tables::{normalize_key, Key, LiteralTable};
+use crate::tables::{normalize_key, Key};
 
 /// Upper bound on the number of executed instructions in one lifted loop. A
 /// larger interpreter stays a loop; lifting exists to expose a short payload,
@@ -222,24 +227,44 @@ impl CellFacts {
     }
 }
 
-/// Literal tables a dispatch loop can read as a fixed map.
+/// A literal table a dispatch loop can read as a fixed map.
 ///
-/// The one declaration is a constructor whose every key and value is a
-/// literal (a positional entry counts as 1, 2, ...). A repeated key is refused
-/// because Lua leaves the constructor order unspecified, so the final field is
-/// not portable. No other binding of the variable may exist and no field of the
-/// table may ever be written, so the map cannot change while the loop runs.
-/// Its only allowed references are an index base or a `#` operand. A `#table`
-/// bound is folded only for a dense array, exactly the case in which the border
-/// is portable.
+/// A stream is a constructor whose keys and values are literals or further
+/// such constructors, reached from a single local binding through literal keys
+/// (`code`, or `vm.code`). A repeated key is refused because Lua leaves the
+/// constructor order unspecified, so the final field is not portable. The root
+/// may only be referenced as an index base or a `#` operand, the root is never
+/// written or rebound, and every table on a path stays reachable through
+/// literal keys only and never escapes as a value. A `#table` bound is folded
+/// only for a dense array, exactly the case in which the border is portable.
 #[derive(Default)]
 struct StreamFacts {
-    tables: BTreeMap<VarId, LiteralTable>,
+    trees: BTreeMap<VarId, StreamTree>,
 }
+
+/// The value stored under one literal key of a stream tree.
+enum StreamNode {
+    Literal(Literal),
+    Table(StreamTree),
+    /// A field that was a constructor but whose table is not provably fixed:
+    /// it was aliased or selected by a computed key. Reading it must not fold
+    /// to nil, so the key stays known and only this field is left unmodelled.
+    Opaque,
+}
+
+/// The literal keys of a stream table. A key absent from the map reads as nil,
+/// which is sound because a surviving stream is never written.
+type StreamTree = BTreeMap<Key, StreamNode>;
+
+/// How deeply a stream may nest. A deeper constructor is left opaque.
+const MAX_STREAM_DEPTH: u8 = 8;
+
+/// Upper bound on the total number of fields one stream tree may model.
+const MAX_STREAM_NODES: usize = 4096;
 
 impl StreamFacts {
     fn collect(module: &Module) -> Self {
-        let mut tables: BTreeMap<VarId, LiteralTable> = BTreeMap::new();
+        let mut candidates: BTreeMap<VarId, StreamTree> = BTreeMap::new();
         for function in &module.functions {
             baka_analysis::walk::each_block(&function.body, &mut |block| {
                 for stmt in &block.stmts {
@@ -250,24 +275,31 @@ impl StreamFacts {
                         let Some(Expr::Table(entries)) = values.get(slot) else {
                             continue;
                         };
-                        if let Some(map) = literal_stream(entries) {
-                            tables.insert(*var, map);
+                        if let Some(tree) = literal_stream(entries) {
+                            candidates.insert(*var, tree);
                         }
                     }
                 }
             });
         }
         let mut facts = StreamFacts::default();
-        if tables.is_empty() {
+        if candidates.is_empty() {
             return facts;
         }
         let mut bindings: BTreeMap<VarId, usize> = BTreeMap::new();
         let mut writes: BTreeSet<VarId> = BTreeSet::new();
         let mut uses: BTreeMap<VarId, usize> = BTreeMap::new();
-        // A reference a fixed map may have: the base of an index read or the
-        // operand of a length read. Every other position could let the table
-        // escape, so the map would no longer be provably unchanged.
+        // A reference a fixed table may have: the base of an index read or the
+        // operand of a length read. Every other position could let a stream
+        // table escape, so it would no longer be provably unchanged.
         let mut allowed: BTreeMap<VarId, usize> = BTreeMap::new();
+        // The same accounting for every nested table a literal path reaches.
+        let mut path_uses: BTreeMap<(VarId, Vec<Key>), usize> = BTreeMap::new();
+        let mut path_allowed: BTreeMap<(VarId, Vec<Key>), usize> = BTreeMap::new();
+        // A nested table read through a computed key may be the one that
+        // escapes, and a read of the root with a computed key may hand out any
+        // of its table fields.
+        let mut escaped: BTreeSet<(VarId, Vec<Key>)> = BTreeSet::new();
         for function in &module.functions {
             baka_analysis::walk::each_block(&function.body, &mut |block| {
                 for stmt in &block.stmts {
@@ -284,8 +316,11 @@ impl StreamFacts {
                                         *bindings.entry(*var).or_default() += 1;
                                     }
                                     Place::Index { obj, .. } => {
-                                        if let Some(var) = obj.as_var() {
-                                            writes.insert(var);
+                                        // A store anywhere under the root can
+                                        // replace a stream cell, so no stream in
+                                        // that root is fixed.
+                                        if let Some((root, _, _)) = rooted_path(obj) {
+                                            writes.insert(root);
                                         }
                                     }
                                     Place::Global(_) => {}
@@ -296,27 +331,64 @@ impl StreamFacts {
                     }
                 }
             });
-            baka_analysis::walk::each_block_expr(&function.body, &mut |expr| match expr {
-                Expr::Var(var) => {
-                    *uses.entry(*var).or_default() += 1;
-                }
-                Expr::Index(obj, _) => {
-                    if let Expr::Var(var) = obj.as_ref() {
-                        *allowed.entry(*var).or_default() += 1;
+            baka_analysis::walk::each_block_expr(&function.body, &mut |expr| {
+                match &*expr {
+                    Expr::Var(var) => {
+                        *uses.entry(*var).or_default() += 1;
                     }
-                }
-                Expr::Unary {
-                    op: UnOp::Len,
-                    operand,
-                } => {
-                    if let Expr::Var(var) = operand.as_ref() {
-                        *allowed.entry(*var).or_default() += 1;
+                    Expr::Index(obj, key) => {
+                        if let Expr::Var(var) = obj.as_ref() {
+                            *allowed.entry(*var).or_default() += 1;
+                        }
+                        // The node itself is a use of the table it resolves
+                        // to; only being the base of another index or a `#`
+                        // operand consumes that use.
+                        if let Some((root, path)) = literal_path(expr) {
+                            if stream_table_at(&candidates, root, &path).is_some() {
+                                *path_uses.entry((root, path)).or_default() += 1;
+                            }
+                        }
+                        if let Some((root, path)) = literal_path(obj) {
+                            if stream_table_at(&candidates, root, &path).is_some() {
+                                *path_allowed.entry((root, path.clone())).or_default() += 1;
+                                if key
+                                    .as_literal()
+                                    .and_then(|literal| normalize_key(&literal))
+                                    .is_none()
+                                {
+                                    if let Some(table) =
+                                        stream_table_at(&candidates, root, &path)
+                                    {
+                                        for (child_key, child) in table {
+                                            if matches!(child, StreamNode::Table(_)) {
+                                                let mut child_path = path.clone();
+                                                child_path.push(child_key.clone());
+                                                escaped.insert((root, child_path));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    Expr::Unary {
+                        op: UnOp::Len,
+                        operand,
+                    } => {
+                        if let Expr::Var(var) = operand.as_ref() {
+                            *allowed.entry(*var).or_default() += 1;
+                        }
+                        if let Some((root, path)) = literal_path(operand) {
+                            if stream_table_at(&candidates, root, &path).is_some() {
+                                *path_allowed.entry((root, path)).or_default() += 1;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             });
         }
-        for (var, map) in tables {
+        for (var, tree) in candidates {
             if module.var(var).is_param
                 || writes.contains(&var)
                 || bindings.get(&var).copied().unwrap_or(0) != 1
@@ -324,7 +396,18 @@ impl StreamFacts {
             {
                 continue;
             }
-            facts.tables.insert(var, map);
+            let mut filtered = StreamTree::new();
+            let mut path = Vec::new();
+            filter_stream_tree(
+                &tree,
+                var,
+                &mut path,
+                &escaped,
+                &path_uses,
+                &path_allowed,
+                &mut filtered,
+            );
+            facts.trees.insert(var, filtered);
         }
         facts
     }
@@ -337,8 +420,8 @@ impl StreamFacts {
                 continue;
             };
             for var in vars {
-                if let Some(map) = self.tables.get(var) {
-                    maps.insert(*var, map);
+                if let Some(tree) = self.trees.get(var) {
+                    maps.insert(*var, tree);
                 }
             }
         }
@@ -348,45 +431,164 @@ impl StreamFacts {
 
 /// The literal streams visible at one loop.
 struct StreamScope<'a> {
-    maps: BTreeMap<VarId, &'a LiteralTable>,
+    maps: BTreeMap<VarId, &'a StreamTree>,
 }
 
 impl StreamScope<'_> {
-    fn get(&self, table: VarId) -> Option<&LiteralTable> {
-        self.maps.get(&table).copied()
-    }
-
     fn is_empty(&self) -> bool {
         self.maps.is_empty()
     }
 
-    fn dense_length(&self, table: VarId) -> Option<i64> {
-        dense_stream_length(self.maps.get(&table).copied()?)
+    /// Resolve a literal-index chain to the stream table it denotes.
+    fn table(&self, expr: &Expr) -> Option<&StreamTree> {
+        match expr {
+            Expr::Var(var) => self.maps.get(var).copied(),
+            Expr::Index(obj, key) => {
+                let table = self.table(obj)?;
+                let key = normalize_key(&key.as_literal()?)?;
+                match table.get(&key)? {
+                    StreamNode::Table(inner) => Some(inner),
+                    StreamNode::Literal(_) | StreamNode::Opaque => None,
+                }
+            }
+            _ => None,
+        }
     }
 }
 
-/// The complete literal map of a stream constructor.
+/// Keep only the tables of a stream tree that no value reference escaped.
+/// A literal leaf is a copy, so only its ancestor tables have to be stable.
+fn filter_stream_tree(
+    tree: &StreamTree,
+    root: VarId,
+    path: &mut Vec<Key>,
+    escapes: &BTreeSet<(VarId, Vec<Key>)>,
+    uses: &BTreeMap<(VarId, Vec<Key>), usize>,
+    allowed: &BTreeMap<(VarId, Vec<Key>), usize>,
+    out: &mut StreamTree,
+) {
+    for (key, node) in tree {
+        path.push(key.clone());
+        match node {
+            StreamNode::Literal(literal) => {
+                out.insert(key.clone(), StreamNode::Literal(literal.clone()));
+            }
+            StreamNode::Table(child) => {
+                let table_path = (root, path.clone());
+                let balanced = uses.get(&table_path).copied().unwrap_or(0)
+                    == allowed.get(&table_path).copied().unwrap_or(0);
+                let escaped = escapes.iter().any(|(var, prefix)| {
+                    *var == root && prefix_of(prefix.as_slice(), path.as_slice())
+                });
+                if balanced && !escaped {
+                    let mut sub = StreamTree::new();
+                    filter_stream_tree(child, root, path, escapes, uses, allowed, &mut sub);
+                    out.insert(key.clone(), StreamNode::Table(sub));
+                } else {
+                    // The key exists, but its table does not have a fixed
+                    // value; an absent-key fold would wrongly produce nil.
+                    out.insert(key.clone(), StreamNode::Opaque);
+                }
+            }
+            StreamNode::Opaque => {
+                out.insert(key.clone(), StreamNode::Opaque);
+            }
+        }
+        path.pop();
+    }
+}
+
+fn prefix_of(prefix: &[Key], path: &[Key]) -> bool {
+    path.starts_with(prefix)
+}
+
+/// The table a literal-key chain denotes, if it reaches a modelled one.
+fn stream_table_at<'a>(
+    trees: &'a BTreeMap<VarId, StreamTree>,
+    root: VarId,
+    path: &[Key],
+) -> Option<&'a StreamTree> {
+    let mut table = trees.get(&root)?;
+    for key in path {
+        let StreamNode::Table(inner) = table.get(key)? else {
+            return None;
+        };
+        table = inner;
+    }
+    Some(table)
+}
+
+/// The literal-key chain of an index expression rooted at a variable.
+fn literal_path(expr: &Expr) -> Option<(VarId, Vec<Key>)> {
+    match expr {
+        Expr::Var(var) => Some((*var, Vec::new())),
+        Expr::Index(obj, key) => {
+            let (root, mut path) = literal_path(obj)?;
+            path.push(normalize_key(&key.as_literal()?)?);
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
+/// The variable root of an index chain, the literal prefix before the first
+/// computed key, and whether such a key was met.
+fn rooted_path(expr: &Expr) -> Option<(VarId, Vec<Key>, bool)> {
+    match expr {
+        Expr::Var(var) => Some((*var, Vec::new(), false)),
+        Expr::Index(obj, key) => {
+            let (root, mut path, mut dynamic) = rooted_path(obj)?;
+            if !dynamic {
+                match key.as_literal().and_then(|literal| normalize_key(&literal)) {
+                    Some(key) => path.push(key),
+                    None => dynamic = true,
+                }
+            }
+            Some((root, path, dynamic))
+        }
+        _ => None,
+    }
+}
+
+/// The complete literal tree of a stream constructor.
 ///
-/// `partial_literal_table` models the keys with the dialect rules and leaves a
-/// value open when it is not a literal; a stream needs every value. A repeated
-/// key collapses two entries into one, and its constructor order is
-/// unspecified, so such a map is refused instead of guessing the winner.
-fn literal_stream(entries: &[TableEntry]) -> Option<LiteralTable> {
-    if entries.len() > MAX_STREAM_ENTRIES {
+/// `literal_fields` applies the dialect rules for keys and refuses a trailing
+/// positional call and an ambiguous positional/keyed collision; every value
+/// must then be a literal or another such constructor. A repeated key collapses
+/// two entries into one, and its final value would come from an unspecified
+/// constructor order, so such a map is refused instead of guessing the winner.
+fn literal_stream(entries: &[TableEntry]) -> Option<StreamTree> {
+    let mut budget = MAX_STREAM_NODES;
+    literal_tree(entries, 0, &mut budget)
+}
+
+fn literal_tree(entries: &[TableEntry], depth: u8, budget: &mut usize) -> Option<StreamTree> {
+    if depth > MAX_STREAM_DEPTH || entries.len() > MAX_STREAM_ENTRIES {
         return None;
     }
-    let partial = crate::tables::partial_literal_table(entries)?;
-    if partial.len() != entries.len() {
+    let fields = crate::tables::literal_fields(entries)?;
+    if *budget < fields.len() {
         return None;
     }
-    partial.into_iter().map(|(key, value)| Some((key, value?))).collect()
+    *budget -= fields.len();
+    let mut tree = StreamTree::new();
+    for (key, value) in fields {
+        let node = match value {
+            Expr::Table(inner) => StreamNode::Table(literal_tree(inner, depth + 1, budget)?),
+            value => StreamNode::Literal(value.as_literal()?),
+        };
+        if tree.insert(key, node).is_some() {
+            return None;
+        }
+    }
+    Some(tree)
 }
 
 /// The portable `#table` of a literal map: the largest border such that every
 /// integer key 1..border holds a non-nil value and no larger integer key
 /// exists. A hole or a nil inside the array makes the length
 /// implementation-defined, so it is refused.
-fn dense_stream_length(map: &LiteralTable) -> Option<i64> {
+fn dense_stream_length(map: &StreamTree) -> Option<i64> {
     let mut max = 0i64;
     for key in map.keys() {
         if let Key::Int(index) = key {
@@ -403,7 +605,7 @@ fn dense_stream_length(map: &LiteralTable) -> Option<i64> {
     }
     for index in 1..=max {
         match map.get(&Key::Int(index)) {
-            Some(Literal::Nil) | None => return None,
+            Some(StreamNode::Literal(Literal::Nil)) | None => return None,
             Some(_) => {}
         }
     }
@@ -423,28 +625,29 @@ fn fold_stream_reads(expr: &mut Expr, streams: &StreamScope<'_>, libs: &LibraryK
         baka_analysis::walk::each_expr_mut(expr, &mut |node| {
             let replacement = match node {
                 Expr::Index(obj, key) => {
-                    let Expr::Var(table) = obj.as_ref() else {
+                    let Some(map) = streams.table(obj.as_ref()) else {
                         return;
                     };
-                    let Some(map) = streams.get(*table) else {
-                        return;
-                    };
-                    let Some(key) = crate::const_eval::eval_with(key, libs) else {
+                    let Some(key) = crate::const_eval::eval_with(key.as_ref(), libs) else {
                         return;
                     };
                     let Some(key) = normalize_key(&key) else {
                         return;
                     };
-                    Expr::Const(map.get(&key).cloned().unwrap_or(Literal::Nil))
+                    match map.get(&key) {
+                        Some(StreamNode::Literal(literal)) => Expr::Const(literal.clone()),
+                        Some(StreamNode::Table(_) | StreamNode::Opaque) => return,
+                        None => Expr::Const(Literal::Nil),
+                    }
                 }
                 Expr::Unary {
                     op: UnOp::Len,
                     operand,
                 } => {
-                    let Expr::Var(table) = operand.as_ref() else {
+                    let Some(map) = streams.table(operand.as_ref()) else {
                         return;
                     };
-                    let Some(length) = streams.dense_length(*table) else {
+                    let Some(length) = dense_stream_length(map) else {
                         return;
                     };
                     Expr::int(length)

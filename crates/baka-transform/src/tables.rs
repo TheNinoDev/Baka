@@ -824,14 +824,13 @@ pub(crate) fn literal_table(entries: &[TableEntry]) -> Option<LiteralTable> {
         .collect()
 }
 
-/// Construct the table model even when some values are not literals. A
-/// non-literal key still disables the whole model, because it could collide
-/// with any future read; a non-literal value only makes that one key unknown.
-pub(crate) fn partial_literal_table(entries: &[TableEntry]) -> Option<PartialTable> {
-    // A trailing positional call expands to an unknown number of entries, so
-    // the array part has no static length and even "missing" keys cannot be
-    // proven nil. A later pass expands the call into literal fields, after
-    // which the table can be modelled again.
+/// The literal key and value expression of every constructor field, in source
+/// order. A trailing positional call expands to an unknown number of fields, a
+/// non-literal key cannot be modelled, and a positional field that also names
+/// an integer key is resolved differently by the dialects, so each of those
+/// refuses the whole list. A repeated key stays in the list; the caller decides
+/// whether the last write wins or the table is refused.
+pub(crate) fn literal_fields(entries: &[TableEntry]) -> Option<Vec<(Key, &Expr)>> {
     if let Some(TableEntry::Value(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)) =
         entries.last()
     {
@@ -840,24 +839,33 @@ pub(crate) fn partial_literal_table(entries: &[TableEntry]) -> Option<PartialTab
     if list_key_collision(entries) {
         return None;
     }
-    let mut out = BTreeMap::new();
+    let mut out = Vec::with_capacity(entries.len());
     let mut next = 1i64;
     for entry in entries {
         match entry {
-            TableEntry::Value(v) => {
-                out.insert(Key::Int(next), v.as_literal());
+            TableEntry::Value(value) => {
+                out.push((Key::Int(next), value));
                 next = next.checked_add(1)?;
             }
-            TableEntry::Named { name, value } => {
-                out.insert(Key::Str(name.clone()), value.as_literal());
-            }
+            TableEntry::Named { name, value } => out.push((Key::Str(name.clone()), value)),
             TableEntry::Indexed { key, value } => {
-                let key = normalize_key(&key.as_literal()?)?;
-                out.insert(key, value.as_literal());
+                out.push((normalize_key(&key.as_literal()?)?, value));
             }
         }
     }
     Some(out)
+}
+
+/// Construct the table model even when some values are not literals. A
+/// non-literal key still disables the whole model, because it could collide
+/// with any future read; a non-literal value only makes that one key unknown.
+pub(crate) fn partial_literal_table(entries: &[TableEntry]) -> Option<PartialTable> {
+    Some(
+        literal_fields(entries)?
+            .into_iter()
+            .map(|(key, value)| (key, value.as_literal()))
+            .collect(),
+    )
 }
 
 /// Lua treats 1 and 1.0 as the same table key; integral floats are normalised

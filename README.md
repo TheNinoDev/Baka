@@ -427,12 +427,16 @@ Recovery highlights:
   table and handlers are proven literal is replaced by the copied handler
   bodies. The counter may be a Lua integer or an integral Luau number, as a
   local, in one literal cell of a confined table (`while st[1] <= #code` with
-  `local pc = st[1]` in the body), or as a decreasing counter. The instruction set is never named:
-  the pass reads the program's own comparisons and copies each selected arm
-  with that iteration's counter and opcode literals. A runtime-dependent read,
-  a cell table that escapes or a store to the cell outside the terminal
-  advances, a function with a goto or label, or a module that loads code or
-  indexes `_G` or `_ENV` leaves the loop untouched.
+  `local pc = st[1]` in the body), or as a decreasing counter. The stream may
+  be a direct literal table or a field reached through literal keys
+  (`local vm = { code = {...} }; local op = vm.code[pc]`), with every table on
+  the path a constructor of literals or further such constructors that never
+  escapes as a value. The instruction set is never named: the pass reads the
+  program's own comparisons and copies each selected arm with that iteration's
+  counter and opcode literals. A runtime-dependent read, a cell table that
+  escapes or a store to the cell outside the terminal advances, a function with
+  a goto or label, or a module that loads code or indexes `_G` or `_ENV` leaves
+  the loop untouched.
 - **Dispatch-table handlers** - a call through a provably stable literal
   handler table is replaced by the exact handler body, preserving visible
   upvalues, handler-to-handler chains, loop early returns, the handler's

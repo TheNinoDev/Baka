@@ -16191,6 +16191,143 @@ return regs[2], regs[3]"#;
     let stats = lift_only(src);
     assert_eq!(stats.loops, 0, "a repeated constructor key was lifted: {stats:?}");
 }
+
+#[test]
+fn lifts_a_dispatch_loop_over_a_nested_literal_stream() {
+    // The instruction stream is a field of a constructor in the loop's own
+    // block. Every table on the literal path is fixed, so a nested read is a
+    // fixed map just like a top-level stream.
+    let src = r#"local vm = { code = {1, 2, 2, 3}, tag = 7 }
+local regs = {}
+local pc = 1
+while pc <= #vm.code do
+  local op = vm.code[pc]
+  if op == 1 then
+    local r = vm.code[pc + 1]
+    regs[r] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    local r = vm.code[pc + 1]
+    regs[r] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], pc, vm.tag"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 1, "the nested stream loop was not lifted: {stats:?}");
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(
+        !code.contains("vm.code["),
+        "a nested stream read survived:\n{code}"
+    );
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn lifts_a_dispatch_loop_over_a_nested_stream_built_by_flow() {
+    // `tables` merges the straight-line constructor prefix in the first round;
+    // the lifter then sees the same fixed nested map in the next one.
+    let src = r#"local vm = {}
+vm.code = {1, 2, 2, 3}
+local regs = {}
+local pc = 1
+while pc <= #vm.code do
+  local op = vm.code[pc]
+  if op == 1 then
+    regs[2] = 7
+    pc = pc + 2
+  elseif op == 2 then
+    regs[3] = 9
+    pc = pc + 2
+  else
+    break
+  end
+end
+return regs[2], regs[3], pc"#;
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the flow-built stream was not lifted: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+    assert!(code.contains("7") && code.contains("9"), "the arms were lost:\n{code}");
+}
+
+#[test]
+fn refuses_a_dispatch_loop_over_an_escaped_nested_stream() {
+    // The alias is a second reference through which the nested table could be
+    // rewritten, so its cells stop being a fixed map.
+    let src = r#"local vm = { code = {1, 2, 2, 3} }
+local alias = vm.code
+local pc = 1
+while pc <= #vm.code do
+  local op = vm.code[pc]
+  if op == 1 then
+    pc = pc + 2
+  elseif op == 2 then
+    pc = pc + 2
+  else
+    break
+  end
+end
+return alias[1], pc"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "an escaped nested stream was lifted: {stats:?}");
+}
+
+#[test]
+fn keeps_an_escaped_sibling_field_when_a_nested_stream_lifts() {
+    // `other` escapes through the alias, so its value is unknown, but `code`
+    // is a separate fixed constructor. The lift must leave `vm.other` as a
+    // table read instead of folding the escaped field to nil.
+    let src = r#"local vm = { code = {1, 2, 3}, other = {5, 6} }
+local alias = vm.other
+local regs = {}
+local pc = 1
+while pc <= #vm.code do
+  local op = vm.code[pc]
+  if op == 1 then
+    regs[1] = vm.other
+    pc = pc + 1
+  elseif op == 2 then
+    regs[2] = vm.other[2]
+    pc = pc + 1
+  else
+    break
+  end
+end
+return alias[2], regs[1][1], regs[2], pc"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 1, "the fixed stream was not lifted: {stats:?}");
+    let (code, report) = check_lift(src);
+    assert!(report.lifted_vms > 0, "the pipeline did not lift the loop: {report:?}");
+    assert!(!code.contains("while"), "the dispatch loop survived:\n{code}");
+}
+
+#[test]
+fn refuses_a_nested_stream_when_the_root_is_read_with_a_computed_key() {
+    // `vm[name]` may hand out the nested table itself, so an alias of it could
+    // rewrite the stream behind the proof.
+    let src = r#"local vm = { code = {1, 2, 2, 3} }
+local name = "code"
+local alias = vm[name]
+local pc = 1
+while pc <= #vm.code do
+  local op = vm.code[pc]
+  if op == 1 then
+    pc = pc + 2
+  elseif op == 2 then
+    pc = pc + 2
+  else
+    break
+  end
+end
+return alias[1], pc"#;
+    let stats = lift_only(src);
+    assert_eq!(stats.loops, 0, "a computed root read was lifted: {stats:?}");
+}
+
 #[test]
 fn lifts_range_dispatch_with_an_else_arm() {
     // Range conditions (`op <= 10`) and a final else arm are evaluated the
