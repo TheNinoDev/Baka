@@ -433,8 +433,8 @@ Recovery highlights:
   the path a constructor of literals or further such constructors that never
   escapes as a value. A stream element read through one pure local decoder
   (`local function dec(x) ... end; local op = dec(code[pc])`) folds per
-  iteration when the decoder captures only proven literal locals and its
-  single-return body lies in the closed constant domain. The instruction set is
+  iteration when the decoder captures only proven literal locals and its body
+  (straight-line locals, then one return) lies in the closed constant domain. The instruction set is
   never named: the pass reads the program's own comparisons and copies each
   selected arm with that iteration's counter and opcode literals. A runtime-dependent read, a cell table that
   escapes or a store to the cell outside the terminal advances, a function with
