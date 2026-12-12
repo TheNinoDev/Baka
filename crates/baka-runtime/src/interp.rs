@@ -697,6 +697,7 @@ impl Fork {
             world: shared.world.clone(),
             rng: shared.rng.clone(),
             loaded_chunks: shared.loaded_chunks.clone(),
+            dumps: shared.dumps.clone(),
             shared_root: shared.shared_root.clone(),
         };
         match interp.call_value(&func, args) {
@@ -736,6 +737,10 @@ pub(crate) struct SharedHandles {
     pub(crate) world: Rc<RefCell<crate::roblox::World>>,
     pub(crate) rng: Rc<RefCell<Rng>>,
     pub(crate) loaded_chunks: Rc<StdCell<u32>>,
+    /// Prototypes serialised by `string.dump`, keyed by the exact bytes they
+    /// produced. This is the only handle `load` has on a synthetic chunk, and
+    /// it is shared so a dump can cross a coroutine boundary.
+    pub(crate) dumps: Rc<RefCell<Vec<(Vec<u8>, crate::value::DumpedFunction)>>>,
     pub(crate) shared_root: Rc<RefCell<Option<Rc<Module>>>>,
 }
 
@@ -876,6 +881,9 @@ pub struct Interp<'a> {
     pub(crate) rng: Rc<RefCell<Rng>>,
     /// Distinct chunks compiled by load/loadstring in this run.
     pub(crate) loaded_chunks: Rc<StdCell<u32>>,
+    /// Prototypes serialised by `string.dump`, keyed by the exact bytes they
+    /// produced.
+    pub(crate) dumps: Rc<RefCell<Vec<(Vec<u8>, crate::value::DumpedFunction)>>>,
     /// The root module owned by the sandbox, filled lazily when the first
     /// coroutine needs to outlive the interpreter that was built from a borrow.
     pub(crate) shared_root: Rc<RefCell<Option<Rc<Module>>>>,
@@ -977,6 +985,7 @@ impl<'a> Interp<'a> {
             world: Rc::new(RefCell::new(world)),
             rng: Rc::new(RefCell::new(if luau { crate::rng::default_luau() } else { crate::rng::default_lua() })),
             loaded_chunks: Rc::new(StdCell::new(0)),
+            dumps: Rc::new(RefCell::new(Vec::new())),
             shared_root: Rc::new(RefCell::new(None)),
         }
     }
@@ -1004,6 +1013,7 @@ impl<'a> Interp<'a> {
             world: self.world.clone(),
             rng: self.rng.clone(),
             loaded_chunks: self.loaded_chunks.clone(),
+            dumps: self.dumps.clone(),
             shared_root: self.shared_root.clone(),
         }
     }
@@ -1540,6 +1550,60 @@ impl<'a> Interp<'a> {
         let id = self.func_seq.get();
         self.func_seq.set(id + 1);
         id
+    }
+
+    /// The signature of a chunk produced by `string.dump`.
+    ///
+    /// The sandbox has no bytecode compiler, so a dumped chunk is a synthetic
+    /// handle, not reference bytecode. It still starts with the Lua 5.4 escape
+    /// byte and version marker: a script that validates the first byte of a
+    /// dump sees the expected shape. The prototype id follows the signature.
+    pub(crate) const DUMP_SIGNATURE: &'static [u8] = b"\x1bLuaT\x00\x19\x93\r\n\x1a\n";
+
+    /// Serialise a closure for `string.dump` and return the opaque chunk.
+    ///
+    /// The bytes are stable for one prototype within a run and distinct
+    /// prototypes receive distinct bytes. The prototype id is the entry's
+    /// position in the dump table, so numbering can differ between runs; the
+    /// chunk is an in-process handle and is never claimed to match the
+    /// reference compiler's bytecode.
+    pub(crate) fn dump_function(&mut self, f: &LuaFunction) -> Vec<u8> {
+        let mut dumps = self.dumps.borrow_mut();
+        let existing = dumps.iter().position(|(_, proto)| {
+            proto.func == f.func
+                && match (&proto.chunk, &f.chunk) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if let Some(index) = existing {
+            return dumps[index].0.clone();
+        }
+        let mut bytes = Self::DUMP_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&(dumps.len() as u32).to_le_bytes());
+        dumps.push((
+            bytes.clone(),
+            DumpedFunction {
+                func: f.func,
+                chunk: f.chunk.clone(),
+                name: f.name.clone(),
+            },
+        ));
+        bytes
+    }
+
+    /// The prototype behind a synthetic `string.dump` chunk, when this run
+    /// serialised it.
+    pub(crate) fn restore_dumped(&self, chunk: &[u8]) -> Option<DumpedFunction> {
+        if !chunk.starts_with(Self::DUMP_SIGNATURE) {
+            return None;
+        }
+        self.dumps
+            .borrow()
+            .iter()
+            .find(|(bytes, _)| bytes.as_slice() == chunk)
+            .map(|(_, proto)| proto.clone())
     }
 
     // -- execution ----------------------------------------------------------

@@ -135,7 +135,7 @@ pub fn install(interp: &mut Interp) {
     interp.register_in(&string_lib, "pack", crate::pack::s_pack);
     interp.register_in(&string_lib, "unpack", crate::pack::s_unpack);
     interp.register_in(&string_lib, "packsize", crate::pack::s_packsize);
-    interp.register_in(&string_lib, "dump", s_unsupported);
+    interp.register_in(&string_lib, "dump", s_dump);
     let buffer_lib = interp.table_ref(vec![]);
     for (name, f) in [
         ("create", crate::buffer::b_create as fn(&mut Interp<'_>, Vec<Value>) -> LuaResult<Vec<Value>>),
@@ -1473,8 +1473,51 @@ fn loaded_function(i: &mut Interp, args: Vec<Value>, which: &str) -> LuaResult<V
         ]);
     }
     if binary {
-        // Bytecode cannot be undumped by the sandbox; refuse it rather than
-        // parse the binary framing as text.
+        // A chunk produced by this run's `string.dump` is restored from its
+        // prototype handle. `load` applies its environment argument exactly as
+        // it does to a text chunk; `loadstring` uses the thread environment.
+        // Other binary chunks cannot be undumped: bytecode has no interpreter
+        // here, so they are refused rather than parsed as text.
+        if let Some(proto) = i.restore_dumped(&source) {
+            let env = if which == "load" {
+                match args.get(3) {
+                    None => i.root_globals.clone(),
+                    Some(Value::Table(table)) => table.clone(),
+                    Some(Value::Nil) => {
+                        // A nil environment only exists on a loaded chunk in the
+                        // sandbox; a closure value cannot carry one, so the
+                        // approximation is refused instead of being replaced.
+                        i.note_unsupported("binary chunk with a nil environment");
+                        return Ok(vec![
+                            Value::Nil,
+                            Value::from_str(
+                                "a dumped function cannot be loaded with a nil environment in the analysis runtime",
+                            ),
+                        ]);
+                    }
+                    Some(other) => {
+                        return Ok(vec![
+                            Value::Nil,
+                            Value::string(format!(
+                                "bad argument #4 to '{which}' (table expected, got {})",
+                                other.type_name()
+                            )),
+                        ]);
+                    }
+                }
+            } else {
+                i.thread_env.clone()
+            };
+            return Ok(vec![Value::Function(Rc::new(LuaFunction {
+                id: i.next_func_id(),
+                func: proto.func,
+                env: Frame::root(),
+                global_env: RefCell::new(Some(env)),
+                captures: RefCell::new(Vec::new()),
+                name: proto.name,
+                chunk: proto.chunk,
+            }))]);
+        }
         i.note_unsupported("binary chunks");
         return Ok(vec![
             Value::Nil,
@@ -3372,8 +3415,33 @@ fn s_split(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
     one(Value::Table(Rc::new(RefCell::new(table))))
 }
 
-fn s_unsupported(i: &mut Interp, _args: Vec<Value>) -> LuaResult<Vec<Value>> {
-    Err(i.unsupported_api("string.dump"))
+/// `string.dump(f [, strip])`.
+///
+/// A Lua closure is serialised into an opaque chunk that `load` accepts back.
+/// The sandbox has no bytecode compiler, so the chunk is a synthetic prototype
+/// handle rather than reference bytecode: it is stable for one prototype within
+/// a run and distinct prototypes serialise to distinct strings. A C function
+/// cannot be dumped, exactly as in the reference. Luau has no `string.dump`,
+/// so its library surface removes the field.
+fn s_dump(i: &mut Interp, args: Vec<Value>) -> LuaResult<Vec<Value>> {
+    let function = match args.first() {
+        Some(Value::Function(f)) => f.clone(),
+        Some(Value::Native(_)) | Some(Value::Builtin(_)) => {
+            return Err(lua_err("unable to dump given function"));
+        }
+        Some(other) => {
+            return Err(lua_err(format!(
+                "bad argument #1 to 'dump' (function expected, got {})",
+                other.type_name()
+            )));
+        }
+        None => {
+            return Err(lua_err(
+                "bad argument #1 to 'dump' (function expected, got no value)",
+            ));
+        }
+    };
+    Ok(vec![Value::str(i.dump_function(&function))])
 }
 
 

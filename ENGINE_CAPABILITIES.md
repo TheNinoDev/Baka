@@ -604,14 +604,23 @@ it when it is called, so a chunk kept alive by a script closure does not pin the
 interpreter's tables after the run; an explicit environment table is a strong
 reference, exactly as Lua keeps its `_ENV`.
 
+`string.dump(f)` serialises a Lua closure into an opaque chunk that `load`
+accepts back. The sandbox has no bytecode compiler, so the chunk is a synthetic
+Lua 5.4 header plus a prototype handle local to the run rather than reference
+bytecode: it starts with the escape byte an integrity check expects, is stable
+for one prototype within a run, and distinct prototypes serialise differently.
+A restored closure starts with fresh upvalues and, as in Lua 5.2+, the
+environment argument (the global environment by default; the thread
+environment for `loadstring`) applies.
+
 Limit: a custom environment must be a table; an explicit nil environment is
 modelled as a nil `_ENV`, so a global access raises. A root-chunk position is
 reported only when the host supplied a chunk name (the CLI and verification
 do); a library caller that leaves it unset keeps the historical unprefixed
-value. Binary chunks are refused
-after the mode check, and `loadfile` and `dofile` are refused. At most 64
-distinct chunks are compiled per run; loaded-call nesting is bounded by that
-budget and the sandbox stack depth.
+value. A foreign binary chunk is refused after the mode check, a dumped function
+cannot be loaded with an explicit nil environment, and `loadfile` and `dofile`
+are refused. At most 64 distinct chunks are compiled per run; loaded-call
+nesting is bounded by that budget and the sandbox stack depth.
 
 ### Loaded-code reconstruction - partial
 
@@ -1678,8 +1687,11 @@ cell, and the first global read or write raises. A loaded chunk may return
 closures, define global functions, recurse and call closures created by the host
 chunk; those closures keep the compiled module alive. At most 64 distinct
 chunks are compiled per run; loaded-call nesting is bounded by that budget and
-the sandbox stack depth. A non-table environment, binary chunks, `loadfile` and
-`dofile` are refused.
+the sandbox stack depth. `string.dump` produces a synthetic prototype handle
+that `load` accepts back: the restored closure keeps the prototype but starts
+with fresh upvalues and resolves globals through the environment argument (or
+the thread environment for `loadstring`). A non-table environment, a binary
+chunk from another producer, `loadfile` and `dofile` are refused.
 
 `getfenv` and `setfenv` model Lua 5.1/Luau function environments. A closure
 inherits the environment of the function that creates it, `setfenv(1, t)`
